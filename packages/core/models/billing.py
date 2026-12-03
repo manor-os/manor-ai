@@ -120,7 +120,12 @@ class CreditUsageAllocation(Base):
     __table_args__ = (
         Index("ix_credit_usage_allocations_entity", "entity_id", "created_at"),
         Index("ix_credit_usage_allocations_usage", "usage_log_id", "priority"),
-        Index("ix_credit_usage_allocations_grant", "grant_id"),
+        # Covers the per-grant sum a charge reads, so it never visits the heap.
+        Index(
+            "ix_credit_usage_allocations_grant_covering",
+            "grant_id",
+            postgresql_include=["entity_id", "amount_credits"],
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(26), primary_key=True, default=generate_ulid)
