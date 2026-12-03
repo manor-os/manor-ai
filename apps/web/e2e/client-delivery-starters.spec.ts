@@ -15,10 +15,21 @@ async function submitAndRead(page: Page) {
   return JSON.parse(await page.getByTestId("delivery-trace").innerText());
 }
 
+test("customer can decline automatic maintenance when accepting the delivery", async ({ page }) => {
+  await page.goto("/e2e/fixtures/client-delivery.html?locale=en&receive=1");
+  const consent = page.getByRole("checkbox", { name: /Automatically receive updates from the source Workspace/ });
+  await expect(consent).toBeChecked();
+  await consent.uncheck();
+  await page.getByRole("button", { name: "Accept as owner", exact: true }).click();
+  await expect(page.getByRole("button", { name: "Open Workspace", exact: true })).toBeVisible();
+  expect(await page.evaluate(() => (window as unknown as { deliveryAcceptanceRequests: boolean[] }).deliveryAcceptanceRequests)).toEqual([false]);
+});
+
 test("delivery copies exactly explicitly selected starter IDs and defaults to none", async ({ page }) => {
   const dialog = await openDelivery(page, "&initial_template=1&fault=prepare");
-  await expect(dialog.getByRole("checkbox")).toHaveCount(3);
-  await expect(dialog.getByRole("checkbox", { checked: true })).toHaveCount(0);
+  await expect(dialog.getByRole("checkbox", { name: /^templates\// })).toHaveCount(3);
+  await expect(dialog.getByRole("checkbox", { name: /^templates\//, checked: true })).toHaveCount(0);
+  await expect(dialog.getByRole("checkbox", { name: "Offer automatic source updates to this customer" })).toBeChecked();
   await expect(dialog.getByText("Initial template · current working data excluded", { exact: true })).toBeVisible();
   await expect(dialog.getByText("Required by: Review support queue", { exact: true })).toBeVisible();
   await dialog.getByRole("checkbox", { name: "templates/template-2.csv", exact: true }).click();
@@ -31,10 +42,13 @@ test("delivery copies exactly explicitly selected starter IDs and defaults to no
   const result = await submitAndRead(page);
   expect(result.created).toBe(1);
   expect(result.trace[0].knowledge_document_ids).toEqual(["source-starter-2"]);
+  expect(result.trace[0].auto_follow).toBe(true);
   await page.getByRole("button", { name: "Deliver to a client", exact: true }).click();
-  await expect(page.getByRole("checkbox", { checked: true })).toHaveCount(0);
+  await expect(page.getByRole("checkbox", { name: /^templates\//, checked: true })).toHaveCount(0);
+  await page.getByRole("checkbox", { name: "Offer automatic source updates to this customer" }).uncheck();
   const second = await submitAndRead(page);
   expect(second.trace[2].knowledge_document_ids).toEqual([]);
+  expect(second.trace[2].auto_follow).toBe(false);
 });
 
 test("selection survives pagination, caps at 64 and clears when the source changes", async ({ page }) => {
@@ -45,19 +59,19 @@ test("selection survives pagination, caps at 64 and clears when the source chang
   await expect(dialog.getByText("Selected files: 64 (maximum 64)", { exact: true })).toBeVisible();
   await expect(dialog.getByRole("checkbox", { name: "templates/template-65.csv", exact: true })).toBeDisabled();
   await dialog.getByRole("button", { name: "Previous files" }).click();
-  await expect(dialog.getByRole("checkbox", { checked: true })).toHaveCount(50);
+  await expect(dialog.getByRole("checkbox", { name: /^templates\//, checked: true })).toHaveCount(50);
   await dialog.getByRole("button", { name: "Choose a Workspace" }).click();
   await page.getByRole("option", { name: "Second Workspace", exact: true }).click();
   await expect(dialog.getByText("Selected files: 0 (maximum 64)", { exact: true })).toBeVisible();
-  await expect(dialog.getByRole("checkbox", { checked: true })).toHaveCount(0);
+  await expect(dialog.getByRole("checkbox", { name: /^templates\//, checked: true })).toHaveCount(0);
 });
 
 test("failed starter lookup can retry without selecting files or creating an invitation", async ({ page }) => {
   const dialog = await openDelivery(page, "&fault=knowledge");
   await expect(dialog.getByRole("alert")).toContainText("Could not load starter files.");
   await dialog.getByRole("button", { name: "Retry", exact: true }).click();
-  await expect(dialog.getByRole("checkbox")).toHaveCount(3);
-  await expect(dialog.getByRole("checkbox", { checked: true })).toHaveCount(0);
+  await expect(dialog.getByRole("checkbox", { name: /^templates\// })).toHaveCount(3);
+  await expect(dialog.getByRole("checkbox", { name: /^templates\//, checked: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Close", exact: true }).click();
   expect(JSON.parse(await page.getByTestId("delivery-trace").innerText()).created).toBe(0);
 });
@@ -83,9 +97,9 @@ test("narrow layout supports keyboard selection and an empty candidate list", as
 test("changing the signed-in company clears starter selection while the dialog stays open", async ({ page }) => {
   const dialog = await openDelivery(page);
   await dialog.getByRole("checkbox", { name: "templates/template-2.csv", exact: true }).click();
-  await expect(dialog.getByRole("checkbox", { checked: true })).toHaveCount(1);
+  await expect(dialog.getByRole("checkbox", { name: /^templates\//, checked: true })).toHaveCount(1);
   await page.evaluate(() => window.dispatchEvent(new Event("fixture-account-change")));
-  await expect(dialog.getByRole("checkbox", { checked: true })).toHaveCount(0);
+  await expect(dialog.getByRole("checkbox", { name: /^templates\//, checked: true })).toHaveCount(0);
   await expect(dialog.getByText("Selected files: 0 (maximum 64)", { exact: true })).toBeVisible();
   expect((await submitAndRead(page)).trace[0].knowledge_document_ids).toEqual([]);
 });

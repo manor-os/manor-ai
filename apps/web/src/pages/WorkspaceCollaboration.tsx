@@ -1,4 +1,5 @@
 import { displayReadInterval } from "../lib/readRefreshPolicy";
+import DeliverySyncStatus from "../components/DeliverySyncStatus";
 import { useCallback, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Navigate, useNavigate, useParams } from "react-router-dom";
@@ -223,6 +224,7 @@ export function WorkspaceCollaborationManagement({
   const [error, setError] = useState("");
   const [link, setLink] = useState("");
   const [phase, setPhase] = useState<"request_acceptance" | "accept" | null>(null);
+  const [acceptanceRevision, setAcceptanceRevision] = useState<string | undefined>();
   const [note, setNote] = useState("");
   const [provider, setProvider] = useState<"keep" | "remove" | null>(null);
   const [copied, setCopied] = useState(false);
@@ -249,12 +251,17 @@ export function WorkspaceCollaborationManagement({
   // Acceptance must decide the provider's live trial access: keep or remove.
   const decideProvider = phase === "accept" && !!data?.grants.some(grant => grant.role === "provider_trial" && grant.status === "active");
   function openPhase(next: "request_acceptance" | "accept") {
+    setAcceptanceRevision(data?.acceptance?.configuration_revision as string | undefined);
     setNote(""); setProvider(null); setPhase(next);
   }
   return <ConfigPage title={c("tab")}>
     {query.isPending ? <LoadingSpinner /> : query.isError ? <EmptyState title={query.error.message} action={<Button onClick={() => void query.refetch()}>{c("retry")}</Button>} /> : data && <>
       {!data.phase && deliverCard}
       {data.phase && <ConfigGroup title={`${c("delivery")}: ${c(`phase_${data.phase}`)}`}>
+        <ConfigBlock><DeliverySyncStatus value={data.auto_sync} /><p className="mt-2 text-sm text-stone-500">{t("delivery_sync.consent")}</p>
+          <Button variant="outline" onClick={() => void perform(async () => { await api.collaboration.autoSync(workspaceId, !data.auto_sync?.enabled); await refresh(); })}>{t(data.auto_sync?.enabled ? "delivery_sync.pause" : "delivery_sync.enable")}</Button>
+          {["failed", "needs_attention"].includes(data.auto_sync?.state || "") && <Button variant="outline" disabled={busy} onClick={() => void perform(async () => { await api.collaboration.autoSync(workspaceId, true); await refresh(); })}>{t("delivery_sync.resume")}</Button>}
+        </ConfigBlock>
         {!!data.acceptance?.confirmed_at && <ConfigBlock><p className="config-empty">{[`${c("accepted_on")}: ${new Date(String(data.acceptance.confirmed_at)).toLocaleString(undefined, { timeZone: getPreferredTimeZone() })}`, String(data.acceptance.note || "").trim()].filter(Boolean).join(" · ")}</p></ConfigBlock>}
         {data.phase === "trial" && <ConfigRow label={c("request_acceptance")} chevron onClick={() => openPhase("request_acceptance")} />}
         {["trial", "awaiting_acceptance"].includes(data.phase) && <ConfigRow label={c("acceptance")} chevron onClick={() => openPhase("accept")} />}
@@ -317,7 +324,7 @@ export function WorkspaceCollaborationManagement({
             <RadioCard selected={provider === "remove"} onSelect={() => setProvider("remove")} disabled={busy}><span className="text-sm">{c("provider_remove")}</span></RadioCard>
           </div>}
           {error && <p role="alert">{error}</p>}<Button loading={busy} disabled={decideProvider && !provider} onClick={() => void perform(async () => {
-            await api.collaboration.phase(workspaceId, phase!, note, decideProvider ? provider! : undefined);
+            await api.collaboration.phase(workspaceId, phase!, note, decideProvider ? provider! : undefined, acceptanceRevision);
             setPhase(null);
             await refresh();
           })}>{c("confirm")}</Button></div></Modal>

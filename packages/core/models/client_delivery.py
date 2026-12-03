@@ -63,3 +63,29 @@ class ClientWorkspaceDelivery(Base, TimestampMixin):
     # documents the provider selected, so a published update re-exports the same
     # selection. Empty on rows from before updates: version 1.0.0, no documents.
     content_release: Mapped[dict] = mapped_column(JSONB, default=dict, server_default="{}")
+    # Installation policy and progress, never exported in a Blueprint.
+    auto_sync: Mapped[dict] = mapped_column(JSONB, default=dict, server_default="{}")
+
+
+class DeliverySyncUpdate(Base):
+    """Transactional outbox of exact configurations; no browser session required."""
+
+    __tablename__ = "delivery_sync_updates"
+    __table_args__ = (
+        UniqueConstraint("delivery_id", "trigger_id", name="uq_delivery_sync_trigger"),
+        Index("ix_delivery_sync_due", "next_attempt_at"),
+        Index("ix_delivery_sync_delivery", "delivery_id", "created_at"),
+    )
+    id: Mapped[str] = mapped_column(String(26), primary_key=True, default=generate_ulid)
+    delivery_id: Mapped[str] = mapped_column(String(26))
+    trigger_id: Mapped[str] = mapped_column(String(64))
+    payload: Mapped[dict] = mapped_column(JSONB)
+    source_version: Mapped[str | None] = mapped_column(String(64))
+    source_fingerprint: Mapped[str] = mapped_column(String(64))
+    # Explicit publications already have a delivery version; source upgrades
+    # allocate one after the source transaction commits.
+    delivery_version: Mapped[str | None] = mapped_column(String(64))
+    status: Mapped[str] = mapped_column(String(32), default="pending")
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    next_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

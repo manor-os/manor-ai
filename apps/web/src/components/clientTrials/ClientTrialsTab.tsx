@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import DeliverySyncStatus from "../DeliverySyncStatus";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, type ClientTrial } from "../../lib/api";
 import { t } from "../../lib/i18n";
@@ -80,12 +81,11 @@ export default function ClientTrialsTab({
   return (
     <div className="space-y-2">
       {trials.data.map((item) => (
-        <CompactCard
-          key={item.delivery_id}
+        <div key={item.delivery_id}><CompactCard
           title={customer(item)}
           meta={<ClientTrialPhasePill phase={item.phase} />}
           action={<Button size="sm" onClick={() => onOpen(item.delivery_id)}>{t("page.client_trials.open")}</Button>}
-        />
+        /><DeliverySyncStatus value={item.auto_sync} /></div>
       ))}
     </div>
   );

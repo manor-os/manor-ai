@@ -39,6 +39,7 @@ function DeliveryForm({ onClose, client, workspace, initialWorkspace, identity }
   const [knowledgeDocumentIds, setKnowledgeDocumentIds] = useState<string[]>([]);
   const [knowledgeOffset, setKnowledgeOffset] = useState(0);
   const [phase, setPhase] = useState<"trial" | "delivered">("trial");
+  const [autoFollow, setAutoFollow] = useState(true);
   const [search, setSearch] = useState("");
   const [appliedSearch, setAppliedSearch] = useState("");
   const [busy, setBusy] = useState(false);
@@ -88,7 +89,7 @@ function DeliveryForm({ onClose, client, workspace, initialWorkspace, identity }
     setBusy(true);
     setError("");
     try {
-      const created = await api.clients.prepareDelivery(selectedClient!.id, { workspace_id: workspaceId, contact_id: recipient!.id, phase, knowledge_document_ids: knowledgeDocumentIds });
+      const created = await api.clients.prepareDelivery(selectedClient!.id, { workspace_id: workspaceId, contact_id: recipient!.id, phase, auto_follow: autoFollow, knowledge_document_ids: knowledgeDocumentIds });
       // Persist success in the dialog before refreshing the list; refresh failure must not allow a second creation.
       setReceipt(created);
       await cache.invalidateQueries({ queryKey: ["client-deliveries", identity, selectedClient!.id] });
@@ -148,6 +149,7 @@ function DeliveryForm({ onClose, client, workspace, initialWorkspace, identity }
         {selectedClient && contacts.isPending && <LoadingSpinner size={16} ariaLabel={t("status.loading")} />}
         {selectedClient && !contacts.isPending && !contacts.isError && !contacts.data?.length && <p className="text-sm text-stone-500">{c("delivery_contact_required")} <Button variant="ghost" size="sm" disabled={busy} onClick={manageContacts}>{c("manage_contacts")}</Button></p>}
       </div>
+      <Checkbox checked={autoFollow} onChange={setAutoFollow} disabled={busy} label={t("delivery_sync.offer")} />
       {workspaceId && <fieldset className="space-y-2" disabled={busy}>
         <legend className="text-sm font-medium">{c("starter_files")}</legend>
         <p className="text-sm text-stone-500">{c("starter_files_hint")}</p>

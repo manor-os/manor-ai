@@ -513,7 +513,7 @@ async def test_client_delivery_migration_upgrades_legacy_membership_and_repeats(
             for model in (ClientContact, ClientWorkspaceDelivery):
                 columns = {column["name"]: column for column in inspect(connection).get_columns(model.__tablename__)}
                 later = (
-                    {"phase", "acceptance", "email_delivery", "content_release"}
+                    {"phase", "acceptance", "email_delivery", "content_release", "auto_sync"}
                     if model is ClientWorkspaceDelivery else {"locale"}
                 )
                 assert set(columns) == set(model.__table__.columns.keys()) - later

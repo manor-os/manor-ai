@@ -480,6 +480,9 @@ async def management(db, user, workspace_id):
         )
     ).all()
     delivery = await target_delivery(db, ws)
+    from packages.core.services.delivery_auto_sync import sync_views
+
+    sync = await sync_views(db, [delivery] if delivery else [])
     return {
         "workspace_id": ws.id,
         "title": ws.name,
@@ -496,6 +499,7 @@ async def management(db, user, workspace_id):
         ],
         "phase": delivery.phase if delivery else None,
         "acceptance": delivery.acceptance if delivery else {},
+        "auto_sync": sync.get(delivery.id) if delivery else None,
         "provider_team": await provider_team(db, delivery, grants),
     }
 
@@ -659,7 +663,7 @@ async def accept(db, user, grant_id):
     return public_grant(row)
 
 
-async def phase(db, user, workspace_id, action, note, provider=None):
+async def phase(db, user, workspace_id, action, note, provider=None, expected_revision=None):
     ws = await managed_workspace(db, user, workspace_id)
     delivery = await target_delivery(db, ws, lock=True)
     if delivery is None:
@@ -667,6 +671,9 @@ async def phase(db, user, workspace_id, action, note, provider=None):
     if action == "request_acceptance" and delivery.phase == "trial":
         delivery.phase = "awaiting_acceptance"
     elif action == "accept" and delivery.phase in TRIAL_PHASES:
+        revision = (delivery.acceptance or {}).get("configuration_revision")
+        if revision and expected_revision != revision:
+            raise HTTPException(409, "The Workspace changed. Review the latest version before accepting.")
         # Workspace, then delivery, then every grant of the team, then the
         # derived rows in sync_external_access. The decision is the team's.
         team = (await db.scalars(team_grants(delivery.id, ws))).all()
@@ -698,6 +705,7 @@ async def phase(db, user, workspace_id, action, note, provider=None):
             await revoke_provider_team(db, ws, delivery, user)
         delivery.phase = "delivered"
         delivery.acceptance = {
+            "configuration_revision": revision,
             "confirmed_by": user.id,
             "confirmed_at": now().isoformat(),
             "note": note,
@@ -705,6 +713,10 @@ async def phase(db, user, workspace_id, action, note, provider=None):
             "provider": provider,
             **({"removed_at": now().isoformat(), "removed_by": user.id} if provider == "remove" else {}),
         }
+        if provider == "remove" or not (delivery.auto_sync or {}).get("consented"):
+            from packages.core.services.delivery_auto_sync import set_policy
+
+            await set_policy(db, delivery, enabled=False, user_id=user.id)
     elif action == "accept" and delivery.phase == "delivered":
         return {"phase": delivery.phase, "acceptance": delivery.acceptance}
     else:
