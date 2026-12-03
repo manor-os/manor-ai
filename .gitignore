@@ -85,3 +85,6 @@ test-results/
 apps/chrome-extension/.wxt/
 apps/chrome-extension/chrome-unpacked/
 apps/chrome-extension/store-package/
+
+# Image & Video Studio template tries (scripts/media_studio_templates.py)
+.media-studio-try/

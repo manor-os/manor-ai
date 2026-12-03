@@ -574,3 +574,15 @@ def test_detect_file_type_registers_wav_as_audio(tmp_path):
     assert detected.mime_type == "audio/wav"
     assert mime_for_extension("wav") == "audio/wav"
     assert mime_for_extension("mp3") == "audio/mpeg"
+
+
+def test_a_generated_clip_is_registered_as_a_video(tmp_path):
+    # A provider's MP4 (an ISO ``ftyp`` box) kept its name but was typed as an unknown binary,
+    # so pages listed it without a player.
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00isommp42" + b"\x00" * 64)
+
+    detected = detect_file_type(str(path), declared_name=path.name)
+
+    assert (detected.extension, detected.mime_type, detected.mismatch) == ("mp4", "video/mp4", False)
+    assert mime_for_extension("webm") == "video/webm" and mime_for_extension("mov") == "video/quicktime"

@@ -1,10 +1,12 @@
 # Blueprint concept covers
 
-Fifteen AI-generated editorial illustrations. Ten were produced with the built-in
+Sixteen AI-generated editorial illustrations. Ten were produced with the built-in
 image_gen tool on 2026-09-11; JR AI Music First Release was added on 2026-09-22
 Video Studio on 2026-10-02 and Video Series Studio on 2026-10-25 (OpenRouter
 `google/gemini-3-pro-image`) in the same visual system. GIF Studio was added on
-2026-11-06 using GPT Image 2.6 Sunburst through Manor's image generation flow.
+2026-11-06 using GPT Image 2.6 Sunburst through Manor's image generation flow, and
+Image & Video Studio on 2026-11-26 (OpenRouter `google/gemini-3-pro-image-preview`,
+LANCZOS-fitted to 1672 × 941).
 They identify each Blueprint's purpose; they are
 not product screenshots, customer evidence or verified Workspace outputs.
 
@@ -34,7 +36,7 @@ filename matches its Blueprint slug; the corresponding manifest lives under
 `packages/core/blueprints/configs/creative`, `recording`, `solo_company` or
 `video_studio`.
 
-Verification: all fifteen images were decoded and visually inspected. Automated
+Verification: all sixteen images were decoded and visually inspected. Automated
 checks preserve the existing evidence galleries and confirm that cover URLs do
 not enter the installable runtime sections. JR AI Music First Release and
 Video Studio are cloud-only catalogue listings; the remaining covers do not change

@@ -84,6 +84,9 @@ type Run = {
   attempt_number?: number;
   status: string;
   business_outcome?: string;
+  /** What the run made, by name (in the viewer's language when the result has it): its row's heading. */
+  result_title?: string | null;
+  result_summary?: string | null;
   capabilities?: { can_control?: boolean };
   intervention?: WorkflowRunAction | null;
   error?: string | null;
@@ -116,6 +119,11 @@ function fieldSchema(input: WorkspaceAppActionInput): WorkflowInputSchema {
     default: base.default ?? input.default,
     "x-ui": { ...(base["x-ui"] || {}), ...(input.hidden ? { hidden: true } : {}) },
   };
+}
+
+/** A past run's status as its list shows it: paused only for background work (a render, child Flows) is still running. */
+function historyStatus(run: Run): string {
+  return workflowRunBackgroundWait(run) ? "running" : run.status;
 }
 
 function runFiles(run?: Run): Array<{ id: string; name: string; path: string; fileType: string; mimeType: string; isFinal?: boolean; group?: string; role?: string }> {
@@ -410,6 +418,12 @@ function resultBody(record: Record<string, unknown> | null): string {
   if (!record) return "";
   const text = RESULT_BODY_KEYS.map((key) => record[key]).find((value) => typeof value === "string" && value.trim().length >= RESULT_BODY_MIN_LENGTH);
   return typeof text === "string" ? text.trim() : "";
+}
+
+/** What a run made, by name, so its row tells it from the others; empty until it has a result. */
+function runHeadline(run: Pick<Run, "result_title" | "result_summary">): string {
+  const text = (run.result_title || run.result_summary || "").trim();
+  return text.length > 80 ? `${text.slice(0, 79)}…` : text;
 }
 
 /** Where a run came from; empty for the usual case, a person starting it from this App. */
@@ -1070,7 +1084,7 @@ export default function WorkspaceAppActionFlow({
         <span className="workspace-app-flow__history-count mono">{historyRuns.length}</span>
         <span className="workspace-app-flow__history-tally">
           {Object.entries(historyRuns.reduce<Record<string, number>>((tally, item) => {
-            const label = runStatusLabel(item.status, item.business_outcome);
+            const label = runStatusLabel(historyStatus(item), item.business_outcome);
             tally[label] = (tally[label] || 0) + 1;
             return tally;
           }, {})).map(([label, count]) => `${count} ${label}`).join(" · ")}
@@ -1089,7 +1103,7 @@ export default function WorkspaceAppActionFlow({
           : setRunId(item.id)}
           aria-current={runId === item.id ? "true" : undefined}>
           <span className="workspace-app-flow__history-copy">
-            <span className="workspace-app-flow__history-heading"><strong>{action.title}</strong></span>
+            <span className="workspace-app-flow__history-heading"><strong>{runHeadline(item) || action.title}</strong></span>
             <span className="workspace-app-flow__history-meta">
               {runSourceLabel(item.trigger_source, item.binding_id) && <span>{runSourceLabel(item.trigger_source, item.binding_id)}</span>}
               {time && <time dateTime={item.started_at || item.created_at || undefined}>{time}</time>}
@@ -1100,7 +1114,7 @@ export default function WorkspaceAppActionFlow({
             {item.current_step_name && ["pending", "running", "paused", "failed"].includes(item.status) && <span className="workspace-app-flow__history-step">{t(item.status === "failed"
               ? "component.workflow_run_history.failed_node" : "component.workflow_run_history.current_node")}: {item.current_step_name}</span>}
           </span>
-          <span className="workspace-app-flow__history-status" data-status={item.status}>{runStatusLabel(item.status, item.business_outcome)}</span>
+          <span className="workspace-app-flow__history-status" data-status={historyStatus(item)}>{runStatusLabel(historyStatus(item), item.business_outcome)}</span>
           <IconArrowRight size={14} aria-hidden="true" />
         </button>;
       })}

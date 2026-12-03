@@ -65,6 +65,11 @@ _MIME_BY_EXT: dict[str, str] = {
     "zip": "application/zip",
     "mp3": "audio/mpeg",
     "wav": "audio/wav",
+    "m4a": "audio/mp4",
+    # A generated clip is a video, not an unknown binary: pages play it by this type.
+    "mp4": "video/mp4",
+    "webm": "video/webm",
+    "mov": "video/quicktime",
 }
 
 _PRESERVE_DECLARED_TEXT_EXTS = TEXT_CONTENT_TYPES
