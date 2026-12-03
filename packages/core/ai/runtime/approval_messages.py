@@ -353,6 +353,7 @@ def describe_runtime_approval_action(tool_name: str, arguments: dict[str, Any]) 
         # lists) when all they needed was "Manor is about to <do thing>".
         return ""
 
+
     if tool_name == "mcp__linkedin__create_post":
         text = _trunc(_str("text"))
         return f'Publish LinkedIn post: "{text}"'

@@ -1684,6 +1684,11 @@ async def stream_chat_response(
                                 "status_reason": projection["status_reason"],
                                 "queue": projection["queue"],
                                 "human_input": projection.get("human_input"),
+                                # Who works for the parked turn, when someone does.
+                                **(
+                                    {"external_agent": projection["external_agent"]}
+                                    if projection.get("external_agent") else {}
+                                ),
                                 **assistant_blocks.meta(),
                             },
                         )
