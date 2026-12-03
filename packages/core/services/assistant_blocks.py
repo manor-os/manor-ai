@@ -2224,6 +2224,43 @@ def assistant_blocks_stream_payload(builder: AssistantBlocksBuilder) -> dict[str
     return builder.meta()
 
 
+def _processes_from_tool_calls(tool_calls: Any) -> list[dict]:
+    """Saved tool calls read as the process a turn now keeps, labelled the same way."""
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return []
+    builder = AssistantBlocksBuilder()
+    for call in tool_calls:
+        if isinstance(call, dict) and call.get("name"):
+            builder.end_tool(
+                str(call["name"]), arguments=call.get("arguments"),
+                result=call.get("result"), structured_result=call.get("raw_result"),
+                status=call.get("status") or "unknown", duration_ms=call.get("duration_ms"),
+            )
+    processes = [deepcopy(block) for block in builder.blocks() if block.get("type") == "process"]
+    for process in processes:
+        # Tool durations cannot reconstruct total loop time.
+        for key in ("started_at_ms", "ended_at_ms", "duration_ms"):
+            process.pop(key, None)
+    return processes
+
+
+def project_tool_call_process(blocks: Any, tool_calls: Any, meta: Any = None) -> Any:
+    """A finished reply saved before replies kept their steps shows its tool calls as that process.
+
+    Without it the reply's work is drawn by a second, older list of raw tool
+    names ("Operation & Chrome: Open New Tab") beside replies that have steps.
+    """
+    if blocks or not isinstance(tool_calls, list) or not tool_calls:
+        return blocks
+    # A turn still writing is not finished; its live stream draws it.
+    if isinstance(meta, dict) and str(meta.get("stream_status") or "").lower() in {"streaming", "running"}:
+        return blocks
+    processes = _processes_from_tool_calls(tool_calls)
+    for process in processes:
+        process["lifecycle_status"] = "completed"
+    return processes or blocks
+
+
 def project_failed_assistant_blocks(
     blocks: Any, content: str | None, *, tool_calls: Any = None,
     lifecycle: str = "failed",
@@ -2231,21 +2268,9 @@ def project_failed_assistant_blocks(
     """Keep historical execution facts, replacing all answer/surface candidates."""
     processes = [deepcopy(block) for block in (blocks or [])
                  if isinstance(block, dict) and block.get("type") == "process"] if isinstance(blocks, list) else []
-    if not processes and not blocks and isinstance(tool_calls, list) and tool_calls:
-        # Read-only compatibility for turns whose old failure path discarded
-        # blocks. Tool durations cannot reconstruct total loop time.
-        builder = AssistantBlocksBuilder()
-        for call in tool_calls:
-            if isinstance(call, dict) and call.get("name"):
-                builder.end_tool(
-                    str(call["name"]), arguments=call.get("arguments"),
-                    result=call.get("result"), structured_result=call.get("raw_result"),
-                    status=call.get("status") or "unknown", duration_ms=call.get("duration_ms"),
-                )
-        processes = [deepcopy(block) for block in builder.blocks() if block.get("type") == "process"]
-        for process in processes:
-            for key in ("started_at_ms", "ended_at_ms", "duration_ms"):
-                process.pop(key, None)
+    if not processes and not blocks:
+        # Read-only compatibility for turns whose old failure path discarded blocks.
+        processes = _processes_from_tool_calls(tool_calls)
     if not processes:
         return None
     for process in processes:
