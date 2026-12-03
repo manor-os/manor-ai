@@ -441,6 +441,7 @@ async def post_message(
     db.add(msg)
     await db.flush()
 
+
     if publish_event:
         # Members refetch on the event, so it goes out once the message is readable.
         queue_workspace_chat_message_event_after_commit(
