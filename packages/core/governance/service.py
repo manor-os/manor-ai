@@ -808,7 +808,7 @@ async def _apply_conversation_holds(
     from packages.core.governance.approval_policy_service import build_policy_chain
     from packages.core.governance.conversation_holds import conversation_hold_rules
 
-    rules = await conversation_hold_rules(db, conversation_id)
+    rules = await conversation_hold_rules(db, conversation_id, action_key=facts.action_key)
     if not rules:
         return decision
     scope = ApprovalScope(kind="account", id=conversation_id, entity_id=conversation_id)

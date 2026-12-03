@@ -217,10 +217,16 @@ async def test_chrome_publication_without_browser_binding_cannot_create_approval
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("text", ["The complete post text shown for approval.", "", "Long post " * 500],
-                         ids=["text", "attachment-only", "long-text"])
-async def test_chrome_publication_card_shows_exact_review_scope(db_session, monkeypatch, text):
+@pytest.mark.parametrize("text,target_label", [
+    ("The complete post text shown for approval.", None), ("", None), ("Long post " * 500, None),
+    # A form answer submitted with Enter: the card names the answer, not the field's placeholder.
+    ("founder@example.test", "Type your answer..."),
+], ids=["text", "attachment-only", "long-text", "focused-field"])
+async def test_chrome_publication_card_shows_exact_review_scope(db_session, monkeypatch, text, target_label):
     from packages.core.ai.runtime import approval_service
+
+    if target_label:
+        monkeypatch.setattr(approval_service, "_chrome_server_ref_target_label", lambda **_kwargs: target_label)
 
     async def current_binding(*_args, **_kwargs):
         return {"connection_id": "browser-one", "credential_revision": "revision-one",
@@ -250,6 +256,8 @@ async def test_chrome_publication_card_shows_exact_review_scope(db_session, monk
     assert "Video published" not in result["hitl"]["prompt"]
     if text:
         assert text[:100] in result["hitl"]["prompt"]
+    if target_label:
+        assert target_label not in result["hitl"]["prompt"]
 
 
 
