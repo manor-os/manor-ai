@@ -181,8 +181,10 @@ export default function WorkflowRunIntervention({
   const reviewPrompt = typeof action.prompt === "string" ? action.prompt : action.description;
   const hasFields = Boolean(Object.keys(schema.properties || {}).length);
   // Continuing a run that needs input with exactly what it already had stops it at
-  // the same question; something has to be added, attached or allowed first.
-  const unchangedInput = dialogInput && hasFields
+  // the same question; something has to be added, attached or allowed first. When every
+  // field is optional the fix may lie outside the form (signing in to an account), so
+  // the run continues as it is.
+  const unchangedInput = dialogInput && hasFields && Boolean(schema.required?.length)
     && JSON.stringify(values) === JSON.stringify(workflowSchemaDraft(schema, initialValues));
   const startsExpanded = dialogInput || dialogReview || (presentation === "dialog" && action.kind === "workflow_retry" && hasFields)
     || action.kind === "workflow_starter_input" || action.kind === "workflow_input";
