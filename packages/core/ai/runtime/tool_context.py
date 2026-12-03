@@ -185,6 +185,40 @@ def runtime_trusted_workspace_id_from_context(
     ).strip() or None
 
 
+_WORKSPACE_SELECTOR_KEYS = ("workspace_id", "target_workspace_id")
+_WORKSPACE_SELECTOR_LIST_KEYS = ("workspace_ids",)
+
+
+def runtime_model_workspace_selectors(kwargs: dict[str, Any]) -> tuple[Any, ...]:
+    """Every Workspace a call names beyond its top-level ``workspace_id``.
+
+    The authorization gate judges the call's one Workspace scope. A Workspace
+    named in ``target_workspace_id``, ``params.workspace_id`` or a
+    ``workspace_ids`` filter is the same choice made one level down, so it
+    joins that scope: it is authorized like a top-level id, and a value that
+    disagrees with the run's Workspace (or with another selector) is a
+    conflict rather than a second, unchecked target.
+    """
+
+    sources: list[dict[str, Any]] = [kwargs]
+    params = kwargs.get("params")
+    if isinstance(params, dict):
+        sources.append(params)
+    selectors: list[Any] = []
+    for index, source in enumerate(sources):
+        for key in _WORKSPACE_SELECTOR_KEYS:
+            if index == 0 and key == "workspace_id":
+                continue  # the top-level id is already one scope value
+            selectors.append(source.get(key))
+        for key in _WORKSPACE_SELECTOR_LIST_KEYS:
+            value = source.get(key)
+            if isinstance(value, str):
+                selectors.append(value)
+            elif isinstance(value, (list, tuple, set, frozenset)):
+                selectors.extend(value)
+    return tuple(value for value in selectors if isinstance(value, str))
+
+
 def _runtime_scope_value(name: str, *values: Any) -> str | None:
     normalized = [str(value).strip() for value in values if str(value or "").strip()]
     if len(set(normalized)) > 1:
@@ -332,6 +366,7 @@ def runtime_tool_call_context_from_kwargs(
             "workspace_id",
             workspace_id,
             kwargs.get("workspace_id"),
+            *runtime_model_workspace_selectors(kwargs),
             *envelope_values("workspace_id"),
         ),
         conversation_id=resolved_conversation_id,

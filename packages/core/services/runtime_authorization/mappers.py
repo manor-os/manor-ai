@@ -222,6 +222,10 @@ class RegistryWorkspaceRequirementMapper(WorkspaceRequirementMapper):
                 "workspace.operation.",
                 "workspace.strategist.",
                 "workspace.service.",
+                # Knowledge Nets, attached documents and retrieval policy are
+                # Workspace configuration: REST requires manage for them too.
+                # Ledger records stay workspace.knowledge.update (write).
+                "workspace.knowledge.configure",
             ),
             capability_ids=frozenset({"workspace.governance"}),
         ),

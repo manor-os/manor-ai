@@ -479,8 +479,13 @@ async def runtime_update_skill(
 ) -> Any:
     """Patch a skill through the Runtime lifecycle boundary."""
 
+    from packages.core.models.permission import Capability
     from packages.core.services.skill_generator import update_skill
 
+    if not await _runtime_user_may_change_skill(
+        db, entity_id=entity_id, skill_id=skill_id, user_id=user_id, capability=Capability.EDIT,
+    ):
+        raise ValueError(f"Skill not found: {skill_id}")
     return await update_skill(skill_id, change_description, entity_id, db, user_id=user_id)
 
 
@@ -489,12 +494,51 @@ async def runtime_delete_skill(
     *,
     entity_id: str,
     skill_id: str,
+    user_id: str | None = None,
 ) -> bool:
     """Delete a skill through the Runtime lifecycle boundary."""
 
+    from packages.core.models.permission import Capability
     from packages.core.services.skill_service import delete_skill
 
+    if not await _runtime_user_may_change_skill(
+        db, entity_id=entity_id, skill_id=skill_id, user_id=user_id, capability=Capability.DELETE,
+    ):
+        return False
     return await delete_skill(db, skill_id, entity_id)
+
+
+async def _runtime_user_may_change_skill(
+    db: AsyncSession,
+    *,
+    entity_id: str,
+    skill_id: str,
+    user_id: str | None,
+    capability: str,
+) -> bool:
+    """A person changes a skill only with the capability REST requires.
+
+    The skill id is model-chosen, so its own Workspace, owner and visibility
+    are judged through the resource gateway, as the Skills API does. A
+    missing skill is left to the service, which reports it as before.
+    """
+
+    if not user_id:
+        return True
+    from packages.core.models.permission import ResourceType
+    from packages.core.models.skill import Skill
+    from packages.core.services.resource_access import ResourceDescriptor, user_can_access_resource
+
+    skill = await db.get(Skill, skill_id)
+    if skill is None or skill.entity_id != entity_id:
+        return True
+    return await user_can_access_resource(
+        db,
+        descriptor=ResourceDescriptor.from_row(skill, ResourceType.SKILL),
+        entity_id=entity_id,
+        user_id=user_id,
+        capability=capability,
+    )
 
 
 async def runtime_invoke_skill_action(
@@ -1263,13 +1307,14 @@ async def runtime_delete_skill_action(
     *,
     entity_id: str,
     skill_id: str,
+    user_id: str | None = None,
 ) -> str:
     """Delete a custom skill from tool input through Runtime."""
 
     from packages.core.database import async_session
 
     async with async_session() as db:
-        deleted = await runtime_delete_skill(db, skill_id=skill_id, entity_id=entity_id)
+        deleted = await runtime_delete_skill(db, skill_id=skill_id, entity_id=entity_id, user_id=user_id)
 
     if deleted:
         return f"Deleted skill '{skill_id}'."

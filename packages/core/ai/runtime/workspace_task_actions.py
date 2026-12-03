@@ -649,6 +649,19 @@ async def runtime_workspace_create_task_action(
                     str(raw_params.get("knowledge_query") or ""),
                 ]),
             )
+            if dependency_task_ids:
+                # Predecessors are model-chosen ids: like update_task_runtime,
+                # accept only Tasks of this Workspace.
+                from packages.core.models.task import Task as _PredecessorTask
+
+                known = set((await db.execute(select(_PredecessorTask.id).where(
+                    _PredecessorTask.id.in_(dependency_task_ids),
+                    _PredecessorTask.entity_id == entity_id,
+                    _PredecessorTask.workspace_id == workspace_id,
+                ))).scalars().all())
+                unknown = [item for item in dependency_task_ids if item not in known]
+                if unknown:
+                    return _dumps({"error": "unknown_predecessor_tasks", "task_ids": unknown})
             details = {"created_from": "workspace_agent"}
             if customer_context:
                 details["customer_context"] = customer_context

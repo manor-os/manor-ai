@@ -4909,6 +4909,23 @@ async def resolve_workspace_operation_review(
         return None
 
     if normalised_action == "approve":
+        if draft.status == WorkspaceOperationDraftStatus.OPEN and user_id and draft.workspace_id:
+            # Applying a draft is Workspace administration wherever the card
+            # is answered (REST card or an agent's resolve_hitl), the same
+            # authority operation.apply_draft needs at the gate.
+            from packages.core.services.workspace_access import user_can_manage_workspace
+
+            if not await user_can_manage_workspace(db, workspace_id=draft.workspace_id, user_id=user_id):
+                return {
+                    "status": "forbidden",
+                    "draft_id": draft.id,
+                    "message": "Applying Workspace changes requires Workspace owner authority.",
+                    "llm_message": (
+                        "[Workspace operation not applied]\n"
+                        "Only a Workspace owner or manager can approve this change. "
+                        "Tell the user who can approve it."
+                    ),
+                }
         if draft.status == WorkspaceOperationDraftStatus.OPEN:
             if not expected_review_fingerprint:
                 return {
@@ -5073,7 +5090,7 @@ async def resolve_workspace_operation_review_message(
     )
     if not result:
         return None
-    if result.get("status") in {"conflict", "validation_failed", "review_required", "not_found"}:
+    if result.get("status") in {"conflict", "validation_failed", "review_required", "not_found", "forbidden"}:
         return str(result.get("llm_message") or result.get("message") or "").strip() or None
     choice = str(result.get("action") or action or "")
     try:

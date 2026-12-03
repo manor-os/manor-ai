@@ -21,6 +21,7 @@ from packages.core.ai.runtime.goal_actions import (
     runtime_get_goal_status_action,
     runtime_update_goal_value_action,
 )
+from packages.core.ai.runtime.tool_context import runtime_tool_call_context_from_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -132,11 +133,17 @@ async def _create_goal_handler(entity_id: str = "", **kwargs: Any) -> str:
 
 
 async def _get_goal_status_handler(entity_id: str = "", **kwargs: Any) -> str:
-    return await runtime_get_goal_status_action(entity_id=entity_id, params=kwargs)
+    return await runtime_get_goal_status_action(
+        entity_id=entity_id, params=kwargs,
+        user_id=runtime_tool_call_context_from_kwargs(kwargs).user_id,
+    )
 
 
 async def _update_goal_value_handler(entity_id: str = "", **kwargs: Any) -> str:
-    return await runtime_update_goal_value_action(entity_id=entity_id, params=kwargs)
+    return await runtime_update_goal_value_action(
+        entity_id=entity_id, params=kwargs,
+        user_id=runtime_tool_call_context_from_kwargs(kwargs).user_id,
+    )
 
 
 def get_tools():

@@ -517,7 +517,63 @@ def _binding_dict(binding) -> dict:
     }
 
 
-async def _resolve_workflow(db, entity_id: str, target: object, *, workspace_id: str | None = None):
+async def _resolve_workflow(
+    db,
+    entity_id: str,
+    target: object,
+    *,
+    workspace_id: str | None = None,
+    caller: dict[str, Any] | None = None,
+    user_id: str | None = None,
+    access: str = "read",
+):
+    """The Workflow a call names, or None when it is missing or out of reach.
+
+    ``caller`` is the tool call's kwargs. When given, the Workflow's own
+    Workspace is checked against the caller, because the gate only judged the
+    call's Workspace and a Workflow id may name another one.
+    """
+    wf = await _find_workflow(db, entity_id, target, workspace_id=workspace_id)
+    if wf is None or caller is None:
+        return wf
+    return wf if await _caller_may_access_workflow(
+        db, entity_id, wf, caller=caller, user_id=user_id, access=access,
+    ) else None
+
+
+async def _caller_may_access_workflow(
+    db, entity_id: str, wf: Any, *, caller: dict[str, Any], user_id: str | None, access: str,
+) -> bool:
+    own_workspace_id = str(getattr(wf, "workspace_id", None) or "")
+    if not own_workspace_id:
+        return True  # a company Workflow: the gate's entity check applies
+    return await _caller_may_access_workspace(
+        db, entity_id, own_workspace_id, caller=caller, user_id=user_id, access=access,
+    )
+
+
+async def _caller_may_access_workspace(
+    db, entity_id: str, own_workspace_id: str, *, caller: dict[str, Any], user_id: str | None, access: str,
+) -> bool:
+    """Whether the caller may read or write a Workspace the gate did not judge."""
+    from packages.core.ai.runtime.tool_context import (
+        runtime_tool_call_context_from_kwargs,
+        runtime_trusted_workspace_id_from_context,
+    )
+
+    context = runtime_tool_call_context_from_kwargs(caller, entity_id=entity_id, user_id=user_id or None)
+    if not context.user_id:
+        return own_workspace_id == str(runtime_trusted_workspace_id_from_context(context) or "")
+    from packages.core.services.workspace_access import (
+        user_can_read_workspace_id,
+        user_can_write_workspace_id,
+    )
+
+    check = user_can_write_workspace_id if access == "write" else user_can_read_workspace_id
+    return await check(db, workspace_id=own_workspace_id, entity_id=entity_id, user_id=context.user_id)
+
+
+async def _find_workflow(db, entity_id: str, target: object, *, workspace_id: str | None = None):
     from packages.core.services import workflow_service as svc
 
     value = str(target or "").strip()
@@ -971,6 +1027,25 @@ async def _start_workspace_flow(
         })
 
 
+async def _caller_readable_workspace_ids(db, entity_id: str, caller: dict[str, Any]) -> set[str] | None:
+    """Workspaces a listing may show: a person's readable ones, a run's own.
+
+    ``None`` means no Workspace restriction applies to this caller.
+    """
+    from packages.core.ai.runtime.tool_context import (
+        runtime_tool_call_context_from_kwargs,
+        runtime_trusted_workspace_id_from_context,
+    )
+
+    context = runtime_tool_call_context_from_kwargs(caller, entity_id=entity_id)
+    if context.user_id:
+        from packages.core.services.workspace_access import user_readable_workspace_ids
+
+        return await user_readable_workspace_ids(db, entity_id=entity_id, user_id=context.user_id)
+    trusted = runtime_trusted_workspace_id_from_context(context)
+    return {str(trusted)} if trusted else set()
+
+
 async def _list_workflow_definitions(entity_id: str = "", **kwargs: Any) -> str:
     from packages.core.services import workflow_service as svc
 
@@ -1004,6 +1079,7 @@ async def _list_workflow_definitions(entity_id: str = "", **kwargs: Any) -> str:
                 db,
                 entity_id,
                 **filters,
+                readable_workspace_ids=await _caller_readable_workspace_ids(db, entity_id, kwargs),
                 limit=limit,
                 offset=offset,
             )
@@ -1026,7 +1102,7 @@ async def _get_workflow(entity_id: str = "", **kwargs: Any) -> str:
     from packages.core.services import workflow_service as svc
 
     async with async_session() as db:
-        wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"))
+        wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"), caller=kwargs)
         if wf is None:
             return _error("Workflow not found")
         payload = _workflow_dict(wf)
@@ -1135,7 +1211,9 @@ async def _ai_edit_workflow(entity_id: str = "", **kwargs: Any) -> str:
     if not prompt:
         return _error("AI Edit requires a prompt")
     async with async_session() as db:
-        wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"))
+        wf = await _resolve_workflow(
+            db, entity_id, kwargs.get("workflow"), caller=kwargs, access="write",
+        )
         if wf is None:
             return _error("Workflow not found")
         expected = kwargs.get("expected_version")
@@ -1183,7 +1261,9 @@ async def _update_workflow(entity_id: str = "", **kwargs: Any) -> str:
     from packages.core.services import workflow_service as svc
 
     async with async_session() as db:
-        wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"))
+        wf = await _resolve_workflow(
+            db, entity_id, kwargs.get("workflow"), caller=kwargs, access="write",
+        )
         if wf is None:
             return _error("Workflow not found")
         expected = kwargs.get("expected_version")
@@ -1223,7 +1303,7 @@ async def _validate_workflow(entity_id: str = "", **kwargs: Any) -> str:
     workflow = None
     if not isinstance(steps, list):
         async with async_session() as db:
-            workflow = await _resolve_workflow(db, entity_id, kwargs.get("workflow"))
+            workflow = await _resolve_workflow(db, entity_id, kwargs.get("workflow"), caller=kwargs)
             if workflow is None:
                 return _error("Provide 'workflow' or an unsaved 'steps' graph")
             steps = workflow.steps
@@ -1246,7 +1326,10 @@ async def _deploy_workflow(entity_id: str = "", user_id: str = "", **kwargs: Any
     context = runtime_tool_call_context_from_kwargs(kwargs, entity_id=entity_id, user_id=user_id or None)
     workspace_id = str(kwargs.get("target_workspace_id") or context.workspace_id or "").strip() or None
     async with async_session() as db:
-        wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"), workspace_id=workspace_id)
+        wf = await _resolve_workflow(
+            db, entity_id, kwargs.get("workflow"), workspace_id=workspace_id,
+            caller=kwargs, user_id=user_id, access="write",
+        )
         if wf is None:
             return _error("Workflow not found")
         validation = svc.validate_workflow_definition(wf)
@@ -1308,7 +1391,9 @@ async def _delete_workflow(entity_id: str = "", **kwargs: Any) -> str:
     from packages.core.services import workflow_service as svc
 
     async with async_session() as db:
-        wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"))
+        wf = await _resolve_workflow(
+            db, entity_id, kwargs.get("workflow"), caller=kwargs, access="write",
+        )
         if wf is None:
             return _error("Workflow not found")
         bindings = await svc.list_bindings(db, entity_id, workflow_id=wf.id)
@@ -1402,6 +1487,14 @@ async def _run_workflow(entity_id: str = "", user_id: str = "", **kwargs: Any) -
             return _error("Workflow nesting limit reached")
         binding, workflow = match
         execution_workspace_id = workspace_id or binding.workspace_id
+        if execution_workspace_id and execution_workspace_id != workspace_id and not (
+            await _caller_may_access_workspace(
+                db, entity_id, str(execution_workspace_id), caller=kwargs, user_id=user_id, access="write",
+            )
+        ):
+            # The binding chose a Workspace the call never named, so the gate
+            # never judged it.
+            return _error("Workflow is not published as an Agent tool", available=[wf.name for _, wf in pairs])
         runtime_context = {
             key: value
             for key, raw_value in (
@@ -1496,7 +1589,9 @@ async def _test_workflow(entity_id: str = "", user_id: str = "", **kwargs: Any) 
 
     inputs = kwargs.get("inputs") if isinstance(kwargs.get("inputs"), dict) else {}
     async with async_session() as db:
-        wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"))
+        wf = await _resolve_workflow(
+            db, entity_id, kwargs.get("workflow"), caller=kwargs, user_id=user_id, access="write",
+        )
         if wf is None:
             return _error("Workflow not found")
         validation = svc.validate_workflow_definition(wf)
@@ -1587,7 +1682,7 @@ async def _list_workflow_runs(entity_id: str = "", **kwargs: Any) -> str:
         return _error(str(exc), code="invalid_workflow_run_filters")
     async with async_session() as db:
         if kwargs.get("workflow"):
-            wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"))
+            wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"), caller=kwargs)
             if wf is None:
                 return _error("Workflow not found")
             filters["workflow_ids"] = list(dict.fromkeys([
@@ -1599,6 +1694,7 @@ async def _list_workflow_runs(entity_id: str = "", **kwargs: Any) -> str:
                 db,
                 entity_id,
                 **filters,
+                readable_workspace_ids=await _caller_readable_workspace_ids(db, entity_id, kwargs),
                 limit=limit,
                 offset=offset,
             )

@@ -440,6 +440,7 @@ class WorkspaceRuntimeAuthorizationStrategy(HumanRuntimeAuthorizationStrategy):
             user_can_read_workspace_id,
             user_can_manage_workspace,
             user_can_write_workspace_artifacts,
+            workspace_in_entity,
         )
 
         if request.access in {
@@ -478,6 +479,17 @@ class WorkspaceRuntimeAuthorizationStrategy(HumanRuntimeAuthorizationStrategy):
                 return denial
             return PermissionDecision.allow(required)
 
+        # The Workspace id may be model-chosen. Write and manage checks resolve
+        # roles in the Workspace's own company (read checks already compare
+        # it), so a Workspace of another company is refused here rather than
+        # written under this one.
+        if not await workspace_in_entity(
+            db, workspace_id=str(request.workspace_id), entity_id=str(request.entity_id),
+        ):
+            return PermissionDecision.deny(
+                "This action requires a writable Workspace role.",
+                AuthorizationRule.WORKSPACE_WRITE,
+            )
         requirement = self._requirement_mapper.requirement_for(request.subject)
         if requirement is WorkspaceAccessRequirement.MANAGE:
             allowed = await user_can_manage_workspace(

@@ -97,6 +97,7 @@ COLLABORATOR_RUNTIME_SUBJECTS: tuple[CollaboratorSubjectGroup, ...] = (
             ("workspace.task.create", "workspace.task"),
             ("workspace.task.update", "workspace.task"),
             ("workspace.knowledge.update", "workspace.knowledge"),
+            ("workspace.knowledge.configure", "workspace.knowledge"),
             ("workspace.service.delegate", "manor.composite"),
             ("workspace.hitl.resolve", "manor.composite"),
             ("workspace.goal.update", "manor.composite"),

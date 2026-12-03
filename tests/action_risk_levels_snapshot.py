@@ -405,6 +405,7 @@ RISK_LEVELS: dict[str, tuple[str, ...]] = {
     'workspace.goal.update': ('medium',),
     'workspace.hitl.resolve': ('medium',),
     'workspace.invoke_skill': ('medium',),
+    'workspace.knowledge.configure': ('medium',),
     'workspace.knowledge.update': ('medium',),
     'workspace.map_agent_to_service': ('medium',),
     'workspace.move_document_folder': ('medium',),
