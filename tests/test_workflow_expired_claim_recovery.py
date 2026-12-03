@@ -477,6 +477,135 @@ async def test_interrupted_step_with_unknown_effects_fails_explicitly(client, db
 
 
 @pytest.mark.asyncio
+async def test_redelivery_after_a_released_lease_recovers_instead_of_replaying(client, db_session, monkeypatch):
+    """2026-11-12: a process time limit ended the owner mid-node, its exit
+    released the lease, and the unclaimed-dispatch sweep republished the run;
+    the new delivery re-ran the node from scratch as attempt 1."""
+    from sqlalchemy import delete
+
+    from packages.core.ai.runtime.tool_effect_classification import (
+        RuntimeToolClassification,
+        RuntimeToolEffect,
+    )
+    from packages.core.ai.workflow_runner import WorkflowRunner
+    from packages.core.database import async_session
+
+    headers, run_id = await _start_unexecuted_run(client, "wfclaimreleased", _chain(
+        {"id": "produce", "type": "agent", "name": "Produce",
+         "config": {"prompt": "Write the distribution package."}},
+    ))
+    await _crash_owner_inside_step(monkeypatch, db_session, run_id, "produce", tool_intents=[
+        ("generate_file", RuntimeToolClassification(RuntimeToolEffect.UNKNOWN, reason="unclassified")),
+    ])
+    await db_session.execute(delete(RuntimeExecutionClaim).where(
+        RuntimeExecutionClaim.claim_key == f"workflow-run:{run_id}"))
+    await db_session.commit()
+    monkeypatch.setattr("packages.core.database.create_worker_session", lambda: async_session)
+
+    async def replay_forbidden(*_args, **_kwargs):
+        pytest.fail("a redelivery replayed a step with unknown effects")
+
+    monkeypatch.setattr(WorkflowRunner, "_execute_step_safe", replay_forbidden)
+    assert await WorkflowRunner(session_factory=async_session).run(run_id) == "executed"
+    run = (await client.get(f"/api/v1/workflows/runs/{run_id}", headers=headers)).json()
+    assert run["status"] == "failed"
+    assert run["error"].startswith('"Produce" stopped before it finished')
+    assert run["trigger_data"]["_execution_recovery"]["attempts"] == 1
+
+
+@pytest.mark.asyncio
+async def test_pause_before_a_node_starts_resumes_that_node_normally(client, db_session, monkeypatch):
+    """A Pause landing between a node's ``running`` checkpoint and its
+    execution must not look like an interrupted node once resumed."""
+    from packages.core.ai.workflow_runner import WorkflowRunner
+    from packages.core.database import async_session
+    from packages.core.services.workflow_run_control import pause_run
+
+    headers, run_id = await _start_unexecuted_run(client, "wfpausegap", _chain(
+        {"id": "notify", "type": "http", "config": {"method": "POST", "url": "https://example.test/hook"}},
+    ))
+    original_boundary = WorkflowRunner._externally_paused_or_cancelled
+    paused = []
+
+    async def pause_after_checkpoint(run, db, **kwargs):
+        last = (run.execution_trace or [{}])[-1]
+        if not paused and (last.get("node_id"), last.get("status")) == ("notify", "running"):
+            async with async_session() as other:
+                stored = await other.get(WorkflowRun, run_id)
+                pause_run(stored, actor_id="person")
+                await other.commit()
+            paused.append(True)
+        return await original_boundary(run, db, **kwargs)
+
+    executed = []
+
+    async def execute(self, step, run, db, **_kwargs):
+        executed.append(step["id"])
+        return {"status": "completed", "output": {"ok": True}}
+
+    monkeypatch.setattr(WorkflowRunner, "_externally_paused_or_cancelled", staticmethod(pause_after_checkpoint))
+    monkeypatch.setattr(WorkflowRunner, "_execute_step", execute)
+    monkeypatch.setattr("packages.core.database.create_worker_session", lambda: async_session)
+    await WorkflowRunner(session_factory=async_session).run(run_id)
+    run = (await client.get(f"/api/v1/workflows/runs/{run_id}", headers=headers)).json()
+    assert run["status"] == "paused" and executed == ["trigger"]
+
+    monkeypatch.setattr(WorkflowRunner, "enqueue", staticmethod(lambda *_a, **_k: True))
+    resumed = await client.post(f"/api/v1/workflows/runs/{run_id}/resume", headers=headers, json={})
+    assert resumed.status_code == 200, resumed.text
+    await WorkflowRunner(session_factory=async_session).run(run_id)
+    run = (await client.get(f"/api/v1/workflows/runs/{run_id}", headers=headers)).json()
+    assert run["status"] == "completed", run
+    assert executed == ["trigger", "notify", "end"]
+    assert "_execution_recovery" not in run["trigger_data"]
+
+
+@pytest.mark.asyncio
+async def test_effect_journal_fails_fast_and_never_reports_a_missed_write(client, db_session, monkeypatch):
+    """2026-11-12: the journal update waited three hours on the run row lock
+    its own runner held; a write that matched no row reported success."""
+    import time
+
+    from sqlalchemy import select
+    from sqlalchemy.exc import DBAPIError
+
+    from packages.core.database import async_session
+    from packages.core.services import workflow_step_resilience as resilience
+
+    _headers, run_id = await _start_unexecuted_run(client, "wfjournallock", _chain(
+        {"id": "produce", "type": "agent", "config": {"prompt": "Write the release notes."}},
+    ))
+    run = await db_session.get(WorkflowRun, run_id)
+    run.trigger_data = {**(run.trigger_data or {}),
+                        resilience.STEP_EFFECT_JOURNAL_TRIGGER_FIELD: {
+                            "produce": {"trace_sequence": 4, "effect_intent": False}}}
+    await db_session.commit()
+
+    def watcher(sequence):
+        return resilience.StepEffectIntentWatcher(
+            run_id=run_id, step_id="produce", trace_sequence=sequence, session_factory=async_session,
+        )
+
+    # A stale attempt matches no row: it must refuse, not pretend it recorded.
+    with pytest.raises(resilience.StepEffectJournalUnavailable):
+        await watcher(3)("generate_file", None)
+
+    # Another session holds the run row's write lock (the runner, in production).
+    monkeypatch.setattr(resilience, "JOURNAL_LOCK_TIMEOUT_MS", 500)
+    async with async_session() as holder:
+        await holder.execute(select(WorkflowRun.id).where(WorkflowRun.id == run_id).with_for_update())
+        started = time.monotonic()
+        with pytest.raises(DBAPIError, match="lock timeout"):
+            await watcher(4)("generate_file", None)
+        assert time.monotonic() - started < 5
+        await holder.rollback()
+
+    await watcher(4)("generate_file", None)
+    await db_session.refresh(run)
+    assert run.trigger_data[resilience.STEP_EFFECT_JOURNAL_TRIGGER_FIELD]["produce"]["effect_intent"] is True
+
+
+@pytest.mark.asyncio
 async def test_interrupted_agent_step_that_changed_nothing_is_rerun(client, db_session, monkeypatch):
     """2026-10-21: an OOM-killed planning step failed the run although it had
     only read its inputs; its effect-intent journal now proves it is replayable."""

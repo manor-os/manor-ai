@@ -379,6 +379,52 @@ async def expired_workflow_run_claim_token(run_id: str) -> str | None:
         return str(token) if token else None
 
 
+async def workflow_run_interrupted_without_owner(run_id: str) -> bool:
+    """Whether a run's last node is still marked running with no lease at all.
+
+    Its owner exited (a process time limit, a crash in its own failure
+    handling) and the clean exit released the lease, so no expiry surfaces
+    it. A delivery that finds it, such as a broker redelivery, a task retry
+    or the unclaimed-dispatch sweep, must go through claim-loss recovery
+    instead of executing from scratch.
+    """
+    from sqlalchemy import or_, select
+
+    from packages.core.database import create_worker_session
+    from packages.core.models.execution_claim import RuntimeExecutionClaim
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.services.workflow_claim_recovery import (
+        MANUAL_STEP_EXECUTION_DRIVER,
+        WORKFLOW_EXECUTION_DRIVER_TRIGGER_FIELD,
+    )
+    from packages.core.services.workflow_run_trace import execution_trace_capacity
+
+    driver =WorkflowRun.trigger_data[WORKFLOW_EXECUTION_DRIVER_TRIGGER_FIELD].astext
+    async with create_worker_session()() as db:
+        info = getattr(db, "info", None)
+        if isinstance(info, dict):
+            info[DATABASE_LEASE_CONTROL_INFO_KEY] = True
+        run = (await db.execute(
+            select(WorkflowRun)
+            .outerjoin(
+                RuntimeExecutionClaim,
+                RuntimeExecutionClaim.claim_key
+                == f"{ExecutionClaimKind.WORKFLOW_RUN.value}:{run_id}",
+            )
+            .where(
+                WorkflowRun.id == run_id,
+                WorkflowRun.status == "running",
+                RuntimeExecutionClaim.claim_key.is_(None),
+                WorkflowRun.execution_trace[-1]["status"].astext == "running",
+                or_(driver.is_(None), driver != MANUAL_STEP_EXECUTION_DRIVER),
+            )
+        )).scalar_one_or_none()
+        await db.commit()
+        # A full trace stops recording, so its last ``running`` entry may be
+        # long settled; that is no evidence of an interrupted node.
+        return run is not None and len(run.execution_trace or []) < execution_trace_capacity(run)
+
+
 async def scheduled_run_has_live_execution_claim(db, run_id: str) -> bool:
     """Lock and report the authoritative execution lease for one occurrence."""
 
@@ -806,4 +852,5 @@ __all__ = [
     "task_plan_execution_claim",
     "revoke_workflow_run_execution_claims",
     "workflow_run_execution_claim",
+    "workflow_run_interrupted_without_owner",
 ]

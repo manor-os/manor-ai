@@ -153,6 +153,68 @@ async def test_transient_failure_parks_the_step_then_reruns_it(
 
 
 @pytest.mark.asyncio
+async def test_transient_wait_in_a_fan_out_lets_siblings_finish_then_resumes(
+    client, db_session, monkeypatch, scripted_agent,
+):
+    from packages.core.database import async_session
+
+    def branch(key):
+        return {"id": key, "type": "agent", "name": key, "config": {"prompt": f"Write part {key}."},
+                "next": ["join"]}
+
+    steps = [
+        {"id": "trigger", "type": "trigger", "config": {}, "next": ["a", "b", "c"]},
+        branch("a"), branch("b"), branch("c"),
+        {"id": "join", "type": "merge", "config": {}, "next": ["end"]},
+        {"id": "end", "type": "end", "config": {}, "next": []},
+    ]
+    headers, run_id = await _start_unexecuted_run(client, "wftransientfan", steps)
+    scripted_agent.extend([_provider_outage(), _loop_result(), _loop_result(), _loop_result()])
+
+    await WorkflowRunner(session_factory=async_session).run(run_id)
+    run = await _run(client, headers, run_id)
+    assert run["status"] == "paused", run
+    assert run["current_step_id"] == "a"
+    assert [run["step_results"][key]["status"] for key in "bc"] == ["completed", "completed"]
+
+    await _fire_due_continuation(db_session, monkeypatch, run_id)
+    run = await _run(client, headers, run_id)
+    assert run["status"] == "completed", run
+    assert scripted_agent == []
+
+
+@pytest.mark.asyncio
+async def test_skill_step_byok_outage_parks_for_retry(client, db_session, monkeypatch):
+    # 2026-11-12: a Skill node's BYOK stream cut off before any output and
+    # failed the run at once. skill_service reports the loop's structured
+    # detail as ``limit_detail``; its ``transient`` flag must still count.
+    from packages.core.database import async_session
+
+    failure = {
+        "skill": "Sales summary", "content": "Your model provider stopped responding.",
+        "usage": {}, "tools_used": [], "rounds": 1, "tool_evidence": {"effect_state": "none"},
+        "stop_reason": "error", "control": {}, "error": "byok_provider_error",
+        "limit_detail": {"code": "byok_provider_error", "transient": True,
+                         "message": "Your model provider stopped responding."},
+    }
+
+    async def invoke_skill(*_args, **_kwargs):
+        return dict(failure)
+
+    monkeypatch.setattr(workflow_runner_module, "runtime_invoke_skill", invoke_skill)
+    headers, run_id = await _start_unexecuted_run(
+        client, "wfskillbyok", _report_workflow(skill="sales-summary"),
+    )
+
+    await WorkflowRunner(session_factory=async_session).run(run_id)
+    run = await _run(client, headers, run_id)
+    assert run["status"] == "paused", run
+    parked = run["step_results"]["summarize"]
+    assert parked["wait_type"] == "transient_retry"
+    assert parked["transient_retry"]["reason"] == "provider_unavailable"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("failure", "agent_config"),
     [
