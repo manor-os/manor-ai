@@ -19,6 +19,15 @@ class ChatSurface(str, Enum):
     SCHEDULED_AGENT_RUN = "scheduled_agent_run"
 
 
+# A person wrote the current message. Workflow steps and scheduled runs have no
+# speaker; public and external channels speak with people outside the team.
+SPEAKER_SURFACES = frozenset({
+    ChatSurface.GLOBAL_OWNER_CHAT, ChatSurface.AGENT_DM, ChatSurface.WORKSPACE_CHAT,
+    ChatSurface.VOICE_CHAT, ChatSurface.FILE_EDITOR_CHAT, ChatSurface.TASK_COMMENT_THREAD,
+    ChatSurface.WORKSPACE_DRAFT_ARCHITECT,
+})
+
+
 def normalize_surface(value: ChatSurface | str | None) -> ChatSurface | None:
     if value is None or isinstance(value, ChatSurface):
         return value

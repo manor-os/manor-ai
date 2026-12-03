@@ -191,6 +191,52 @@ async def test_workspace_architect_replies_in_message_language_and_saves_in_sett
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("surface, follows_message", [
+    ("workspace_chat", True), ("global_owner_chat", True), ("agent_dm", True), ("task_comment_thread", True),
+    ("voice_chat", True), ("file_editor_chat", True),
+    ("scheduled_agent_run", False), ("workflow_agent_step", False),
+])
+async def test_conversation_turns_reply_in_the_message_language_where_a_person_speaks(
+    monkeypatch, language_calls, surface, follows_message,
+):
+    _, _, calls = language_calls
+
+    async def loop(**kwargs):
+        await completions.runtime_execute_text_completion(
+            [{"role": "user", "content": "EP.04 为什么没做出完整视频？"}], entity_id="entity", user_id="bob",
+        )
+        return SimpleNamespace(usage={})
+
+    monkeypatch.setattr("packages.core.ai.agentic_loop.agentic_loop", loop)
+    await harness.runtime_execute_agentic_loop(
+        runtime_envelope=SimpleNamespace(user_id="bob", profile=None, surface=surface),
+        entity_id="entity", agent_id=None, system_prompt="Agent",
+        user_message="EP.04 为什么没做出完整视频？", tools=[],
+    )
+
+    guidance = calls[-1][0][0]["content"]
+    if follows_message:
+        assert "Reply in the language the person writes in" in guidance
+        assert "A reply language the person stated themselves comes first: in this message" in guidance
+        assert "French (fr), the user's saved language setting" in guidance
+        assert "takes precedence over language inferred from the latest message" not in guidance
+    else:
+        # Nobody wrote this run's message: it keeps the saved setting.
+        assert "takes precedence over language inferred from the latest message" in guidance
+        assert "Reply in the language the person writes in" not in guidance
+
+
+@pytest.mark.asyncio
+async def test_one_shot_completions_keep_the_saved_language_outside_a_turn(language_calls):
+    _, _, calls = language_calls
+    await completions.runtime_execute_text_completion(
+        [{"role": "user", "content": "给这段对话起个标题"}], entity_id="entity", user_id="bob",
+        runtime_surface="workspace_chat",
+    )
+    assert "takes precedence over language inferred from the latest message" in calls[0][0][0]["content"]
+
+
+@pytest.mark.asyncio
 async def test_verified_internal_channel_actor_uses_saved_language(language_calls):
     _, _, calls = language_calls
     await completions.runtime_execute_text_completion(
