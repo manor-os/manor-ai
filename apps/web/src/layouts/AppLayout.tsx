@@ -1647,6 +1647,7 @@ function CompanyLayout() {
         ? agentPreview(agent, "page.app_layout.direct_message")
         : t("page.app_layout.direct_message"),
       agents: [] as Agent[],
+      recipientName: agent?.name,
     };
   }, [
     activeConvType,
@@ -4168,6 +4169,7 @@ function CompanyLayout() {
                         agents={info.agents}
                         avatarUrl={dmAgent?.avatar_url}
                         agentId={dmAgent?.id}
+                        recipientName={"recipientName" in info ? info.recipientName : undefined}
                         onConversationResolved={
                           activeConvType === "manor"
                             ? handleManorConversationResolved

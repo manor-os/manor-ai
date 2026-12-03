@@ -17,6 +17,7 @@ import AiEditPreviewControls, { AiEditPreviewInteractionShield } from "../compon
 import MediaInsertDialog from "../components/MediaInsertDialog";
 import MarkdownTable from "../components/MarkdownTable";
 import { PageHeaderTitle } from "../components/ui/PageHeader";
+import FloatingChatLauncherSlot from "../components/FloatingChatLauncherSlot";
 import Dropdown from "../components/ui/Dropdown";
 import { IconSparkles, IconFolder, IconArrowLeft, IconEdit, IconDownload, IconClose, IconDocument, IconPlus, IconShare, IconInfo, IconText, IconSignature, IconTrash, IconCheck, IconUndo, IconRedo, IconHighlighter, IconPenLine, IconEraser, IconCopy, IconRefresh, IconComment, IconPlay } from "../components/icons";
 import CommentThread from "../components/CommentThread";
@@ -7524,6 +7525,7 @@ function FileViewerDocument() {
           </PageHeaderTitle>
         </div>
         <div className="manor-editor-actions">
+          <FloatingChatLauncherSlot />
           {!isTaskOutputPreview && canEditCurrentDoc && category === "audio" && (
             <AiEditButton
               onClick={handleOpenAiEdit}
