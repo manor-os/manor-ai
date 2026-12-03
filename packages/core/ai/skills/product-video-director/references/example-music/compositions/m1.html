@@ -1,0 +1,41 @@
+<template id="m1-template">
+<div id="m1-root" data-composition-id="m1" data-width="1920" data-height="1080">
+<div class="pvk-stage"></div>
+<div id="m1-wrap" style="position:absolute;inset:0">
+<div class="pvk-col"><div class="k">For independent musicians</div><h1 id="m1-h1">Your music deserves more than <span class="em">a folder</span> of plans.</h1></div>
+<div class="pvk-col" id="m1-c2" style="opacity:0"><div class="k">For independent musicians</div><h1>One workspace.<br><span class="em">One AI team.</span></h1><div class="sub" id="m1-sub">Six specialists for releases, rights and campaigns, working together on your music.</div><div class="stats" id="m1-st"><div class="pvk-stat"><b>6</b><span>AI roles</span></div><div class="pvk-stat"><b>1</b><span>workspace</span></div></div></div>
+<div class="pvk-window" id="m1-f0" style="left:860px;top:300px;width:400px;transform:rotate(-9deg)"><div class="pvk-bar"><span class="ico i-file-text" style="color:var(--accent-deep)"></span>Release plan v3 (draft)</div><div style="height:80px"></div></div>
+<div class="pvk-window" id="m1-f1" style="left:1370px;top:250px;width:400px;transform:rotate(7deg)"><div class="pvk-bar"><span class="ico i-image" style="color:var(--accent-deep)"></span>artwork_FINAL_final.png</div><div style="height:80px"></div></div>
+<div class="pvk-window" id="m1-f2" style="left:1020px;top:560px;width:400px;transform:rotate(5deg)"><div class="pvk-bar"><span class="ico i-notebook" style="color:var(--accent-deep)"></span>promo ideas</div><div style="height:80px"></div></div>
+<div class="pvk-window" id="m1-f3" style="left:1460px;top:600px;width:400px;transform:rotate(-6deg)"><div class="pvk-bar"><span class="ico i-microphone" style="color:var(--accent-deep)"></span>mix_v7.wav</div><div style="height:80px"></div></div>
+<div class="pvk-window" id="m1-f4" style="left:1200px;top:430px;width:400px;transform:rotate(3deg)"><div class="pvk-bar"><span class="ico i-list-checks" style="color:var(--accent-deep)"></span>rights checklist</div><div style="height:80px"></div></div>
+<div class="pvk-window" id="m1-ws" style="left:930px;top:130px;width:860px;opacity:0"><div class="pvk-bar"><span class="dots"><i></i><i></i><i></i></span>JR Music Studio <span class="muted">· AI staff · 6</span></div><div class="pvk-row" id="m1-r0"><div class="pvk-av" id="m1-av0"></div><div><div class="n">Campaign Producer</div><div class="r">Campaign and Content</div></div></div><div class="pvk-row" id="m1-r1"><div class="pvk-av" id="m1-av1"></div><div><div class="n">Distribution Specialist</div><div class="r">Distribution Delivery</div></div></div><div class="pvk-row" id="m1-r2"><div class="pvk-av" id="m1-av2"></div><div><div class="n">JR Music Marketing Execution</div><div class="r">Content Marketing</div></div></div><div class="pvk-row" id="m1-r3"><div class="pvk-av" id="m1-av3"></div><div><div class="n">Release Coordinator</div><div class="r">Release Operations</div></div></div><div class="pvk-row" id="m1-r4"><div class="pvk-av" id="m1-av4"></div><div><div class="n">Release Files Reviewer</div><div class="r">Readiness and Learning</div></div></div><div class="pvk-row" id="m1-r5"><div class="pvk-av" id="m1-av5"></div><div><div class="n">Rights and Royalties Specialist</div><div class="r">Rights and Royalty</div></div></div></div>
+</div>
+<script>
+(function(){
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+const root = document.getElementById('m1-root');
+PVK.crop('#m1-av0', 'assets/references/campaign-ai-team.png', 0.0164, 0.1219, 0.05, 0.0877);
+PVK.crop('#m1-av1', 'assets/references/campaign-ai-team.png', 0.0164, 0.2712, 0.05, 0.0877);
+PVK.crop('#m1-av2', 'assets/references/campaign-ai-team.png', 0.0164, 0.4219, 0.05, 0.0877);
+PVK.crop('#m1-av3', 'assets/references/campaign-ai-team.png', 0.0164, 0.5712, 0.05, 0.0877);
+PVK.crop('#m1-av4', 'assets/references/campaign-ai-team.png', 0.0164, 0.7233, 0.05, 0.0877);
+PVK.crop('#m1-av5', 'assets/references/campaign-ai-team.png', 0.0164, 0.8740, 0.05, 0.0877);
+tl.fromTo('#m1-h1',{opacity:0,y:40},{opacity:1,y:0,duration:0.8,ease:'expo.out'},0.2);
+tl.fromTo('[id^=m1-f]',{opacity:0,y:-160,scale:0.9},{opacity:1,y:0,scale:1,duration:0.9,stagger:0.18,ease:'bounce.out'},0.4);
+tl.to('[id^=m1-f]',{x:'+=14',rotation:'+=2',duration:1.1,yoyo:true,repeat:1,ease:'sine.inOut',stagger:0.08},1.8);
+tl.to('[id^=m1-f]',{x:180,y:180,scale:0.25,opacity:0,rotation:0,duration:0.7,stagger:0.06,ease:'power3.in'},4.6);
+tl.to('#m1-h1',{opacity:0,y:-30,duration:0.4},4.7);
+tl.fromTo('#m1-c2',{opacity:0,y:40},{opacity:1,y:0,duration:0.8,ease:'expo.out'},5.0);
+tl.fromTo('#m1-ws',{opacity:0,scale:0.86,y:60},{opacity:1,scale:1,y:0,duration:0.9,ease:'expo.out'},5.0);
+tl.fromTo('[id^=m1-r]',{opacity:0,x:60},{opacity:1,x:0,duration:0.5,stagger:0.22,ease:'power3.out'},5.5);
+tl.fromTo('#m1-sub',{opacity:0},{opacity:1,duration:0.6},5.6);
+tl.fromTo('#m1-st',{opacity:0,y:30},{opacity:1,y:0,duration:0.7,ease:'back.out(1.6)'},6.6);
+tl.to('#m1-ws',{scale:1.04,transformOrigin:'50% 30%',duration:4.5,ease:'sine.inOut'},7.0);
+tl.to('#m1-wrap',{opacity:0,y:-24,duration:0.35,ease:'power2.in'},11.30);
+window.__timelines['m1'] = tl;
+})();
+</script>
+</div>
+</template>

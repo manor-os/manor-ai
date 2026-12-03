@@ -38,6 +38,7 @@ def test_media_tools_registered():
         "validate_subtitles",
         "still_to_video",
         "derive_image_aspect",
+        "apply_demo_effects",
     ]
 
 
@@ -2916,6 +2917,192 @@ def test_semantic_alignment_rejects_low_similarity_segments():
     assert metrics["missing_sentence_indexes"] == [1]
 
 
+def _homophone_narration():
+    # Real Whisper output for a TTS take: 记纪要 heard as 寄寄药 in the middle sentence.
+    sentences = media_tools._canonical_sentences(
+        "把任务放进日程，电脑离线也不耽误。开会时它在旁边记纪要；在飞书群里也能随时接住新任务。扣子，和 AI 一起，把工作往前推进。"
+    )
+    segments = [
+        {"start": 0.0, "end": 4.0, "text": "把任务放进日程,电脑离线也不耽误。"},
+        {"start": 4.0, "end": 11.0, "text": "开会时,它在旁边寄寄药, 在飞书群里也能随时接住新任务。"},
+        {"start": 11.0, "end": 15.0, "text": "扣子和AI一起, 把工作往前推进。"},
+    ]
+    return sentences, segments
+
+
+def test_semantic_alignment_splits_later_segments_after_a_misheard_number():
+    # Real Whisper output: 三十八 heard as 38 left the splitter's sentence cursor behind,
+    # so the next two-sentence segment was never split and both its sentences were lost.
+    sentences = ["从三十八份资料出发，演示把趋势、争议点和来源整理成综述。", "对你来说，重点不只是得到回答。", "还可以围绕具体任务，查看整理后的成果。"]
+    segments = [
+        {"start": 23.0, "end": 29.0, "text": "从38份资料出发,演示把趋势、争议点和来源整理成综述。"},
+        {"start": 29.0, "end": 37.0, "text": "对你来说,重点不只是得到回答,还可以围绕具体任务,查看整理后的成果。"},
+    ]
+    words = [
+        {"start": 29.0 + index * 0.25, "end": 29.2 + index * 0.25, "text": char}
+        for index, char in enumerate("对你来说重点不只是得到回答还可以围绕具体任务查看整理后的成果")
+    ]
+
+    aligned, metrics = media_tools._align_sentences_to_segments(sentences, segments, words=words, prompt_verified=True)
+
+    assert metrics["coverage"] == 1.0
+    assert [cue.timing_source for cue in aligned[1:]] == ["measured_stt_words", "measured_stt_words"]
+    assert aligned[1].end <= aligned[2].start
+
+
+def test_semantic_alignment_splits_later_segments_after_a_sentence_split_at_its_commas():
+    # Real Whisper output at a normal explainer pace: one long sentence came back as three
+    # comma fragments, which left the splitter's cursor behind, and the closing two-sentence
+    # segment was never split.
+    sentences = [
+        "Inside, a ready-made AI team is waiting, from a campaign producer to rights and marketing specialists.",
+        "The Campaign app keeps it together.",
+        "Your team does the work.",
+        "You make the calls.",
+    ]
+    segments = [
+        {"start": 17.8, "end": 21.24, "text": "Inside, a ready-made AI team is waiting,"},
+        {"start": 21.24, "end": 24.16, "text": "from a campaign producer,"},
+        {"start": 24.16, "end": 28.28, "text": "to rights and marketing specialists."},
+        {"start": 28.6, "end": 30.68, "text": "The campaign app keeps it together."},
+        {"start": 62.68, "end": 66.04, "text": "Your team does the work, you make the calls."},
+    ]
+    timed = [("Your", 62.82), ("team", 63.02), ("does", 63.34), ("the", 63.58), ("work", 63.8),
+             ("you", 64.54), ("make", 64.72), ("the", 64.9), ("calls", 65.2)]
+    words = [{"text": text, "start": start, "end": start + 0.2} for text, start in timed]
+
+    aligned, metrics = media_tools._align_sentences_to_segments(sentences, segments, words=words, prompt_verified=True)
+
+    assert metrics["coverage"] == 1.0
+    assert [cue.timing_source for cue in aligned[2:]] == ["measured_stt_words", "measured_stt_words"]
+    assert aligned[2].end <= aligned[3].start == pytest.approx(64.54)
+
+
+def test_semantic_alignment_splits_with_word_timings_from_a_drifting_second_call():
+    # Real case: the word-level STT call ran about a second behind the segment call, so the
+    # segment's window held the previous sentence's tail and lost its own last words.
+    sentences = ["从三十八份资料出发。", "对你来说，重点不只是得到回答。", "还可以查看成果。"]
+    segments = [
+        {"start": 20.0, "end": 26.0, "text": "从38份资料出发。"},
+        {"start": 26.0, "end": 33.0, "text": "对你来说,重点不只是得到回答,还可以查看成果。"},
+    ]
+    chars = "整理成综述资料出发对你来说重点不只是得到回答还可以查看成果"
+    words = [{"start": 24.6 + index * 0.33, "end": 24.8 + index * 0.33, "text": char} for index, char in enumerate(chars)]
+
+    aligned, metrics = media_tools._align_sentences_to_segments(sentences, segments, words=words, prompt_verified=True)
+
+    assert metrics["coverage"] == 1.0
+    assert aligned[1].start == pytest.approx(24.6 + 9 * 0.33)
+    assert aligned[2].end == pytest.approx(24.8 + (len(chars) - 1) * 0.33)
+
+
+def test_semantic_alignment_never_overlaps_segment_and_word_timings():
+    # A segment ended at 28.0 s while the next sentence's first word started at 27.9 s.
+    sentences = ["从三十八份资料出发。", "对你来说，重点不只是得到回答。", "还可以查看成果。"]
+    segments = [
+        {"start": 21.0, "end": 28.0, "text": "从三十八份资料出发。"},
+        {"start": 28.0, "end": 35.0, "text": "对你来说,重点不只是得到回答,还可以查看成果。"},
+    ]
+    words = [
+        {"start": 27.9 + index * 0.3, "end": 28.1 + index * 0.3, "text": char}
+        for index, char in enumerate("对你来说重点不只是得到回答还可以查看成果")
+    ]
+
+    aligned, _metrics = media_tools._align_sentences_to_segments(sentences, segments, words=words, prompt_verified=True)
+
+    assert all(earlier.end <= later.start for earlier, later in zip(aligned, aligned[1:]))
+    assert aligned[0].end == pytest.approx(27.9)
+
+
+def test_semantic_alignment_keeps_later_sentences_after_one_misheard_sentence():
+    sentences, segments = _homophone_narration()
+
+    aligned, metrics = media_tools._align_sentences_to_segments(sentences, segments)
+
+    # The misheard sentence stays missing, but it no longer swallows the sentence after it.
+    assert metrics["aligned_sentence_indexes"] == [1, 3]
+    assert metrics["missing_sentence_indexes"] == [2]
+    assert aligned[-1].start == pytest.approx(11.0)
+
+
+def test_semantic_alignment_accepts_homophones_when_the_audio_prompt_is_the_transcript():
+    sentences, segments = _homophone_narration()
+
+    aligned, metrics = media_tools._align_sentences_to_segments(sentences, segments, prompt_verified=True)
+
+    assert metrics["aligned_sentence_indexes"] == [1, 2, 3]
+    assert metrics["coverage"] == 1.0
+    assert 0.90 <= metrics["similarity"] < 1.0
+    assert [(cue.start, cue.end) for cue in aligned] == [(0.0, 4.0), (4.0, 11.0), (11.0, 15.0)]
+    # Verified provenance does not rescue narration that says something else.
+    _aligned, unrelated = media_tools._align_sentences_to_segments(
+        ["Open the Workspace."], [{"start": 0.2, "end": 1.8, "text": "Delete the account"}], prompt_verified=True,
+    )
+    assert unrelated["aligned_sentence_indexes"] == []
+
+
+def _brand_name_narration():
+    # Real Whisper output for a TTS take: the brand 扣子 heard as QOZ in the closing line.
+    sentences = media_tools._canonical_sentences(
+        "云手机对应 App 与移动端流程。想一想你手头的工作适合从哪里开始。打开扣子网页版，把工作交给扣子。"
+    )
+    segments = [
+        {"start": 56.5, "end": 60.0, "text": "云手机对应App与移动端流程。"},
+        {"start": 61.5, "end": 65.0, "text": "想一想你手头的工作适合从哪里开始。"},
+        {"start": 65.0, "end": 66.5, "text": "打开QOZ网页板,"},
+        {"start": 66.5, "end": 68.5, "text": "把工作交给QOZ。"},
+    ]
+    return sentences, segments
+
+
+def test_semantic_alignment_gives_a_misheard_closing_line_the_audio_left_after_its_neighbours():
+    sentences, segments = _brand_name_narration()
+
+    _cues, unverified = media_tools._align_sentences_to_segments(sentences, segments)
+    assert unverified["missing_sentence_indexes"] == [3]
+
+    cues, metrics = media_tools._align_sentences_to_segments(sentences, segments, prompt_verified=True)
+
+    assert metrics["aligned_sentence_indexes"] == [1, 2, 3]
+    assert metrics["coverage"] == 1.0
+    assert [(cue.index, cue.start, cue.end) for cue in cues] == [(1, 56.5, 60.0), (2, 61.5, 65.0), (3, 65.0, 68.5)]
+    assert cues[-1].timing_source == "measured_stt_segments_between_aligned"
+    # The misheard line still counts at its raw score.
+    assert metrics["similarity"] < 1.0
+
+
+def test_semantic_alignment_reports_verified_provenance_and_anchors_a_brand_heard_in_english():
+    # Real Whisper output: 扣子 heard as "codes" twice in the closing line.
+    sentences = media_tools._canonical_sentences("处理工作不只需要思考，也需要能动手的设备。打开扣子网页版，把工作交给扣子。")
+    segments = [
+        {"start": 40.0, "end": 44.0, "text": "处理工作不只需要思考 也需要能动手的设备"},
+        {"start": 44.0, "end": 46.0, "text": "打开 codes 网页板 把工作交给 codes"},
+    ]
+
+    _cues, unverified = media_tools._align_sentences_to_segments(sentences, segments)
+    cues, verified = media_tools._align_sentences_to_segments(sentences, segments, prompt_verified=True)
+
+    assert unverified["transcript_verified"] is False and unverified["missing_sentence_indexes"] == [2]
+    assert verified["transcript_verified"] is True
+    assert verified["aligned_sentence_indexes"] == [1, 2]
+    assert (cues[-1].start, cues[-1].end) == (44.0, 46.0)
+
+
+def test_semantic_alignment_leaves_a_gap_with_two_misheard_sentences_unassigned():
+    sentences = media_tools._canonical_sentences("第一句话。第二句话很长。第三句话也很长。第四句话。")
+    segments = [
+        {"start": 0.0, "end": 1.0, "text": "第一句话。"},
+        {"start": 1.0, "end": 2.5, "text": "完全不同的内容"},
+        {"start": 2.5, "end": 4.0, "text": "另外一些听错的词"},
+        {"start": 4.0, "end": 5.0, "text": "第四句话。"},
+    ]
+
+    _cues, metrics = media_tools._align_sentences_to_segments(sentences, segments, prompt_verified=True)
+
+    # Which segment belongs to which of two unmatched sentences is unknown, so neither is guessed.
+    assert {2, 3} <= set(metrics["missing_sentence_indexes"])
+
+
 def test_semantic_alignment_reports_coverage_below_95_percent():
     sentences = [f"Canonical sentence {index}." for index in range(1, 21)]
     segments = [
@@ -4165,7 +4352,10 @@ async def test_measured_alignment_blocks_multi_sentence_segment_without_word_tim
     async def fake_audio_transcript_match(**_kwargs):
         return True
 
-    async def fake_transcribe_narration(**_kwargs):
+    word_requests = []
+
+    async def fake_transcribe_narration(**kwargs):
+        word_requests.append(kwargs.get("word_timestamps", False))
         return SimpleNamespace(
             text="First line. Second line.",
             duration_seconds=4.0,
@@ -4209,6 +4399,107 @@ async def test_measured_alignment_blocks_multi_sentence_segment_without_word_tim
     assert result["code"] == "subtitle_word_timestamps_required"
     assert result["transcription_model"] == "openai/whisper-1"
     assert "word-level timestamps" in result["error"]
+    assert word_requests == [False, True]
+
+
+@pytest.mark.asyncio
+async def test_measured_alignment_asks_for_words_when_a_segment_holds_two_sentences(
+    monkeypatch,
+    tmp_path,
+):
+    (tmp_path / "cues.json").write_text(
+        json.dumps(
+            {
+                "cues": [
+                    {"type": "narration", "start": 0, "end": 2, "text": "First line."},
+                    {"type": "narration", "start": 2, "end": 4, "text": "Second line."},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "narration.txt").write_text("First line. Second line.", encoding="utf-8")
+    (tmp_path / "narration.wav").write_bytes(b"RIFF-test-audio")
+
+    async def fake_probe(_ffprobe, _path):
+        return {"duration_seconds": 4.0}
+
+    async def fake_audio_transcript_match(**_kwargs):
+        return True
+
+    word_requests = []
+
+    async def fake_transcribe_narration(**kwargs):
+        # Like the Vercel route: segments by default, words only when asked;
+        # whisper-1 can time a word with zero length.
+        word_requests.append(kwargs.get("word_timestamps", False))
+        words = [
+            {"start": 0.2, "end": 0.7, "text": "First"},
+            {"start": 1.6, "end": 1.6, "text": "line."},
+            {"start": 2.1, "end": 2.8, "text": "Second"},
+            {"start": 2.8, "end": 3.8, "text": "line."},
+        ]
+        return SimpleNamespace(
+            text="First line. Second line.",
+            duration_seconds=4.0,
+            model="openai/whisper-1",
+            segments=words if kwargs.get("word_timestamps") else [
+                {"start": 0.2, "end": 3.8, "text": "First line. Second line."}
+            ],
+            words=words if kwargs.get("word_timestamps") else None,
+        )
+
+    monkeypatch.setattr(
+        "packages.core.services.entity_fs.get_entity_root",
+        lambda _entity_id: str(tmp_path),
+    )
+    monkeypatch.setattr(media_tools.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(media_tools, "_probe_media", fake_probe)
+    monkeypatch.setattr(media_tools, "_audio_prompt_matches_transcript", fake_audio_transcript_match)
+    monkeypatch.setattr(media_tools, "_transcribe_narration_audio", fake_transcribe_narration)
+    output_path = tmp_path / "subtitles.ass"
+
+    async def fake_target(**_kwargs):
+        return SimpleNamespace(
+            abs_dir=str(tmp_path),
+            abs_path=str(output_path),
+            rel_path="subtitles.ass",
+            filename="subtitles.ass",
+        )
+
+    def fake_write(_entity_id, _rel_path, data, **_kwargs):
+        output_path.write_bytes(data)
+        return str(output_path)
+
+    async def fake_register(**_kwargs):
+        return "doc-1"
+
+    async def fake_bind(**_kwargs):
+        return None
+
+    monkeypatch.setattr("packages.core.services.entity_fs.write_entity_file_atomic", fake_write)
+    monkeypatch.setattr(media_tools, "_build_media_target", fake_target)
+    monkeypatch.setattr(media_tools, "_register_file_artifact", fake_register)
+    monkeypatch.setattr(media_tools, "_bind_artifact_to_workspace", fake_bind)
+
+    result = json.loads(
+        await media_tools._align_subtitles_handler(
+            entity_id="entity-1",
+            user_id="user-1",
+            cues_path="cues.json",
+            transcript_path="narration.txt",
+            audio_path="narration.wav",
+            output_name="subtitles.ass",
+            format="ass",
+        )
+    )
+
+    assert result["status"] == "completed", result
+    assert word_requests == [False, True]
+    assert result["alignment_metrics"]["timing_sources"] == ["measured_stt_words"]
+    rendered = output_path.read_text(encoding="utf-8")
+    assert "Dialogue: 0,0:00:00.20,0:00:01.60" in rendered
+    assert "Dialogue: 0,0:00:02.10,0:00:03.80" in rendered
 
 
 @pytest.mark.asyncio
@@ -4845,6 +5136,38 @@ async def test_video_document_from_another_workspace_is_rejected(tmp_path):
             document,
             workspace_id="workspace-current",
             workspace_base_dir="Workspaces/_by_id/folder-current",
+        )
+
+
+@pytest.mark.asyncio
+async def test_workflow_run_can_use_a_video_saved_at_its_workspace_home(tmp_path):
+    home_path = "Workspaces/_by_id/folder-current/Product Videos/p-1/captures/recordings/rs-001.webm"
+    source = tmp_path / home_path
+    source.parent.mkdir(parents=True)
+    source.write_bytes(b"video")
+    document = SimpleNamespace(
+        id="document-home",
+        name="rs-001.webm",
+        fs_path=home_path,
+        file_type="webm",
+        mime_type="video/webm",
+        metadata_={"origin": {"tool_name": "mcp__chrome__stop_tab_recording"}},
+    )
+
+    video = await media_tools._video_input_from_document(
+        str(tmp_path),
+        document,
+        workspace_id="workspace-current",
+        workspace_base_dir="Workspaces/_by_id/folder-current/workflow/run-1",
+    )
+
+    assert video.document_id == "document-home"
+    with pytest.raises(ValueError, match="does not belong to Workspace workspace-current"):
+        await media_tools._video_input_from_document(
+            str(tmp_path),
+            SimpleNamespace(**{**vars(document), "fs_path": home_path.replace("folder-current", "folder-other")}),
+            workspace_id="workspace-current",
+            workspace_base_dir="Workspaces/_by_id/folder-current/workflow/run-1",
         )
 
 
@@ -5707,6 +6030,22 @@ def test_srt_ffmpeg_filter_receives_deterministic_default_style():
     assert "force_style=" in value
     assert "Fontsize=52" in value
     assert "MarginV=72" in value
+
+
+def test_subtitle_style_values_cannot_add_an_ffmpeg_filter():
+    """A style value sits inside a quoted filter argument and must not close it."""
+    injected = "&H00FFFFFF',drawtext=textfile=/etc/passwd:fontcolor='white"
+
+    value = media_tools._subtitles_filter_value(
+        "/tmp/final.srt",
+        {"primary_color": injected, "font_name": "Arial',movie=/etc/passwd,'", "outline_color": "#112233"},
+    )
+
+    assert "drawtext" not in value and "movie" not in value
+    assert value.count("'") == 4  # the quoted path and the quoted force_style, nothing else
+    assert "OutlineColour=&H00332211" in value
+    with pytest.raises(ValueError):
+        media_tools._subtitles_filter_value("/tmp/it's.srt", {})
 
 
 def test_render_subtitles_outputs_srt_and_ass():
@@ -7527,6 +7866,122 @@ async def test_still_to_video_rejects_non_image_input(monkeypatch, tmp_path):
     assert "Unsupported image extension" in result["error"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("recording", [
+    {"duration_ms": 3000},
+    {"duration_ms": 3000, "demo_events": []},
+])
+async def test_apply_demo_effects_without_an_action_log_renders_nothing(db_session, monkeypatch, recording):
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    import packages.core.database as database
+    from packages.core.media import demo_render
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.document import Document
+    from packages.core.models.user import Entity
+
+    entity = Entity(id=generate_ulid(), name="Demo entity", slug=f"demo-{generate_ulid().lower()}")
+    db_session.add(entity)
+    await db_session.flush()
+    document = Document(
+        id=generate_ulid(), entity_id=entity.id, name="signup.webm", fs_path="recordings/signup.webm",
+        file_size=10, file_type="webm", mime_type="video/webm", source="chrome_recording",
+        metadata_={"recording": recording},
+    )
+    db_session.add(document)
+    await db_session.commit()
+    monkeypatch.setattr(database, "async_session", async_sessionmaker(db_session.bind, expire_on_commit=False))
+
+    def must_not_run(*_args, **_kwargs):
+        raise AssertionError("a recording without an action log must not be rendered or registered")
+
+    monkeypatch.setattr(demo_render, "render_demo_clip", must_not_run)
+    monkeypatch.setattr(media_tools, "_register_file_artifact", must_not_run)
+
+    result = json.loads(await media_tools._apply_demo_effects_handler(
+        entity_id=entity.id, user_id="user-1", document_id=document.id,
+    ))
+
+    assert result["status"] == "skipped"
+    assert result["reason"] == "no_action_log"
+
+
+@pytest.mark.asyncio
+@pytest.mark.media_integration
+async def test_apply_demo_effects_renders_the_recording_it_is_given_and_registers_the_clip(
+    db_session, monkeypatch, tmp_path,
+):
+    from sqlalchemy.ext.asyncio import async_sessionmaker
+
+    import packages.core.database as database
+    from packages.core.config import get_settings
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.document import Document
+    from packages.core.models.user import Entity, User, UserMembership
+
+    ffmpeg = shutil.which("ffmpeg")
+    ffprobe = shutil.which("ffprobe")
+    if not ffmpeg or not ffprobe:
+        pytest.skip("ffmpeg and ffprobe are required for the demo effects lane")
+    settings = get_settings()
+    monkeypatch.setattr(settings, "MANOR_FS_ENABLED", True)
+    monkeypatch.setattr(settings, "MANOR_FS_ROOT", str(tmp_path))
+    monkeypatch.setattr(database, "async_session", async_sessionmaker(db_session.bind, expire_on_commit=False))
+
+    entity = Entity(id=generate_ulid(), name="Demo entity", slug=f"demo-{generate_ulid().lower()}")
+    owner = User(
+        id=generate_ulid(), entity_id=entity.id, email=f"demo-owner-{generate_ulid()}@test.example",
+        password_hash="unused", role="member", status="active",
+    )
+    db_session.add_all([entity, owner])
+    await db_session.flush()
+    db_session.add(UserMembership(user_id=owner.id, entity_id=entity.id, role="member", status="active", is_primary=True))
+    source_path = "recordings/signup.mp4"
+    source = tmp_path / entity.id / source_path
+    source.parent.mkdir(parents=True)
+    subprocess.run([
+        ffmpeg, "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=30:duration=3",
+        "-an", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(source),
+    ], check=True, capture_output=True)
+    recording = Document(
+        id=generate_ulid(), entity_id=entity.id, name="signup.mp4", fs_path=source_path,
+        file_size=source.stat().st_size, file_type="mp4", mime_type="video/mp4", source="chrome_recording",
+        visibility="private", owner_id=owner.id,
+        metadata_={"recording": {"duration_ms": 3000, "demo_events": [
+            {"t_ms": 300, "kind": "click", "rect": {"x": 100, "y": 80, "w": 120, "h": 40}, "label": "Save"},
+            {"t_ms": 2700, "kind": "type", "rect": {"x": 400, "y": 300, "w": 300, "h": 30}},
+        ]}},
+    )
+    db_session.add(recording)
+    await db_session.commit()
+
+    registered: dict = {}
+
+    async def fake_register(**kwargs):
+        registered.update(kwargs)
+        return "doc-demo-effects"
+
+    monkeypatch.setattr(media_tools, "_register_file_artifact", fake_register)
+    monkeypatch.setattr(media_tools, "_bind_artifact_to_workspace", AsyncMock())
+
+    result = json.loads(await media_tools._apply_demo_effects_handler(
+        entity_id=entity.id, user_id=owner.id, document_id=recording.id,
+        output_name="product-video/production/scenes/RS-001-demo",
+    ))
+
+    assert result["status"] == "completed", result
+    assert result["document_id"] == "doc-demo-effects"
+    # The shared media naming lowercases generated file names.
+    assert result["fs_path"] == "product-video/production/scenes/rs-001-demo.mp4"
+    assert registered["generation"]["source_document_id"] == recording.id
+    assert result["plan"]["sfx_cues"] == {"click": 1, "key": 1}
+    assert result["plan"]["callouts"] == 1
+    rendered = await media_tools._probe_media_report(ffprobe, str(tmp_path / entity.id / result["fs_path"]))
+    assert (rendered["video_stream"]["width"], rendered["video_stream"]["height"]) == (1920, 1080)
+    assert abs(rendered["duration_seconds"] - result["plan"]["output_duration_ms"] / 1000) < 0.15
+    assert rendered["has_audio"] is True
+
+
 def test_frame_sample_times_merge_explicit_boundaries_intervals_and_end_frame():
     samples = media_tools._frame_sample_times(
         duration_seconds=20,
@@ -7557,6 +8012,13 @@ def test_frame_sample_times_keep_requested_moments_when_capped():
         duration_seconds=5, timestamps=[4.999], scene_boundaries=[],
         interval_seconds=10, max_samples=1, frame_rate=24,
     ) == [4.958333]
+    # 2026-11-12 prod: a shot's last frame asked for as 5.167 s (30 fps, cut at
+    # 5.2 s) came back as the next shot's first frame. A requested moment is
+    # the frame on screen then; the cut itself still returns the new shot.
+    assert media_tools._frame_sample_times(
+        duration_seconds=36, timestamps=[5.167, 5.2, 5.19999], scene_boundaries=[],
+        interval_seconds=3600, max_samples=2, frame_rate=30,
+    ) == [5.166666, 5.2]
 
 
 def test_frame_sample_times_preserve_first_last_and_cap():
@@ -7669,7 +8131,8 @@ async def test_render_frame_samples_registers_ordered_durable_frames(monkeypatch
             frame["fs_path"].startswith("Video-Analysis/0123456789abcdef/frames/")
             for frame in result["frames"]
         )
-    assert [frame["timestamp_seconds"] for frame in result["frames"]] == [0.0, 2.0, 5.0, 9.45]
+    # 9.45 s at 30 fps is the frame shown from 9.4333 s, reported at its own time.
+    assert [frame["timestamp_seconds"] for frame in result["frames"]] == [0.0, 2.0, 5.0, 9.433333]
     assert [frame["document_id"] for frame in result["frames"]] == [
         "doc-1",
         "doc-2",
@@ -8242,6 +8705,139 @@ async def test_transcribe_audio_bills_a_platform_call_and_only_logs_a_byok_call(
         assert gate == [event.source]
     else:
         assert gate == []
+
+
+def _heard(start, text, step=0.4):
+    return [{"start": start + index * step, "end": start + index * step + 0.3, "word": word}
+            for index, word in enumerate(text.split())]
+
+
+async def _transcribe_known_words(monkeypatch, attempts, key="sk-own", **args):
+    from contextlib import asynccontextmanager
+
+    from packages.core import database
+    from packages.core.ai.tools import extended_tools
+    from packages.core.services import model_resolver
+    from packages.core.services.voice import whisper
+
+    async def load(_path, _entity_id):
+        return "song.mp3", b"mp3", "audio/mpeg"
+
+    @asynccontextmanager
+    async def session():
+        yield None
+
+    async def model(*_args, **_kwargs):
+        return "openai/whisper-1"
+
+    async def own_key(*_args, **_kwargs):
+        return {"llm_api_key": key} if key else {}
+
+    async def speech_audio(blob, **_kwargs):
+        return blob
+
+    sent = []
+
+    async def transcribe(_blob, **kwargs):
+        sent.append(kwargs)
+        return attempts[len(sent) - 1]
+
+    from packages.core.services import audio_conversion
+
+    monkeypatch.setattr(extended_tools, "_load_audio_reference_bytes", load)
+    monkeypatch.setattr(database, "async_session", session)
+    monkeypatch.setattr(model_resolver, "resolve_model_for_user", model)
+    monkeypatch.setattr(model_resolver, "resolve_llm_metadata_for_user", own_key)
+    monkeypatch.setattr(audio_conversion, "speech_audio_bytes", speech_audio)
+    monkeypatch.setattr(whisper, "transcribe_blob", transcribe)
+    result = json.loads(await extended_tools._transcribe_audio_handler(
+        entity_id="entity-1", user_id="user-1", audio_path="Music/song.mp3", **args,
+    ))
+    return result, sent
+
+
+@pytest.mark.asyncio
+async def test_transcribe_audio_times_pasted_lyrics_the_recognizer_heard_and_never_guesses(monkeypatch):
+    # Prod 2026-11-14: a 30 s excerpt's transcription heard only a subtitle credit, and the pasted
+    # lyrics were dropped. The known words are heard again with them as the hint; only what the
+    # recognizer is confident of times a line, and a line nobody heard gets no time.
+    lyrics = "[Chorus]\nOne more bite! One more fight!\nTaste that fire, come alive!\nHuman Error, that's my code!"
+    credit = [{"start": 28.0, "end": 30.0, "text": "Subtitles by the Amara.org community",
+               "no_speech_prob": 0.9, "avg_logprob": -1.4}]
+    hinted = [
+        {"start": 2.0, "end": 6.5, "text": "One more bite one more fight taste that fire come alive",
+         "no_speech_prob": 0.05, "avg_logprob": -0.3},
+        # The decoder repeating its hint over the instrumental tail: not heard speech.
+        {"start": 20.0, "end": 23.0, "text": "Human error that's my code", "no_speech_prob": 0.8, "avg_logprob": -1.2},
+    ]
+    made_up = SimpleNamespace(text="Subtitles by the Amara.org community", duration_seconds=40.0, model="whisper-1",
+                              segments=credit, words=_heard(28.0, "subtitles by the amara org community"))
+    result, sent = await _transcribe_known_words(monkeypatch, [
+        made_up, made_up, made_up,
+        SimpleNamespace(text="", duration_seconds=40.0, model="whisper-1", segments=hinted,
+                        words=_heard(2.0, "one more bite one more fight taste that fire come alive")
+                        + _heard(20.0, "human error that's my code")),
+    ], reference_text=lyrics, start_seconds=232.335, end_seconds=277.335)
+
+    # Heard three times plainly, then once with the known words as the hint; word timing is never asked for.
+    assert [call.get("prompt") for call in sent] == [None, None, None, (
+        "One more bite! One more fight! Taste that fire, come alive! Human Error, that's my code!")]
+    assert not any(call.get("word_timestamps") for call in sent)
+    assert [(line["text"], line["start"]) for line in result["reference_lines"]] == [
+        ("One more bite! One more fight!", 234.335), ("Taste that fire, come alive!", 236.735)]
+    assert result["reference_alignment"]["lines_heard"] == 2
+    assert result["reference_alignment"]["lines_known"] == 3
+    assert [attempt["hinted"] for attempt in result["reference_alignment"]["attempts"]] == [False, False, False, True]
+
+
+@pytest.mark.asyncio
+async def test_transcribe_audio_hears_a_song_again_when_it_made_the_words_up(monkeypatch):
+    # Measured on the Vercel whisper route: the same excerpt came back once as every sung line and once as
+    # "Please subscribe". A hearing that matches none of the known words is heard again, without a hint.
+    lyrics = "Scattered dreams, fires in the dark\nToo many stars still need a spark"
+    result, sent = await _transcribe_known_words(monkeypatch, [
+        SimpleNamespace(text="Please subscribe", duration_seconds=30.0, model="openai/whisper-1",
+                        segments=[{"start": 0.0, "end": 30.0, "text": "If You Enjoy It, Please Subscribe"}]),
+        SimpleNamespace(text="", duration_seconds=30.0, model="openai/whisper-1", segments=[
+            {"start": 10.2, "end": 12.1, "text": "Scattered dreams, fires in the dark"},
+            {"start": 12.1, "end": 14.0, "text": "Too many starts, still need a spark"}]),
+    ], reference_text=lyrics)
+
+    assert len(sent) == 2 and not any(call.get("prompt") for call in sent)
+    assert [(line["start"], line["end"], line["timing_source"]) for line in result["reference_lines"]] == [
+        (10.2, 12.1, "measured_stt_segments"), (12.1, 14.0, "measured_stt_segments")]
+    assert result["segments"][0]["text"] == "Scattered dreams, fires in the dark"
+
+
+@pytest.mark.asyncio
+async def test_transcribe_audio_without_credit_stops_before_any_call(monkeypatch):
+    # The credit preflight is the caller's to handle, not a transcription error returned as text.
+    from packages.core.ai import runtime
+
+    class NoCredit(Exception):
+        pass
+
+    async def refuse(*_args, **_kwargs):
+        raise NoCredit("insufficient credits")
+
+    monkeypatch.setattr(runtime, "runtime_assert_credit_available", refuse)
+    with pytest.raises(NoCredit):
+        await _transcribe_known_words(monkeypatch, [], key=None, reference_text="We light the night")
+
+
+@pytest.mark.asyncio
+async def test_transcribe_audio_aligns_a_known_script_once_when_it_is_heard(monkeypatch):
+    # A narration excerpt cut from a longer voiceover: the script's lines heard in it keep the script's words.
+    script = "Welcome to the kitchen.\nToday we bake bread.\nFirst, warm the water.\nThen add the yeast."
+    result, sent = await _transcribe_known_words(monkeypatch, [
+        SimpleNamespace(text="today we bake bread first warm the water", duration_seconds=8.0, model="whisper-1",
+                        segments=[{"start": 0.5, "end": 6.0, "text": "today we bake bread first warm the water"}],
+                        words=_heard(0.5, "today we bake bred first warm the water")),
+    ], reference_text=script)
+
+    assert len(sent) == 1 and "prompt" not in sent[0]
+    assert [line["text"] for line in result["reference_lines"]] == ["Today we bake bread.", "First, warm the water."]
+    assert result["reference_lines"][0]["heard_words"] == 3
 
 
 @pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
@@ -9676,3 +10272,31 @@ async def test_a_rendered_mix_never_clips_even_without_normalization(tmp_path):
     assert await _measure_encoded_true_peak(
         ffmpeg="ffmpeg", input_path=str(loud), total_duration=2) <= FINAL_MIX_TRUE_PEAK_DBTP
     assert silent_picture.stat().st_size > 0
+
+
+@pytest.mark.skipif(not (shutil.which("ffmpeg") and shutil.which("ffprobe")), reason="ffmpeg not installed")
+@pytest.mark.asyncio
+async def test_probe_still_spans_finds_an_unchanging_picture_and_its_open_end(tmp_path):
+    """A product demo that holds one page while narration runs reads as a slideshow; QA needs the span."""
+    video = tmp_path / "still-then-moving-then-still.mp4"
+    await media_tools._run_process(
+        [
+            shutil.which("ffmpeg"), "-v", "error", "-y",
+            "-f", "lavfi", "-i", "color=c=white:s=320x180:r=25:d=3",
+            "-f", "lavfi", "-i", "testsrc2=s=320x180:r=25:d=2",
+            "-f", "lavfi", "-i", "color=c=gray:s=320x180:r=25:d=3",
+            "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1[v]", "-map", "[v]",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(video),
+        ],
+        timeout_seconds=60,
+    )
+
+    stillness = await media_tools._probe_still_spans(
+        shutil.which("ffmpeg"), str(video), duration_seconds=8.0, min_seconds=2.0,
+    )
+
+    starts = [round(span["start"]) for span in stillness["still_spans"]]
+    assert starts == [0, 5]
+    # The last still runs to the end of the file, which freezedetect never closes itself.
+    assert stillness["still_spans"][-1]["end"] == 8.0
+    assert 2.5 <= stillness["longest_still_seconds"] <= 3.0

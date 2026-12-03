@@ -473,6 +473,17 @@ export default function WorkspaceAppActionFlow({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [runId, setRunId] = useState<string | null>(() => restoredApp?.workspaceId === workspaceId
     && restoredApp?.actionKey === action.key ? restoredApp.runId || null : null);
+  // A run opened from elsewhere while this entry is open (a chat row's Request
+  // changes) replaces the one shown. Other navigations carry the same opened
+  // record along and leave the run the person moved to.
+  const appliedOpen = useRef(restoredApp);
+  useEffect(() => {
+    if (!restoredApp || restoredApp === appliedOpen.current) return;
+    appliedOpen.current = restoredApp;
+    if (restoredApp.workspaceId === workspaceId && restoredApp.actionKey === action.key && restoredApp.runId) {
+      setRunId(restoredApp.runId);
+    }
+  }, [restoredApp, workspaceId, action.key]);
   const [showAllFiles, setShowAllFiles] = useState(false);
   const [fileBusy, setFileBusy] = useState(false);
   const resultPanelRef = useRef<HTMLDivElement | null>(null);

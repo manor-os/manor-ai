@@ -69,6 +69,9 @@ class WorkspaceChatEntrypoint:
     wait_bridge: bool
     # Rules across several inputs (at least one platform), checked before a run starts.
     input_rules: tuple[dict[str, Any], ...] = ()
+    # False keeps a Flow startable by agents and the % picker but off the empty chat's starter list,
+    # such as a Flow an agent starts with material it prepared.
+    starter: bool = True
 
     def public_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +82,7 @@ class WorkspaceChatEntrypoint:
             "placeholder": self.placeholder,
             "order": self.order,
             "intent_enabled": self.intent_enabled,
+            "starter": self.starter,
             "inputs": [dict(item) for item in self.run_inputs],
         }
 
@@ -178,6 +182,7 @@ def normalize_chat_entrypoint(
             ],
         },
         wait_bridge=bool(raw.get("wait_bridge", True)),
+        starter=raw.get("starter") is not False,
     )
 
 

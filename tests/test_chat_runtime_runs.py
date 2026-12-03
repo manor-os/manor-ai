@@ -638,6 +638,158 @@ async def test_runtime_lease_recovery_is_bounded_and_finalizes_expired_cancel(
     assert cancelled.completed_at == now
 
 
+class _JoinedWorkerSession:
+    """A worker session inside the test transaction: its commits only flush."""
+
+    def __init__(self, db):
+        self._db = db
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_args):
+        return None
+
+    async def commit(self):
+        await self._db.flush()
+
+    def __getattr__(self, name):
+        return getattr(self._db, name)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("stop", ["execution_budget", "celery_soft_limit"])
+async def test_turn_past_its_time_limit_ends_instead_of_restarting(
+    db_session, empty_runtime_lease_pool, monkeypatch, stop,
+) -> None:
+    """2026-11-21: a Chat turn that always outlived Celery's 30-minute soft
+    limit started over every half hour. The soft limit cancelled the turn
+    without finalizing it, so its lease expired and recovery re-queued it from
+    the beginning, repeating every browser action. A turn past its time
+    limit must run at most once and end visibly."""
+    from packages.core.models.task import Message
+    from packages.core.services.runtime_run_service import MAX_RUNTIME_RUN_RECOVERY_ATTEMPTS
+    from packages.core.services.runtime_run_terminal import runtime_run_failure_message
+    from packages.core.tasks import runtime_tasks
+
+    run = _run(run_id=generate_ulid())
+    message = Message(
+        id=run.assistant_message_id,
+        conversation_id=run.conversation_id,
+        role="assistant",
+        content="Opening the product page",
+        meta={"stream_status": "streaming"},
+    )
+    db_session.add_all([run, message])
+    await db_session.flush()
+
+    starts: list[str] = []
+    turn_waiting = asyncio.Event()
+
+    async def endless_turn(*_args, **_kwargs):
+        starts.append("start")
+        yield 'event: tool_start\ndata: {"name":"chrome_click"}\n\n'
+        turn_waiting.set()
+        await asyncio.Future()
+
+    async def lease_heartbeat(*_args, **_kwargs):
+        await asyncio.Future()
+
+    monkeypatch.setattr(
+        "packages.core.database.create_worker_session",
+        lambda: lambda: _JoinedWorkerSession(db_session),
+    )
+    monkeypatch.setattr("packages.core.ai.runtime.runtime_stream_chat_turn", endless_turn)
+    monkeypatch.setattr(runtime_tasks, "append_runtime_sse_event", AsyncMock())
+    monkeypatch.setattr(runtime_tasks, "_runtime_run_lease_heartbeat", lease_heartbeat)
+
+    async def deliver(worker_id: str) -> dict:
+        if stop == "execution_budget":
+            return await runtime_tasks.execute_runtime_run_once(
+                run_id=run.id, worker_id=worker_id, execution_budget_seconds=0.05,
+            )
+        # The soft limit lands in the event loop's wait: ``asyncio.run``
+        # cancels the turn, then the Celery task ends the run it still owns.
+        turn_waiting.clear()
+        execution = asyncio.create_task(runtime_tasks.execute_runtime_run_once(
+            run_id=run.id, worker_id=worker_id,
+        ))
+        done, _ = await asyncio.wait(
+            {execution, asyncio.create_task(turn_waiting.wait())},
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        if execution in done:
+            return execution.result()
+        execution.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await execution
+        status = await runtime_tasks.end_runtime_run_past_time_limit(
+            run_id=run.id, worker_id=worker_id,
+        )
+        return {"claimed": True, "status": status}
+
+    # Every delivery the platform could make: the first one, the Celery
+    # retries, and one per lease-recovery sweep after the lease would expire.
+    now = datetime.now(timezone.utc)
+    results = []
+    for attempt in range(MAX_RUNTIME_RUN_RECOVERY_ATTEMPTS + 2):
+        results.append(await deliver(f"worker-{attempt}"))
+        await recover_expired_runtime_run_leases(
+            db_session, now=now + timedelta(minutes=10 * (attempt + 1)),
+        )
+
+    await db_session.refresh(message)
+    recoveries = (await db_session.execute(
+        select(RuntimeOutboxEvent).where(
+            RuntimeOutboxEvent.aggregate_id == run.id,
+            RuntimeOutboxEvent.dedupe_key.contains(":recovery:"),
+        )
+    )).scalars().all()
+    assert starts == ["start"]
+    assert recoveries == []
+    assert results[0]["status"] == RuntimeRunStatus.FAILED.value
+    assert all(not result["claimed"] for result in results[1:])
+    assert run.status == RuntimeRunStatus.FAILED.value
+    assert run.status_reason == "runtime_time_limit_exceeded"
+    assert run.lease_owner is None
+    # The person sees why the turn stopped, not a reply that keeps "running".
+    assert message.meta["stream_status"] == "error"
+    assert message.content == runtime_run_failure_message("runtime_time_limit_exceeded")
+    assert "time limit" in message.content
+
+
+@pytest.mark.unit
+def test_soft_time_limit_ends_the_run_instead_of_retrying(monkeypatch) -> None:
+    from celery.exceptions import SoftTimeLimitExceeded
+
+    from packages.core.tasks import runtime_tasks
+
+    calls: list[str] = []
+
+    def run_in_worker(coro):
+        calls.append(coro.__qualname__)
+        coro.close()
+        if len(calls) == 1:
+            raise SoftTimeLimitExceeded()
+        return RuntimeRunStatus.FAILED.value
+
+    def no_retry(*_args, **_kwargs):
+        raise AssertionError("a timed-out turn must not be retried from the beginning")
+
+    monkeypatch.setattr(runtime_tasks, "run_in_worker", run_in_worker)
+    monkeypatch.setattr(runtime_tasks.execute_runtime_run_task, "retry", no_retry)
+
+    result = runtime_tasks.execute_runtime_run_task.run("run-soft-limit")
+
+    assert calls == ["execute_runtime_run_once", "end_runtime_run_past_time_limit"]
+    assert result == {
+        "claimed": True,
+        "run_id": "run-soft-limit",
+        "status": RuntimeRunStatus.FAILED.value,
+        "timed_out": True,
+    }
+
+
 @pytest.mark.integration
 async def test_status_and_cancel_endpoints_enforce_owner_and_cancel_once(db_session, monkeypatch) -> None:
     run = _run(run_id=generate_ulid())

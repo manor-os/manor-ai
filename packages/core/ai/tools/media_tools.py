@@ -1031,6 +1031,22 @@ PROBE_MEDIA_SCHEMA = {
                     "minLength": 1,
                     "description": "Native Knowledge Document ID in an active Workspace; preserves its canonical source path.",
                 },
+                "detect_still_spans": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": (
+                        "Also measure spans where the picture does not change (small overlays such as "
+                        "subtitles still count as unchanged). Adds report.stillness with still_spans "
+                        "and longest_still_seconds."
+                    ),
+                },
+                "min_still_seconds": {
+                    "type": "number",
+                    "minimum": 0.5,
+                    "maximum": 30,
+                    "default": 2,
+                    "description": "Shortest unchanged span to report when detect_still_spans is set.",
+                },
             },
             "additionalProperties": False,
         },
@@ -1183,6 +1199,11 @@ RENDER_FRAME_SAMPLES_SCHEMA = {
                 "timestamps": {
                     "type": "array",
                     "items": {"type": "number", "minimum": 0},
+                    "description": (
+                        "Moments in seconds; each returns the frame on screen then, and "
+                        "timestamp_seconds is that frame's own time. A shot's last frame is "
+                        "any moment just before its cut; the cut itself is the next shot."
+                    ),
                 },
                 "scene_boundaries": {
                     "type": "array",
@@ -2360,11 +2381,40 @@ async def _align_subtitles_handler(
                             transcription_model=transcription_model or None,
                         )
                     try:
-                        cues, semantic_metrics = _align_sentences_to_segments(
-                            sentences,
-                            segments,
-                            words=words if isinstance(words, list) else None,
-                        )
+                        try:
+                            cues, semantic_metrics = _align_sentences_to_segments(
+                                sentences,
+                                segments,
+                                words=words if isinstance(words, list) else None,
+                                prompt_verified=audio_transcript_matches is True,
+                            )
+                        except SubtitleWordTimestampsRequiredError:
+                            if isinstance(words, list) and words:
+                                raise
+                            # Some routes return segments or words, not both: ask the
+                            # same model for words only when a segment needs splitting.
+                            try:
+                                word_transcription = await _transcribe_narration_audio(
+                                    audio_path=audio_abs,
+                                    user_id=user_id,
+                                    entity_id=entity_id,
+                                    reference_transcript=transcript,
+                                    word_timestamps=True,
+                                    workspace_id=workspace_id,
+                                    agent_id=agent_id,
+                                    conversation_id=conversation_id,
+                                )
+                            except WhisperTimestampError as exc:
+                                raise SubtitleWordTimestampsRequiredError(str(exc)) from exc
+                            words = getattr(word_transcription, "words", None)
+                            if not isinstance(words, list) or not words:
+                                raise
+                            cues, semantic_metrics = _align_sentences_to_segments(
+                                sentences,
+                                segments,
+                                words=words,
+                                prompt_verified=audio_transcript_matches is True,
+                            )
                     except SubtitleWordTimestampsRequiredError as exc:
                         return _json_blocked(
                             str(exc),
@@ -2398,13 +2448,16 @@ async def _align_subtitles_handler(
                     ],
                     "scene_coverage": scene_coverage,
                 }
+                # Audio proven to be generated from this transcript cannot say something else, so
+                # similarity then only measures recognition (brand names heard as other words).
+                required_similarity = 0.75 if semantic_metrics.get("transcript_verified") else 0.90
                 if (
-                    semantic_metrics["similarity"] < 0.90
+                    semantic_metrics["similarity"] < required_similarity
                     or semantic_metrics["coverage"] < 0.95
                 ):
                     return _json_blocked(
                         "Measured narration could not be aligned to at least 95% of the "
-                        "canonical sentences with 0.90 similarity.",
+                        f"canonical sentences with {required_similarity:.2f} similarity.",
                         code="subtitle_semantic_alignment_failed",
                         alignment_metrics=alignment_metrics,
                     )
@@ -2609,6 +2662,7 @@ async def _align_subtitles_handler(
                 "name": target.filename,
                 "result_url": _fs_url(entity_id, target.rel_path),
                 "fs_path": target.rel_path,
+                "mime_type": _subtitle_mime(subtitle_format),
                 "file": _produced_file(
                     entity_id, target.rel_path, document_id=document_id, name=target.filename,
                 ),
@@ -4360,6 +4414,8 @@ async def _probe_media_handler(
     entity_id: str = "",
     input_path: str = "",
     document_id: str = "",
+    detect_still_spans: bool = False,
+    min_still_seconds: float = 2.0,
     workspace_id: str | None = None,
     **_: Any,
 ) -> str:
@@ -4372,6 +4428,21 @@ async def _probe_media_handler(
     ffprobe = shutil.which("ffprobe")
     if not ffprobe:
         return _json_error("ffprobe is required for media inspection", code="ffprobe_missing")
+    ffmpeg = shutil.which("ffmpeg") if detect_still_spans else None
+    if detect_still_spans and not ffmpeg:
+        return _json_error("ffmpeg is required to measure still spans", code="ffmpeg_missing")
+    still_minimum = _clamp_float(min_still_seconds, 0.5, 30.0, 2.0)
+
+    async def probe(path: str, *, pass_fds: tuple[int, ...] = ()) -> dict[str, Any]:
+        report = await _probe_media_report(ffprobe, path, **({"pass_fds": pass_fds} if pass_fds else {}))
+        if ffmpeg and report.get("has_video"):
+            report["stillness"] = await _probe_still_spans(
+                ffmpeg, path,
+                duration_seconds=float(_probe_number(report.get("duration_seconds"))),
+                min_seconds=still_minimum, pass_fds=pass_fds,
+            )
+        return report
+
     try:
         from packages.core.services import entity_fs
         from packages.core.services.ai_file_permissions import is_chat_upload_path
@@ -4383,9 +4454,7 @@ async def _probe_media_handler(
             access = _CURRENT_MEDIA_FILE_ACCESS.get()
 
             async def inspect_snapshot(path: str) -> dict[str, Any]:
-                return {"report": await _probe_media_report(
-                    ffprobe, path, pass_fds=(int(Path(path).name),),
-                )}
+                return {"report": await probe(path, pass_fds=(int(Path(path).name),))}
 
             source = await inspect_workspace_document_media(
                 {"source_kind": "workspace_document", "document_id": document_id},
@@ -4432,7 +4501,7 @@ async def _probe_media_handler(
                 workspace_base_dir=workspace_base_dir,
             )
             input_abs = await _resolve_entity_file(entity_root, rel_input)
-        report = await _probe_media_report(ffprobe, input_abs)
+        report = await probe(input_abs)
         return _json({
             "status": "completed",
             # Chat uploads live under hidden `uploads/` and cannot pass the
@@ -5010,6 +5079,209 @@ async def _still_to_video_handler(
     except Exception as exc:  # noqa: BLE001
         logger.exception("still_to_video failed")
         return _json_error(str(exc), code="still_to_video_failed")
+
+
+APPLY_DEMO_EFFECTS_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "apply_demo_effects",
+        "description": (
+            "Edit a Chrome demo recording with its action log: a gentle zoom toward clicks and typing, faster "
+            "idle stretches, click and keystroke sound cues and callout boxes. Writes a new MP4 beside the "
+            "recording and leaves the recording unchanged. A recording without an action log is not rendered."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "document_id": {"type": "string"},
+                "max_zoom": {"type": "number", "minimum": 1, "maximum": 2, "default": 1.5},
+                "idle_gap_ms": {"type": "integer", "minimum": 500, "maximum": 60000, "default": 2500},
+                "output_name": {
+                    "type": "string",
+                    "description": (
+                        "Output Knowledge path or filename for the edited MP4. Defaults to the "
+                        "recording's name with a -demo-effects suffix."
+                    ),
+                },
+            },
+            "required": ["document_id"],
+            "additionalProperties": False,
+        },
+    },
+}
+
+
+@_with_media_file_access
+async def _apply_demo_effects_handler(
+    *,
+    entity_id: str = "",
+    user_id: str = "",
+    document_id: str = "",
+    max_zoom: float = 1.5,
+    idle_gap_ms: int = 2500,
+    output_name: str = "",
+    workspace_id: str | None = None,
+    task_id: str | None = None,
+    agent_id: str | None = None,
+    conversation_id: str | None = None,
+    **context: Any,
+) -> str:
+    if not entity_id:
+        return _json_error("entity_id is required")
+    recording_id = str(document_id or "").strip()
+    if not recording_id:
+        return _json_error("document_id is required")
+    from packages.core.database import async_session
+    from packages.core.media.demo_edit import build_demo_plan, valid_demo_events
+    from packages.core.models.document import Document
+    from packages.core.services import entity_fs
+    from packages.core.services.document_service import StorageLimitExceeded
+    from packages.core.services.storage_capacity import (
+        ensure_storage_capacity,
+        estimate_media_bytes,
+        storage_blocked_result,
+    )
+
+    no_action_log = _json({
+        "status": "skipped",
+        "reason": "no_action_log",
+        "document_id": recording_id,
+        "message": "This recording has no action log, so no demo effects were applied and nothing was rendered.",
+    })
+    try:
+        async with async_session() as db:
+            recording = await db.scalar(select(Document).where(
+                Document.entity_id == entity_id,
+                Document.id == recording_id,
+                Document.is_trashed == False,  # noqa: E712
+            ))
+        if recording is None:
+            return _json_error("Recording not found in this Knowledge", code="document_not_found")
+        if recording.source != "chrome_recording":
+            return _json_error("apply_demo_effects needs a Chrome recording document", code="not_a_recording")
+        metadata = recording.metadata_ if isinstance(recording.metadata_, dict) else {}
+        details = metadata.get("recording") if isinstance(metadata.get("recording"), dict) else {}
+        raw_events = details.get("demo_events")
+        if not isinstance(raw_events, list) or not raw_events:
+            return no_action_log
+
+        ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+        if not ffmpeg or not ffprobe:
+            return _json_error("ffmpeg and ffprobe are required to apply demo effects", code="ffmpeg_missing")
+        if not recording.fs_path:
+            raise ValueError("The recording has no file in Knowledge")
+        # The ACL-checked resolver: the recording must be readable in the caller's Workspace scope.
+        source_abs = await _resolve_entity_file(entity_fs.get_entity_root(entity_id), recording.fs_path)
+        recorded_ms = details.get("duration_ms")
+        if isinstance(recorded_ms, (int, float)) and not isinstance(recorded_ms, bool) and recorded_ms > 0:
+            duration_ms = float(recorded_ms)
+        else:
+            probe = await _probe_media_report(ffprobe, source_abs)
+            duration_ms = float(probe["duration_seconds"]) * 1000
+        if not valid_demo_events(raw_events, duration_ms):
+            return no_action_log
+
+        from packages.core.media.demo_render import render_demo_clip
+
+        plan = build_demo_plan(raw_events, duration_ms, max_zoom=max_zoom, idle_gap_ms=idle_gap_ms)
+        async with async_session() as db:
+            await ensure_storage_capacity(
+                db, entity_id,
+                estimate_media_bytes("video", duration_seconds=plan["output_duration_ms"] / 1000, resolution="1080p"),
+                what="This demo",
+            )
+        stem = os.path.splitext(recording.name or "")[0] or "recording"
+        target = await _build_media_target(
+            entity_id=entity_id,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            output_name=str(output_name or "").strip() or f"{stem}-demo-effects",
+            ext=".mp4",
+            fallback="demo-effects",
+            default_dir="video",
+        )
+        if not target.abs_dir or not target.abs_path:
+            raise ValueError("Could not resolve demo-effects output path")
+        os.makedirs(target.abs_dir, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="demo-effects-") as tmp_dir:
+            rendered_path = os.path.join(tmp_dir, "demo-effects.mp4")
+            # FFmpeg runs for minutes on a long recording: keep the event loop free while it does.
+            render_report = await asyncio.to_thread(render_demo_clip, source_abs, plan, rendered_path)
+            runtime_copy_entity_file_atomic(
+                entity_id,
+                target.rel_path,
+                rendered_path,
+                expected_size=os.path.getsize(rendered_path),
+                allow_empty=False,
+            )
+        if not os.path.isfile(target.abs_path) or os.path.getsize(target.abs_path) <= 0:
+            raise RuntimeError("the demo renderer did not produce a video")
+
+        generation = {
+            "operation": "apply_demo_effects",
+            "source_document_id": recording.id,
+            "source_path": recording.fs_path,
+            "max_zoom": max_zoom,
+            "idle_gap_ms": idle_gap_ms,
+            "output_duration_ms": plan["output_duration_ms"],
+            **_workflow_unit_origin(context),
+        }
+        artifact_id = await _register_file_artifact(
+            entity_id=entity_id,
+            user_id=user_id,
+            filename=target.filename,
+            rel_path=target.rel_path,
+            file_size=os.path.getsize(target.abs_path),
+            file_type="mp4",
+            mime_type="video/mp4",
+            workspace_id=workspace_id,
+            task_id=task_id,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            tool_name="apply_demo_effects",
+            artifact_role="video",
+            generation=generation,
+        )
+        await _bind_artifact_to_workspace(
+            entity_id=entity_id,
+            document_id=artifact_id,
+            workspace_id=workspace_id,
+            task_id=task_id,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            user_id=user_id,
+            tool_name="apply_demo_effects",
+        )
+        keyframes = plan["zoom_keyframes"]
+        return _json({
+            "kind": "video",
+            "status": "completed",
+            "document_id": artifact_id,
+            "source_document_id": recording.id,
+            "name": target.filename,
+            "result_url": _fs_url(entity_id, target.rel_path),
+            "fs_path": target.rel_path,
+            "file": _produced_file(
+                entity_id, target.rel_path, document_id=artifact_id, name=target.filename,
+                size=os.path.getsize(target.abs_path), mime="video/mp4",
+            ),
+            "plan": {
+                "output_duration_ms": plan["output_duration_ms"],
+                "zoom_keyframes": len(keyframes),
+                "keep_segments": len(plan["keep_segments"]),
+                "sfx_cues": {
+                    "click": sum(cue["kind"] == "click" for cue in plan["sfx_cues"]),
+                    "key": sum(cue["kind"] == "key" for cue in plan["sfx_cues"]),
+                },
+                "callouts": len(plan["callouts"]),
+            },
+            "render": render_report,
+        })
+    except StorageLimitExceeded as exc:
+        return storage_blocked_result(exc, kind="video")
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("apply_demo_effects failed")
+        return _json_error(str(exc), code="apply_demo_effects_failed")
 
 
 DERIVE_IMAGE_ASPECT_SCHEMA = {
@@ -6731,6 +7003,18 @@ def _assert_document_workspace_scope(
             or normalized_path.startswith(f"{normalized_base}/")
         )
     )
+    if not path_matches and normalized_base:
+        # A Workflow run's base is its archive inside the Workspace folder;
+        # files shared at the Workspace home (browser captures) are still its own.
+        from packages.core.services.workspace_artifacts import (
+            artifact_folder_id_from_entity_storage_path,
+        )
+
+        base_folder_id = artifact_folder_id_from_entity_storage_path(normalized_base)
+        path_matches = bool(
+            base_folder_id
+            and artifact_folder_id_from_entity_storage_path(normalized_path) == base_folder_id
+        )
     if path_matches or origin_workspace == current_workspace:
         return
     raise ValueError(
@@ -8669,6 +8953,7 @@ class SubtitleWordTimestampsRequiredError(ValueError):
 def _word_units_for_segment(
     segment: dict[str, Any],
     words: list[dict[str, Any]],
+    slack: float = 0.0,
 ) -> list[dict[str, Any]]:
     try:
         segment_start = float(segment["start"])
@@ -8684,9 +8969,14 @@ def _word_units_for_segment(
             continue
         text = str(word.get("text") or word.get("word") or "").strip()
         midpoint = start + (end - start) / 2
-        if text and end > start and segment_start <= midpoint <= segment_end:
+        # Whisper word timings can be zero-length; the word still belongs to the sentence.
+        if text and end >= start and segment_start - slack <= midpoint <= segment_end + slack:
             units.append({"start": start, "end": end, "text": text})
     return sorted(units, key=lambda item: (item["start"], item["end"]))
+
+
+# How many sentences past the cursor a segment may re-anchor, when earlier segments were fragments.
+_SEGMENT_REANCHOR_LOOKAHEAD = 3
 
 
 def _split_measured_segment_sentences(
@@ -8700,25 +8990,41 @@ def _split_measured_segment_sentences(
         text = str(segment.get("text") or "")
         parts = _canonical_sentences(text)
         expected_segment = _semantic_alignment_text(text)
-        best_canonical: tuple[float, int] | None = None
-        for sentence_end in range(canonical_cursor, len(sentences)):
-            canonical_text = " ".join(sentences[canonical_cursor : sentence_end + 1])
-            actual_segment = _semantic_alignment_text(canonical_text)
-            score = (
-                SequenceMatcher(None, expected_segment, actual_segment).ratio()
-                if expected_segment and actual_segment
-                else 0.0
-            )
-            if best_canonical is None or score > best_canonical[0]:
-                best_canonical = (score, sentence_end)
+        best_canonical: tuple[float, int, int] | None = None
+        # STT often splits one long sentence over several segments at its commas; those
+        # fragments match no whole sentence, so the cursor can fall behind. A segment may
+        # re-anchor a few sentences ahead, but only on a near-exact match.
+        for sentence_start in range(
+            canonical_cursor, min(canonical_cursor + _SEGMENT_REANCHOR_LOOKAHEAD + 1, len(sentences))
+        ):
+            for sentence_end in range(sentence_start, len(sentences)):
+                canonical_text = " ".join(sentences[sentence_start : sentence_end + 1])
+                actual_segment = _semantic_alignment_text(canonical_text)
+                if len(actual_segment) > 2 * len(expected_segment) + 20:
+                    break
+                score = (
+                    SequenceMatcher(None, expected_segment, actual_segment).ratio()
+                    if expected_segment and actual_segment
+                    else 0.0
+                )
+                if sentence_start > canonical_cursor and score < 0.90:
+                    continue
+                if best_canonical is None or score > best_canonical[0]:
+                    best_canonical = (score, sentence_start, sentence_end)
         if best_canonical is not None and best_canonical[0] >= 0.90:
-            sentence_end = best_canonical[1]
-            parts = sentences[canonical_cursor : sentence_end + 1]
+            _score, sentence_start, sentence_end = best_canonical
+            parts = sentences[sentence_start : sentence_end + 1]
             canonical_cursor = sentence_end + 1
+        elif best_canonical is not None and best_canonical[0] >= 0.6:
+            # A segment with a recognition slip (38 heard for 三十八) still owns the sentences it
+            # best matches; holding the cursor would compare every later segment against them.
+            canonical_cursor = best_canonical[2] + 1
         if len(parts) <= 1:
             expanded.append(segment)
             continue
-        word_units = _word_units_for_segment(segment, words)
+        # Word timings may come from a second STT call whose clock drifts from the segments';
+        # the window is widened and each sentence takes its best-matching run of words in it.
+        word_units = _word_units_for_segment(segment, words, slack=1.5)
         if not word_units:
             raise SubtitleWordTimestampsRequiredError(
                 "Measured alignment needs word-level timestamps when one STT segment "
@@ -8727,28 +9033,31 @@ def _split_measured_segment_sentences(
         cursor = 0
         for part in parts:
             expected = _semantic_alignment_text(part)
-            best: tuple[float, int] | None = None
-            combined: list[str] = []
-            for end_index in range(cursor, len(word_units)):
-                combined.append(str(word_units[end_index]["text"]))
-                actual = _semantic_alignment_text(" ".join(combined))
-                score = (
-                    SequenceMatcher(None, expected, actual).ratio()
-                    if expected and actual
-                    else 0.0
-                )
-                if best is None or score > best[0]:
-                    best = (score, end_index)
+            best: tuple[float, int, int] | None = None
+            for start_index in range(cursor, len(word_units)):
+                combined: list[str] = []
+                for end_index in range(start_index, len(word_units)):
+                    combined.append(str(word_units[end_index]["text"]))
+                    actual = _semantic_alignment_text(" ".join(combined))
+                    if len(actual) > 2 * len(expected) + 4:
+                        break
+                    score = (
+                        SequenceMatcher(None, expected, actual).ratio()
+                        if expected and actual
+                        else 0.0
+                    )
+                    if best is None or score > best[0]:
+                        best = (score, start_index, end_index)
             if best is None or best[0] < 0.90:
                 raise SubtitleWordTimestampsRequiredError(
                     "The STT word-level timestamps could not be mapped to every sentence "
                     "inside a multi-sentence segment."
                 )
-            end_index = best[1]
+            _score, start_index, end_index = best
             expanded.append(
                 {
                     **segment,
-                    "start": word_units[cursor]["start"],
+                    "start": word_units[start_index]["start"],
                     "end": word_units[end_index]["end"],
                     "text": part,
                     "timing_source": "measured_stt_words",
@@ -8763,12 +9072,23 @@ def _align_sentences_to_segments(
     segments: list[dict[str, Any]],
     *,
     words: list[dict[str, Any]] | None = None,
+    prompt_verified: bool = False,
 ) -> tuple[list[SubtitleCue], dict[str, Any]]:
+    """Measure each canonical sentence against consecutive STT segments, in order.
+
+    ``prompt_verified`` means the audio's own provenance proves it was generated from exactly
+    these sentences, so a near match is a recognition slip (a homophone), not different
+    narration: such a sentence aligns from 0.75. A sentence recognition got wrong entirely (a
+    brand name heard as other words) then owns the measured segments left between its aligned
+    neighbours, the only audio it can be. The reported similarity stays the raw score.
+    """
     segments = _split_measured_segment_sentences(sentences, segments, words or [])
     cues: list[SubtitleCue] = []
     scores: list[float] = []
     aligned_sentence_indexes: list[int] = []
+    segment_spans: dict[int, tuple[int, int]] = {}
     cursor = 0
+    accept = 0.75 if prompt_verified else 0.90
 
     for sentence_index, sentence in enumerate(sentences, start=1):
         expected = _semantic_alignment_text(sentence)
@@ -8783,7 +9103,13 @@ def _align_sentences_to_segments(
             if score >= 0.90:
                 break
 
-        if best is None or best[0] < 0.90:
+        if best is None:
+            continue
+        if best[0] < accept:
+            # A misheard sentence still owns the audio it best matches; leaving those segments
+            # in place would make every later sentence compare against them and fail too.
+            if best[0] >= 0.6:
+                cursor = best[1] + 1
             continue
 
         end = best[1]
@@ -8817,7 +9143,70 @@ def _align_sentences_to_segments(
         )
         scores.append(best[0])
         aligned_sentence_indexes.append(sentence_index)
+        segment_spans[sentence_index] = (cursor, end)
         cursor = end + 1
+
+    if prompt_verified:
+        for sentence_index in range(1, len(sentences) + 1):
+            if sentence_index in segment_spans:
+                continue
+            before = max((index for index in segment_spans if index < sentence_index), default=None)
+            after = min((index for index in segment_spans if index > sentence_index), default=None)
+            # Only one unaligned sentence may sit between the neighbours, or the gap is ambiguous.
+            if any(
+                index not in segment_spans
+                for index in range((before or 0) + 1, (after or len(sentences) + 1))
+                if index != sentence_index
+            ):
+                continue
+            first = segment_spans[before][1] + 1 if before else 0
+            last = segment_spans[after][0] - 1 if after else len(segments) - 1
+            if first > last:
+                continue
+            try:
+                start_seconds = float(segments[first]["start"])
+                end_seconds = float(segments[last]["end"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if end_seconds <= start_seconds:
+                continue
+            heard = _semantic_alignment_text(" ".join(str(item.get("text") or "") for item in segments[first : last + 1]))
+            expected = _semantic_alignment_text(sentences[sentence_index - 1])
+            score = SequenceMatcher(None, expected, heard).ratio() if expected and heard else 0.0
+            # A misheard name still shares much of its sentence; audio saying something else does not.
+            # Between aligned neighbours the position is fixed, so a brand heard as English words may
+            # leave less in common; with no neighbour to anchor it, half the text must match.
+            if score < (0.3 if before or after else 0.5):
+                continue
+            cues.append(
+                SubtitleCue(
+                    index=0,
+                    start=start_seconds,
+                    end=end_seconds,
+                    text=sentences[sentence_index - 1],
+                    cue_type="narration",
+                    estimated=False,
+                    measured=True,
+                    timing_source="measured_stt_segments_between_aligned",
+                )
+            )
+            scores.append(score)
+            aligned_sentence_indexes.append(sentence_index)
+            segment_spans[sentence_index] = (first, last)
+        order = sorted(range(len(cues)), key=lambda position: aligned_sentence_indexes[position])
+        cues = [replace(cues[position], index=number) for number, position in enumerate(order, start=1)]
+        scores = [scores[position] for position in order]
+        aligned_sentence_indexes = [aligned_sentence_indexes[position] for position in order]
+
+    # Segment-level and word-level timings can meet with a sliver of overlap (a segment ending
+    # at 29.0 s, the next sentence's first word at 28.98 s); subtitles must never overlap.
+    for position in range(1, len(cues)):
+        previous, current = cues[position - 1], cues[position]
+        if current.start < previous.end:
+            if current.start > previous.start:
+                cues[position - 1] = replace(previous, end=current.start)
+            else:
+                cues[position] = replace(current, start=previous.end)
 
     sentence_count = len(sentences)
     aligned_set = set(aligned_sentence_indexes)
@@ -8830,6 +9219,7 @@ def _align_sentences_to_segments(
         "aligned_sentence_indexes": aligned_sentence_indexes,
         "missing_sentence_indexes": missing_sentence_indexes,
         "timing_sources": sorted({cue.timing_source for cue in cues}),
+        "transcript_verified": prompt_verified,
     }
 
 
@@ -11395,7 +11785,11 @@ def _frame_sample_times(
     end_time = round(max(0.0, duration - end_margin), 3)
     # Keep the conservative automatic ending sample, but allow an explicit
     # request inside the last 100 ms when the stream has a known frame rate.
-    # Floor seek precision so rounding cannot step past the last frame's PTS.
+    # A requested moment means the frame on screen then: snap it to that
+    # frame's PTS (ffmpeg -ss returns the first frame at or after the seek, so
+    # a millisecond-rounded 5.167 s would return the 5.2 s frame, the next
+    # shot's first frame at a cut). Floor seek precision so rounding cannot
+    # step past that frame's PTS.
     fps = float(_probe_number(frame_rate))
     request_end = max(0.0, duration - 1 / fps) if fps > 0 else end_time
     candidates = {0.0, end_time}
@@ -11404,7 +11798,11 @@ def _frame_sample_times(
         number = float(_probe_number(value))
         if 0 <= number < duration:
             bounded = min(number, request_end)
-            requested.add(math.floor(bounded * 1_000_000) / 1_000_000 if fps > 0 else round(bounded, 3))
+            if fps > 0:
+                on_screen = math.floor(bounded * fps + 1e-6) / fps
+                requested.add(math.floor(on_screen * 1_000_000) / 1_000_000)
+            else:
+                requested.add(round(bounded, 3))
     candidates |= requested
 
     interval = max(0.25, float(_probe_number(interval_seconds)) or 10.0)
@@ -11464,6 +11862,50 @@ def _parse_ebur128(stderr: str) -> dict[str, float | None]:
         "integrated_lufs": _last_ffmpeg_measurement(stderr, "I", "LUFS"),
         "loudness_range_lu": _last_ffmpeg_measurement(stderr, "LRA", "LU"),
         "true_peak_dbfs": _last_ffmpeg_measurement(stderr, "Peak", "dBFS"),
+    }
+
+
+def _parse_still_spans(stderr: str, *, duration_seconds: float) -> list[dict[str, float]]:
+    duration = max(0.0, float(_probe_number(duration_seconds)))
+    spans: list[dict[str, float]] = []
+    active_start: float | None = None
+    for line in (stderr or "").splitlines():
+        start_match = re.search(r"freeze_start:\s*(-?\d+(?:\.\d+)?)", line)
+        if start_match:
+            active_start = max(0.0, min(duration, float(start_match.group(1))))
+        end_match = re.search(r"freeze_end:\s*(-?\d+(?:\.\d+)?)", line)
+        if end_match and active_start is not None:
+            end = max(active_start, min(duration, float(end_match.group(1))))
+            spans.append({"start": round(active_start, 3), "end": round(end, 3),
+                          "duration_seconds": round(end - active_start, 3)})
+            active_start = None
+    # A picture still at the end of the file never reports freeze_end.
+    if active_start is not None and duration > active_start:
+        spans.append({"start": round(active_start, 3), "end": round(duration, 3),
+                      "duration_seconds": round(duration - active_start, 3)})
+    return spans
+
+
+async def _probe_still_spans(
+    ffmpeg: str, path: str, *, duration_seconds: float, min_seconds: float,
+    pass_fds: tuple[int, ...] = (),
+) -> dict[str, Any]:
+    """Spans where the picture does not change, measured with ffmpeg freezedetect."""
+    command_prefix = ["-protocol_whitelist", "file,pipe"] if pass_fds else []
+    _stdout, stderr = await _run_process(
+        [
+            ffmpeg, "-hide_banner", "-nostats", *command_prefix, "-i", path,
+            "-map", "0:v:0", "-vf", f"freezedetect=n=0.003:d={min_seconds:.3f}", "-an", "-f", "null", "-",
+        ],
+        timeout_seconds=max(120.0, duration_seconds * 2.0 + 30.0),
+        **({"pass_fds": pass_fds} if pass_fds else {}),
+    )
+    spans = _parse_still_spans(stderr, duration_seconds=duration_seconds)
+    return {
+        "min_still_seconds": round(min_seconds, 3),
+        "still_spans": spans,
+        "longest_still_seconds": max((span["duration_seconds"] for span in spans), default=0.0),
+        "total_still_seconds": round(sum(span["duration_seconds"] for span in spans), 3),
     }
 
 
@@ -12369,7 +12811,10 @@ def _subtitles_filter_value(
     *,
     canvas_height: int = 0,
 ) -> str:
-    escaped = abs_path.replace("\\", "\\\\").replace(":", "\\:").replace("'", "\\'")
+    if "'" in abs_path:
+        # Inside a quoted filter argument a backslash does not escape a quote.
+        raise ValueError("A subtitle file name cannot contain a quote character; rename the file and try again.")
+    escaped = abs_path.replace("\\", "\\\\").replace(":", "\\:")
     value = f"'{escaped}'"
     resolved_style = dict(style or {})
     if Path(abs_path).suffix.lower() == ".ass" and _ass_style_count(abs_path) > 1:
@@ -12388,6 +12833,13 @@ def _subtitles_filter_value(
     if force_style:
         value += f":force_style='{force_style}'"
     return value
+
+
+# A style value is placed inside a quoted ffmpeg filter argument. Anything that
+# is not plainly a colour or a font name is dropped, so a value can never close
+# the quote and add a filter of its own (drawtext and movie read files).
+_ASS_COLOUR_RE = re.compile(r"&H[0-9A-Fa-f]{6,8}&?")
+_ASS_FONT_NAME_RE = re.compile(r"[\w .\-]{1,64}")
 
 
 def _subtitle_force_style(style: dict[str, Any]) -> str:
@@ -12416,12 +12868,16 @@ def _subtitle_force_style(style: dict[str, Any]) -> str:
             continue
         if key.endswith("Colour"):
             rendered = _ass_color(value)
+            if not _ASS_COLOUR_RE.fullmatch(rendered):
+                continue
         elif key == "Bold":
             rendered = "-1" if bool(value) else "0"
         elif key in {"Fontsize", "Alignment", "MarginV", "Outline", "Shadow"}:
             rendered = str(int(_coerce_float(value, 0)))
         else:
             rendered = str(value).replace(",", " ").strip()
+            if not _ASS_FONT_NAME_RE.fullmatch(rendered):
+                continue
         if rendered:
             parts.append(f"{key}={rendered}")
     return ",".join(parts)
@@ -12730,4 +13186,5 @@ def get_tools():
         (VALIDATE_SUBTITLES_SCHEMA, _validate_subtitles_handler),
         (STILL_TO_VIDEO_SCHEMA, _still_to_video_handler),
         (DERIVE_IMAGE_ASPECT_SCHEMA, _derive_image_aspect_handler),
+        (APPLY_DEMO_EFFECTS_SCHEMA, _apply_demo_effects_handler),
     ]

@@ -15,7 +15,8 @@ from packages.core.services.workflow_step_needs_person import (
 )
 from tests.auth_helpers import register_user_and_get_token
 
-ASK = {"missing": "Gmail is not connected, so the thread cannot be read.", "ask": "Connect Gmail."}
+ASK = {"reason": "account_not_connected", "missing": "Gmail is not connected, so the thread cannot be read.",
+       "ask": "Connect Gmail."}
 
 
 def _loop_result(content="done", evidence=None):
@@ -84,6 +85,52 @@ async def test_a_stopped_step_owes_neither_its_outputs_nor_its_expects(monkeypat
     # A replacement owner of the same run reuses its durable stop receipt.
     assert (await runner._execute_step_safe(stage, run, None))["needs_person"] == ASK
     assert len(requests) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_step_may_cap_how_long_its_model_reasons(monkeypatch):
+    _stub_appendix(monkeypatch)
+    seen = []
+
+    async def loop(**kwargs):
+        seen.append(kwargs.get("metadata"))
+        return _loop_result()
+
+    monkeypatch.setattr(runner_module, "runtime_execute_workflow_agent_loop", loop)
+    run = WorkflowRun(id="run", entity_id="entity", variables={}, step_results={})
+    for config in ({"prompt": "Design", "reasoning_effort": "Medium"}, {"prompt": "Design"}):
+        step = {"id": "design", "type": "agent", "config": config}
+        assert (await WorkflowRunner()._execute_step_safe(step, run, None))["status"] == "completed"
+
+    assert seen == [{"_reasoning_effort": "medium"}, None]
+
+
+@pytest.mark.parametrize("decisions", [None, ["Keep or replace a shot the customer flagged"]])
+@pytest.mark.asyncio
+async def test_only_a_decision_the_step_declares_stops_it(monkeypatch, decisions):
+    """The model's view of its own work is not a decision for a person (a suspected logo stopped a video)."""
+    _stub_appendix(monkeypatch)
+    replies = []
+
+    async def loop(**kwargs):
+        handler = kwargs["dynamic_tool_handlers"][STEP_NEEDS_PERSON_TOOL_NAME]
+        replies.append(json.loads(await handler({**ASK, "reason": "looks_wrong"})))
+        replies.append(json.loads(await handler({**ASK, "reason": "declared_decision"})))
+        return _loop_result(evidence={"receipts": [], "effects": [], "effect_state": "none"})
+
+    monkeypatch.setattr(runner_module, "runtime_execute_workflow_agent_loop", loop)
+    config = {"prompt": "Make the video", **({"person_decisions": decisions} if decisions else {})}
+    run = WorkflowRun(id="run", entity_id="entity", variables={}, step_results={})
+
+    result = await WorkflowRunner()._execute_step_safe({"id": "produce", "type": "agent", "config": config}, run, None)
+
+    assert "error" in replies[0]
+    if decisions:
+        assert replies[1] == {"ok": True, "status": "stopped"}
+        assert result["needs_person"]["reason"] == "declared_decision"
+    else:
+        assert "note it in your result" in replies[1]["error"]
+        assert "needs_person" not in result
 
 
 @pytest.mark.asyncio
@@ -215,7 +262,10 @@ async def test_a_child_run_stops_its_parent_through_the_failure_it_already_reads
     await db_session.refresh(row)
     assert row.status == "failed"
     assert row.error == ASK["missing"]
-    assert "__result" not in (row.variables or {})
+    # It still says it waits for a person, so its surfaces offer input rather than a failure.
+    compact = (await client.get(f"/api/v1/workflows/runs/{run_id}?detail=false", headers=headers)).json()
+    assert compact["business_outcome"] == "needs_input"
+    assert compact["intervention"]["kind"] == "workflow_retry"
 
 
 def test_a_saved_file_expectation_message_is_not_a_reason_to_wait_for_a_connection():
@@ -224,4 +274,23 @@ def test_a_saved_file_expectation_message_is_not_a_reason_to_wait_for_a_connecti
     assert _evidence({"code": "workflow_step_expectation_unmet", "error": "Step finished without a saved file."}) == ""
     assert _evidence({"code": "workflow_step_expectation_unmet", "error": "x", "output": "Not found"}) == "Not found"
     assert _evidence({"error": "Shopify is down"}) == "Shopify is down"
+
+
+@pytest.mark.asyncio
+async def test_a_step_that_may_not_stop_for_a_person_is_not_offered_the_stop(monkeypatch):
+    """A review judges what it is given: a live quality review stopped a rendered video to ask for a file."""
+    _stub_appendix(monkeypatch)
+    offered = []
+
+    async def loop(**kwargs):
+        offered.append(STEP_NEEDS_PERSON_TOOL_NAME in (kwargs.get("dynamic_tool_handlers") or {}))
+        return _loop_result()
+
+    monkeypatch.setattr(runner_module, "runtime_execute_workflow_agent_loop", loop)
+    run = WorkflowRun(id="run", entity_id="entity", variables={}, step_results={})
+    for config, expected in (({"prompt": "Review the video", "may_stop_for_person": False}, False),
+                             ({"prompt": "Make the video"}, True)):
+        result = await WorkflowRunner()._execute_step_safe({"id": "review", "type": "agent", "config": config}, run, None)
+        assert "needs_person" not in result
+        assert offered[-1] is expected
 

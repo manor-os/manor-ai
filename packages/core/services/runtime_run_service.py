@@ -663,7 +663,7 @@ async def persist_runtime_run_suspension(
     return run
 
 
-async def _cancel_active_sandbox_execution(run: RuntimeRun) -> None:
+async def cancel_runtime_run_sandbox_execution(run: Any) -> None:
     """Stop the command the run is executing right now, wherever it runs.
 
     The run records the sandbox and execution of its current command. That
@@ -733,7 +733,7 @@ async def cancel_runtime_run_resources(run: RuntimeRun) -> None:
 
     from packages.core.config import get_settings
 
-    await _cancel_active_sandbox_execution(run)
+    await cancel_runtime_run_sandbox_execution(run)
     settings = get_settings()
     if settings.SANDBOX_COORDINATION_MODE != "external-runner":
         return
@@ -820,6 +820,7 @@ __all__ = [
     "RuntimeRunNotFoundError",
     "claim_runtime_run_execution",
     "cancel_runtime_run_resources",
+    "cancel_runtime_run_sandbox_execution",
     "clear_runtime_run_active_execution",
     "complete_runtime_run_execution",
     "create_runtime_run",

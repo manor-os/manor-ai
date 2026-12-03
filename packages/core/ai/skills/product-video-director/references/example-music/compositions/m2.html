@@ -1,0 +1,35 @@
+<template id="m2-template">
+<div id="m2-root" data-composition-id="m2" data-width="1920" data-height="1080">
+<div class="pvk-stage"></div>
+<div id="m2-wrap" style="position:absolute;inset:0">
+<div class="pvk-col"><div class="k">Marketplace</div><h1>Start from a <span class="em">music blueprint</span></h1><div class="sub" id="m2-sub" style="opacity:0">A ready-made release studio, with specialist roles already in place.</div><div class="chips" id="m2-chips"><span class="pvk-chip"><span class="ico i-calendar"></span>Planning</span><span class="pvk-chip"><span class="ico i-paper-plane-tilt"></span>Distribution</span><span class="pvk-chip"><span class="ico i-megaphone"></span>Campaign content</span></div></div>
+<div class="pvk-window" id="m2-win" style="left:820px;top:150px;width:1060px;height:600px"><div class="pvk-bar"><span class="dots"><i></i><i></i><i></i></span>Manor <span class="muted">· Workspace Marketplace</span></div><div id="m2-search" style="margin:18px 22px 10px;height:52px;border:1.5px solid var(--line);border-radius:12px;display:flex;align-items:center;gap:12px;padding:0 18px;font-size:24px"><span class="ico i-magnifying-glass" style="color:var(--ink-muted)"></span><span id="m2-q"></span><span class="pvk-caret"></span></div><div id="m2-grid" style="width:1060px;height:465px"></div></div>
+<div id="m2-dlg" style="position:absolute;left:1290px;top:300px;width:560px;height:542px;border-radius:18px;box-shadow:0 30px 70px rgba(0,0,0,.45);opacity:0"></div>
+</div>
+<script>
+(function(){
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+const root = document.getElementById('m2-root');
+PVK.crop('#m2-grid', 'assets/references/music-marketplace.png', 0, 0.123, 1, 0.877);
+PVK.crop('#m2-dlg', 'assets/references/jr-music-install-dialog.png', 0.139, 0.0886, 0.737, 0.813);
+tl.fromTo('#m2-win',{opacity:0,y:120,rotationX:10},{opacity:1,y:0,rotationX:0,duration:0.9,ease:'expo.out'},0.2);
+const cur = PVK.cursor(root, 1500, 980);
+let t = PVK.moveTo(tl, cur, '#m2-search', 0.9, {dx:-300});
+PVK.click(tl, cur, '#m2-search', t, {dx:-300});
+t = PVK.type(tl, root, '#m2-q', 'JR Music', t + 0.15, {cps:10});
+tl.fromTo('#m2-grid',{filter:'blur(6px)',opacity:0.4},{filter:'blur(0px)',opacity:1,duration:0.5},t);
+tl.fromTo('#m2-sub',{opacity:0,y:20},{opacity:1,y:0,duration:0.6},3.2);
+t = PVK.moveTo(tl, cur, '#m2-grid', t + 0.4, {dx:-330, dy:-110});
+PVK.click(tl, cur, '#m2-grid', t, {dx:-330, dy:-110});
+tl.to('#m2-win',{scale:0.9,x:-90,opacity:0.55,duration:0.6,ease:'power2.inOut'},t + 0.2);
+tl.fromTo('#m2-dlg',{opacity:0,y:80,scale:0.92},{opacity:1,y:0,scale:1,duration:0.7,ease:'expo.out'},t + 0.3);
+tl.to(cur.node,{opacity:0,duration:0.3},t + 0.5);
+tl.fromTo('#m2-chips .pvk-chip',{opacity:0,x:-40},{opacity:1,x:0,duration:0.5,stagger:0.35,ease:'back.out(1.7)'},5.6);
+tl.to('#m2-dlg',{scale:1.04,duration:3,ease:'sine.inOut'},7.0);
+tl.to('#m2-wrap',{opacity:0,y:-24,duration:0.35,ease:'power2.in'},9.90);
+window.__timelines['m2'] = tl;
+})();
+</script>
+</div>
+</template>

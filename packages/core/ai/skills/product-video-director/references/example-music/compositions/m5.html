@@ -1,0 +1,30 @@
+<template id="m5-template">
+<div id="m5-root" data-composition-id="m5" data-width="1920" data-height="1080">
+<div class="pvk-stage"></div>
+<div id="m5-wrap" style="position:absolute;inset:0">
+<div class="pvk-window" style="left:110px;top:90px;width:1700px;height:770px"><div class="pvk-bar"><span class="dots"><i></i><i></i><i></i></span>Made to Spark <span class="muted">· Review the music video and its post</span></div><div style="display:flex;gap:44px;padding:28px 40px"><div style="position:relative;flex:none;width:380px;height:676px;border-radius:18px;overflow:hidden;background:#0B0E0D"><div id="m5-frame" style="position:absolute;inset:0"></div><div style="position:absolute;left:18px;right:18px;bottom:22px;height:6px;border-radius:3px;background:rgba(255,255,255,.3)"><div id="m5-prog" style="height:6px;width:0;border-radius:3px;background:var(--accent)"></div></div></div><div style="flex:1"><div style="font-size:40px;font-weight:800">Review the music video and its post</div><div class="pvk-label">Title</div><div class="pvk-field" id="m5-t" style="width:560px;min-height:34px"></div><div class="pvk-label">Description</div><div class="pvk-field" id="m5-d" style="min-height:104px"></div><div class="pvk-label">Tags</div><div id="m5-tags"><span class="pvk-tag">#MadeToSpark</span><span class="pvk-tag">#Simon</span><span class="pvk-tag">#MusicVideo</span><span class="pvk-tag">#Determination</span><span class="pvk-tag">#Motivation</span><span class="pvk-tag">#KeepGoing</span><span class="pvk-tag">#FindYourSpark</span></div><div style="display:flex;gap:18px;margin-top:34px"><span class="pvk-btn" id="m5-rev">Revise</span><span class="pvk-btn pri" id="m5-acc">Accept</span></div></div></div></div>
+<div class="pvk-chip" id="m5-note" style="position:absolute;left:1240px;top:890px;opacity:0;background:rgba(10,18,16,.75)"><span class="ico i-shield-check"></span>Nothing goes out until you accept</div>
+</div>
+<script>
+(function(){
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+const root = document.getElementById('m5-root');
+PVK.crop('#m5-frame', 'assets/references/made-to-spark-video-open.png', 0.308, 0.1385, 0.3853, 0.6946);
+tl.fromTo('#m5-frame',{scale:1.12},{scale:1,duration:9,ease:'none'},0.1);
+tl.to('#m5-prog',{width:'100%',duration:9,ease:'none'},0.2);
+let t = PVK.type(tl, root, '#m5-t', 'Made to Spark — Simon', 1.2, {cps:24});
+t = PVK.type(tl, root, '#m5-d', 'For the moments when you need a little fire to keep moving. Listen to “Made to Spark” by Simon and lean into that determination.', t + 0.1, {cps:60});
+tl.fromTo('#m5-tags .pvk-tag',{opacity:0,scale:0.6},{opacity:1,scale:1,duration:0.25,stagger:0.08,ease:'back.out(2)'},t + 0.05);
+const cur = PVK.cursor(root, 1700, 1000);
+let m = PVK.moveTo(tl, cur, '#m5-rev', 4.6);
+PVK.ring(tl, root, '#m5-rev', m, 0.9, 8);
+m = PVK.moveTo(tl, cur, '#m5-acc', m + 1.1, {duration:0.5});
+PVK.ring(tl, root, '#m5-acc', m, 2.4, 8);
+tl.fromTo('#m5-note',{opacity:0,y:20},{opacity:1,y:0,duration:0.5},m + 0.3);
+tl.to('#m5-wrap',{opacity:0,y:-24,duration:0.35,ease:'power2.in'},9.12);
+window.__timelines['m5'] = tl;
+})();
+</script>
+</div>
+</template>

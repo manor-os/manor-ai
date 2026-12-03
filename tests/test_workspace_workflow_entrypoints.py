@@ -77,6 +77,19 @@ def _entrypoint(binding_id: str, *, threshold: float = 0.85):
     return normalize_chat_entrypoint(binding, workflow)
 
 
+def test_a_flow_an_agent_starts_can_stay_off_the_starter_list() -> None:
+    """A Flow started with material an agent prepared showed as an empty-chat starter with JSON inputs."""
+    listed = _entrypoint("listed")
+    assert listed.starter is True and listed.public_dict()["starter"] is True
+    from packages.core.services.workspace_workflow_router import normalize_chat_entrypoint
+
+    binding = _Binding(id="agent-only", workflow_id="workflow-agent-only", workspace_id="workspace-a",
+                       config={"chat_entrypoint": {"enabled": True, "starter": False}})
+    agent_only = normalize_chat_entrypoint(binding, _Workflow(id="workflow-agent-only", name="Produce"))
+    # Still an entrypoint (agents and the % picker reach it), only not offered as a starter.
+    assert agent_only is not None and agent_only.public_dict()["starter"] is False
+
+
 def test_run_inputs_carry_the_input_schema_constraints_the_run_is_validated_against() -> None:
     """A brief the run's input_schema refused was accepted by the form, so the run failed at step one."""
     from packages.core.services.workspace_workflow_router import workflow_run_inputs
@@ -3732,6 +3745,7 @@ async def test_workspace_chat_lists_configured_entrypoints(client: AsyncClient) 
         "placeholder": "",
         "order": 100,
         "intent_enabled": True,
+        "starter": True,
         "inputs": [],
     }]
 

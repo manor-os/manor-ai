@@ -6,8 +6,10 @@ import functools
 import json
 import logging
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 from typing import Any
 
+from celery.exceptions import SoftTimeLimitExceeded
 from sqlalchemy import exists, func, or_, select, text
 from sqlalchemy.orm import aliased
 
@@ -109,7 +111,9 @@ from packages.core.services.sandbox_queue_service import (
 )
 from packages.core.services.runtime_run_terminal import (
     RUNTIME_RUN_TERMINAL_NOTICE_EVENT,
+    RUNTIME_TIME_LIMIT_EXCEEDED_CODE,
     announce_runtime_run_terminal,
+    runtime_run_failure_message,
 )
 from packages.core.services.runtime_event_stream import (
     append_runtime_sse_event,
@@ -2022,6 +2026,78 @@ def allocate_sandbox_task(
     )
 
 
+# A Chat turn gets one worker's time budget. Celery's soft limit fires as a
+# signal wherever the worker happens to be: usually inside the event loop's
+# wait, where ``asyncio.run`` tears the turn down by cancellation and nothing
+# finalizes the run. Its lease then expires and recovery re-queues the turn
+# from the beginning, repeating every tool call. The turn therefore ends
+# itself a margin before the soft limit, and a soft limit that still lands
+# ends the run instead of retrying it.
+RUNTIME_RUN_SOFT_TIME_LIMIT_SECONDS = 1800
+RUNTIME_RUN_TIME_LIMIT_SECONDS = 1860
+RUNTIME_RUN_EXECUTION_BUDGET_SECONDS = RUNTIME_RUN_SOFT_TIME_LIMIT_SECONDS - 120
+
+
+def _runtime_time_limit_error() -> dict[str, str]:
+    return {
+        "code": RUNTIME_TIME_LIMIT_EXCEEDED_CODE,
+        "message": runtime_run_failure_message(RUNTIME_TIME_LIMIT_EXCEEDED_CODE),
+    }
+
+
+async def _stop_timed_out_sandbox_command(command: Any) -> None:
+    if command is None:
+        return
+    from packages.core.services.runtime_run_service import (
+        cancel_runtime_run_sandbox_execution,
+    )
+
+    await cancel_runtime_run_sandbox_execution(command)
+
+
+def _active_sandbox_command(run: Any) -> Any:
+    sandbox_id = getattr(run, "active_sandbox_id", None)
+    execution_id = getattr(run, "active_execution_id", None)
+    if not sandbox_id or not execution_id:
+        return None
+    return SimpleNamespace(
+        id=run.id, active_sandbox_id=sandbox_id, active_execution_id=execution_id,
+    )
+
+
+async def end_runtime_run_past_time_limit(*, run_id: str, worker_id: str) -> str | None:
+    """Fail a run whose worker hit the soft time limit, so it is not re-queued.
+
+    Only the worker still holding the lease may end it. Returns the run's
+    status afterwards, or ``None`` when this worker no longer owns the run.
+    """
+
+    from packages.core.database import create_worker_session
+    from packages.core.models.runtime_run import RuntimeRun, RuntimeRunStatus
+    from packages.core.services.runtime_run_service import complete_runtime_run_execution
+
+    async with create_worker_session()() as db:
+        run = await db.get(RuntimeRun, run_id)
+        if run is None:
+            return None
+        if run.status in RuntimeRunStatus.terminal():
+            return run.status
+        if run.lease_owner != worker_id:
+            return None
+        command = _active_sandbox_command(run)
+        completed = await complete_runtime_run_execution(
+            db,
+            run_id=run_id,
+            worker_id=worker_id,
+            result={"message_id": run.assistant_message_id},
+            error=_runtime_time_limit_error(),
+        )
+        status = completed.status
+        await db.commit()
+    await _stop_timed_out_sandbox_command(command)
+    return status
+
+
 async def _runtime_run_lease_heartbeat(run_id: str, worker_id: str) -> None:
     from packages.core.database import create_worker_session
     from packages.core.services.runtime_run_service import renew_runtime_run_lease
@@ -2057,8 +2133,13 @@ async def execute_runtime_run_once(
     worker_id: str,
     reservation_id: str | None = None,
     reservation_version: int | None = None,
+    execution_budget_seconds: float = RUNTIME_RUN_EXECUTION_BUDGET_SECONDS,
 ) -> dict[str, Any]:
-    """Claim and execute one initial or resumed Chat Runtime run."""
+    """Claim and execute one initial or resumed Chat Runtime run.
+
+    A turn still going after ``execution_budget_seconds`` is stopped and its
+    run fails visibly; it is never re-queued to start over.
+    """
 
     from packages.core.ai.runtime import runtime_stream_chat_turn
     from packages.core.database import create_worker_session
@@ -2106,43 +2187,62 @@ async def execute_runtime_run_once(
             owner_task.cancel()
 
     heartbeat.add_done_callback(stop_if_lease_lost)
+    budget = asyncio.timeout(execution_budget_seconds)
     try:
         terminal_error: dict[str, str] | None = None
         terminal_frame: str | None = None
-        async for frame in runtime_stream_chat_turn(
-            payload.get("message") or "",
-            run.conversation_id,
-            # Every producer records the surface; a missing one fails the run
-            # instead of guessing a policy.
-            surface=payload.get("surface"),
-            entity_id=run.entity_id,
-            user_id=run.user_id,
-            agent_id=run.agent_id,
-            workspace_id=run.workspace_id,
-            assistant_message_id=run.assistant_message_id,
-            manual_skill_refs=list(payload.get("manual_skill_refs") or []),
-            disable_tools=bool(payload.get("disable_tools", False)),
-            blocked_tools=list(payload.get("blocked_tools") or []),
-            editor_context=payload.get("editor_context"),
-            runtime_metadata=payload.get("runtime_metadata"),
-            runtime_run_id=run.id,
-            runtime_checkpoint=checkpoint,
-        ):
-            if parse_sse_frame(frame)[0] == "stream_end":
-                terminal_frame = frame
-            else:
-                await append_runtime_sse_event(run.id, frame)
-            frame_error = _runtime_terminal_error_from_frame(frame)
-            if frame_error is not None:
-                terminal_error = frame_error
+        timed_out = False
+        try:
+            async with budget:
+                async for frame in runtime_stream_chat_turn(
+                    payload.get("message") or "",
+                    run.conversation_id,
+                    # Every producer records the surface; a missing one fails the run
+                    # instead of guessing a policy.
+                    surface=payload.get("surface"),
+                    entity_id=run.entity_id,
+                    user_id=run.user_id,
+                    agent_id=run.agent_id,
+                    workspace_id=run.workspace_id,
+                    assistant_message_id=run.assistant_message_id,
+                    manual_skill_refs=list(payload.get("manual_skill_refs") or []),
+                    disable_tools=bool(payload.get("disable_tools", False)),
+                    blocked_tools=list(payload.get("blocked_tools") or []),
+                    editor_context=payload.get("editor_context"),
+                    runtime_metadata=payload.get("runtime_metadata"),
+                    runtime_run_id=run.id,
+                    runtime_checkpoint=checkpoint,
+                ):
+                    if parse_sse_frame(frame)[0] == "stream_end":
+                        terminal_frame = frame
+                    else:
+                        await append_runtime_sse_event(run.id, frame)
+                    frame_error = _runtime_terminal_error_from_frame(frame)
+                    if frame_error is not None:
+                        terminal_error = frame_error
+        except TimeoutError:
+            if not budget.expired():
+                raise
+            # The turn was cancelled mid-step. Starting it again would repeat
+            # every effect it already had, so the run ends here.
+            logger.warning(
+                "Runtime run exceeded its %ss execution budget run=%s",
+                execution_budget_seconds, run.id,
+            )
+            timed_out = True
+            terminal_error = _runtime_time_limit_error()
+            terminal_frame = None
 
         lease_execution_active = False
 
+        timed_out_command = None
         async with session_factory() as db:
             current = await db.get(RuntimeRun, run.id)
             if current is not None and current.status == RuntimeRunStatus.WAITING_RESOURCE.value:
                 await db.commit()
                 return {"claimed": True, "waiting": True, "run_id": run.id}
+            if timed_out and current is not None:
+                timed_out_command = _active_sandbox_command(current)
             run_result = {"message_id": run.assistant_message_id}
             assistant_message = await db.get(Message, run.assistant_message_id)
             if assistant_message is not None and assistant_message.conversation_id == run.conversation_id:
@@ -2158,6 +2258,8 @@ async def execute_runtime_run_once(
                 error=terminal_error,
             )
             await db.commit()
+        if timed_out:
+            await _stop_timed_out_sandbox_command(timed_out_command)
         # A client may submit its next turn as soon as it sees stream_end.
         # Release the conversation's active-root constraint before publishing it.
         if terminal_frame is not None:
@@ -2167,6 +2269,7 @@ async def execute_runtime_run_once(
             "waiting": False,
             "run_id": run.id,
             "status": completed.status,
+            **({"timed_out": True} if timed_out else {}),
         }
     except Exception as exc:
         logger.exception("Durable Runtime run failed run=%s", run.id)
@@ -2177,7 +2280,11 @@ async def execute_runtime_run_once(
                     db,
                     run_id=run.id,
                     worker_id=worker_id,
-                    error={"code": "runtime_execution_failed", "message": str(exc)[:2000]},
+                    error=(
+                        _runtime_time_limit_error()
+                        if isinstance(exc, SoftTimeLimitExceeded)
+                        else {"code": "runtime_execution_failed", "message": str(exc)[:2000]}
+                    ),
                 )
                 await db.commit()
         raise
@@ -2192,17 +2299,30 @@ async def execute_runtime_run_once(
             logger.exception("Runtime lease heartbeat ended with an error run=%s", run_id)
 
 
+def _end_runtime_run_at_soft_time_limit(run_id: str, worker_id: str) -> dict[str, Any]:
+    # The soft limit outran the turn's own budget (e.g. it landed in blocking
+    # code). Retrying would only find the lease held, and the lease recovery
+    # sweep would then start the turn over from the beginning.
+    logger.warning("Runtime run hit the worker soft time limit run=%s", run_id)
+    status = run_in_worker(
+        end_runtime_run_past_time_limit(run_id=run_id, worker_id=worker_id)
+    )
+    return {"claimed": status is not None, "run_id": run_id, "status": status, "timed_out": True}
+
+
 @celery_app.task(
     bind=True,
     name="runtime.execute_run",
     max_retries=2,
-    soft_time_limit=1800,
-    time_limit=1860,
+    soft_time_limit=RUNTIME_RUN_SOFT_TIME_LIMIT_SECONDS,
+    time_limit=RUNTIME_RUN_TIME_LIMIT_SECONDS,
 )
 def execute_runtime_run_task(self, run_id: str) -> dict[str, Any]:
     worker_id = str(self.request.id or f"execute:{run_id}")
     try:
         return run_in_worker(execute_runtime_run_once(run_id=run_id, worker_id=worker_id))
+    except SoftTimeLimitExceeded:
+        return _end_runtime_run_at_soft_time_limit(run_id, worker_id)
     except Exception as exc:
         raise self.retry(exc=exc, countdown=5)
 
@@ -2211,8 +2331,8 @@ def execute_runtime_run_task(self, run_id: str) -> dict[str, Any]:
     bind=True,
     name="runtime.resume_run",
     max_retries=2,
-    soft_time_limit=1800,
-    time_limit=1860,
+    soft_time_limit=RUNTIME_RUN_SOFT_TIME_LIMIT_SECONDS,
+    time_limit=RUNTIME_RUN_TIME_LIMIT_SECONDS,
 )
 def resume_runtime_run_task(
     self,
@@ -2232,6 +2352,8 @@ def resume_runtime_run_task(
                 reservation_version=reservation_version,
             )
         )
+    except SoftTimeLimitExceeded:
+        return _end_runtime_run_at_soft_time_limit(run_id, worker_id)
     except Exception as exc:
         raise self.retry(exc=exc, countdown=5)
 
