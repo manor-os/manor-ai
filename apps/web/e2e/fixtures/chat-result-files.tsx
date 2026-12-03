@@ -1,7 +1,7 @@
 import React from "react";
 import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import ChatMarkdown from "../../src/components/ChatMarkdown";
 import { ChatMessageReferenceStrip, filterChatMessageReferencesAlreadyLinked, type ChatMessageDisplayReference } from "../../src/components/ChatMessageDisplay";
 import WorkflowResultCard from "../../src/components/WorkflowResultCard";
@@ -41,6 +41,20 @@ const pathAttachment: ChatMessageDisplayReference = {
   fsPath: "Workspaces/_by_id/01M5XG338918ND9C95MVYCVDKF/bean-pop-latte-poster.png",
   openUrl: "/api/v1/fs/01KXFDNM3C7FBZDMGDY4RW6W5X/Workspaces/_by_id/01M5XG338918ND9C95MVYCVDKF/bean-pop-latte-poster.png",
 };
+
+// A reply of an Agent that keeps its files in one project: screenshots first, as the agent listed them.
+const RANCH = { projectId: "01M8MV3CWAXA9Q6EMGFP9NQ0Q6", name: "Sunny Ranch", rootPath: "Code/ranch", fileCount: 15, entry: "tictactoe.html" };
+const inProject = (id: string, path: string, fileType: string, change: "added" | "updated"): ChatMessageDisplayReference => ({
+  ...output(id, path.split("/").pop()!, fileType, fileType === "png" ? "image" : "file"),
+  fsPath: `${RANCH.rootPath}/${path}`, project: RANCH, change,
+});
+
+/** Where a card's button took the reader, for the spec to read. */
+function Where() {
+  const location = useLocation();
+  const state = location.state as { projectRoot?: string } | null;
+  return <output id="where">{`${location.pathname} ${state?.projectRoot || ""}`.trim()}</output>;
+}
 
 function App() {
   return <QueryClientProvider client={client}>
@@ -95,6 +109,21 @@ function App() {
             output(FIXTURE_DOCUMENTS.cover, "cover.png", "png", "image"),
           ]} />
         </section>
+        {/* Last on the page: the sections above load their previews as they scroll into view. */}
+        <section id="project-with-page" className="chat-bubble chat-bubble--bot" style={{ padding: 16, marginTop: 16 }}>
+          <ChatMessageReferenceStrip inlineFileCards returnTo="/fixture#project-with-page" references={[
+            inProject("01M8NCA76BM25RSNBZ3Q22G7TE", "ranch/fish-sold.png", "png", "added"),
+            inProject("01M8NBSJ82JT77PGXJQX93FXQP", "ranch/index.html", "html", "updated"),
+            inProject("01M8NBSRKNN5B0K3YWSAB3SHDP", "sunny-ranch.html", "html", "updated"),
+          ]} />
+        </section>
+        <section id="project-without-page" className="chat-bubble chat-bubble--bot" style={{ padding: 16, marginTop: 16 }}>
+          <ChatMessageReferenceStrip inlineFileCards returnTo="/fixture#project-without-page" references={[
+            inProject("01M8NCA76BM25RSNBZ3Q22G7TE", "ranch/fish-sold.png", "png", "added"),
+            inProject("01M8NBXWV4PHREK73EB3PH47YV", "fishing-design.md", "md", "added"),
+          ]} />
+        </section>
+        <Where />
       </main>
     </MemoryRouter>
   </QueryClientProvider>;

@@ -137,6 +137,7 @@ import {
 import {
   codeProjectDirectory,
   codeProjectName,
+  codeProjectRoot,
   useCodeProjectWorkspace,
 } from "../lib/useCodeProjectWorkspace";
 import { useHtmlPreviewDocument } from "../lib/useHtmlPreviewDocument";
@@ -8174,7 +8175,9 @@ export default function DocEditor() {
     queueMicrotask(() => finishPlainTextComposition(textarea, composition));
   }, [finishPlainTextComposition]);
 
-  const projectRootPath = mode === "code" ? codeProjectDirectory(doc?.fs_path) : null;
+  const projectRootPath = mode === "code"
+    ? codeProjectRoot(doc?.fs_path, (location.state as { projectRoot?: unknown } | null)?.projectRoot)
+    : null;
   const projectRootName = codeProjectName(projectRootPath);
   const handleAuxiliarySaveError = useCallback((path: string, message: string) => {
     showSaveError(t("page.blueprint_detail.save_failed"), `${path}: ${message}`);

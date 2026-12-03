@@ -25,6 +25,35 @@ test.beforeEach(async ({ page }) => {
   });
 });
 
+test("Open on a project card opens the project, with its files, and never just the first file of the reply", async ({ page }) => {
+  // Staging 11-30: the reply's first file was a screenshot, and Open showed that picture.
+  const ENTRY = "01M8MV3DZHQ88P0ZGF23VY0B5X";
+  const searches: string[] = [];
+  await page.route("**/api/v1/documents?**", (route) => {
+    searches.push(new URL(route.request().url()).searchParams.get("search") || "");
+    // Two files share the name; only one is the project's.
+    return route.fulfill({ json: { items: [
+      { id: "01M8MV3DZHQ88P0ZGF23VY0B5Y", name: "tictactoe.html", fs_path: "Code/other/tictactoe.html" },
+      { id: ENTRY, name: "tictactoe.html", fs_path: "Code/ranch/tictactoe.html" },
+    ], total: 2 } });
+  });
+  await page.goto("/e2e/fixtures/chat-result-files.html");
+
+  // The reply touched pages: the one nearest the project's top folder, in the editor that lists the project.
+  await page.locator("#project-with-page").getByRole("button", { name: "Open", exact: true }).click();
+  await expect(page.locator("#where")).toHaveText("/editor/01M8NBSRKNN5B0K3YWSAB3SHDP Code/ranch");
+  expect(searches).toEqual([]);
+
+  // It touched a screenshot and a note only: the project's own page is looked up by its exact path.
+  await page.locator("#project-without-page").getByRole("button", { name: "Open", exact: true }).click();
+  await expect(page.locator("#where")).toHaveText(`/editor/${ENTRY} Code/ranch`);
+  expect(searches).toEqual(["tictactoe.html"]);
+
+  // A file's own row still opens that file.
+  await page.locator("#project-without-page").getByRole("button", { name: /fishing-design\.md/ }).click();
+  await expect(page.locator("#where")).toHaveText("/viewer/01M8NBXWV4PHREK73EB3PH47YV");
+});
+
 test("a Workspace result starts as rows and expands in the message without leaving it", async ({ page }) => {
   await page.goto("/e2e/fixtures/chat-result-files.html");
   const result = page.locator("#workspace-result");
