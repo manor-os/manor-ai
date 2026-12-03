@@ -2403,6 +2403,9 @@ async def invoke_skill(
     # more (or less).
     max_rounds = config.get("max_rounds", DEFAULT_SKILL_MAX_ROUNDS)
     temperature = config.get("temperature", 0.7)
+    # The child loop and the tools it calls run on one model: a nested
+    # ``invoke_skill`` inherits it like a top-level one inherits the parent's.
+    child_model = config.get("model") or model
 
     skill_tool_executor = runtime_prompt_skill_tool_executor(
         harness=tool_surface.harness,
@@ -2426,6 +2429,8 @@ async def invoke_skill(
                 "_runtime_parent_skill_from_context": (skill.slug or skill.name or ""),
             },
             execution_contract=execution_contract,
+            llm_model=child_model,
+            llm_metadata=metadata,
         ),
         read_bundle_file=lambda tool_args: _try_read_skill_bundle_file(
             skill_extra_files,
@@ -2502,7 +2507,7 @@ async def invoke_skill(
             tool_executor=skill_tool_executor,
             max_rounds=max_rounds,
             temperature=temperature,
-            model=config.get("model") or model,
+            model=child_model,
             metadata=metadata,
             on_tool_start=on_sub_tool_start,
             on_tool_end=observe_tool_end,

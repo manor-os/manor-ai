@@ -33,7 +33,6 @@ from packages.core.ai.runtime.middleware import apply_runtime_middleware
 from packages.core.ai.runtime.profiles import RuntimeProfile
 from packages.core.ai.runtime.sources import RUNTIME_SKILL_GENERATOR_SOURCE
 from packages.core.ai.terminal_stops import LOCAL_CODING_DISPATCHED_STOP_REASON
-from packages.core.ai.runtime.skill_routing import filter_skills_for_runtime_turn
 from packages.core.ai.runtime.skill_routing import (
     is_local_coding_skill,
     skill_slug_and_name,
@@ -1726,30 +1725,6 @@ def skill_descriptors_to_trace_dict(
     return tuple(skill_descriptor_to_trace_dict(descriptor) for descriptor in descriptors)
 
 
-def _runtime_available_skills_section(message: str) -> str:
-    return f"## Available Skills\n{message}"
-
-
-def runtime_available_skills_omission_section(
-    *,
-    active_user_message: str | None,
-    manual_skill_selected: bool = False,
-    use_integration_intent_routing: bool = True,
-) -> str | None:
-    """Do not hide authorized Skills based on words in a Chat message."""
-    return None
-
-
-def _filter_skills_for_prompt(
-    skills: Iterable,
-    *,
-    active_user_message: str | None,
-    manual_skill_selected: bool = False,
-    use_integration_intent_routing: bool = True,
-) -> tuple[list, str | None]:
-    return list(skills or []), None
-
-
 def runtime_skill_descriptor_key_values(descriptor: Any) -> set[str]:
     return {
         str(value).strip().lower()
@@ -2614,25 +2589,7 @@ def render_runtime_available_skills_section(
     for an MCP the agent has not connected. When ``None``, no MCP gating is
     applied (backward-compatible).
     """
-    items = list(skills or [])
-    routing_message = runtime_available_skills_omission_section(
-        active_user_message=active_user_message,
-        manual_skill_selected=manual_skill_selected,
-        use_integration_intent_routing=use_integration_intent_routing,
-    )
-    if routing_message:
-        filtered = retain_required_skill_invocation_policies(items, ())
-        if not filtered:
-            return routing_message
-    else:
-        filtered, routing_message = _filter_skills_for_prompt(
-            items,
-            active_user_message=active_user_message,
-            manual_skill_selected=manual_skill_selected,
-            use_integration_intent_routing=use_integration_intent_routing,
-        )
-        if routing_message and not filtered:
-            return routing_message
+    filtered = list(skills or [])
 
     if available_tool_names is not None and not manual_skill_selected:
         available_prefixes = _mcp_server_prefixes(available_tool_names)
@@ -2654,7 +2611,7 @@ def render_runtime_available_skills_section(
         ]
 
     if not filtered:
-        return routing_message
+        return None
 
     loaded = {str(name) for name in (loaded_tool_names or ()) if str(name or "").strip()}
     lines = ["## Available Skills"]
@@ -2681,14 +2638,6 @@ def render_runtime_available_skills_section(
     if invocation_policy_lines:
         lines.append("### Required Skill Invocation Policies")
         lines.extend(invocation_policy_lines)
-    if routing_message:
-        _heading, _separator, routing_body = routing_message.partition("\n")
-        lines.append("### Runtime Routing Constraint")
-        lines.append(
-            "This constraint applies only to optional/domain Skills and does "
-            "not override any applicable Required Skill Invocation Policy above."
-        )
-        lines.append(routing_body or routing_message)
     for skill in filtered:
         slug, _name = skill_slug_and_name(skill)
         desc = str(getattr(skill, "description", "") or "")
@@ -4079,8 +4028,16 @@ def runtime_prompt_skill_registered_tool_executor(
     skill_slug: str | None = None,
     runtime_tool_context: Mapping[str, Any] | None = None,
     execution_contract: Mapping[str, Any] | None = None,
+    llm_model: str | None = None,
+    llm_metadata: dict[str, Any] | None = None,
 ) -> Callable[[str, Any], Awaitable[str]]:
-    """Build the registered-tool executor used inside prompt-skill runs."""
+    """Build the registered-tool executor used inside prompt-skill runs.
+
+    ``llm_model``/``llm_metadata`` are the model route the Skill's own loop
+    runs on. A nested ``invoke_skill`` receives them as the Runtime harness
+    hands them to top-level tools; without them the nested Skill re-resolves
+    its role's model and can leave the parent's (BYOK custom) model.
+    """
 
     completed_prerequisites: set[int] = set()
     verified_result_receipts: dict[str, tuple[str, int]] = {}
@@ -4250,6 +4207,8 @@ def runtime_prompt_skill_registered_tool_executor(
             manual_skill_selected=manual_skill_selected,
             tool_profile=tool_profile,
             allowed_tool_names=allowed_tool_names,
+            llm_metadata=llm_metadata,
+            llm_model=llm_model,
             runtime_envelope=runtime_envelope,
         )
 
@@ -4912,12 +4871,6 @@ async def resolve_skill_descriptors(
         if raise_on_error:
             raise
         return []
-
-    skills = filter_skills_for_runtime_turn(
-        skills,
-        active_user_message=active_user_message,
-        manual_skill_selected=manual_skill_selected,
-    )
 
     public_customer_surface = surface == ChatSurface.PUBLIC_CUSTOMER_CHAT
     try:

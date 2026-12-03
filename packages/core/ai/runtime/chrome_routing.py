@@ -6,7 +6,6 @@ import logging
 import re
 import secrets
 from hashlib import sha256
-from dataclasses import dataclass
 from typing import Any
 from urllib.parse import unquote, urlsplit
 
@@ -99,73 +98,6 @@ def runtime_blocked_chrome_upload_knowledge_source(
         ensure_ascii=False,
     )
 
-_URL_RE = re.compile(r"https?://[^\s`\"'）)]+", re.IGNORECASE)
-_CHROME_TERMS = (
-    "chrome",
-    "google chrome",
-    "manor chrome",
-    "local chrome",
-    "chrome浏览器",
-    "谷歌浏览器",
-    "谷歌 chrome",
-)
-_LOCAL_BROWSER_TERMS = (
-    "local browser",
-    "本地浏览器",
-)
-_CHROME_ACTION_TERMS = (
-    "open",
-    "navigate",
-    "go to",
-    "visit",
-    "load",
-    "read_page",
-    "inspect",
-    "read",
-    "publish",
-    "post",
-    "share",
-    "click",
-    "scroll",
-    "type",
-    "fill",
-    "tab",
-    "tabs",
-    "screenshot",
-    "summarize",
-    "summary",
-    "current page",
-    "existing tab",
-    "logged-in",
-    "logged in",
-    "upload",
-    "download",
-    "record",
-    "mouse",
-    "打开",
-    "访问",
-    "进入",
-    "观察",
-    "识别",
-    "读取",
-    "点击",
-    "滚动",
-    "输入",
-    "填写",
-    "标签",
-    "截图",
-    "鼠标",
-    "移动",
-    "总结",
-    "汇总",
-    "当前页",
-    "当前页面",
-    "现有标签",
-    "登录状态",
-    "上传",
-    "下载",
-    "录制",
-)
 _CHROME_NODE_ACTION_TOOLS = frozenset({
     "mcp__chrome__click_element",
     "mcp__chrome__hover",
@@ -342,44 +274,6 @@ _CHROME_SUPPORTED_KEY_NAMES = frozenset({
     "ArrowUp",
 })
 _CHROME_REF_RE = re.compile(r"^(?:e\d+|f\d+:e\d+)$")
-
-
-@dataclass(frozen=True)
-class ChromeLocalBrowserRoute:
-    """Explicit request to operate the user's paired local Chrome."""
-
-    @property
-    def provider_keys(self) -> tuple[str, ...]:
-        return ("chrome",)
-
-    @property
-    def allowed_tool_names(self) -> set[str]:
-        # Protocol-specific availability is resolved against the actor's accounts.
-        return set(CHROME_MCP_TOOLS)
-
-    @property
-    def preferred_tool_names(self) -> tuple[str, ...]:
-        return CHROME_LOCAL_BROWSER_DEFAULT_TOOLS
-
-
-def detect_chrome_local_browser_route(text: str | None) -> ChromeLocalBrowserRoute | None:
-    """Detect explicit local Chrome operation requests for Runtime Harness scope."""
-    if not text:
-        return None
-    lowered = text.lower()
-    names_chrome = any(term in lowered for term in _CHROME_TERMS)
-    names_local_browser = any(term in lowered for term in _LOCAL_BROWSER_TERMS)
-    if not names_chrome and not names_local_browser:
-        return None
-    has_url = bool(_URL_RE.search(text))
-    has_browser_action = any(term in lowered for term in _CHROME_ACTION_TERMS)
-    if not has_url and not has_browser_action:
-        return None
-    return ChromeLocalBrowserRoute()
-
-
-def chrome_local_browser_intent(text: str | None) -> bool:
-    return detect_chrome_local_browser_route(text) is not None
 
 
 def runtime_blocked_generic_web_for_chrome_local_browser(

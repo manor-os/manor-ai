@@ -300,36 +300,6 @@ BROWSER_ONLY_PLATFORM_ROUTES: tuple[IntegrationSkillRoute, ...] = (
 )
 
 
-def _alias_present(text: str, alias: str) -> bool:
-    if re.search(r"[a-z0-9]", alias):
-        return bool(re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", text))
-    return alias in text
-
-
-def integration_skill_route_for_message(
-    text: str | None,
-) -> IntegrationSkillRoute | None:
-    """Resolve the most specific named Integration in a user message."""
-
-    lowered = str(text or "").strip().lower()
-    if not lowered:
-        return None
-    routes = (
-        *BROWSER_ONLY_PLATFORM_ROUTES,
-        *INTEGRATION_SKILL_ROUTES.values(),
-        *AUXILIARY_INTEGRATION_SKILL_ROUTES.values(),
-    )
-    matches = [
-        (len(alias), route)
-        for route in routes
-        for alias in route.aliases
-        if _alias_present(lowered, alias)
-    ]
-    if not matches:
-        return None
-    return max(matches, key=lambda item: item[0])[1]
-
-
 def integration_parent_skill_slugs() -> frozenset[str]:
     return frozenset(
         route.parent_skill

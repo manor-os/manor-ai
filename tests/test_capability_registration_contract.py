@@ -74,6 +74,19 @@ def test_every_catalog_entry_declares_search_metadata():
     )
 
 
+def test_every_tool_declares_the_area_the_tool_index_lists_it_under():
+    from packages.core.ai.runtime.capability_search_metadata import TOOL_CATEGORIES
+
+    wrong = sorted(
+        key for key, entry in capability_search_metadata().items()
+        if key.startswith("tool:") and entry.get("category") not in TOOL_CATEGORIES
+    )
+    assert not wrong, (
+        f"{len(wrong)} tools declare no category from TOOL_CATEGORIES in "
+        f"capability_search_metadata.json, so the tool index lists them under Other: {wrong[:30]}"
+    )
+
+
 def test_search_metadata_is_english_and_names_real_capabilities():
     stale = sorted(set(capability_search_metadata()) - _all_catalog_ids())
     assert not stale, f"Search metadata for capabilities that no longer exist: {stale}"

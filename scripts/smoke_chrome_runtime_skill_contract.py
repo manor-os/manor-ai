@@ -234,31 +234,6 @@ def _assert_chrome_skill_tool_surface(config: dict) -> None:
         raise AssertionError(f"RuntimeHarness denied declared Chrome tool: {decision}")
 
 
-def _assert_chrome_skill_ranking() -> None:
-    from packages.core.ai.runtime.skill_routing import rank_skills_for_runtime_turn
-
-    class Skill:
-        def __init__(self, slug: str, description: str) -> None:
-            self.slug = slug
-            self.name = slug
-            self.display_name = slug
-            self.description = description
-            self.category = ""
-            self.output_format = ""
-            self.tags = []
-
-    ranked = rank_skills_for_runtime_turn(
-        [
-            Skill("paper-writing", "Write academic papers."),
-            Skill("chrome", "Operate the user's existing local Chrome browser."),
-            Skill("image-copywriter", "Prepare image captions and short copy."),
-        ],
-        active_user_message=CHROME_MESSAGE,
-    )
-    if ranked[0].slug != "chrome":
-        raise AssertionError(f"Chrome skill should rank first for Chrome requests: {[skill.slug for skill in ranked]}")
-
-
 async def main() -> int:
     skill_path = ROOT / "packages" / "core" / "ai" / "skills" / "chrome" / "SKILL.md"
     config_path = skill_path.with_name("config.json")
@@ -296,7 +271,6 @@ async def main() -> int:
         if forbidden in context_blocks_source:
             raise AssertionError(f"Chrome skill should not be injected inline via context block: {forbidden}")
     _assert_chrome_skill_tool_surface(config)
-    _assert_chrome_skill_ranking()
     _assert_chrome_reference_bundle(skill_path)
     _assert_semantic_strategy_contract(skill_path, config)
     await _assert_no_inline_runtime_context_block()

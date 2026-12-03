@@ -31,7 +31,7 @@
     ]
   },
   "search": {
-    "terms": ["dedupe content", "posted history", "publish log", "content calendar record", "already posted check", "reserve topic"],
+    "terms": ["dedupe content", "posted history", "publish log", "editorial record", "already posted check", "reserve topic"],
     "examples": ["check if topic already posted before", "record published blog post in ledger", "avoid duplicate content ideas this month", "reserve article topic before writing"]
   }
 }

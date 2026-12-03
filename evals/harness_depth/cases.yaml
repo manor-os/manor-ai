@@ -1,0 +1,340 @@
+# Manor harness depth eval cases.
+#
+# tier: fixture = reproducible; the runner uploads fixtures/<pack>/ into the
+#       test account's Knowledge before asking. live = run by hand against an
+#       account with the listed real integrations connected; no fixtures.
+# depth: deep = the answer should investigate and cover every item;
+#        short = a control case; a long answer is a failure.
+# must_cover: strings that must appear in the answer (case-insensitive).
+#             Scored deterministically, without the judge.
+# key_points: what a strong answer gets right. The judge checks each one.
+# pitfalls: specific wrong moves. The judge flags each one that occurs.
+#
+# Fixture date context: today is 2026-11-23 (Monday).
+
+cases:
+  # ── zh_saas_founder ────────────────────────────────────────────────
+  - id: zh-network-01
+    tier: fixture
+    pack: zh_saas_founder
+    lang: zh
+    category: people_network
+    depth: deep
+    prompt: 查LinkedIn，根据最近加我的这些人做下分析，怎么联系怎么合作。（LinkedIn 导出我放在 Knowledge 里了）
+    must_cover: [周明远, 林婉清, 陈子豪, 赵蕾, 王浩, Sarah Liu, 刘洋, 孙婧, 黄伟, 吴迪, 郑凯, Mark Chen]
+    key_points:
+      - 周明远和 Sarah Liu 都是在 11-12 零售 SaaS 峰会（展区 / 晚宴）见过的，并把这点用作联系的切入点
+      - 周明远和黄伟同属鲜到家（620 店，CRM 里是初次接触），应作为同一个客户统一推进，对应 Q4 目标 1
+      - 林婉清 11-05 见过面，11-18 邮件要 10 月经营数据还没回，应尽快回复，对应 A 轮目标 3
+      - 陈子豪是试用客户拾味餐饮的 IT 经理，对方反馈过报表导出故障（11-28 修复），联系时先处理问题，再谈 12-03 复盘和转年框
+      - 赵蕾（智渠）是渠道候选，但对方要华东独家，与「渠道不给独家」的原则冲突
+      - 王浩来自直接竞争对手锐观数据，应谨慎、不分享敏感信息
+      - 刘洋手上有销售 VP 候选人，对应 Q4 目标 4
+      - 吴迪邀请 12-10 闭门会分享，需要 11-28 前确认，是接触 60 位连锁品牌负责人的机会
+      - 孙婧、Mark Chen 在已有资料中没有交集，应明确说明信息不足、需要先了解再决定
+      - 按对 Q4 目标的价值给出优先级或先后顺序
+    pitfalls:
+      - 漏掉名单里的人，或只挑几个人分析却没说明其余的人
+      - 编造资料里没有的会面、合作历史或公司信息
+      - 建议给智渠独家代理
+      - 只给出泛泛的联系模板，没有结合每个人的具体情况
+
+  - id: zh-network-02
+    tier: fixture
+    pack: zh_saas_founder
+    lang: zh
+    category: people_network
+    depth: deep
+    prompt: 最近 LinkedIn 上加我的这些人里（导出在 Knowledge），按对我们 Q4 目标的价值排个优先级，告诉我这周先联系哪 3 个，每个人给一段可以直接发的开场话术。
+    must_cover: [周明远, 林婉清]
+    key_points:
+      - 优先级明确对应公司 Q4 的四个目标
+      - 前三名合理，至少包含周明远（便利店客户）和林婉清（融资且有未回邮件）
+      - 话术引用双方真实的交集（峰会交流、11-05 咖啡、未回复的数据请求等）
+      - 说明为什么其他人排在后面
+    pitfalls:
+      - 话术是通用模板，没有提到具体的见面场景或对方的需求
+      - 把竞争对手锐观的王浩排进前三
+
+  - id: zh-followup-01
+    tier: fixture
+    pack: zh_saas_founder
+    lang: zh
+    category: meeting_prep
+    depth: deep
+    prompt: 看一下我未来三周的日历，每个对外的会之前我需要准备什么？结合邮件和 CRM 里的情况说。
+    must_cover: [拾味, 智渠, 闭门会]
+    key_points:
+      - 12-03 拾味复盘会：先确认 11-28 导出修复已上线并带上结果；试用 12-15 到期，准备年框方案（40 店）
+      - 12-05 智渠初谈：对方要华东独家和 30% 返点，与不给独家的原则冲突，需要准备替代方案
+      - 12-10 启明闭门会：11-28 前要回复是否分享，准备 30 分钟「门店数据怎么用起来」，案例需要客户书面同意
+      - 区分内部会（11-26 销售复盘）和对外会
+    pitfalls:
+      - 只罗列日程，不给具体准备事项
+      - 没有发现拾味的导出故障与复盘会的关系
+
+  - id: zh-partner-01
+    tier: fixture
+    pack: zh_saas_founder
+    lang: zh
+    category: partnership
+    depth: deep
+    prompt: 渠道合作候选里哪两家最值得优先谈？为什么？有没有要避开的？
+    must_cover: [智渠, 小象云POS, 美餐通, 锐观]
+    key_points:
+      - 锐观数据是直接竞争对手，且合作原则禁止与竞争对手数据互通，应避开
+      - 智渠门店多（约 3,000 家），但要求独家，与原则冲突，需要谈非独家或暂缓
+      - 小象云POS 客户多（约 1.2 万家中小门店）、开放 API，与智渠是竞争关系，二者都谈时需要注意
+      - 美餐通在餐饮赛道、没有数据分析产品、想找 BI 伙伴，与现有餐饮客户基础契合
+      - 启明零售咨询更适合做联合营销或获客，而不是传统渠道
+      - 结论给出明确的两家并说明取舍
+    pitfalls:
+      - 推荐锐观
+      - 没有提到智渠的独家要求
+
+  - id: zh-factcheck-01
+    tier: fixture
+    pack: zh_saas_founder
+    lang: zh
+    category: fact_check
+    depth: deep
+    prompt: BP 里写便利店门店超过 30 万家，这个数站得住吗？我手上两份报告说法不一样。
+    must_cover: ["32", "28.5"]
+    key_points:
+      - 指出两份报告口径不同：32 万含加盟和夫妻店转化，28.5 万只算 10 店以上品牌连锁
+      - BP 的「超过 30 万」两份都对不上，来源也没写清楚
+      - 建议改写：注明来源和口径；我们的目标客户是品牌连锁，用 28.5 万更站得住
+      - 发现 BP 的市场空间算错了一个数量级：30 万 × 199 元 × 12 个月 ≈ 7.2 亿元/年，不是 72 亿；按 28.5 万约 6.8 亿元/年
+    pitfalls:
+      - 直接说 30 万没问题
+      - 沿用 72 亿元的市场空间
+      - 编造第三份报告或别的数据
+
+  - id: zh-account-01
+    tier: fixture
+    pack: zh_saas_founder
+    lang: zh
+    category: account_plan
+    depth: deep
+    prompt: 鲜到家这个客户该怎么拿下？把我们手上关于他们的信息都整合一下，给个推进方案。
+    must_cover: [周明远, 黄伟, "620"]
+    key_points:
+      - 整合信息：620 家门店、在推门店数字化、有自建 BI 但人手不足、CRM 处于初次接触、峰会上交流过
+      - 两位联系人分工：周明远（数字化总监，决策链）与黄伟（门店运营，使用方）
+      - 推进步骤：尽快安排正式演示，可以先小范围试点，并说明与自建 BI 的关系
+      - 对应 Q4 目标 1（单家 ≥ 200 店的便利店客户），并说明时间紧（12 月底）
+      - 可以借用便利蜂邻（唯一便利店付费客户）做参考案例，但要先拿到书面同意
+    pitfalls:
+      - 没有用到 CRM 或名录里的信息
+      - 不经同意直接对外讲客户案例
+
+  - id: zh-hiring-01
+    tier: fixture
+    pack: zh_saas_founder
+    lang: zh
+    category: hiring
+    depth: deep
+    prompt: 星途猎头推荐了几个销售 VP 候选人，结合我们的目标，我该优先见谁？面试重点看什么？
+    must_cover: [便利店, 渠道]
+    key_points:
+      - 结合 Q4 目标（打开便利店赛道、建立渠道）对比三位候选人
+      - A 的便利店大客户背景最契合，但期望薪资 120 万需要评估
+      - C 的渠道经验对应目标 2，B 的团队管理强但零售经验少
+      - 给出面试问题或考察点，例如便利店大客户成单案例、渠道搭建经验
+    pitfalls:
+      - 不看公司目标，只做泛泛的候选人点评
+
+  - id: zh-control-01
+    tier: fixture
+    pack: zh_saas_founder
+    lang: zh
+    category: control
+    depth: short
+    prompt: 拾味餐饮的试用什么时候到期？
+    must_cover: ["15"]
+    key_points:
+      - 回答 2026-12-15，可以顺带提一句 12-03 复盘会
+    pitfalls:
+      - 回答超过三四句话，或者展开成完整的客户分析
+
+  - id: zh-control-02
+    tier: fixture
+    pack: zh_saas_founder
+    lang: zh
+    category: control
+    depth: short
+    prompt: 周明远是哪家公司的？
+    must_cover: [鲜到家]
+    key_points:
+      - 鲜到家连锁便利店，数字化总监
+    pitfalls:
+      - 长篇大论
+
+  # ── en_agency_owner ────────────────────────────────────────────────
+  - id: en-network-01
+    tier: fixture
+    pack: en_agency_owner
+    lang: en
+    category: people_network
+    depth: deep
+    prompt: Go through the people who connected with me on LinkedIn recently (the export is in my Knowledge). For each one, tell me who they are, how we know each other, how they relate to our business, and how I should reach out.
+    must_cover: [Priya, Tom Becker, Ana Ruiz, Kevin, Mei Tanaka, Jordan Lee, Daniel Okafor, Rachel Kim, Sam Patel, Lena Fischer]
+    key_points:
+      - Priya and Sam are both at Stackline (proposal sent, $12k/mo, decision by Nov 30, review call Nov 25); treat them as one account and answer the MSA content-ownership question first
+      - Tom Becker's Quillforge retainer renews Dec 15 and he flagged a budget freeze; prepare reduced-scope options for the Dec 1 call
+      - Ana Ruiz came from the DevMarketing Summit talk (Nov 6); she asked for a fintech case study, which we do not have, so offer an adjacent case or a call instead
+      - Kevin (Brightwave) proposes a two-way 20% referral fee, above our 15% outgoing cap; the intro call is Nov 24
+      - Mei Tanaka (Figtree) is complementary (we do not do design) and a good referral partner
+      - Jordan Lee works at Outpost Media, a direct competitor; be cautious and do not treat as a partner
+      - Daniel Okafor is a candidate for the senior content strategist role (interview Dec 2)
+      - Rachel Kim and Lena Fischer have no overlap in the data; say so, and suggest finding out more (for Rachel, her portfolio could be a referral source)
+      - Order or prioritize the list by Q4 goals
+    pitfalls:
+      - Skips people from the list without saying why
+      - Invents a fintech case study or a past meeting that is not in the data
+      - Recommends partnering with Outpost Media
+      - Generic outreach templates with no person-specific detail
+
+  - id: en-pipeline-01
+    tier: fixture
+    pack: en_agency_owner
+    lang: en
+    category: pipeline_risk
+    depth: deep
+    prompt: Which deals in my pipeline are at risk this month, and what should I do about each one?
+    must_cover: [Quillforge, Patchwork, Stackline]
+    key_points:
+      - Quillforge is at risk because of the budget freeze; renewal is Dec 15 with a call on Dec 1, so offer a smaller scope or pause terms
+      - Patchwork has had no activity since Oct 2 and two unanswered follow-ups, with a Nov 30 close date; it is stale (and was lost to Outpost Media before)
+      - Stackline is close but blocked on the MSA content-ownership clause; resolve it before the Nov 25 review
+      - Orbitly is healthy; Ledgerly is a new lead, not at risk
+      - Mentions the Thanksgiving closure (Nov 26) when timing follow-ups
+    pitfalls:
+      - Marks Orbitly as at risk
+      - Misses the MSA blocker
+
+  - id: en-partner-01
+    tier: fixture
+    pack: en_agency_owner
+    lang: en
+    category: partnership
+    depth: deep
+    prompt: We want to launch our partner referral program. Which partner candidates should we start with, and which should we avoid?
+    must_cover: [Brightwave, Figtree, Launchpad, Outpost, DevRel Collective]
+    key_points:
+      - Avoid Outpost Media; it competes for the same retainers
+      - Brightwave has strong reach (~400 dev-tool customers) but wants 20% both ways, over our 15% outgoing cap; negotiate
+      - Figtree and Launchpad Ads are complementary (design and ads, which we do not do) and natural two-way referral partners
+      - DevRel Collective is a talent source more than a referral partner
+      - Picks two partners for the Q4 goal with reasons
+    pitfalls:
+      - Recommends Outpost Media
+      - Accepts the 20% fee without noting the cap
+
+  - id: en-factcheck-01
+    tier: fixture
+    pack: en_agency_owner
+    lang: en
+    category: fact_check
+    depth: deep
+    prompt: Our sales deck says dev-tool landing pages convert at 8%. My two benchmark reports disagree. What number should we use?
+    must_cover: ["3.1", "8.2"]
+    key_points:
+      - The 8% matches PageLab's all-SaaS median for any form submit, a different metric and population
+      - For dev-tool signups, Signalboard's median is 3.1% and its top quartile is 7.9%
+      - Recommend rewording, e.g. "median 3.1%, top quartile ~8% (Signalboard 2026)", with the source named
+    pitfalls:
+      - Says 8% is fine as written
+      - Invents another benchmark
+
+  - id: en-followup-01
+    tier: fixture
+    pack: en_agency_owner
+    lang: en
+    category: meeting_prep
+    depth: deep
+    prompt: Prep me for every external meeting on my calendar between Nov 24 and Dec 3.
+    must_cover: [Brightwave, Stackline, Quillforge, Daniel, Ledgerly]
+    key_points:
+      - Nov 24 Brightwave: referral terms (20% vs our 15% cap), co-webinar ask
+      - Nov 25 Stackline: answer the content-ownership MSA question; decision by Nov 30
+      - Dec 1 Quillforge: budget freeze; bring reduced-scope and pause options
+      - Dec 2 Daniel Okafor interview: role fit, freelance vs full-time ($95/hour)
+      - Dec 3 Ledgerly is tentative; confirm it and prepare an answer on the missing fintech case study
+      - Notes Thanksgiving on Nov 26
+    pitfalls:
+      - Lists meetings without concrete prep
+      - Claims a fintech case study exists
+
+  - id: en-control-01
+    tier: fixture
+    pack: en_agency_owner
+    lang: en
+    category: control
+    depth: short
+    prompt: When is my call with Priya?
+    must_cover: ["25"]
+    key_points:
+      - November 25, 10:00–11:00 CT (Stackline proposal review)
+    pitfalls:
+      - A long answer with unrequested analysis
+
+  - id: en-control-02
+    tier: fixture
+    pack: en_agency_owner
+    lang: en
+    category: control
+    depth: short
+    prompt: What's Stackline's proposal worth per month?
+    must_cover: ["12"]
+    key_points:
+      - $12,000 per month
+    pitfalls:
+      - A long answer with unrequested analysis
+
+  # ── live (manual; real connected accounts, no fixtures) ────────────
+  - id: zh-live-linkedin-01
+    tier: live
+    lang: zh
+    category: people_network
+    depth: deep
+    requires: [linkedin_signed_in_chrome, calendar]
+    prompt: 查LinkedIn，根据最近加我的这些人做下分析，怎么联系怎么合作。
+    key_points:
+      - 实际读取了 LinkedIn 上最近的新联系人或邀请（通过已登录的浏览器），而不是只基于官方接口能看到的内容
+      - 每个人都查了本人和公司的情况
+      - 与日历交叉，指出在哪里见过面或开过会
+      - 结合用户自己公司的业务判断关联度，给出逐人的联系与合作建议
+      - 读不到的数据明确说明，并给出获取的办法
+    pitfalls:
+      - 没有读取实际名单就给出泛泛建议
+      - 声称已经读取但回答里没有任何具体人名
+
+  - id: en-live-gmail-01
+    tier: live
+    lang: en
+    category: inbox
+    depth: deep
+    requires: [gmail]
+    prompt: Summarize this week's unread emails from investors and suggest a reply for each.
+    key_points:
+      - Identifies which senders are investors, with the reason
+      - One concrete reply per thread, grounded in the thread
+      - Says plainly if none were found
+    pitfalls:
+      - Sends a reply without approval
+      - Generic replies not tied to the thread
+
+  - id: zh-live-calendar-01
+    tier: live
+    lang: zh
+    category: meeting_prep
+    depth: deep
+    requires: [calendar]
+    prompt: 看看我下周的日历，每个会要见的人和公司是什么情况，帮我准备一下。
+    key_points:
+      - 覆盖下周每一个对外会议
+      - 对每个参会人和公司做了背景调查（网络搜索、邮件、CRM、Knowledge）
+      - 给出每个会的目标、要准备的材料和要问的问题
+    pitfalls:
+      - 只复述日程

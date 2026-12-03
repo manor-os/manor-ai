@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import asyncio
 import contextlib
+import functools
 import json
 import logging
 from collections.abc import Mapping, Sequence
@@ -248,6 +249,20 @@ def runtime_workspace_architect_tool_schemas() -> list[dict[str, Any]]:
     from packages.core.ai.tools.workspace_arch_tools import ALL_TOOL_SCHEMAS
 
     return list(ALL_TOOL_SCHEMAS)
+
+
+@functools.lru_cache(maxsize=1)
+def runtime_workspace_architect_tool_names() -> frozenset[str]:
+    """Names of the architect's draft tools.
+
+    The architect session receives them all up front; anywhere else they have
+    no draft to act on, so discovery outside that session does not offer them.
+    """
+
+    return frozenset(
+        str((schema.get("function") or {}).get("name") or "")
+        for schema in runtime_workspace_architect_tool_schemas()
+    ) - {""}
 
 
 def runtime_workspace_architect_tool_executor(

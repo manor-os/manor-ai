@@ -113,7 +113,9 @@ def _install_gateway_run(monkeypatch, host, *, baseline: tuple[str, ...] = (), o
 
     async def execute_tool(name, arguments, *, runtime_envelope=None, entity_id=None, user_id=None, **_kwargs):
         if name == "search_tools":
-            return await discover(entity_id=entity_id, user_id=user_id, arguments={
+            # As in production, the model's search and a restore share one
+            # discovery: a scope a test revokes refuses both.
+            return await tool_registry.runtime_discover_tools(entity_id=entity_id, user_id=user_id, arguments={
                 **arguments, "_runtime_envelope_from_context": runtime_envelope,
             })
         if name == hitl.TWEET:
@@ -263,7 +265,8 @@ async def test_a_tool_the_current_scope_revoked_is_not_restored(db_session, monk
 
     def refused(messages, _tools):
         result = hitl._result_of(messages, "chart")
-        assert "is not loaded for this request" in result, result
+        # The model's direct call is looked up under the same revoked scope.
+        assert "is not a tool you can call here" in result, result
         return "", [base._call("done", "complete_task", base.COMPLETE_ARGS)]
 
     base._model(monkeypatch, [_SEARCH, _CALL_CHART, refused])
@@ -273,7 +276,8 @@ async def test_a_tool_the_current_scope_revoked_is_not_restored(db_session, monk
 
     assert second == {"status": "completed", "task_id": host.task_id}, second
     assert gateway.chart_runs == []
-    assert [item["mode"] for item in gateway.discoveries] == [None, "exact"]
+    # The first search, then the restore and the direct call's lookup, both refused.
+    assert [item["mode"] for item in gateway.discoveries] == [None, "exact", "exact"]
     assert not gateway.envelopes[-1].discovered_tool_grants.allows(CHART)
     # The scope refused it: the run forgets the name.
     assert row.checkpoint["loaded_gateway_tools"] == []
@@ -297,7 +301,7 @@ async def test_a_failed_restore_keeps_the_name_for_the_next_resume(db_session, m
     monkeypatch.setattr(worker, "TASK_AGENT_LOOP_SLICE_SECONDS", 0)
 
     def refused_while_down(messages, _tools):
-        assert "is not loaded for this request" in hitl._result_of(messages, "chart")
+        assert "could not be looked up just now" in hitl._result_of(messages, "chart")
         return _call_chart("chart-2", "launch-2.md")
 
     base._model(monkeypatch, [

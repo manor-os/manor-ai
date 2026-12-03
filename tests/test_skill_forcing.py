@@ -4,7 +4,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from packages.core.ai.runtime.chrome_routing import detect_chrome_local_browser_route
 from packages.core.ai.runtime.skill_forcing import (
     runtime_auto_skill_forced_tool_calls,
     runtime_forced_tool_calls_for_turn,
@@ -36,10 +35,6 @@ async def test_explicit_chrome_does_not_use_keyword_auto_forcing(monkeypatch) ->
     calls = await runtime_auto_skill_forced_tool_calls(ctx, CHROME_RECORDING_REQUEST)
 
     assert calls == []
-
-
-def test_terse_current_page_request_is_explicit_chrome_intent() -> None:
-    assert detect_chrome_local_browser_route("用 Chrome 总结当前页") is not None
 
 
 @pytest.mark.parametrize(

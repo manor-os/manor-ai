@@ -159,6 +159,69 @@ async def test_child_discovery_obeys_its_provider_contract(monkeypatch, provider
     assert extra_discovery_calls == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["semantic", "exact"])
+@pytest.mark.parametrize("profile", [RuntimeProfile.OWNER_COPILOT, RuntimeProfile.WORKSPACE_ARCHITECT])
+async def test_architect_draft_tools_are_found_only_in_an_architect_session(monkeypatch, mode, profile):
+    # Draft tools act on an architect session's draft. A chat has none, so it
+    # is not offered them; the architect session is (it holds them up front).
+    names = ["ws_get_draft", "list_documents", "search_tools", "read_file"]
+    envelope = RuntimeEnvelope(
+        surface=ChatSurface.GLOBAL_OWNER_CHAT,
+        principal=resolve_runtime_principal(
+            surface=ChatSurface.GLOBAL_OWNER_CHAT, entity_id="entity", user_id="owner",
+        ),
+        profile=profile, entity_id="entity", user_id="owner",
+        tool_names=tuple(names[2:]), allowed_tool_names=tuple(names),
+    )
+
+    async def available(matches, *_args):
+        return [{**match, "available": True} for match in matches]
+
+    async def no_skills():
+        return []
+
+    monkeypatch.setattr("packages.core.ai.runtime.tool_search.runtime_annotate_tool_availability", available)
+    request = {"mode": mode, "query": "read the workspace draft"}
+    if mode == "exact":
+        request["exact_names"] = ["ws_get_draft"]
+    result = json.loads(await runtime_execute_search_tools_handler(
+        arguments={**request, "_runtime_envelope_from_context": envelope},
+        tool_schemas=[
+            _schema("ws_get_draft", "Read the current workspace draft"),
+            _schema("list_documents", "List documents"),
+            _schema("search_tools", "Search"),
+            _schema("read_file", "Read a file"),
+        ],
+        available_tool_names=names, skill_descriptor_loader=no_skills,
+    ))
+    found = {item["name"] for item in result.get("matches") or ()}
+    assert ("ws_get_draft" in found) is (profile == RuntimeProfile.WORKSPACE_ARCHITECT)
+
+
+@pytest.mark.asyncio
+async def test_exact_names_that_match_nothing_get_the_closest_names_in_scope(monkeypatch):
+    names = ["weather_search", "web_search", "mcp__chrome__status", "mcp__chrome__read_page", "search_tools"]
+
+    async def available(matches, *_args):
+        return [{**match, "available": True} for match in matches]
+
+    async def no_skills():
+        return []
+
+    monkeypatch.setattr("packages.core.ai.runtime.tool_search.runtime_annotate_tool_availability", available)
+    result = json.loads(await runtime_execute_search_tools_handler(
+        arguments={"mode": "exact", "exact_names": ["weather_serch", "chrome_status", "weather_search"]},
+        tool_schemas=[_schema(name, f"Use {name}") for name in names],
+        available_tool_names=names, skill_descriptor_loader=no_skills,
+    ))
+    assert [match["name"] for match in result["matches"]] == ["weather_search"]
+    assert result["did_you_mean"]["weather_serch"][0] == "weather_search"
+    assert result["did_you_mean"]["chrome_status"][0] == "mcp__chrome__status"
+    assert "weather_search" not in result["did_you_mean"]
+    assert "Did you mean: weather_serch -> weather_search" in result["hint"]
+
+
 def test_search_tools_schema_covers_tools_mcp_and_skills() -> None:
     schema = runtime_search_tools_schema()["function"]
 
@@ -680,25 +743,14 @@ async def test_provider_companion_keeps_core_tools_callable_when_skill_wins_slot
         skill_descriptor_loader=load_skills,
     ))
 
+    # A search by meaning returns at least 5 results, so the core tools rank
+    # too; whatever order they rank in, the Skill leads and all stay callable.
     assert payload["matches"][0]["kind"] == "skill"
-    assert payload["loaded_tools"] == [
-        "mcp__fixture_browser__read_page",
-        "mcp__fixture_browser__open_or_reuse",
-        "mcp__fixture_browser__fill_or_select",
-        "mcp__fixture_browser__upload",
-        "invoke_skill",
-    ]
-    assert payload["servers"] == [{
-        "key": "fixture_browser",
-        "name": "fixture_browser",
-        "matched_tools": 4,
-        "top_tools": [
-            "mcp__fixture_browser__read_page",
-            "mcp__fixture_browser__open_or_reuse",
-            "mcp__fixture_browser__fill_or_select",
-        ],
-        "total_tools": None,
-    }]
+    assert set(payload["loaded_tools"]) == {"mcp__fixture_browser__read_page", "mcp__fixture_browser__open_or_reuse", "mcp__fixture_browser__fill_or_select", "mcp__fixture_browser__upload", "invoke_skill"}
+    [server] = payload["servers"]
+    assert server["key"] == "fixture_browser" and server["name"] == "fixture_browser" and server["matched_tools"] == 4
+    assert len(server["top_tools"]) == 3 and set(server["top_tools"]) < {"mcp__fixture_browser__read_page", "mcp__fixture_browser__open_or_reuse", "mcp__fixture_browser__fill_or_select", "mcp__fixture_browser__upload"}
+    assert server["total_tools"] == None
 
 
 
@@ -1240,6 +1292,12 @@ async def test_skill_matches_report_dependency_readiness_against_the_callers_sco
         assert by_slug[slug]["availability"]["state"] == "invocable_under_policy"
         assert "missing_tools" not in by_slug[slug]["availability"]
 
+    # One answer to "can I use this now": the top-level flag agrees with the
+    # state, and a Skill that needs setup says where.
+    for slug, match in by_slug.items():
+        assert match["available"] is (match["availability"]["state"] == "invocable_under_policy"), slug
+    assert by_slug["mcp_notion"]["setup_url"] == "/integrations?provider=notion"
+
     # Not hidden, only ordered after every invocable Skill.
     states = [match["availability"]["state"] for match in result["matches"]]
     first_blocked = states.index(next(s for s in states if s != "invocable_under_policy"))
@@ -1254,6 +1312,7 @@ async def test_connected_mcp_skill_stays_invocable(monkeypatch) -> None:
 
     assert notion["availability"]["state"] == "invocable_under_policy"
     assert "missing_tools" not in notion["availability"]
+    assert notion["available"] is True
 
 
 @pytest.mark.asyncio

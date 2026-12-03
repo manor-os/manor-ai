@@ -30,8 +30,17 @@ LOCAL_CODING_BLOCKED_FIRST_PARTY_TOOLS = GENERIC_WEB_TOOLS | frozenset({
 })
 
 SENSITIVE_FIRST_PARTY_PREFIXES = ("delete_", "cancel_", "remove_", "send_", "publish_")
-DEFAULT_DEFERRED_TOOL_HINT_LIMIT = 12
+# Names per area in the tool index; the rest of an area is counted.
+DEFAULT_DEFERRED_TOOL_HINT_LIMIT = 40
+DEFAULT_DEFERRED_MCP_HINT_LIMIT = 60
+# Past this many systems the preview only counts them; each is browsed.
+DEFAULT_DEFERRED_MCP_PROVIDER_HINT_LIMIT = 12
 SEARCH_TOOLS_HARD_CAP = 8
+# A model searching by meaning asks for 1 or 2 results; the right tool is often
+# third to fifth. Searches by meaning return at least this many.
+SEARCH_TOOLS_SEMANTIC_MIN_RESULTS = 5
+# A provider browse names every action in scope, whatever max_results cut.
+PROVIDER_TOOL_NAMES_CAP = 200
 # A multi-capability request searches each step: at most this many queries,
 # a few results each by default (still within the hard cap).
 SEARCH_TOOLS_MAX_QUERIES = 4
@@ -214,19 +223,65 @@ def runtime_apply_deferred_tool_discovery_hint(
     deferred_tool_names: Iterable[str],
     *,
     hint_limit: int = DEFAULT_DEFERRED_TOOL_HINT_LIMIT,
+    mcp_hint_limit: int = DEFAULT_DEFERRED_MCP_HINT_LIMIT,
+    mcp_provider_hint_limit: int = DEFAULT_DEFERRED_MCP_PROVIDER_HINT_LIMIT,
 ) -> list[dict]:
-    """Append a compact deferred-tool preview to the search_tools schema."""
+    """Append an index of the hidden tools to the search_tools schema.
+
+    First-party tools are listed by the area their search metadata declares
+    (``TOOL_CATEGORIES``), so the model knows what exists and can call a tool
+    through call_tool by name without searching. An area lists at most
+    ``hint_limit`` names and counts the rest. A system is named in full or only
+    counted, never cut part way: a preview that stopped at a dozen names was
+    read as everything the system could do. Whatever is only counted is listed
+    in full by a provider search.
+    """
+    from packages.core.ai.runtime.capability_search_metadata import TOOL_CATEGORIES, tool_category
+
     sorted_deferred = sorted(str(name) for name in deferred_tool_names if str(name or "").strip())
     if not sorted_deferred:
         return tool_schemas
 
-    preview = sorted_deferred[:hint_limit]
-    more = len(sorted_deferred) - len(preview)
-    suffix = f", ... (+{more} more)" if more > 0 else ""
+    by_provider: dict[str, list[str]] = {}
+    by_category: dict[str, list[str]] = {}
+    for name in sorted_deferred:
+        provider = runtime_mcp_provider_from_tool_name(name)
+        if provider:
+            by_provider.setdefault(provider, []).append(name.split("__", 2)[2])
+        else:
+            by_category.setdefault(tool_category(name) or "other", []).append(name)
+    labels = {**TOOL_CATEGORIES, "other": "Other"}
+    lines: list[str] = []
+    for category, label in labels.items():
+        names = by_category.get(category)
+        if not names:
+            continue
+        if category == "workspace_builder":
+            # Only an architect session can run them, and it holds them all up
+            # front; listed anywhere else they are noise.
+            continue
+        shown = names[:hint_limit]
+        more = len(names) - len(shown)
+        lines.append(f"- {label}: " + ", ".join(shown) + (f" (+{more} more)" if more > 0 else ""))
+    if len(by_provider) > mcp_provider_hint_limit:
+        lines.append(
+            f"- {len(by_provider)} integrations (actions are mcp__<provider>__<action>; "
+            "mode=provider lists every action of one): " + ", ".join(by_provider)
+        )
+    else:
+        budget, counted = mcp_hint_limit, False
+        for provider, actions in by_provider.items():
+            if len(actions) <= budget:
+                lines.append(f"mcp__{provider}__ + {', '.join(actions)}")
+                budget -= len(actions)
+            else:
+                lines.append(f"mcp__{provider}__ + {len(actions)} actions")
+                counted = True
+        if counted:
+            lines.append("mode=provider lists every action of a counted provider.")
     hint = (
-        "\n\nDeferred tools available (use search_tools to load):\n"
-        + ", ".join(preview)
-        + suffix
+        "\n\nTools not in your list, by area. Call one through call_tool by its exact name, "
+        "or search_tools for its definition first:\n" + "\n".join(lines)
     )
     for schema in tool_schemas:
         fn = schema.get("function", {}) if isinstance(schema, dict) else {}
@@ -234,7 +289,6 @@ def runtime_apply_deferred_tool_discovery_hint(
             fn["description"] = fn.get("description", "") + hint
             break
     return tool_schemas
-
 
 def runtime_mcp_provider_text_score(provider: str, text: str | None) -> int:
     """Score whether text explicitly points at an MCP provider."""
@@ -508,6 +562,7 @@ def runtime_prepare_search_tools_request(
     default_max_results: int = 5,
     hard_cap: int = SEARCH_TOOLS_HARD_CAP,
     min_results: int = 1,
+    semantic_min_results: int = 1,
     oversample_multiplier: int = 4,
     min_search_pool_size: int = 16,
 ) -> RuntimeSearchToolsRequest:
@@ -544,6 +599,8 @@ def runtime_prepare_search_tools_request(
         requested_max = int(max_results or default_limit)
     except (TypeError, ValueError):
         requested_max = default_max_results
+    if normalized_mode == "semantic":
+        requested_max = max(requested_max, semantic_min_results)
     normalized_max = max(min_results, min(requested_max, hard_cap))
     search_pool_size = max(normalized_max * oversample_multiplier, min_search_pool_size)
     error: str | None = None
@@ -594,9 +651,17 @@ def _runtime_empty_matches_suppression_hint(suppressed_mcp: list[dict]) -> str:
         return f"Unknown server key '{unknown.get('server_key')}'. Closest: {closest}."
     if suppressed_mcp and all(item.get("reason") == "not_usable" for item in suppressed_mcp):
         key = suppressed_mcp[0].get("server_key")
+        # What it can and cannot do once connected: asking someone to connect
+        # an integration that cannot do the job (LinkedIn's API cannot read
+        # invitations) sends them the wrong way.
+        description = " ".join(
+            str((runtime_server_index().get(str(key)) or {}).get("description") or "")
+            .replace("✅", "").split()
+        )
         return (
             f"'{key}' is not connected. Connect the integration under "
             "Settings → Integrations to browse its tools."
+            + (f" What it does once connected: {description[:600]}" if description else "")
         )
     return (
         "MCP providers matched the search query but were not loaded "

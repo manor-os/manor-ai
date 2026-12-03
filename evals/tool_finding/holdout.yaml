@@ -1,0 +1,22 @@
+# Held out: written after the fixes, never used to tune. Score it, don't tune on it.
+cases:
+  - {id: h-linkedin-mutual, request: 看看我和这个人在 LinkedIn 上有哪些共同好友, queries: ["mutual connections with a person on LinkedIn"], expect: [provider:chrome]}
+  - {id: h-linkedin-who-viewed, request: 谁看过我的 LinkedIn 主页, queries: ["who viewed my LinkedIn profile"], expect: [provider:chrome]}
+  - {id: h-linkedin-company-page, request: 在公司主页发一条招聘帖, queries: ["publish a hiring post on our LinkedIn company page"], expect: [provider:linkedin]}
+  - {id: h-youtube-stats, request: 我的 YouTube 频道上个月播放量多少, queries: ["YouTube channel views last month"], expect: [provider:youtube, tool:read_youtube_public_metrics]}
+  - {id: h-github-issue, request: 在 GitHub 上开个 issue, queries: ["open an issue on GitHub"], expect: [provider:github]}
+  - {id: h-tiktok, request: 发个抖音国际版视频, queries: ["post a video to TikTok"], expect: [provider:tiktok]}
+  - {id: h-paypal, request: 查一下 PayPal 最近的收款, queries: ["recent PayPal payments received"], expect: [provider:paypal]}
+  - {id: h-whatsapp-group, request: 在 WhatsApp 群里发通知, queries: ["send a message to a WhatsApp group"], expect: [provider:whatsapp]}
+  - {id: h-wechat-followers, request: 公众号有多少粉丝, queries: ["WeChat official account follower count"], expect: [provider:wechat_official]}
+  - {id: h-outlook, request: 看看 Outlook 里今天的邮件, queries: ["today's emails in Outlook"], expect: [provider:outlook]}
+  - {id: h-teams, request: 在 Teams 里给团队发消息, queries: ["send a Microsoft Teams message to my team"], expect: [provider:ms_teams]}
+  - {id: h-quickbooks, request: 开一张发票给客户, queries: ["create an invoice for a customer in QuickBooks"], expect: [provider:quickbooks]}
+  - {id: h-gdrive-upload, request: 把报告存到 Google Drive, queries: ["save the report to Google Drive"], expect: [provider:google_drive]}
+  - {id: h-site-scrape, request: 把这个网站上的产品列表抓下来, queries: ["scrape product list from a website"], expect: [tool:browse_web, tool:web_fetch, provider:apify, provider:chrome]}
+  - {id: h-crm-update, request: 把拾味的状态改成已签约, queries: ["update a customer's status in my CRM records"], expect: [tool:record_relationship_ledger, skill:relationship-ledger]}
+  - {id: h-candidates, request: 记录一下这个销售 VP 候选人的面试结果, queries: ["record interview result for a candidate"], expect: [tool:record_recruiting_ledger, skill:recruiting-ledger]}
+  - {id: h-time, request: 现在东京几点, queries: ["current time in Tokyo"], expect: [tool:get_current_time]}
+  - {id: h-translate-video, request: 给这个视频加中文字幕, queries: ["add subtitles to a video"], expect: [tool:compose_video_timeline, tool:align_subtitles, skill:video-edit, tool:video_edit]}
+  - {id: h-daily-report, request: 每天早上 9 点给我发一份销售日报, queries: ["send me a daily sales report every morning at 9"], expect: [tool:create_scheduled_job, tool:create_agent_initiative]}
+  - {id: h-ask-user, request: 不确定的时候先问我, queries: ["ask the user a question before continuing"], expect: [tool:request_input]}

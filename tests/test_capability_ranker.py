@@ -57,6 +57,16 @@ def test_identifiers_split_into_words_and_plurals_meet_singulars():
     assert ranking_terms("emails boxes categories status") == ["email", "box", "category", "status"]
 
 
+def test_capitalised_brand_names_reach_the_provider_they_name():
+    # The model writes "LinkedIn"; the provider is registered as "linkedin".
+    for brand, query in (
+        ("linkedin", "my LinkedIn connections"),
+        ("wechat", "send a WeChat message"),
+        ("youtube", "YouTube channel views"),
+    ):
+        assert set(ranking_terms(brand)) <= set(ranking_terms(query))
+
+
 def test_ing_forms_meet_the_verbs_catalog_text_uses():
     # Long requests say "logging in, filling the profile"; descriptions say "log in, fill".
     assert ranking_terms("logging filling uploading creating scheduling making embedding running") == \
@@ -204,7 +214,14 @@ def test_a_required_word_must_name_the_capability():
     assert [m["id"] for m in rank_runtime_capabilities(query="+X post", candidates=[
         *CATALOG, {"kind": "provider", "name": "twitter_x", "description": "Post tweets."},
     ]).matches] == ["provider:twitter_x"]
-    assert rank_runtime_capabilities(query="+nonexistent send email", candidates=catalog).status == "unmatched"
+    # A required word nothing is named by (often a guessed identifier) does not
+    # end the search: the rest of the query ranks, and each match says the
+    # requirement was dropped.
+    relaxed = rank_runtime_capabilities(query="+nonexistent send email", candidates=catalog)
+    assert relaxed.matches[0]["id"] == "provider:gmail"
+    assert all(m["assessment"]["relaxed_required"] == ["nonexistent"] for m in relaxed.matches)
+    assert "No capability is named by required word(s) nonexistent" in relaxed.matches[0]["assessment"]["reason"]
+    assert rank_runtime_capabilities(query="+nonexistent", candidates=catalog).status == "unmatched"
 
 
 def test_each_query_of_a_multi_step_search_reaches_the_shortlist():

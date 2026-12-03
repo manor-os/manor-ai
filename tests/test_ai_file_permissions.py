@@ -413,6 +413,19 @@ def test_whole_word_hints_still_read_short_replies():
     assert classify_file_approval_reply("No.") == "reject"
     assert classify_file_approval_reply("ok") == "approve"
     assert classify_file_approval_reply("please always approve") == "always_approve"
+    assert classify_file_approval_reply("这个不要") == "reject"
+    assert classify_file_approval_reply("No, stop") == "reject"
+
+
+@pytest.mark.parametrize("message", [
+    # A new request that mentions "不要" must not reject the pending approval.
+    "Knowledge里那份报告帮我看一下，不要发出去",
+    # A question asks for something; it must not approve the pending action.
+    "可以帮我查一下下周的日历吗？",
+    "帮我看看日历，好的话就发",
+])
+def test_hints_inside_a_request_or_question_decide_nothing(message):
+    assert classify_file_approval_reply(message) is None
 
 
 def test_visible_user_paths_preserves_root_marker_and_filters_hidden_paths():

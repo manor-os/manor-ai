@@ -42,6 +42,17 @@ AGENT_SKILLS_SUBDIR = Path(".agents/skills")
 RETIRED_BUILTIN_SKILL_SLUGS = frozenset({
     "mcp_desktop_recording",
     "remotion",
+    # Guidance Skills of MCP servers mcp_seed has removed. Their rows outlived
+    # the servers, and search_tools offered them with tools that no longer exist.
+    "mcp_chatgpt_web",
+    "mcp_claude_ai_web",
+    "mcp_gemini_web",
+    "mcp_linkedin_browser",
+    "mcp_notebooklm",
+    "mcp_perplexity_web",
+    "mcp_playwright_browser",
+    "mcp_suno",
+    "mcp_xiaohongshu_browser",
 })
 PLATFORM_GUIDE_SKILL_NAMES = ("cloud-intro", "intro")
 

@@ -238,9 +238,15 @@ async def runtime_manor_search(
     import json
 
     from packages.core.ai.runtime.capability_ranker import query_is_english, rank_runtime_capabilities
-    from packages.core.ai.runtime.tool_discovery import runtime_prepare_search_tools_request
+    from packages.core.ai.runtime.tool_discovery import (
+        SEARCH_TOOLS_SEMANTIC_MIN_RESULTS,
+        runtime_prepare_search_tools_request,
+    )
 
-    request = runtime_prepare_search_tools_request(query=query, queries=queries, max_results=max_results)
+    request = runtime_prepare_search_tools_request(
+        query=query, queries=queries, max_results=max_results,
+        semantic_min_results=SEARCH_TOOLS_SEMANTIC_MIN_RESULTS,
+    )
     if not request.ok:
         return json.dumps({"error": request.error})
     if not all(query_is_english(text) for text in request.queries or (request.query,)):
