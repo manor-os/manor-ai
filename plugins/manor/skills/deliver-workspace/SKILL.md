@@ -39,15 +39,34 @@ and whose workflows ran cleanly.
 
 ## Shipping a fix to a delivered Workspace
 
-Each delivery is a copy. To ship a fix, change the source Workspace, re-run the
-release loop, then `publish_delivery_update` for each delivery that should get
-it (find them with `list_client_deliveries`). Pass `release_notes` saying what
-changed. The customer's Workspace then shows an update, which someone there
-(or you, in the customer trial) reviews and applies through the Blueprint
-upgrade dialog; anything the customer edited stays theirs unless they choose
-the new version. A pending invitation installs the new release when accepted.
-Don't edit the customer's copy unless you have been granted maintainer access
-to it.
+New deliveries offer automatic source updates (`auto_follow: true`). The customer
+accepts this policy with the invitation. After a successful source Blueprint
+upgrade, its exact configuration is queued for following deliveries. Ordinary
+edits and file previews do not propagate. Existing tasks finish on their original
+configuration; the server retries waiting updates without a browser session.
+
+Use `list_client_deliveries` to inspect `auto_sync`: pending, waiting, retrying,
+synced, needs_attention, failed or paused. Local edits are retained and reported
+as needs_attention, never silently overwritten. Configuration updates do not require
+runtime integrations to be connected. A changed required channel route must already
+be bound in the customer Workspace; following never selects an account. Missing
+bindings and lost maintenance access require resolution before resuming. `set_delivery_auto_sync` enables,
+pauses or resumes following; it never grants access. Customer managers use
+`workspace_id`, provider managers use `client_id` and `delivery_id`. Historical
+formal deliveries need customer opt-in, and providers cannot undo a customer pause.
+Following continues after trial acceptance only with consent and retained maintainer
+access. A rollback pauses following so the server cannot undo the rollback.
+
+For an installed trial explicitly managed from its source, set `enabled: true`
+and `source_managed: true` on `set_delivery_auto_sync`. This can replace local
+agent, workflow, skill and app-view definitions, including previously retained
+edits on the same release. It does not bind accounts or overwrite customer
+documents or execution history. Other deliveries retain local edits by default.
+
+For a deliberate release of source edits use `publish_delivery_update`, with
+`release_notes`. Enabled deliveries apply it in the background; manual deliveries
+receive the existing review card. A pending invitation installs the latest release
+when accepted. Never edit the customer copy without live maintenance access.
 
 The update can also come from somewhere other than the source Workspace — a
 Blueprint your team merged in git, or a Workspace tested on staging (another
@@ -109,6 +128,10 @@ trial with maintainer access), use the same review the upgrade dialog shows:
 
 A reviewed upgrade refreshes the installed usage guide too. Undo
 restores the previous guide and refuses to overwrite a later guide edit.
+Machine-generated component translations do not count as customer edits;
+human translations still do. New component restore points also tolerate
+background translation after upgrading, while protecting private configuration
+and human edits. Restore points from older versions retain their strict checks.
 
 When the user just wants the update applied, `apply_workspace_upgrade` with
 `recommended: true` does it in one step: it takes every change of yours and

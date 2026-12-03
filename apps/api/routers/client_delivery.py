@@ -33,6 +33,7 @@ class DeliveryRequest(BaseModel):
     contact_id: str
     workspace_id: str
     phase: Literal["trial", "delivered"] = "trial"
+    auto_follow: bool = True
     knowledge_document_ids: list[str] = Field(default_factory=list, max_length=BLUEPRINT_KNOWLEDGE_MAX_DOCUMENTS)
 
     @field_validator("knowledge_document_ids")
@@ -42,8 +43,40 @@ class DeliveryRequest(BaseModel):
 
 
 class AcceptRequest(BaseModel):
+    auto_follow: bool = False
     variable_values: dict = Field(default_factory=dict)
     channel_config_ids: dict[str, str] = Field(default_factory=dict)
+
+
+class AutoSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+    source_managed: bool | None = None
+
+
+@router.put("/clients/{client_id}/deliveries/{delivery_id}/auto-sync")
+async def auto_sync_policy(
+    client_id: str, delivery_id: str, req: AutoSyncRequest,
+    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    from sqlalchemy import select
+    from packages.core.models.client_delivery import ClientWorkspaceDelivery
+    from packages.core.services.delivery_auto_sync import set_policy
+
+    row = await db.scalar(select(ClientWorkspaceDelivery).where(
+        ClientWorkspaceDelivery.id == delivery_id, ClientWorkspaceDelivery.client_id == client_id,
+        ClientWorkspaceDelivery.entity_id == user.entity_id,
+    ))
+    if row is None:
+        raise HTTPException(404, "Delivery not found")
+    await service.require_delivery_management(db, user, row)
+    if row.target_workspace_id:
+        await service.lock_workspace_access_boundary(
+            db, workspace_id=row.target_workspace_id, entity_id=row.target_entity_id,
+        )
+    await db.refresh(row, with_for_update=True)
+    await set_policy(db, row, enabled=req.enabled, user_id=user.id, source_managed=req.source_managed)
+    return receipt(row, can_manage=True)
 
 
 @router.get("/clients/{client_id}/contacts")
