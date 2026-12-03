@@ -511,7 +511,10 @@ async def _resolve_scope_byok(
         )
     except Exception:
         return scope
-    if not metadata:
+    from packages.core.ai.llm_client import metadata_has_native_byok
+
+    # Metadata can list other providers' keys without one for this role's model.
+    if not metadata_has_native_byok(metadata):
         return scope
     return RuntimeResolvedBillingScope(
         entity_id=scope.entity_id,

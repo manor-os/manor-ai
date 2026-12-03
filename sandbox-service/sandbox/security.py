@@ -49,6 +49,7 @@ EVENT_SENSITIVE_KEYS: frozenset[str] = frozenset(
         "x_api_key",
         "xapikey",
         "llm_api_key",
+        "llm_provider_keys",
         "_resolved_api_key",
         "new_api_key",
         "access_token",

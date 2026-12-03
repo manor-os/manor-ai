@@ -146,7 +146,10 @@ async def look_price(db: Any, *, entity_id: str, user_id: str | None) -> LookPri
     from packages.core.services.model_resolver import resolve_llm_metadata_for_user, resolve_model_for_user
 
     model = await resolve_model_for_user("primary", user_id=user_id, entity_id=entity_id, workspace_id=None, db=db)
-    byok = bool(await resolve_llm_metadata_for_user("primary", user_id=user_id, entity_id=entity_id, workspace_id=None, db=db))
+    from packages.core.ai.llm_client import metadata_has_native_byok
+
+    metadata = await resolve_llm_metadata_for_user("primary", user_id=user_id, entity_id=entity_id, workspace_id=None, db=db)
+    byok = metadata_has_native_byok({**metadata, "_resolved_model": model} if metadata else None)
     # Priced over many looks: credits round up per call, which would overstate a single look.
     credits = billing_service.tokens_to_credits(LOOK_PROMPT_TOKENS * 100, LOOK_COMPLETION_TOKENS * 100, model,
                                                 cache_read_tokens=LOOK_CACHED_TOKENS * 100)
