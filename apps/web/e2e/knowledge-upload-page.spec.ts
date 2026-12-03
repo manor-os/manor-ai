@@ -31,7 +31,7 @@ function fixtureFolder() {
 
 async function mockKnowledgeApi(
   page: Page,
-  { includeFolder = false, maxUploadMb = 500 } = {},
+  { includeFolder = false, maxUploadMb = 500, folders = includeFolder ? [fixtureFolder()] : [] } = {},
 ) {
   const uploads: Route[] = [];
   await page.route("**/api/v1/**", async (route) => {
@@ -44,12 +44,12 @@ async function mockKnowledgeApi(
       const requestedFolder = url.searchParams.get("folder_id");
       const inFolder = Boolean(requestedFolder && requestedFolder !== "root");
       await route.fulfill({
-        json: browsePayload(!inFolder && includeFolder ? [fixtureFolder()] : [], maxUploadMb),
+        json: browsePayload(inFolder ? [] : folders, maxUploadMb),
       });
       return;
     }
     if (url.pathname.endsWith("/documents/folder-tree")) {
-      await route.fulfill({ json: includeFolder ? [fixtureFolder()] : [] });
+      await route.fulfill({ json: folders });
       return;
     }
     await route.fulfill({ json: [] });
@@ -66,19 +66,90 @@ async function startUpload(page: Page, fileName: string) {
   await page.getByRole("button", { name: "Use defaults" }).click();
 }
 
+async function chooseFromAddItem(page: Page, fileName: string) {
+  await page.getByRole("button", { name: "Add Item", exact: true }).click();
+  const [chooser] = await Promise.all([
+    page.waitForEvent("filechooser", { timeout: 5000 }),
+    page.getByRole("menuitem", { name: "Upload File", exact: true }).click(),
+  ]);
+  await chooser.setFiles({ name: fileName, mimeType: "text/plain", buffer: Buffer.from("fixture upload") });
+}
+
 test("empty Knowledge folder renders its pending upload card with cancellation", async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem("manor_locale", "en"));
   const uploads = await mockKnowledgeApi(page);
   await page.goto(fixtureUrl);
   await expect(page.getByText("Empty folder", { exact: true }).first()).toBeVisible();
 
-  await startUpload(page, "empty-folder-upload.txt");
+  await chooseFromAddItem(page, "empty-folder-upload.txt");
+  await page.getByRole("button", { name: "Use defaults" }).click();
 
   await expect.poll(() => uploads.length).toBe(1);
   await expect(page.getByText("empty-folder-upload.txt", { exact: true })).toBeVisible();
   await expect(page.getByRole("button", { name: "Cancel" })).toBeEnabled();
   await expect(page.getByText("Empty folder", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Cancel" }).click();
+});
+
+test("Add Item honors the upload grant in a shared folder and disables upload for viewers", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("manor_locale", "en"));
+  const shared = { ...fixtureFolder(), owner_id: "another-owner", current_user_capabilities: ["view", "upload_to"] };
+  const viewer = { ...shared, id: "readonly-folder", name: "Read-only folder", current_user_capabilities: ["view"] };
+  const uploads = await mockKnowledgeApi(page, { folders: [shared, viewer] });
+  await page.goto(fixtureUrl);
+  await page.getByText(shared.name, { exact: true }).last().click();
+  await chooseFromAddItem(page, "shared-upload.txt");
+  await page.getByRole("button", { name: "Use defaults" }).click();
+  await expect.poll(() => uploads.length).toBe(1);
+  expect(new URL(uploads[0].request().url()).searchParams.get("folder_id")).toBe(shared.id);
+  await uploads[0].fulfill({ status: 201, json: { id: "uploaded", name: "shared-upload.txt" } });
+  await page.getByText("All Files", { exact: true }).click();
+  await page.getByText(viewer.name, { exact: true }).last().click();
+  await page.getByRole("button", { name: "Add Item", exact: true }).click();
+  await expect(page.getByRole("menuitem", { name: "Upload File" })).toBeDisabled();
+});
+
+test("Add Item in a selected Workspace uploads to its folder and never falls back to the library root", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("manor_locale", "en"));
+  const shared = { ...fixtureFolder(), owner_id: "another-owner", current_user_capabilities: ["view", "download", "upload_to"] };
+  const viewer = { ...shared, id: "viewer-root", current_user_capabilities: ["view", "download"] };
+  const uploads = await mockKnowledgeApi(page, { folders: [shared, viewer] });
+  await page.route("**/api/v1/workspaces?view=summary", (route) => route.fulfill({ json: [
+    { id: "shared-workspace", name: "Contributor Workspace", artifact_folder_id: shared.id },
+    { id: "viewer-workspace", name: "Viewer Workspace", artifact_folder_id: viewer.id },
+    { id: "unresolved-workspace", name: "Unresolved Workspace", artifact_folder_id: null },
+  ] }));
+  await page.goto(fixtureUrl);
+  await page.locator(".kb-expand-sidebar").click();
+  await page.getByRole("button", { name: "Contributor Workspace", exact: true }).click();
+  await chooseFromAddItem(page, "workspace-not-personal.txt");
+  await page.getByRole("button", { name: "Use defaults" }).click();
+  await expect.poll(() => uploads.length).toBe(1);
+  expect(new URL(uploads[0].request().url()).searchParams.get("folder_id")).toBe(shared.id);
+  await uploads[0].fulfill({ status: 201, json: { id: "workspace-upload", name: "workspace-not-personal.txt" } });
+
+  for (const name of ["Viewer Workspace", "Unresolved Workspace"]) {
+    await page.getByRole("button", { name, exact: true }).click();
+    await page.getByRole("button", { name: "Add Item", exact: true }).click();
+    await expect(page.getByRole("menuitem", { name: "Upload File", exact: true })).toBeDisabled();
+    await page.keyboard.press("Escape");
+  }
+  expect(uploads).toHaveLength(1);
+});
+
+test("Add Item in Trash opens the file picker and reveals the new upload in the library", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("manor_locale", "en"));
+  const uploads = await mockKnowledgeApi(page);
+  await page.goto(fixtureUrl);
+  await page.locator(".kb-expand-sidebar").click();
+  await page.getByRole("button", { name: "Library", exact: true }).click();
+  await page.getByRole("button", { name: /^Trash\b/i }).click();
+  await chooseFromAddItem(page, "from-trash.txt");
+  await page.getByRole("button", { name: "Use defaults" }).click();
+  await expect.poll(() => uploads.length).toBe(1);
+  expect(new URL(uploads[0].request().url()).searchParams.has("folder_id")).toBe(false);
+  await expect(page.getByText("from-trash.txt", { exact: true })).toBeVisible();
+  await uploads[0].abort("aborted");
 });
 
 test("pending upload card stays in its target folder when navigation changes", async ({ page }) => {

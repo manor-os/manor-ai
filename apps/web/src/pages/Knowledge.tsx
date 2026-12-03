@@ -65,6 +65,7 @@ import {
   canManageFolderMetadata,
   canShareFolder,
   canShareDocument,
+  hasFolderCapability,
   usePermission,
 } from "../lib/permissions";
 import { isCodeLikeFile } from "../lib/codeFiles";
@@ -2198,7 +2199,7 @@ export default function Knowledge() {
   const canWriteFolderId = useCallback((folderId: string | null | undefined) => {
     if (!folderId) return true;
     const folder = (folders as any[]).find((f: any) => f.id === folderId);
-    return canManageFolderItem(folder);
+    return canManageFolderItem(folder) || hasFolderCapability(folder, "upload_to") || hasFolderCapability(folder, "edit");
   }, [canManageFolderItem, folders]);
   // Workspace folders are removed with their Workspace, not from Knowledge.
   const canDeleteFolderItem = useCallback((folder: Pick<DocumentFolderInfo, "owner_id" | "current_user_capabilities" | "delete_blocked_by_workspace"> | null | undefined) => (
@@ -2981,9 +2982,14 @@ export default function Knowledge() {
     return true;
   }, [storageOver, data?.storage_limit_mb, data?.storage_used_mb]);
 
+  // null is the library root; an unresolved Workspace must never upload there.
+  const pickerTargetFolderId = selectedWorkspaceId
+    ? workspaces.find((workspace) => workspace.id === selectedWorkspaceId)?.artifact_folder_id || undefined
+    : librarySection === "trash" ? null : currentFolderId;
+  const canPickFile = canUploadKnowledge && pickerTargetFolderId !== undefined && canWriteFolderId(pickerTargetFolderId);
   const handleFiles = useCallback(
-    (files: FileList | File[] | null, folderId: string | null = currentFolderId) => {
-      if (!canUploadKnowledge) return;
+    (files: FileList | File[] | null, folderId: string | null | undefined) => {
+      if (!canUploadKnowledge || folderId === undefined) return;
       if (guardStorage()) return;
       if (!canWriteFolderId(folderId)) return;
       if (!files || files.length === 0) return;
@@ -2991,26 +2997,25 @@ export default function Knowledge() {
       setPendingUploadFiles(Array.from(files));
       setPendingUploadFolderId(folderId);
     },
-    [canUploadKnowledge, canWriteFolderId, currentFolderId, guardStorage],
+    [canUploadKnowledge, canWriteFolderId, guardStorage],
   );
 
-  const openFilePicker = useCallback((folderId: string | null = currentFolderId) => {
-    if (!canUploadKnowledge) return;
+  const openFilePicker = useCallback(() => {
+    if (!canPickFile) return;
     if (guardStorage()) return;
-    if (!canWriteFolderId(folderId)) return;
-    filePickerFolderIdRef.current = folderId;
+    filePickerFolderIdRef.current = pickerTargetFolderId;
     fileInputRef.current?.click();
-  }, [canUploadKnowledge, canWriteFolderId, currentFolderId, guardStorage]);
+  }, [canPickFile, pickerTargetFolderId, guardStorage]);
 
   const handleDrop = useCallback(
-    (e: React.DragEvent, folderId: string | null = currentFolderId) => {
+    (e: React.DragEvent, folderId: string | null | undefined) => {
       e.preventDefault();
       e.stopPropagation();
       setDragOver(false);
       setDragOverTarget(null);
       handleFiles(e.dataTransfer.files, folderId);
     },
-    [currentFolderId, handleFiles],
+    [handleFiles],
   );
 
   // Focus inline folder input
@@ -3038,7 +3043,7 @@ export default function Knowledge() {
       key: "upload-file",
       label: t("page.knowledge.upload_file"),
       icon: <IconUpload size={16} className="text-sky-500" />,
-      disabled: !canUploadKnowledge,
+      disabled: !canPickFile,
     },
     {
       key: "new-blank-document",
@@ -3102,8 +3107,6 @@ export default function Knowledge() {
   // Counts
   const folderCount = foldersAtLevel.length;
   const fileCount = allDocuments.length;
-  const currentFolderWritable = canWriteFolderId(currentFolderId);
-  const canAddToCurrentFolder = canUploadKnowledge && currentFolderWritable;
 
   // Navigate into a folder. Rebuild the full breadcrumb from the folder's
   // ancestor chain — search results can surface folders from any depth, not
@@ -3316,6 +3319,7 @@ export default function Knowledge() {
       {
         label: t("page.knowledge.upload_file"),
         icon: <IconUpload size={14} />,
+        disabled: !canPickFile,
         onClick: () => openFilePicker(),
       },
       { label: "", divider: true },
@@ -3573,6 +3577,7 @@ export default function Knowledge() {
               <SidebarSection title={t("page.knowledge.sources")}>
                 <SidebarLink
                   label={t("action.upload")}
+                  disabled={!canPickFile}
                   icon="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5"
                   onClick={() => openFilePicker()}
                 />
@@ -3731,6 +3736,23 @@ export default function Knowledge() {
           </div>
         )}
 
+        {/* The header and sidebar can open the picker from any library section. */}
+        <input
+          ref={fileInputRef}
+          type="file"
+          multiple
+          aria-label={t("ui.choose_upload_file")}
+          className="hidden"
+          onChange={(e) => {
+            const folderId = filePickerFolderIdRef.current === undefined
+              ? pickerTargetFolderId
+              : filePickerFolderIdRef.current;
+            handleFiles(e.target.files, folderId);
+            filePickerFolderIdRef.current = undefined;
+            e.currentTarget.value = "";
+          }}
+        />
+
         {/* ── Trash View ──────────────────────────── */}
         {librarySection === "trash" ? (
           <div className="flex-1 overflow-y-auto">
@@ -3861,22 +3883,6 @@ export default function Knowledge() {
               </div>
             )}
 
-            {/* Hidden file input (always in DOM so refs work) */}
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              aria-label={t("ui.choose_upload_file")}
-              className="hidden"
-              onChange={(e) => {
-                const folderId = filePickerFolderIdRef.current === undefined
-                  ? currentFolderId
-                  : filePickerFolderIdRef.current;
-                handleFiles(e.target.files, folderId);
-                filePickerFolderIdRef.current = undefined;
-                e.currentTarget.value = "";
-              }}
-            />
             <input
               ref={recoveryFileInputRef}
               type="file"
@@ -3897,7 +3903,7 @@ export default function Knowledge() {
                 contextMenu.show(e, buildEmptySpaceContextMenu());
               }}
               onDragOver={(e) => {
-                if (canUploadKnowledge && canWriteFolderId(currentFolderId) && !draggingItem && isExternalFileDrag(e)) {
+                if (canPickFile && !draggingItem && isExternalFileDrag(e)) {
                   e.preventDefault();
                   e.dataTransfer.dropEffect = "copy";
                   setDragOver(true);
@@ -3924,8 +3930,8 @@ export default function Knowledge() {
                   handleDropOnFolder(e, currentFolderId);
                   return;
                 }
-                if (canUploadKnowledge && canWriteFolderId(currentFolderId) && !draggingItem && e.dataTransfer.files.length > 0) {
-                  handleDrop(e, currentFolderId);
+                if (canPickFile && !draggingItem && e.dataTransfer.files.length > 0) {
+                  handleDrop(e, pickerTargetFolderId);
                 }
               }}
             >
@@ -3947,19 +3953,19 @@ export default function Knowledge() {
               ) ? (
                 <div className="kb-empty-folder-shell">
                   <div
-                    className={`kb-empty-folder-panel${canAddToCurrentFolder ? " can-upload" : ""}${dragOver ? " is-drag-over" : ""}`}
+                    className={`kb-empty-folder-panel${canPickFile ? " can-upload" : ""}${dragOver ? " is-drag-over" : ""}`}
                     onClick={() => {
-                      if (canAddToCurrentFolder) openFilePicker(currentFolderId);
+                      openFilePicker();
                     }}
                     onDragOver={(e) => {
-                      if (!canAddToCurrentFolder) return;
+                      if (!canPickFile) return;
                       e.preventDefault();
                       e.dataTransfer.dropEffect = "copy";
                       setDragOver(true);
                     }}
                     onDragLeave={() => setDragOver(false)}
                     onDrop={(e) => {
-                      if (canAddToCurrentFolder) handleDrop(e, currentFolderId);
+                      if (canPickFile) handleDrop(e, pickerTargetFolderId);
                     }}
                   >
                     <div className="kb-empty-folder-visual" aria-hidden="true">
@@ -3985,24 +3991,24 @@ export default function Knowledge() {
                       {t("page.knowledge.empty_folder")}
                     </h3>
                     <p className="kb-empty-folder-copy">
-                      {canAddToCurrentFolder
+                      {canPickFile
                         ? t("page.knowledge.drag_and_drop_files_here_or_click_to_browse")
                         : t("page.knowledge.empty_folder_readonly_description")}
-                      {canAddToCurrentFolder && (
+                      {canPickFile && (
                         <>
                           <br />
                           {t("page.knowledge.supports_pdf_txt_docx_xlsx_csv_and_more")}
                         </>
                       )}
                     </p>
-                    {canAddToCurrentFolder ? (
+                    {canPickFile ? (
                       <div className="kb-empty-folder-actions">
                         <button
                           type="button"
                           className="kb-empty-folder-action primary"
                           onClick={(e) => {
                             e.stopPropagation();
-                            openFilePicker(currentFolderId);
+                            openFilePicker();
                           }}
                         >
                           <IconUpload size={14} />
