@@ -265,6 +265,88 @@ async def rewrite_reply_file_links(text: str, resolve: FileRefResolve) -> ReplyF
     return ReplyFileLinks("".join(pieces), tuple(dict.fromkeys(unresolved)))
 
 
+def rewrite_markdown_link_targets(text: str, replace: Callable[[str], str | None]) -> str:
+    """The text with each markdown link's target put through ``replace``; code is left as written.
+
+    ``replace`` answers the new target, ``""`` for a link that keeps its words
+    and loses its link, or None to leave the link alone. For a producer that
+    names files its own way (an outside agent: paths in its container) to
+    hand them over as addresses of this contract, before the reply's links
+    are checked (:func:`enforce_reply_file_links`).
+    """
+    if not text or "](" not in text:
+        return text
+
+    def link(match: re.Match) -> str:
+        target = _LINK_TITLE_RE.sub("", match[3]).strip().strip("<>").strip()
+        answer = replace(target)
+        if answer is None:
+            return match[0]
+        return f"{match[1]}[{match[2]}]({answer})" if answer else (match[2] or _basename(target))
+
+    pieces: list[str] = []
+    cursor = 0
+    for code in _FENCE_RE.finditer(text):
+        pieces.append(_MARKDOWN_LINK_RE.sub(link, text[cursor:code.start()]))
+        pieces.append(code[0])
+        cursor = code.end()
+    pieces.append(_MARKDOWN_LINK_RE.sub(link, text[cursor:]))
+    return "".join(pieces)
+
+
+def link_file_mentions(
+    text: str, mention: re.Pattern[str], ref: Callable[[re.Match[str]], dict[str, Any] | None],
+) -> str:
+    """The text with each plain mention of a file written the one way a reply names a file.
+
+    For a producer that names its files its own way in running text (an
+    outside agent: ``output/game.html``, a path in its container). ``mention``
+    finds such a name and ``ref`` answers that file's FileRef, or None for a
+    name that is no file of the reader's. In prose, and as the whole of an
+    inline code span, the mention becomes the FileRef's ``markdown_link``:
+    the same link a reply of Manor's own agent holds for that file, whatever
+    produced it. Where no link can stand (the file cannot open, or the
+    mention is a link's own words) it becomes the file's name. Code blocks,
+    code that holds more than the name, and link targets are left as written.
+    """
+    if not text:
+        return text
+
+    def place(match: re.Match[str], *, linked: bool) -> str:
+        found = ref(match) or {}
+        name = str(found.get("name") or "")
+        if not name:
+            return match[0]
+        return str(found["markdown_link"]) if linked and found.get("markdown_link") else name
+
+    def prose(segment: str) -> str:
+        out: list[str] = []
+        cursor = 0
+        for link in _MARKDOWN_LINK_RE.finditer(segment):
+            out.append(mention.sub(lambda m: place(m, linked=True), segment[cursor:link.start()]))
+            words = mention.sub(lambda m: place(m, linked=False), link[2])
+            out.append(segment[link.start():link.start(2)] + words + segment[link.end(2):link.end()])
+            cursor = link.end()
+        out.append(mention.sub(lambda m: place(m, linked=True), segment[cursor:]))
+        return "".join(out)
+
+    def code(span: str) -> str:
+        if span.startswith("```"):
+            return span
+        whole = mention.fullmatch(span[1:-1].strip())
+        named = place(whole, linked=True) if whole else ""
+        return named if whole and named != whole[0] else span
+
+    pieces: list[str] = []
+    cursor = 0
+    for found_code in _FENCE_RE.finditer(text):
+        pieces.append(prose(text[cursor:found_code.start()]))
+        pieces.append(code(found_code[0]))
+        cursor = found_code.end()
+    pieces.append(prose(text[cursor:]))
+    return "".join(pieces)
+
+
 def reply_file_references(text: str, *, entity_id: Any = None) -> list[ParsedFileRef]:
     """The files a reply links, in reading order, each once.
 
@@ -517,6 +599,7 @@ __all__ = [
     "reply_file_links",
     "reply_file_references",
     "resolve_openable_file",
+    "rewrite_markdown_link_targets",
     "rewrite_reply_file_links",
     "strip_internal_file_links",
 ]
