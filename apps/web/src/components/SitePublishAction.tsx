@@ -610,11 +610,20 @@ function SiteDrawerBody({
 export default function SitePublishAction({
   doc,
   beforePublish,
+  path,
+  name,
+  labelled = false,
 }: {
   doc: Document | null;
   beforePublish?: () => Promise<boolean>;
+  /** Publish this path (a code project's folder) instead of a document's. */
+  path?: string;
+  /** The name a first publish starts with, when the path's last segment is not it. */
+  name?: string;
+  /** A worded button with the live address beside it (a project card), not the toolbar icon. */
+  labelled?: boolean;
 }) {
-  const docPath = doc?.fs_path || "";
+  const docPath = path || doc?.fs_path || "";
   const [target, setTarget] = useState<string | null>(null);
   const [site, setSite] = useState<SiteInfo | null>(null);
   const [checked, setChecked] = useState(false);
@@ -662,9 +671,10 @@ export default function SitePublishAction({
   }, [refresh]);
 
   const defaultName = useMemo(() => {
+    if (name?.trim()) return name.trim();
     const base = (target || docPath).split("/").filter(Boolean).pop() || "site";
     return base.replace(/\.[^.]+$/, "");
-  }, [target, docPath]);
+  }, [target, docPath, name]);
 
   const run = async (fn: () => Promise<SiteInfo>) => {
     setBusy(true);
@@ -835,6 +845,32 @@ export default function SitePublishAction({
   if (!checked || (!target && !site) || (!hostingConfigured && !site)) return null;
 
   const published = !!site && site.status === "active";
+  if (labelled) {
+    return (
+      <span className="site-publish-labelled">
+        {published && (
+          <a className="site-publish-labelled__address mono" href={site!.url} target="_blank"
+            rel="noopener noreferrer" title={site!.url}>
+            <IconGlobe size={13} />
+            <span>{site!.url.replace(/^https?:\/\//, "").replace(/\/$/, "")}</span>
+          </a>
+        )}
+        <Button
+          size="sm"
+          variant={site ? "outline" : "primary"}
+          disabled={busy || (!target && !site)}
+          onClick={() => {
+            // Publishing again goes through the same confirmation; a site that
+            // can no longer be republished from here still opens its settings.
+            if (target) void openPublishConfirmation();
+            else if (site) openDetail(buildPayload(site, excluded, error));
+          }}
+        >
+          {site ? t("sites.republish") : t("sites.publish")}
+        </Button>
+      </span>
+    );
+  }
   const label = published
     ? `${t("sites.published")} · ${site!.url.replace(/^https:\/\//, "")}`
     : site

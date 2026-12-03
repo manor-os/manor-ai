@@ -96,11 +96,16 @@ PROFILES: dict[str, CodeProjectProfile] = {
     ),
     "generic": CodeProjectProfile(
         id="generic",
-        description="Any source or data project: text files, data files, images, fonts, media and PDFs.",
+        description=(
+            "Any source or data project: text files, data files, images, fonts, media and PDFs. "
+            "publish_site gives it a public page: its own web page when it has one, else a page "
+            "that shows its files."
+        ),
         writable_extensions=_TEXT_EXTENSIONS | _BINARY_ASSET_EXTENSIONS,
         max_file_bytes=10 * 1024 * 1024,
         max_total_bytes=200 * 1024 * 1024,
         max_files=2000,
+        publish_targets=("site",),
     ),
     "release_package": CodeProjectProfile(
         id="release_package",
