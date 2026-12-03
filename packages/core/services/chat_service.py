@@ -1561,6 +1561,7 @@ async def stream_chat_response(
 
         async def _run_loop():
             nonlocal hitl_data, turn_recommendation
+            turn_forced_tool_calls = runtime_forced_tool_calls_for_turn(ctx, manual_skill_refs, message)
             # Loop rounds settle through the durable callbacks; the calls around
             # them (tools, compaction, completions) keep their automatic record.
             _billing_handle = runtime_set_callback_settled_billing_context(
@@ -1607,7 +1608,7 @@ async def stream_chat_response(
                     on_llm_usage_settled=settle_llm_call,
                     stream_handler=on_stream_event,
                     metadata=resolve_llm_metadata_from_context(ctx),
-                    forced_tool_calls=runtime_forced_tool_calls_for_turn(ctx, manual_skill_refs, message),
+                    forced_tool_calls=turn_forced_tool_calls,
                     is_cancelled=is_cancelled,
                     performance_run_id=runtime_performance_run_id(
                         runtime_run_id=runtime_run_id,
