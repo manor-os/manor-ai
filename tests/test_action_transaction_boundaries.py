@@ -100,33 +100,26 @@ async def test_webhook_releases_between_endpoints_and_rechecks_changes(
     await db_session.commit()
     seen = []
 
-    class Client:
-        def __init__(self, **kwargs):
-            pass
-
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            pass
-
-        async def post(self, url, **kwargs):
-            await assert_database_available(runtime, factory)
-            async with factory() as other:
-                prior = list((await other.scalars(select(WebhookDelivery).where(
-                    WebhookDelivery.endpoint_id.in_([endpoint.id for endpoint in endpoints]),
-                ))).all())
-                assert len(prior) == len(seen)
-                if disable_next:
-                    await other.execute(update(WebhookEndpoint).where(
-                        WebhookEndpoint.entity_id == entity_id, WebhookEndpoint.url != url,
-                    ).values(enabled=False))
-                    await other.commit()
-            seen.append(url)
-            return SimpleNamespace(status_code=200 if len(seen) == 1 else 503, text="")
+    async def send(endpoint, payload_bytes, event_type, delivery_id, **_kwargs):
+        # This suite owns transaction fencing; transport policy is exercised
+        # independently by the webhook delivery boundary tests.
+        url = endpoint.url
+        await assert_database_available(runtime, factory)
+        async with factory() as other:
+            prior = list((await other.scalars(select(WebhookDelivery).where(
+                WebhookDelivery.endpoint_id.in_([endpoint.id for endpoint in endpoints]),
+            ))).all())
+            assert len(prior) == len(seen)
+            if disable_next:
+                await other.execute(update(WebhookEndpoint).where(
+                    WebhookEndpoint.entity_id == entity_id, WebhookEndpoint.url != url,
+                ).values(enabled=False))
+                await other.commit()
+        seen.append(url)
+        return (200 if len(seen) == 1 else 503), ""
 
     monkeypatch.setattr(database, "async_session", factory)
-    monkeypatch.setattr(webhook_service.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(webhook_service, "_send_webhook", send)
     result = await webhook_service.deliver_event(entity_id, "task.failed", {})
     assert result == {"attempted": 1 if disable_next else 2, "delivered": 1, "failed": 0 if disable_next else 1}
     assert runtime.checked_out == 0

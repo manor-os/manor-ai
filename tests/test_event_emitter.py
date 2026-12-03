@@ -198,7 +198,7 @@ async def test_deliver_webhook_event_uses_committed_payload(monkeypatch):
 
     calls = []
 
-    async def fake_deliver_event(entity_id, event_type, payload):
+    async def fake_deliver_event(entity_id, event_type, payload, **_kwargs):
         calls.append((entity_id, event_type, payload))
 
     monkeypatch.setattr(webhook_service, "deliver_event", fake_deliver_event)
@@ -773,10 +773,12 @@ async def test_external_delivery_cancels_inactive_workspace_event(
 
 
 @pytest.mark.asyncio
-async def test_workspace_external_delivery_holds_lifecycle_lock_until_finish(
+async def test_a_workspace_can_be_locked_and_paused_while_its_event_is_being_sent(
     db_session,
     monkeypatch,
 ):
+    # Catches: delivery holding the Workspace row lock through a provider call (up to
+    # 10s per endpoint), which blocked every Workspace update and key-share lock meanwhile.
     from packages.core.database import async_session
     from packages.core.services import event_emitter
 
@@ -806,8 +808,6 @@ async def test_workspace_external_delivery_holds_lifecycle_lock_until_finish(
 
     provider_started = asyncio.Event()
     provider_release = asyncio.Event()
-    pause_waiting = asyncio.Event()
-    pause_acquired = asyncio.Event()
 
     async def blocked_webhook(*_args, **_kwargs):
         provider_started.set()
@@ -818,7 +818,6 @@ async def test_workspace_external_delivery_holds_lifecycle_lock_until_finish(
 
     async def pause_workspace():
         async with async_session() as db:
-            pause_waiting.set()
             workspace = (await db.execute(
                 select(Workspace)
                 .where(
@@ -827,7 +826,6 @@ async def test_workspace_external_delivery_holds_lifecycle_lock_until_finish(
                 )
                 .with_for_update()
             )).scalar_one()
-            pause_acquired.set()
             workspace.status = "paused"
             await db.commit()
 
@@ -840,19 +838,18 @@ async def test_workspace_external_delivery_holds_lifecycle_lock_until_finish(
             event_ids=(event_id,),
         )
     )
-    await asyncio.wait_for(provider_started.wait(), timeout=2)
-    pause = asyncio.create_task(pause_workspace())
-    await asyncio.wait_for(pause_waiting.wait(), timeout=2)
-    await asyncio.sleep(0.05)
-    assert not pause_acquired.is_set()
-
-    provider_release.set()
+    try:
+        await asyncio.wait_for(provider_started.wait(), timeout=2)
+        # The provider is still blocked: the pause must not wait for it.
+        await asyncio.wait_for(pause_workspace(), timeout=2)
+    finally:
+        provider_release.set()
     result = await asyncio.wait_for(delivery, timeout=2)
-    await asyncio.wait_for(pause, timeout=2)
 
     db_session.expire_all()
     entry = await db_session.get(EventLog, event_id)
     workspace = await db_session.get(Workspace, workspace_id)
+    # The send under way when the pause committed finishes.
     assert result["delivered"] == 1
     assert entry.external_delivery_status == NotificationOutboxStatus.DELIVERED.value
     assert workspace.status == "paused"
@@ -955,3 +952,86 @@ async def test_workspace_external_delivery_cancel_preserves_completed_sink(
             {"task_id": "task-workspace-partial"},
         ),
     ]
+
+
+@pytest.mark.asyncio
+async def test_outbox_retry_records_each_webhook_endpoint_and_skips_legacy_rows(db_session, monkeypatch):
+    # Catches: every endpoint receiving an event again when one of them failed (endpoint
+    # receipts not surviving to the next outbox attempt), the envelope or receipt attempt
+    # drifting from the claim's count, a receiver unable to deduplicate because the event id
+    # (body or X-Manor-Event-Id) changed between attempts or two sends shared a webhook_id,
+    # or rows already marked "webhook" sent again.
+    import json
+
+    from sqlalchemy import select
+
+    from packages.core.models.webhook import WebhookDelivery, WebhookEndpoint
+    from packages.core.services import event_emitter, webhook_service
+
+    entity_id = generate_ulid()
+    good, bad = generate_ulid(), generate_ulid()
+    event_id, legacy_id = generate_ulid(), generate_ulid()
+    now = datetime.now(timezone.utc)
+    db_session.add_all([
+        *[WebhookEndpoint(id=endpoint_id, entity_id=entity_id, url=f"https://hooks.example.com/{endpoint_id}")
+          for endpoint_id in (good, bad)],
+        EventLog(id=event_id, entity_id=entity_id, event_type="document.uploaded", payload={"document_id": "d"},
+                 external_delivery_status=NotificationOutboxStatus.PENDING.value, external_delivery_available_at=now),
+        EventLog(id=legacy_id, entity_id=entity_id, event_type="document.uploaded", payload={"document_id": "d"},
+                 external_delivery_status=NotificationOutboxStatus.PENDING.value, external_delivery_available_at=now,
+                 external_delivery_completed_sinks={"webhook": True}),
+    ])
+    await db_session.commit()
+    sent = []
+    webhook_ids = []
+    failing = {bad}
+
+    async def fake_send(endpoint, payload_bytes, event_type, delivery_id, *, event_id=None):
+        # event_id is what _send_webhook puts in X-Manor-Event-Id.
+        body = json.loads(payload_bytes)
+        sent.append((endpoint.id, body["event_id"], event_id, body["attempt"]))
+        webhook_ids.append(body["webhook_id"])
+        return (500 if endpoint.id in failing else 200), None
+
+    async def noop_external(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(webhook_service, "_send_webhook", fake_send)
+    monkeypatch.setattr(event_emitter, "deliver_task_external_event", noop_external)
+    first = await event_emitter.dispatch_due_external_events(event_ids=(event_id, legacy_id))
+    db_session.expire_all()
+    entry = await db_session.get(EventLog, event_id)
+    assert first["retried"] == 1 and first["delivered"] == 1
+    assert entry.external_delivery_completed_sinks == {f"webhook:{good}": True}
+
+    failing.clear()
+    await event_emitter.dispatch_due_external_events(
+        event_ids=(event_id,), when=entry.external_delivery_available_at + timedelta(seconds=1),
+    )
+    db_session.expire_all()
+    entry = await db_session.get(EventLog, event_id)
+    assert entry.external_delivery_status == NotificationOutboxStatus.DELIVERED.value
+    assert {f"webhook:{good}", f"webhook:{bad}", "webhook"} <= set(entry.external_delivery_completed_sinks)
+    assert sorted(sent) == sorted([
+        (good, event_id, event_id, 1), (bad, event_id, event_id, 1), (bad, event_id, event_id, 2),
+    ])
+    assert len(set(webhook_ids)) == len(sent)
+    receipts = (await db_session.scalars(
+        select(WebhookDelivery).where(WebhookDelivery.endpoint_id == bad).order_by(WebhookDelivery.attempt)
+    )).all()
+    assert [(receipt.attempt, receipt.status) for receipt in receipts] == [(1, "failed"), (2, "success")]
+
+
+@pytest.mark.asyncio
+async def test_webhook_facts_stay_out_of_the_activity_feed_and_the_raw_event_list(db_session):
+    # Catches: run and approval facts sent only to webhooks showing up as user activity (R9).
+    from packages.core.services.event_service import get_activity_feed, list_events
+
+    entity_id = generate_ulid()
+    await emit_in_session(db_session, entity_id, "workflow_run.failed", source="webhook_fact", notify=False)
+    await emit_in_session(db_session, entity_id, "task.created", source="tasks", notify=False)
+    await db_session.flush()
+
+    assert [item["event_type"] for item in await get_activity_feed(db_session, entity_id)] == ["task.created"]
+    rows, total = await list_events(db_session, entity_id)
+    assert [row.event_type for row in rows] == ["task.created"] and total == 1

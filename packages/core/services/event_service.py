@@ -3,11 +3,14 @@ from __future__ import annotations
 
 from typing import Optional
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.core.models.event import EventLog
 from packages.core.models.base import generate_ulid
+
+# Rows written only to be sent to webhooks (event_emitter.WEBHOOK_FACT_SOURCE) are not activity.
+_NOT_A_WEBHOOK_FACT = or_(EventLog.source.is_(None), EventLog.source != "webhook_fact")
 
 
 async def log_event(
@@ -39,8 +42,10 @@ async def list_events(
     offset: int = 0,
 ) -> tuple[list[EventLog], int]:
     """List events with optional filters."""
-    base = select(EventLog).where(EventLog.entity_id == entity_id)
-    count_q = select(func.count()).select_from(EventLog).where(EventLog.entity_id == entity_id)
+    base = select(EventLog).where(EventLog.entity_id == entity_id, _NOT_A_WEBHOOK_FACT)
+    count_q = select(func.count()).select_from(EventLog).where(
+        EventLog.entity_id == entity_id, _NOT_A_WEBHOOK_FACT,
+    )
 
     if event_type:
         base = base.where(EventLog.event_type == event_type)
@@ -155,7 +160,7 @@ async def get_activity_feed(
     """
     result = await db.execute(
         select(EventLog)
-        .where(EventLog.entity_id == entity_id)
+        .where(EventLog.entity_id == entity_id, _NOT_A_WEBHOOK_FACT)
         .order_by(EventLog.created_at.desc())
         .limit(limit)
     )

@@ -578,7 +578,7 @@ async def test_runtime_projection_delivers_document_event_after_commit(
     deliveries: list[tuple[str, dict]] = []
     delivery_complete = asyncio.Event()
 
-    async def capture_webhook(_entity_id, event_type, payload, *, db, before_send):
+    async def capture_webhook(_entity_id, event_type, payload, *, db, before_send, **_envelope):
         assert db is not None and before_send is not None
         assert _entity_id == entity_id
         deliveries.append((f"webhook:{event_type}", dict(payload)))

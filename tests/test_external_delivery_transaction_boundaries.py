@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from sqlalchemy import literal, select
+from sqlalchemy import literal, select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from test_action_transaction_boundaries import one_slot_db as one_slot_db
@@ -30,22 +30,24 @@ def install_runtime(monkeypatch, factory):
     monkeypatch.setattr(channel_credentials, "async_session", factory)
 
 
-async def queued_pause(observer_factory, workspace_id):
-    started, acquired = asyncio.Event(), asyncio.Event()
+async def pause_during_send(observer_factory, workspace_id, *, cancel_events=False):
+    """Pause the Workspace from another session while the provider call is still open.
 
-    async def pause():
-        async with observer_factory() as db:
-            started.set()
-            row = await db.scalar(select(Workspace).where(Workspace.id == workspace_id).with_for_update())
-            acquired.set()
-            row.status = "paused"
-            await db.commit()
-
-    task = asyncio.create_task(pause())
-    await asyncio.wait_for(started.wait(), 2)
-    await asyncio.sleep(0.03)
-    assert not acquired.is_set(), "Pause must wait until the active provider finishes"
-    return task
+    The pause locks and updates the Workspace row; it would wait for the whole
+    provider call if delivery held the row (or time out here). With
+    ``cancel_events`` it also cancels the Workspace's undelivered events, as
+    the pause route does.
+    """
+    async with observer_factory() as db:
+        row = await asyncio.wait_for(
+            db.scalar(select(Workspace).where(Workspace.id == workspace_id).with_for_update()), 2,
+        )
+        row.status = "paused"
+        if cancel_events:
+            await db.execute(update(EventLog).where(EventLog.workspace_id == workspace_id).values(
+                external_delivery_status="canceled", external_delivery_claim_token=None,
+            ))
+        await asyncio.wait_for(db.commit(), 2)
 
 
 def pending_event(workspace, event_type="document.uploaded", payload=None):
@@ -57,7 +59,7 @@ def pending_event(workspace, event_type="document.uploaded", payload=None):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("pause", [False, True])
+@pytest.mark.parametrize("pause", [None, "status", "cancel"])
 async def test_workspace_webhooks_share_one_slot_and_recheck_pause(db_session, one_slot_db, monkeypatch, pause):
     from packages.core.services import webhook_service
 
@@ -70,32 +72,26 @@ async def test_workspace_webhooks_share_one_slot_and_recheck_pause(db_session, o
     ]])
     await db_session.commit()
     observer = async_sessionmaker(db_session.bind, expire_on_commit=False)
-    calls, pauses = [], []
+    calls = []
 
-    class Client:
-        def __init__(self, **kwargs):
-            pass
+    async def send(endpoint, payload_bytes, event_type, delivery_id, **_kwargs):
+        # No connection, so no Workspace row lock, is held while a subscriber answers.
+        assert runtime.checked_out == 0
+        calls.append(endpoint.url)
+        if pause:
+            await pause_during_send(observer, workspace.id, cancel_events=pause == "cancel")
+        return 200, "ok"
 
-        async def __aenter__(self):
-            return self
-
-        async def __aexit__(self, *args):
-            pass
-
-        async def post(self, url, **kwargs):
-            assert runtime.checked_out == 1  # The required Workspace lock only.
-            calls.append(url)
-            if pause:
-                pauses.append(await queued_pause(observer, workspace.id))
-            return SimpleNamespace(status_code=200, text="ok")
-
-    monkeypatch.setattr(webhook_service.httpx, "AsyncClient", Client)
+    monkeypatch.setattr(webhook_service, "_send_webhook", send)
     result = await asyncio.wait_for(event_emitter.dispatch_due_external_events(event_ids=(entry.id,)), 3)
-    await asyncio.gather(*pauses)
-    assert result["canceled" if pause else "delivered"] == 1
+    # A send under way when the pause commits finishes; no later endpoint is sent. When the
+    # pause cancelled the event, the send's checkpoint finds the claim gone and leaves it cancelled.
+    assert result[{None: "delivered", "status": "canceled", "cancel": "stale"}[pause]] == 1
     assert len(calls) == (1 if pause else 2)
     assert runtime.checked_out == 0
     async with factory() as db:
+        saved = await db.get(EventLog, entry.id)
+        assert saved.external_delivery_status == {None: "delivered", "status": "canceled", "cancel": "canceled"}[pause]
         receipts = (await db.scalars(select(WebhookDelivery).join(WebhookEndpoint, WebhookEndpoint.id == WebhookDelivery.endpoint_id).where(
             WebhookEndpoint.entity_id == workspace.entity_id,
         ))).all()
@@ -125,17 +121,17 @@ async def test_task_event_fanout_commits_each_receipt_with_one_slot(db_session, 
     db_session.add_all([entity, workspace, task, channel, entry])
     await db_session.commit()
     observer = async_sessionmaker(db_session.bind, expire_on_commit=False)
-    calls, pauses = [], []
+    calls = []
 
     async def recipients(db, *args):
         await db.scalar(select(literal(1)))
         return task, [SimpleNamespace(id=str(n), email=f"slot-{n}@test.invalid") for n in range(2)]
 
     async def email(to, *args):
-        assert runtime.checked_out == (1 if scoped else 0)
+        assert runtime.checked_out == 0
         calls.append(to)
         if pause:
-            pauses.append(await queued_pause(observer, workspace.id))
+            await pause_during_send(observer, workspace.id)
         return True
 
     def lease(*args, **kwargs):
@@ -143,7 +139,7 @@ async def test_task_event_fanout_commits_each_receipt_with_one_slot(db_session, 
         return {"bot_token": "synthetic-token"}
 
     async def slack(*args):
-        assert runtime.checked_out == (1 if scoped else 0)
+        assert runtime.checked_out == 0
         calls.append("slack")
         return True
 
@@ -152,9 +148,8 @@ async def test_task_event_fanout_commits_each_receipt_with_one_slot(db_session, 
     monkeypatch.setattr(channel_credentials, "get_credential_service", lambda: SimpleNamespace(lease_channel_config=lease))
     monkeypatch.setattr(task_external_notifications, "_send_slack_bot_message", slack)
     result = await asyncio.wait_for(event_emitter.dispatch_due_external_events(event_ids=(entry.id,)), 3)
-    await asyncio.gather(*pauses)
     assert result["canceled" if pause else "delivered"] == 1
-    assert calls == (["slot-0@test.invalid"] if pause else ["slot-0@test.invalid", "slot-1@test.invalid", "slack"])
+    assert calls ==(["slot-0@test.invalid"] if pause else ["slot-0@test.invalid", "slot-1@test.invalid", "slack"])
     async with factory() as db:
         saved = await db.get(EventLog, entry.id)
         assert saved.external_delivery_completed_sinks["webhook"] is True
@@ -267,7 +262,7 @@ async def test_waiting_delivery_is_not_claimed_before_a_slot_is_available(db_ses
     started, release = asyncio.Event(), asyncio.Event()
 
     async def provider(entity_id, *args, **kwargs):
-        assert runtime.checked_out == 1
+        assert runtime.checked_out == 0
         if entity_id == workspaces[0].entity_id:
             started.set()
             await release.wait()
