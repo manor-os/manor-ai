@@ -27,6 +27,8 @@ from packages.core.ai.runtime.capability_bindings import (
     runtime_capability_binding_identity,
     validate_runtime_capability_binding,
 )
+from packages.core.change_log import CHANGE_REVERT_EVENT_PREFIX, operation_sides, record_operation_change
+from packages.core.change_origin import current_change_origin, person_decision, use_change_origin
 from packages.core.constants.goals import GoalStatus
 from packages.core.services.workspace_autonomy import PROACTIVITY_LEVELS, workspace_proactivity
 from packages.core.constants.agents import is_master_agent
@@ -1784,6 +1786,19 @@ def _upsert_capability_binding(
     return _merge_by_key(rows, binding, "binding_key")
 
 
+_PROJECTED_OPERATION_KEYS = frozenset({
+    "services", "goals", "rules", "automations", "evaluation", "knowledge_policy",
+    "capability_bindings", "skill_bindings", "integration_scope", "channel_config",
+    "processes", "strategist", "agent_mappings", "governance_policy", "budget_policy",
+    "heartbeat_policy", "immediate_tasks", "workflow_attachments", "knowledge", "governance",
+})
+
+
+def _operating_model_extras(model: Any) -> dict[str, Any]:
+    """The ``operating_model`` keys outside the projected lists (``app_view`` …)."""
+    return {key: value for key, value in _as_dict(model).items() if key not in _PROJECTED_OPERATION_KEYS}
+
+
 def _state_diff(base: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
     keys = (
         "services",
@@ -2257,6 +2272,30 @@ async def get_current_operation_state(
     return await _snapshot_workspace_state(db, workspace)
 
 
+def public_source_event(value: str | None) -> str | None:
+    """A caller's own source label. Only Manor marks a draft as the undo of a
+    change, by passing the reserved label to ``create_operation_draft`` itself."""
+    if str(value or "").strip().lower().startswith(CHANGE_REVERT_EVENT_PREFIX):
+        raise ValueError(
+            "source_event_id cannot say that this draft undoes a change. Leave it out or use your own label."
+        )
+    return value
+
+
+async def _undone_change_id(db: AsyncSession, draft: WorkspaceOperationDraft) -> str | None:
+    """The logged change this draft undoes: one of the same Workspace."""
+    source_event = str(draft.source_event_id or "")
+    if not source_event.startswith(CHANGE_REVERT_EVENT_PREFIX):
+        return None
+    from packages.core.models.automation_revision import AutomationRevision
+
+    return (await db.execute(select(AutomationRevision.id).where(
+        AutomationRevision.id == source_event[len(CHANGE_REVERT_EVENT_PREFIX):],
+        AutomationRevision.workspace_id == draft.workspace_id,
+        AutomationRevision.entity_id == draft.entity_id,
+    ))).scalar_one_or_none()
+
+
 async def create_operation_draft(
     db: AsyncSession,
     workspace_id: str,
@@ -2291,6 +2330,9 @@ async def create_operation_draft(
         ),
         workflow_ids={row["workflow_id"] for row in state.get("workflow_attachments") or []},
     )
+    staged_by = current_change_origin().as_json()
+    if origin_conversation_id:
+        staged_by["context"] = {**staged_by["context"], "conversation_id": origin_conversation_id}
     draft = WorkspaceOperationDraft(
         id=generate_ulid(),
         workspace_id=workspace.id,
@@ -2298,6 +2340,7 @@ async def create_operation_draft(
         created_by_user_id=user_id,
         source_event_id=source_event_id,
         origin_conversation_id=origin_conversation_id,
+        origin=staged_by,
         base_revision=int(workspace.operation_revision or 0),
         status=WorkspaceOperationDraftStatus.OPEN,
         current_state=_json_safe(state),
@@ -3192,6 +3235,19 @@ async def preview_operation_diff(
     return draft.diff
 
 
+async def _set_goal_status(db: AsyncSession, goal: Any, status: str) -> None:
+    """The Workspace row lists the goals it keeps; the goal's own row says what
+    became of this one."""
+    from packages.core.revisions import bump_revision
+
+    before = goal.status
+    goal.status = status
+    await bump_revision(
+        db, goal, patch={"status": status}, before={"status": before},
+        summary=f"Set the goal “{goal.title}” to {status.replace('_', ' ')}",
+    )
+
+
 async def _sync_goals_from_operation_state(
     db: AsyncSession,
     workspace: Workspace,
@@ -3391,7 +3447,7 @@ async def _sync_goals_from_operation_state(
                 GoalStatus.ACTIVE.value,
                 GoalStatus.ACHIEVED.value,
             }:
-                goal.status = status
+                await _set_goal_status(db, goal, status)
             if current_value is not None:
                 goal.current_value = current_value
             created += 1
@@ -3416,7 +3472,7 @@ async def _sync_goals_from_operation_state(
                 or goal.status != GoalStatus.ACTIVE.value
             ):
                 continue
-            goal.status = GoalStatus.PAUSED.value
+            await _set_goal_status(db, goal, GoalStatus.PAUSED.value)
             await remove_measurement_schedule(db, goal)
             paused += 1
 
@@ -4166,11 +4222,38 @@ async def apply_operation_draft(
     allowed_patch_operations: list[str] | None = None,
     origin_task_id: str | None = None,
 ) -> dict[str, Any] | None:
+    """Apply a reviewed draft. Every row it writes (goals, agents, the
+    Workspace change) carries this draft's id."""
+    with use_change_origin(context={"draft_id": draft_id}):
+        return await _apply_operation_draft(
+            db,
+            draft_id,
+            entity_id,
+            workspace_id,
+            user_id=user_id,
+            user_confirmation=user_confirmation,
+            expected_review_fingerprint=expected_review_fingerprint,
+            allowed_patch_operations=allowed_patch_operations,
+            origin_task_id=origin_task_id,
+        )
+
+
+async def _apply_operation_draft(
+    db: AsyncSession,
+    draft_id: str,
+    entity_id: str,
+    workspace_id: str,
+    *,
+    user_id: str | None = None,
+    user_confirmation: bool = False,
+    expected_review_fingerprint: str | None = None,
+    allowed_patch_operations: list[str] | None = None,
+    origin_task_id: str | None = None,
+) -> dict[str, Any] | None:
     """``origin_task_id``: the Task run applying the draft (host provenance).
 
-    Known gap: a draft a person applies from the UI (REST or the chat card)
-    has no origin, even when a Task run authored it. Recording that would
-    need a draft-origin column written when the draft is created.
+    The change row names the person or agent applying it; ``draft.origin``
+    names who staged it.
     """
     if not user_confirmation:
         raise OperationValidationError({
@@ -4373,6 +4456,25 @@ async def apply_operation_draft(
 
     workspace.operation_revision = int(workspace.operation_revision or 0) + 1
     draft.status = WorkspaceOperationDraftStatus.APPLIED
+    changes = _as_dict((applied_diff or {}).get("changes"))
+    change_before = {key: _as_dict(value).get("before") for key, value in changes.items()}
+    change_after = {key: _as_dict(value).get("after") for key, value in changes.items()}
+    # Attaching Flows edits app_view after the diff was taken; record what landed.
+    initial_extra = _operating_model_extras(current_state.get("operating_model"))
+    final_extra = _operating_model_extras(workspace.operating_model)
+    moved = sorted(
+        key for key in set(initial_extra) | set(final_extra)
+        if initial_extra.get(key) != final_extra.get(key)
+    )
+    change_before.pop("operating_model", None)
+    change_after.pop("operating_model", None)
+    if moved:
+        change_before["operating_model"] = {key: initial_extra.get(key) for key in moved}
+        change_after["operating_model"] = {key: final_extra.get(key) for key in moved}
+    await record_operation_change(
+        db, workspace, before=change_before, after=change_after, draft_id=draft.id,
+        reverts_change_id=await _undone_change_id(db, draft),
+    )
     draft.applied_at = _utcnow()
     draft.validation = validation
     draft.diff = applied_diff
@@ -4522,6 +4624,14 @@ async def repair_workspace_operation_runtime(
         or previous_agent_mappings != operating_model["agent_mappings"]
     ):
         workspace.operation_revision = int(workspace.operation_revision or 0) + 1
+        repaired_before, repaired_after = operation_sides(previous_operating_model, workspace.operating_model)
+        if previous_agent_mappings != operating_model["agent_mappings"]:
+            repaired_before["agent_mappings"] = previous_agent_mappings
+            repaired_after["agent_mappings"] = operating_model["agent_mappings"]
+        await record_operation_change(
+            db, workspace, before=repaired_before, after=repaired_after,
+            summary="Manor brought the Workspace's running setup back in line with its settings",
+        )
 
     invalidate(workspace.id)
     result = {
@@ -5032,16 +5142,17 @@ async def resolve_workspace_operation_review(
                 # may still commit the conversation. Roll back the whole
                 # apply if continuation validation rejects its final state.
                 async with db.begin_nested():
-                    result = await apply_operation_draft(
-                        db,
-                        review_draft_id,
-                        entity_id,
-                        review_workspace_id,
-                        user_id=user_id or None,
-                        user_confirmation=True,
-                        expected_review_fingerprint=expected_review_fingerprint,
-                        origin_task_id=origin_task_id,
-                    )
+                    with use_change_origin(**person_decision(user_id, conversation_id=conversation_id)):
+                        result = await apply_operation_draft(
+                            db,
+                            review_draft_id,
+                            entity_id,
+                            review_workspace_id,
+                            user_id=user_id or None,
+                            user_confirmation=True,
+                            expected_review_fingerprint=expected_review_fingerprint,
+                            origin_task_id=origin_task_id,
+                        )
             except OperationConflictError as exc:
                 return {
                     "status": "conflict",

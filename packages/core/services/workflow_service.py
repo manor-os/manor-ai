@@ -16,6 +16,14 @@ from packages.core.ai.workflow_import import import_workflow
 from packages.core.ai.workflow_import.model import CANONICAL_NODE_TYPES
 from packages.core.ai.workflow_failure import workflow_run_failure_headline
 from packages.core.contracts.json_schema import SchemaContractValidatorFactory
+from packages.core.execution_scope import (
+    TEST_WORKSPACE_KIND,
+    carry_run_mode,
+    run_context_for_capture,
+    run_mode_columns,
+    scope_for_run,
+    use_scope,
+)
 from packages.core.models.base import generate_ulid
 from packages.core.models.permission import Visibility
 from packages.core.models.user import User
@@ -27,6 +35,11 @@ from packages.core.models.workflow import (
     WorkflowTemplateInstallation,
 )
 from packages.core.models.workspace import Workspace
+from packages.core.services.url_secret_tokens import (
+    UrlSecretTokenInUseError,
+    new_url_secret_token,
+    require_strong_url_secret_token,
+)
 from packages.core.services.workflow_record_source import record_select_config_error
 from packages.core.services.viewer_language import (
     RUN_DISPLAY_I18N_KEY,
@@ -72,6 +85,7 @@ from packages.core.services.workflow_retry import (
     RETRY_CONTEXT_KEY,
     build_retry_context,
     merge_retry_evidence,
+    receipt_reusable,
     retry_target,
 )
 from packages.core.services.workflow_contracts import workflow_step_label
@@ -108,6 +122,54 @@ RUN_RESERVED_TRIGGER_FIELDS = {
     SUPPLIED_OUTPUT_KEY,
     RUN_DISPLAY_I18N_KEY,
 }
+
+
+def new_webhook_token() -> str:
+    """A new inbound webhook URL secret: 256 random bits, URL-safe.
+
+    The token alone starts the bound workflow, so it must not be guessable
+    from ids or creation time. Tokens already stored keep working: the inbound
+    route matches the stored value exactly, whatever its format.
+    """
+    return new_url_secret_token()
+
+
+async def _settle_webhook_token(
+    db: AsyncSession,
+    cfg: dict,
+    *,
+    trigger_type: str | None,
+    stored: str | None,
+    binding_id: str | None,
+) -> None:
+    """Fix ``cfg["webhook_token"]`` in place for a binding being saved.
+
+    Omitted: the stored token stays, or a webhook binding gets a new one. The
+    stored token sent back (a legacy ULID included) is accepted as is. Any
+    other value must be as strong as a generated token (400) and not already
+    used by another binding (409).
+    """
+    supplied = cfg.get("webhook_token")
+    if supplied is None or supplied == "":
+        cfg.pop("webhook_token", None)
+        if stored:
+            cfg["webhook_token"] = stored
+        elif trigger_type == "webhook":
+            cfg["webhook_token"] = new_webhook_token()
+        return
+    if stored and supplied == stored:
+        return
+    token = require_strong_url_secret_token(supplied, field="trigger_config.webhook_token")
+    query = select(WorkflowBinding.id).where(
+        WorkflowBinding.trigger_config["webhook_token"].astext == token,
+    )
+    if binding_id:
+        query = query.where(WorkflowBinding.id != binding_id)
+    if await db.scalar(query.limit(1)) is not None:
+        raise UrlSecretTokenInUseError(
+            "trigger_config.webhook_token is already used by another binding; "
+            "choose another or omit it to have one generated"
+        )
 
 
 def workflow_run_is_user_requested(run: WorkflowRun) -> bool:
@@ -248,6 +310,20 @@ class WorkflowInUseError(ValueError):
         )
         self.binding_ids = binding_ids
         self.scheduled_job_ids = scheduled_job_ids
+
+
+def _run_summary_page(page, *order):
+    """Summary rows of a filtered run query, chosen by id first.
+
+    The summary columns are read out of ``trigger_data``. Postgres computes
+    a query's columns for every row that matches before it sorts and cuts
+    the page, decompressing each matching run's trigger data once per
+    column; picking the page's ids first reads them only for the rows
+    returned.
+    """
+    return select(WorkflowRun).options(*_run_summary_options()).where(
+        WorkflowRun.id.in_(page.with_only_columns(WorkflowRun.id).order_by(*order)),
+    ).order_by(*order)
 
 
 def _run_summary_options():
@@ -522,6 +598,18 @@ def _validate_workflow_project_contracts(
                     "ignores; put the state changes in config.patch"
                 ),
             })
+        # The runner reads at most 100 projects a step; a larger limit fails every run (local 2026-11-20:
+        # a hand-written list with limit 1000 was saved, and the report it fed never ran).
+        limit = config.get("limit")
+        if operation in {"list", "lease_due"} and limit is not None and not (
+                isinstance(limit, int) and not isinstance(limit, bool) and 1 <= limit <= 100):
+            errors.append({
+                "code": "invalid_node_config",
+                "message": (
+                    f"Node '{qualified_id}' sets config.limit {limit!r}; a workflow_project {operation} reads "
+                    "1 to 100 projects a step. For more, page with after_id from the step's next_cursor"
+                ),
+            })
         stage, allowed = config.get("current_stage"), config.get("allowed_stages")
         # A patch moves the project only to a stage it allows; a run value is checked when it runs.
         if (operation == "patch" and isinstance(stage, str) and stage and "{{" not in stage
@@ -596,6 +684,13 @@ def _required_step_config_fields(step_type: str, config: dict) -> tuple[str, ...
                 and declaration.get("source") == "workflow_execution"
             ):
                 return ("declaration",)
+            grant_type = str(config.get("grant_type") or "").strip()
+            if grant_type == "planned_action_standing_v1":
+                return ("approval_step_id", "grant_type", "accounts")
+            if grant_type == "planned_action_v1":
+                # The scope is checked by normalize_planned_action_scope, and the
+                # consent is an approval wait, the owner's message or a standing grant.
+                return ("grant_type", "scopes") if "scopes" in config else ("grant_type", "project_id", "scope")
             return (
                 "approval_step_id",
                 "project_id",
@@ -605,6 +700,8 @@ def _required_step_config_fields(step_type: str, config: dict) -> tuple[str, ...
             )
         if operation == "revoke":
             return ("grant_id",)
+        if operation == "attach":
+            return ("project_id",)
         return ("operation",)
     if step_type == "browser_effect":
         required = ("record",)
@@ -861,7 +958,7 @@ def _validate_tool_operation_denylist(
 # ``config.operation``; any other value fails only once a run reaches it.
 STEP_OPERATIONS: dict[str, tuple[str, ...]] = {
     "workflow_project": ("create", "claim", "get", "list", "lease_due", "complete_lease", "patch", "delete"),
-    "workflow_action_grant": ("create", "revoke", "revoke_current"),
+    "workflow_action_grant": ("create", "attach", "find_standing", "revoke", "revoke_current"),
     "browser_effect": ("decide", "transition"),
 }
 _STEP_OPERATION_HINTS = {
@@ -1251,6 +1348,13 @@ def _validate_workflow_schema_contracts(
         _validate_step_expectations(qualified_id, node_type, config, errors)
         _validate_step_operation(qualified_id, node_type, config, errors)
         _validate_project_folder(qualified_id, node_type, config, errors)
+        if node_type == "wait":
+            from packages.core.services.workflow_contracts import validate_attention_context
+
+            try:
+                validate_attention_context(config)
+            except ValueError as exc:
+                errors.append({"code": "invalid_attention_context", "message": f"Node '{qualified_id}' {exc}"})
         for side in ("input", "output"):
             key = f"{side}_schema"
             schema = config.get(key)
@@ -1703,6 +1807,7 @@ async def query_workflows(
     categories: Sequence[str] | None = None,
     workspace_ids: Sequence[str] | None = None,
     created_by_ids: Sequence[str] | None = None,
+    readable_workspace_ids: set[str] | None = None,
     active: bool | None = None,
     created_after: str | datetime | None = None,
     created_before: str | datetime | None = None,
@@ -1715,6 +1820,11 @@ async def query_workflows(
 ) -> tuple[list[WorkflowDefinition], int]:
     """Query definitions with OR-within-field and AND-across-field semantics."""
     conditions = [WorkflowDefinition.entity_id == entity_id]
+    if readable_workspace_ids is not None:
+        conditions.append(or_(
+            WorkflowDefinition.workspace_id.is_(None),
+            WorkflowDefinition.workspace_id.in_(readable_workspace_ids),
+        ))
     search = str(query or "").strip()
     if search:
         pattern = f"%{search}%"
@@ -1834,6 +1944,9 @@ async def create_workflow(
     db.add(wf)
     await db.flush()
     await db.refresh(wf)
+    from packages.core.revisions import record_created
+
+    await record_created(db, wf, summary=f"Created the flow “{wf.name}”")
     schedule_workspace_translation(wf.workspace_id)
     return wf
 
@@ -1994,6 +2107,7 @@ async def update_workflow(
             before=wf.steps,
             after=kwargs["steps"],
         )
+    content_before = {key: getattr(wf, key) for key in _WORKFLOW_CONTENT_REVISION_FIELDS}
     content_patch: dict = {}
     for key, value in kwargs.items():
         if value is not None and hasattr(wf, key):
@@ -2029,7 +2143,11 @@ async def update_workflow(
         # M11: real content changes bump the config revision + audit row.
         from packages.core.revisions import bump_revision
 
-        await bump_revision(db, wf, patch=content_patch)
+        await bump_revision(
+            db, wf, patch=content_patch,
+            before={key: content_before.get(key) for key in content_patch},
+            summary=f"Changed the flow “{wf.name}”",
+        )
     await db.flush()
     await db.refresh(wf)
     schedule_workspace_translation(wf.workspace_id)
@@ -2090,6 +2208,9 @@ async def delete_workflow(db: AsyncSession, workflow_id: str, entity_id: str) ->
             WorkflowTemplateInstallation.workflow_id == workflow_id,
         )
     )).scalars().all())
+    from packages.core.revisions import record_deleted
+
+    await record_deleted(db, wf, summary=f"Deleted the flow “{wf.name}”")
     for source in sources:
         await db.delete(source)
     await db.delete(wf)
@@ -2122,9 +2243,11 @@ async def create_workflow_binding(
     :func:`schedule_workflow`, which creates a ScheduledJob.
     """
     cfg = dict(trigger_config or {})
-    # Webhook bindings get an auto-generated token (their inbound URL secret)
-    if trigger_type == "webhook" and not cfg.get("webhook_token"):
-        cfg["webhook_token"] = generate_ulid()
+    # Webhook bindings get an auto-generated token (their inbound URL secret);
+    # a caller-supplied one must be as strong and not in use elsewhere.
+    await _settle_webhook_token(
+        db, cfg, trigger_type=trigger_type, stored=None, binding_id=None,
+    )
 
     await lock_reusable_resource_reference(
         db,
@@ -2156,6 +2279,9 @@ async def create_workflow_binding(
     db.add(binding)
     await db.flush()
     await db.refresh(binding)
+    from packages.core.revisions import record_created
+
+    await record_created(db, binding, summary=f"Added the flow “{workflow.name}” to the Workspace")
     schedule_workspace_translation(binding.workspace_id)
     return binding
 
@@ -2249,6 +2375,10 @@ async def update_binding(
         entity_id=entity_id,
     )
     changes["workspace_id"] = effective_workspace_id
+    stored_webhook_token = (binding.trigger_config or {}).get("webhook_token")
+    from packages.core.revisions import WORKFLOW_BINDING_CONTENT_FIELDS, bump_revision, row_values
+
+    binding_before = row_values(binding, WORKFLOW_BINDING_CONTENT_FIELDS)
     for key in (
         "workflow_id", "workspace_id", "business_line", "name", "trigger_type",
         "trigger_config", "variables", "config", "enabled", "status",
@@ -2259,10 +2389,25 @@ async def update_binding(
         if value is None and key not in {"workspace_id", "business_line", "name"}:
             continue
         setattr(binding, key, value)
-    if binding.trigger_type == "webhook":
-        cfg = dict(binding.trigger_config or {})
-        cfg.setdefault("webhook_token", generate_ulid())
+    cfg = dict(binding.trigger_config or {})
+    # A trigger_config that omits the token keeps the stored one, so editing
+    # a binding never breaks the URL its callers already use.
+    await _settle_webhook_token(
+        db, cfg, trigger_type=binding.trigger_type,
+        stored=stored_webhook_token if isinstance(stored_webhook_token, str) else None,
+        binding_id=binding.id,
+    )
+    if cfg != dict(binding.trigger_config or {}):
         binding.trigger_config = cfg
+    binding_after = row_values(binding, WORKFLOW_BINDING_CONTENT_FIELDS)
+    binding_patch = {key: value for key, value in binding_after.items() if binding_before.get(key) != value}
+    if binding_patch:
+        # Binding edits change what a Workspace runs, so they move its revision too.
+        await bump_revision(
+            db, binding, patch=binding_patch,
+            before={key: binding_before.get(key) for key in binding_patch},
+            summary=f"Changed how the flow “{workflow.name}” runs in the Workspace",
+        )
     await db.flush()
     await db.refresh(binding)
     schedule_workspace_translation(binding.workspace_id)
@@ -2273,6 +2418,9 @@ async def delete_binding(db: AsyncSession, binding_id: str, entity_id: str) -> b
     binding = await get_binding(db, binding_id, entity_id)
     if not binding:
         return False
+    from packages.core.revisions import record_deleted
+
+    await record_deleted(db, binding, summary="Took a flow off the Workspace")
     await db.delete(binding)
     await db.flush()
     return True
@@ -2517,6 +2665,22 @@ def _workflow_display_metadata(workflow: WorkflowDefinition) -> dict:
     return metadata
 
 
+async def _only_workspace_binding(db: AsyncSession, workflow_id: str, workspace_id: str | None) -> str | None:
+    """The Workspace's one Flow of a definition, to name a run that was started without saying which.
+
+    A run started from chat or an API call names no binding, and showed on the App page under the
+    definition's technical name ("daily_operations_report", local 2026-11-20). Only the name is taken:
+    the run still belongs to no binding.
+    """
+    if not workspace_id:
+        return None
+    found = list((await db.execute(
+        select(WorkflowBinding.id).where(
+            WorkflowBinding.workflow_id == workflow_id, WorkflowBinding.workspace_id == workspace_id).limit(2)
+    )).scalars())
+    return found[0] if len(found) == 1 else None
+
+
 async def _name_run_after_binding(db: AsyncSession, trigger_data: dict, binding_id: str | None) -> None:
     """A run started from a Workspace's Flow is shown by that Flow's name.
 
@@ -2566,15 +2730,33 @@ def _snapshot_display_metadata(snapshot: dict) -> dict:
         metadata[RUN_DISPLAY_I18N_KEY] = translations
     return metadata
 
+def without_platform_run_names(values: dict | None) -> dict:
+    """Run variables or a trigger payload as an author or caller may supply them.
+
+    Names starting with ``__`` are the platform's own run context (for example
+    ``__preapproved``, the scheduler's record of a person's answer to this
+    run's approval waits). Written into a workflow, a binding, a request or a
+    webhook body they would approve the run without that person.
+    """
+    if not isinstance(values, dict):
+        return {}
+    return {key: value for key, value in values.items() if not str(key).startswith("__")}
+
+
+def without_reserved_trigger_fields(values: dict | None) -> dict:
+    """Trigger values from a caller or an author's inputs, without the fields only the server writes."""
+    return {
+        key: deepcopy(value)
+        for key, value in (values or {}).items()
+        if key not in RUN_RESERVED_TRIGGER_FIELDS
+    }
+
+
 def _attempt_trigger_data(
     workflow: WorkflowDefinition,
     trigger_data: dict | None,
 ) -> dict:
-    data = {
-        key: deepcopy(value)
-        for key, value in (trigger_data or {}).items()
-        if key not in RUN_RESERVED_TRIGGER_FIELDS
-    }
+    data = without_reserved_trigger_fields(trigger_data)
     data["_workflow_definition_version"] = int(workflow.version or 1)
     data["_workflow_definition_fingerprint"] = workflow_definition_fingerprint(workflow)
     data.update(_workflow_display_metadata(workflow))
@@ -2656,6 +2838,57 @@ def retry_inherited_step_ids(
         for step_id in ancestors
         if (prior_results.get(step_id) or {}).get("status") == "completed"
     }
+
+
+async def _receipt_producer_steps(
+    db: AsyncSession,
+    workflow: WorkflowDefinition,
+    prior: WorkflowRun,
+    holder_run_ids: dict[str, str],
+    step_ids: list[str],
+    *,
+    loaded: dict[str, WorkflowRun],
+) -> dict[str, dict | None]:
+    """The step definition that made each reused result, or ``None`` if unknown.
+
+    A retry copies the results it reuses into the new attempt, so the attempt
+    holding a result (``holder_run_ids``) may not be the one that ran the step.
+    Each attempt's recovery context names where its copies came from; follow it
+    back to the attempt that ran the step and read that attempt's frozen
+    definition. Legacy attempts without one give ``None``.
+    """
+    runs = dict(loaded)
+
+    async def load(run_id: str) -> WorkflowRun | None:
+        if run_id not in runs:
+            runs[run_id] = await db.scalar(select(WorkflowRun).where(
+                WorkflowRun.id == run_id,
+                WorkflowRun.entity_id == prior.entity_id,
+                WorkflowRun.workflow_id == prior.workflow_id,
+            ))
+        return runs[run_id]
+
+    producers: dict[str, dict | None] = {}
+    for step_id in step_ids:
+        producers[step_id] = None
+        run_id, hops = holder_run_ids.get(step_id), 0
+        while run_id and hops < RUN_FAMILY_MAX_RUNS:
+            run = await load(run_id)
+            if run is None:
+                break
+            context = (run.trigger_data or {}).get(RETRY_CONTEXT_KEY)
+            context = context if isinstance(context, dict) else {}
+            origin = (context.get("source_run_ids") or {}).get(step_id)
+            if step_id in (context.get("inherited_step_ids") or []) and origin and origin != run.id:
+                run_id, hops = str(origin), hops + 1
+                continue
+            snapshot = execution_snapshot_for_run(workflow, run)
+            if snapshot is not None:
+                producers[step_id] = next((
+                    step for step in snapshot["steps"] if str(step.get("id") or "") == step_id
+                ), None)
+            break
+    return producers
 
 
 def _is_declarative_workflow_schema(value: object) -> bool:
@@ -3228,6 +3461,9 @@ async def start_workflow(
     binding_id: str | None = None,
     trigger_source: str = "manual",
     trusted_runtime_context: dict | None = None,
+    execution_mode: str = "live",
+    test_run_id: str | None = None,
+    capture: str = "summary",
 ) -> WorkflowRun:
     """Start a new workflow run."""
     await lock_reusable_resource_reference(
@@ -3272,9 +3508,8 @@ async def start_workflow(
     )
 
     # Merge workflow-level default variables with runtime overrides
-    merged_vars = dict(wf.variables or {})
-    if variables:
-        merged_vars.update(variables)
+    merged_vars = without_platform_run_names(wf.variables)
+    merged_vars.update(without_platform_run_names(variables))
     from packages.core.services.workspace_workflow_router import (
         apply_declared_run_input_defaults,
         apply_declared_run_input_values,
@@ -3289,9 +3524,10 @@ async def start_workflow(
     first_step_id = require_entry_step_id(steps)
     _require_runtime_workflow(wf)
     attempt_trigger_data = _attempt_trigger_data(wf, trigger_data)
-    await _name_run_after_binding(db, attempt_trigger_data, binding_id)
-    if trusted_runtime_context:
-        attempt_trigger_data["_workflow_runtime_context"] = deepcopy(trusted_runtime_context)
+    await _name_run_after_binding(
+        db, attempt_trigger_data, binding_id or await _only_workspace_binding(db, wf.id, workspace_id or wf.workspace_id))
+    if runtime_context := run_context_for_capture(trusted_runtime_context, capture):
+        attempt_trigger_data["_workflow_runtime_context"] = runtime_context
     if started_by and trigger_source in MANUAL_WORKFLOW_TRIGGER_SOURCES:
         attempt_trigger_data["_workspace_user_request"] = {"user_id": started_by}
 
@@ -3303,6 +3539,7 @@ async def start_workflow(
         workspace_id=effective_workspace_id,
         binding_id=binding_id,
         trigger_source=trigger_source,
+        **run_mode_columns(execution_mode=execution_mode, test_run_id=test_run_id, capture=capture),
         lineage_root_run_id=run_id,
         lineage_is_legacy=False,
         attempt_number=1,
@@ -3340,6 +3577,9 @@ async def start_workflow_from_binding(
     execution_workspace_id: str | None = None,
     user_requested: bool = False,
     trusted_runtime_context: dict | None = None,
+    execution_mode: str = "live",
+    test_run_id: str | None = None,
+    capture: str = "summary",
 ) -> WorkflowRun:
     """Start a run from a binding, resolving its run context.
 
@@ -3393,10 +3633,11 @@ async def start_workflow_from_binding(
         workspace_id=effective_workspace_id,
     )
 
-    merged_vars = dict(wf.variables or {})
-    merged_vars.update(binding.variables or {})
-    if variables:
-        merged_vars.update(variables)
+    # The trigger payload below is the one place platform names may arrive: the
+    # scheduler builds it. Routes strip them from a caller's trigger payload.
+    merged_vars = without_platform_run_names(wf.variables)
+    merged_vars.update(without_platform_run_names(binding.variables))
+    merged_vars.update(without_platform_run_names(variables))
     # Make the trigger payload (webhook body / event data) usable inside the
     # workflow — both flattened as {{field}} and grouped under {{trigger}}.
     if isinstance(trigger_data, dict) and trigger_data:
@@ -3413,8 +3654,8 @@ async def start_workflow_from_binding(
     _require_runtime_workflow(wf)
     attempt_trigger_data = _attempt_trigger_data(wf, trigger_data)
     await _name_run_after_binding(db, attempt_trigger_data, binding.id)
-    if trusted_runtime_context:
-        attempt_trigger_data["_workflow_runtime_context"] = deepcopy(trusted_runtime_context)
+    if runtime_context := run_context_for_capture(trusted_runtime_context, capture):
+        attempt_trigger_data["_workflow_runtime_context"] = runtime_context
     if started_by and (
         user_requested or (trigger_source or binding.trigger_type) in MANUAL_WORKFLOW_TRIGGER_SOURCES
     ):
@@ -3430,6 +3671,7 @@ async def start_workflow_from_binding(
         workspace_id=effective_workspace_id,
         binding_id=binding.id,
         trigger_source=trigger_source or binding.trigger_type,
+        **run_mode_columns(execution_mode=execution_mode, test_run_id=test_run_id, capture=capture),
         lineage_root_run_id=run_id,
         lineage_is_legacy=False,
         attempt_number=1,
@@ -3789,7 +4031,9 @@ async def stalled_run_restart(db: AsyncSession, run: WorkflowRun) -> tuple[Workf
     if not workflow_run_stalled(run) or workflow_run_restarted_as(run) or not run.binding_id:
         return None
     binding = await get_binding(db, run.binding_id, run.entity_id)
-    workflow = await get_workflow(db, run.workflow_id, run.entity_id)
+    # The Flow the Workspace runs now: an upgrade that copied a shared Flow
+    # moved the binding to the copy and left the run's own Flow as it was.
+    workflow = await get_workflow(db, binding.workflow_id, run.entity_id) if binding is not None else None
     if binding is None or workflow is None:
         return None
     snapshot = run.definition_snapshot if isinstance(run.definition_snapshot, dict) else {}
@@ -3844,6 +4088,7 @@ async def restart_stalled_run(
         db, binding=binding, user=user, variables=inputs, trigger_data=trigger,
         workspace_scoped=bool(binding.workspace_id),
     )
+    carry_run_mode(run, locked)
     locked.trigger_data = {**previous, STALLED_RESTARTED_KEY: run.id}
     await project_workflow_run_status(db, run=locked)
     return run, launched
@@ -4403,12 +4648,45 @@ async def retry_workflow_run(
         retry_evidence.executed_results[sid] = settled
         retry_evidence.step_results[sid] = deepcopy(settled)
         retry_evidence.source_run_ids[sid] = prior.id
+    explicit_checkpoint = bool(from_step_id) and retry_step_id == str(from_step_id).strip()
+    added_step_ids = set(workflow_steps) - set(source_steps) if use_current else set()
     retry_context = build_retry_context(
         execution_workflow.steps or [], retry_evidence.step_results, retry_step_id,
         # A terminal target the resolver replaced is not the caller's checkpoint.
-        explicit_checkpoint=bool(from_step_id) and retry_step_id == str(from_step_id).strip(),
-        added_step_ids=set(workflow_steps) - set(source_steps) if use_current else (),
+        explicit_checkpoint=explicit_checkpoint,
+        added_step_ids=added_step_ids,
     )
+    # A result is reused only for the step that made it. One edited since (on
+    # this definition, or before an earlier attempt copied it forward) runs
+    # again, and so does everything after it, unless that would run a step
+    # that already acted outside Manor: then the results are kept, as before.
+    settled_step_ids = {
+        item["step_id"] for item in (review_audit, supplied_audit) if item
+    }
+    producers = await _receipt_producer_steps(
+        db, workflow, prior, retry_evidence.source_run_ids,
+        [sid for sid in retry_context["inherited_step_ids"] if sid not in settled_step_ids],
+        loaded={run.id: run for run in evidence_runs},
+    )
+    changed_step_ids = {
+        sid for sid, produced_by in producers.items()
+        if not receipt_reusable(produced_by, workflow_steps.get(sid))
+    }
+    if changed_step_ids:
+        from packages.core.ai.runtime.outcome import attempt_forbids_replay
+
+        rerun_results = {
+            **retry_evidence.step_results, **{sid: {"status": "invalidated"} for sid in changed_step_ids},
+        }
+        rerun_context = build_retry_context(
+            execution_workflow.steps or [], rerun_results, retry_step_id,
+            explicit_checkpoint=explicit_checkpoint,
+            added_step_ids=added_step_ids | changed_step_ids,
+        )
+        rerun = set(retry_context["inherited_step_ids"]) - set(rerun_context["inherited_step_ids"])
+        if not any(attempt_forbids_replay(retry_evidence.executed_results.get(sid)) for sid in rerun):
+            retry_evidence.step_results = rerun_results
+            retry_context = rerun_context
     accepted_step_id = (
         review_audit["step_id"] if review_audit and review_audit["decision"] == "applied"
         else supplied_audit["step_id"] if supplied_audit else None
@@ -4523,7 +4801,9 @@ async def retry_workflow_run(
     if isinstance(prior_runtime_context, dict):
         # Retry is a server-owned continuation of this durable run. Preserve
         # its frozen Runtime scope after public trigger sanitization above.
-        retry_trigger["_workflow_runtime_context"] = deepcopy(prior_runtime_context)
+        retry_trigger["_workflow_runtime_context"] = run_context_for_capture(
+            prior_runtime_context, scope_for_run(prior).capture,
+        )
     retry_execution_snapshot = (
         build_execution_snapshot(workflow, fingerprint=current_fingerprint)
         if use_current
@@ -4566,6 +4846,7 @@ async def retry_workflow_run(
         workspace_id=prior.workspace_id,
         binding_id=prior.binding_id,
         trigger_source=prior.trigger_source,
+        **run_mode_columns(prior),
         retry_of_run_id=prior.id,
         retry_from_step_id=retry_step_id,
         lineage_root_run_id=lineage_root_run_id,
@@ -4595,6 +4876,153 @@ async def retry_workflow_run(
     await db.flush()
     await db.refresh(retry)
     return retry
+
+
+class WorkflowRevisionError(ValueError):
+    """Why a finished run's result cannot be revised; ``status_code`` is the HTTP status it maps to."""
+
+    def __init__(self, message: str, status_code: int):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+async def revise_finished_run(
+    db: AsyncSession,
+    *,
+    run: WorkflowRun,
+    user_id: str,
+    notes: str,
+    unit_versions: dict | None = None,
+) -> WorkflowRun:
+    """Start the next version of a finished run's result, as its Workflow's ``production.revise`` declares.
+
+    The new version starts from the first declared step the run reached, with
+    the person's notes and the unit versions they picked; the earlier version
+    stays in the run's history. Only the latest version can be revised. The
+    caller checks run control, commits, and enqueues the returned run.
+    Raises ``WorkflowRevisionError`` with the status the refusal maps to.
+    """
+    from packages.core.services.workflow_production import production_revision_inputs, workflow_production_config
+
+    if run.status != "completed":
+        raise WorkflowRevisionError("Only a finished run can be revised", 409)
+    # A later attempt that was cancelled made nothing, so this is still the latest version.
+    latest = await latest_workflow_run_family_attempt(db, run)
+    if latest.id != run.id and latest.status != "cancelled":
+        raise WorkflowRevisionError("A newer version of this run already exists", 409)
+    steps = await db.scalar(select(WorkflowDefinition.steps).where(
+        WorkflowDefinition.id == run.workflow_id, WorkflowDefinition.entity_id == run.entity_id,
+    ))
+    revise = (workflow_production_config(steps) or {}).get("revise")
+    if not revise:
+        raise WorkflowRevisionError("This Workflow does not declare how its result is revised", 400)
+    notes = str(notes or "").strip()
+    versions = {str(unit)[:128]: str(job)[:64] for unit, job in (unit_versions or {}).items() if str(job).strip()}
+    if not revise.get("versions_input"):
+        # Picked versions reach the next version only through the input the
+        # Workflow declares for them; dropped silently, a versions-only change
+        # would read as no change and remake the whole result.
+        if versions and not notes:
+            raise WorkflowRevisionError("This Workflow does not take picked unit versions; say what should change", 400)
+        versions = {}
+    if not notes and not versions:
+        raise WorkflowRevisionError("Say what should change, or pick new versions of its units", 400)
+    # The first of the declared steps this run reached; a later version reuses
+    # what came before it on the path the run actually took.
+    reached = run.step_results or {}
+    from_step = next((step for step in revise["from_step"] if step in reached), None)
+    if from_step is None:
+        raise WorkflowRevisionError("This run did not reach the step its revisions start from", 409)
+    variables = production_revision_inputs(revise, run.variables or {}, notes=notes, unit_versions=versions)
+    try:
+        return await retry_workflow_run(
+            db, run_id=run.id, entity_id=run.entity_id, started_by=user_id,
+            from_step_id=from_step, variables=variables,
+            owner_run_id=run.id, expected_owner_run_id=latest.id, expected_owner_status=latest.status,
+            definition="current", revision=True,
+        )
+    except ValueError as exc:
+        message = str(exc)
+        raise WorkflowRevisionError(
+            message, 409 if "newer" in message.lower() or "blocked" in message.lower() else 400,
+        ) from exc
+
+
+async def workflow_result_version_number(db: AsyncSession, run: WorkflowRun) -> int:
+    """Which version of its result ``run`` makes: 1 + the finished runs before it in its family."""
+    root_id = run.lineage_root_run_id or run.id
+    earlier = await db.scalar(select(func.count()).select_from(WorkflowRun).where(
+        WorkflowRun.entity_id == run.entity_id,
+        or_(WorkflowRun.id == root_id, WorkflowRun.lineage_root_run_id == root_id),
+        WorkflowRun.status == "completed",
+        WorkflowRun.attempt_number < run.attempt_number,
+    ))
+    return int(earlier or 0) + 1
+
+
+async def revise_review_on_current_workflow(
+    db: AsyncSession,
+    *,
+    run: WorkflowRun,
+    step_id: str,
+    choice: str,
+    note: str | None,
+    user_id: str,
+) -> WorkflowRun | None:
+    """A change asked at a review of a run whose Workflow changed since it started: its next version, on the Workflow as it is now.
+
+    A paused run answers from the steps it froze, so a kind of change its
+    Workflow learned since would never reach it. When the review sends the
+    work back (its ``revise_from``) and the Workflow declares how its result is
+    revised (``production.revise``), the paused run is set aside (cancelled,
+    pointing at its successor) and the next version starts from that
+    declaration with the note, as a finished run's revision does. Returns the
+    new run, or None when the run's own revision applies (its Workflow is
+    unchanged, the review does not revise, or nothing is declared). The
+    caller commits, enqueues the new run, and finalizes the set-aside one.
+    """
+    from packages.core.ai.workflow_runner import _DEFAULT_REVISION_CHOICES, mark_workflow_terminal_effects_pending
+    from packages.core.constants.task import CancelSource
+    from packages.core.services.workflow_production import production_revision_inputs, workflow_production_config
+    from packages.core.services.workflow_run_control import CONTROL_KEY, cancel_run
+
+    note = str(note or "").strip()
+    # A retry asked by someone else runs the starter's frozen Workflow (see retry_workflow_run).
+    if run.status != "paused" or run.current_step_id != step_id or not note or str(run.started_by or "") != str(user_id):
+        return None
+    # A subworkflow answers to its parent, which waits on its result: it keeps its frozen flow here.
+    if (run.trigger_data or {}).get("parent_run_id"):
+        return None
+    workflow = await get_workflow(db, run.workflow_id, run.entity_id)
+    snapshot = execution_snapshot_for_run(workflow, run) if workflow is not None else None
+    if snapshot is None or str(snapshot.get("fingerprint") or "") == workflow_definition_fingerprint(workflow):
+        return None
+    frozen = next((step for step in snapshot.get("steps") or []
+                   if isinstance(step, dict) and str(step.get("id") or "") == step_id), None)
+    config = frozen.get("config") if isinstance(frozen, dict) and isinstance(frozen.get("config"), dict) else {}
+    choices = {str(value).strip().lower() for value in config.get("revise_choices") or _DEFAULT_REVISION_CHOICES}
+    if not str(config.get("revise_from") or "").strip() or str(choice or "").strip().lower() not in choices:
+        return None
+    revise = (workflow_production_config(workflow.steps) or {}).get("revise")
+    if not revise:
+        return None
+    from_step = next((step for step in revise["from_step"] if step in (run.step_results or {})), None)
+    if from_step is None:
+        return None
+    variables = production_revision_inputs(revise, run.variables or {}, notes=note, unit_versions={})
+    cancel_run(run, actor_id=user_id, source=CancelSource.SYSTEM)
+    revised = await retry_workflow_run(
+        db, run_id=run.id, entity_id=run.entity_id, started_by=user_id,
+        from_step_id=from_step, variables=variables,
+        owner_run_id=run.id, expected_owner_run_id=run.id, expected_owner_status="cancelled",
+        definition="current", revision=True,
+    )
+    control = dict((run.trigger_data or {}).get(CONTROL_KEY) or {})
+    control["superseded_by_run_id"] = revised.id
+    run.trigger_data = {**dict(run.trigger_data or {}), CONTROL_KEY: control}
+    mark_workflow_terminal_effects_pending(run)
+    await db.flush()
+    return revised
 
 
 async def _refresh_completed_foreach_retries(
@@ -4989,6 +5417,17 @@ async def _transfer_retry_project_leases(
         )
 
 
+def top_level_run_condition():
+    """Runs whose lineage root was not started by a parent run (no sub-workflow or foreach child)."""
+    lineage_root = aliased(WorkflowRun)
+    nested_lineage = select(lineage_root.id).where(
+        lineage_root.id == func.coalesce(WorkflowRun.lineage_root_run_id, WorkflowRun.id),
+        lineage_root.entity_id == WorkflowRun.entity_id,
+        lineage_root.trigger_data["parent_run_id"].as_string().is_not(None),
+    ).exists()
+    return ~nested_lineage
+
+
 async def list_runs(
     db: AsyncSession,
     entity_id: str,
@@ -5004,58 +5443,25 @@ async def list_runs(
     app_action: str | None = None,
     include_unlabelled: bool = False,
 ) -> list[WorkflowRun]:
-    q = select(WorkflowRun).where(
-        WorkflowRun.entity_id == entity_id,
-        _NOT_A_NODE_TEST,
+    if include_unbound and (not binding_id or not workflow_id):
+        raise ValueError("Unbound history requires a binding and workflow")
+    rows, _ = await query_runs(
+        db,
+        entity_id,
+        workflow_ids=[workflow_id] if workflow_id else None,
+        workspace_ids=[workspace_id] if workspace_id else None,
+        binding_ids=[binding_id] if binding_id else None,
+        statuses=[status] if status else None,
+        readable_workspace_ids=readable_workspace_ids,
+        summary=summary,
+        limit=limit,
+        top_level_only=top_level_only,
+        include_unbound=include_unbound,
+        app_action=app_action,
+        include_unlabelled=include_unlabelled,
+        include_count=False,
     )
-    if app_action:
-        # One Flow can back several App entries; each lists the runs it started.
-        started_from = WorkflowRun.trigger_data[WORKSPACE_APP_ACTION_KEY].as_string()
-        q = q.where(or_(started_from == app_action, started_from.is_(None)) if include_unlabelled
-                    else started_from == app_action)
-    if summary:
-        q = q.options(*_run_summary_options())
-    if top_level_only:
-        lineage_root = aliased(WorkflowRun)
-        nested_lineage = select(lineage_root.id).where(
-            lineage_root.id == func.coalesce(
-                WorkflowRun.lineage_root_run_id,
-                WorkflowRun.id,
-            ),
-            lineage_root.entity_id == WorkflowRun.entity_id,
-            lineage_root.trigger_data["parent_run_id"].as_string().is_not(None),
-        ).exists()
-        q = q.where(~nested_lineage)
-    if readable_workspace_ids is not None:
-        q = q.where(or_(
-            WorkflowRun.workspace_id.is_(None),
-            WorkflowRun.workspace_id.in_(readable_workspace_ids),
-        ))
-    if include_unbound:
-        if not binding_id or not workflow_id:
-            raise ValueError("Unbound history requires a binding and workflow")
-        q = q.where(or_(
-            and_(
-                WorkflowRun.binding_id == binding_id,
-                WorkflowRun.workflow_id == workflow_id,
-            ),
-            and_(
-                WorkflowRun.binding_id.is_(None),
-                WorkflowRun.workflow_id == workflow_id,
-                WorkflowRun.trigger_source == "manual",
-            ),
-        ))
-    elif workflow_id:
-        q = q.where(WorkflowRun.workflow_id == workflow_id)
-    if workspace_id:
-        q = q.where(WorkflowRun.workspace_id == workspace_id)
-    if binding_id and not include_unbound:
-        q = q.where(WorkflowRun.binding_id == binding_id)
-    if status:
-        q = q.where(WorkflowRun.status == status)
-    q = q.order_by(WorkflowRun.created_at.desc()).limit(limit)
-    result = await db.execute(q)
-    return list(result.scalars().all())
+    return rows
 
 
 async def query_runs(
@@ -5082,18 +5488,43 @@ async def query_runs(
     summary: bool = False,
     limit: int | None = 50,
     offset: int = 0,
-) -> tuple[list[WorkflowRun], int]:
-    """Query runs with all predicates applied before deterministic pagination."""
+    after_key: tuple[datetime, str] | None = None,
+    top_level_only: bool = False,
+    app_action: str | None = None,
+    include_unlabelled: bool = False,
+    include_unbound: bool = False,
+    include_test: bool = False,
+    include_count: bool = True,
+) -> tuple[list[WorkflowRun], int | None]:
+    """Query runs with all predicates applied before deterministic pagination.
+
+    ``after_key`` is the ``(created_at, id)`` of the last run on the previous
+    page; the next page starts strictly after it. ``include_unbound`` also lists
+    manual runs of the one Workflow that were started without a binding.
+    """
     conditions = [WorkflowRun.entity_id == entity_id]
     if readable_workspace_ids is not None:
         conditions.append(or_(
             WorkflowRun.workspace_id.is_(None),
             WorkflowRun.workspace_id.in_(readable_workspace_ids),
         ))
+    if include_unbound:
+        binding_values = _workflow_query_values(binding_ids)
+        workflow_values = _workflow_query_values(workflow_ids)
+        if len(binding_values) != 1 or len(workflow_values) != 1:
+            raise ValueError("Unbound history requires a binding and workflow")
+        conditions.append(or_(
+            and_(WorkflowRun.binding_id == binding_values[0], WorkflowRun.workflow_id == workflow_values[0]),
+            and_(
+                WorkflowRun.binding_id.is_(None),
+                WorkflowRun.workflow_id == workflow_values[0],
+                WorkflowRun.trigger_source == "manual",
+            ),
+        ))
     for column, values, lowercase in (
-        (WorkflowRun.workflow_id, workflow_ids, False),
+        (WorkflowRun.workflow_id, None if include_unbound else workflow_ids, False),
         (WorkflowRun.workspace_id, workspace_ids, False),
-        (WorkflowRun.binding_id, binding_ids, False),
+        (WorkflowRun.binding_id, None if include_unbound else binding_ids, False),
         (WorkflowRun.status, statuses, True),
         (WorkflowRun.trigger_source, trigger_sources, True),
         (WorkflowRun.started_by, started_by_ids, False),
@@ -5123,16 +5554,41 @@ async def query_runs(
             field_name,
         )
     conditions.append(_NOT_A_NODE_TEST)
-    page = select(WorkflowRun).where(*conditions)
-    if summary:
-        page = page.options(*_run_summary_options())
-    page = page.order_by(WorkflowRun.created_at.desc(), WorkflowRun.id.desc())
+    if app_action:
+        # One Flow can back several App entries; each lists the runs it started.
+        started_from = WorkflowRun.trigger_data[WORKSPACE_APP_ACTION_KEY].as_string()
+        conditions.append(
+            or_(started_from == app_action, started_from.is_(None)) if include_unlabelled
+            else started_from == app_action
+        )
+    if top_level_only:
+        conditions.append(top_level_run_condition())
+    if not include_test:
+        conditions.append(WorkflowRun.execution_mode == "live")
+        conditions.append(or_(
+            WorkflowRun.workspace_id.is_(None),
+            ~select(Workspace.id).where(
+                Workspace.id == WorkflowRun.workspace_id, Workspace.kind == TEST_WORKSPACE_KIND,
+            ).exists(),
+        ))
+    page_conditions = list(conditions)
+    if after_key is not None:
+        created, run_id = after_key
+        page_conditions.append(or_(
+            WorkflowRun.created_at < created,
+            and_(WorkflowRun.created_at == created, WorkflowRun.id < run_id),
+        ))
+    order = (WorkflowRun.created_at.desc(), WorkflowRun.id.desc())
+    page = select(WorkflowRun).where(*page_conditions)
     if limit is not None:
         page = page.limit(limit).offset(max(0, offset))
     elif offset:
         page = page.offset(max(0, offset))
-    count_query = select(func.count()).select_from(WorkflowRun).where(*conditions)
+    page = _run_summary_page(page, *order) if summary else page.order_by(*order)
     rows = list((await db.execute(page)).scalars().all())
+    if not include_count:
+        return rows, None
+    count_query = select(func.count()).select_from(WorkflowRun).where(*conditions)
     total = int((await db.execute(count_query)).scalar_one())
     return rows, total
 
@@ -5219,6 +5675,7 @@ _NOT_A_NODE_TEST = or_(
     WorkflowRun.trigger_source.is_(None),
     WorkflowRun.trigger_source != NODE_TEST_TRIGGER_SOURCE,
 )
+NOT_A_NODE_TEST = _NOT_A_NODE_TEST
 
 
 async def execute_node_test(
@@ -5244,6 +5701,7 @@ async def execute_node_test(
         id=run_id,
         workflow_id=NODE_TEST_WORKFLOW_ID,
         entity_id=entity_id,
+        **run_mode_columns(),
         lineage_root_run_id=run_id,
         lineage_is_legacy=False,
         attempt_number=1,
@@ -5260,7 +5718,9 @@ async def execute_node_test(
     await db.commit()
     runner = WorkflowRunner()
     try:
-        result = await runner._settle_failure(step, await runner._execute_step_safe(step, run, db), run, db)
+        # A node test's run is never listed, summarized or announced; its usage is still its own.
+        with use_scope(scope_for_run(run)):
+            result = await runner._settle_failure(step, await runner._execute_step_safe(step, run, db), run, db)
     finally:
         await db.refresh(run)
         if run.status == "running":
@@ -5452,7 +5912,8 @@ async def _execute_claimed_workflow_step(
     # Same pre-execution checkpoint as the full runner: recovery can only tell
     # an interrupted node from an unstarted one by this durable transition.
     await db.commit()
-    result = await runner._settle_failure(step, await runner._execute_step_safe(step, run, db), run, db)
+    with use_scope(scope_for_run(run)):
+        result = await runner._settle_failure(step, await runner._execute_step_safe(step, run, db), run, db)
     _continue_failed_result(step, result, run)
     runner._record_step_result(step, result, run)
     append_execution_trace(

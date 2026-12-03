@@ -293,6 +293,9 @@ async def install_flow_template(
             )
             db.add(workflow)
             await db.flush()
+            from packages.core.revisions import record_created
+
+            await record_created(db, workflow, summary=f"Created the flow “{workflow.name}” from a template")
             installation = WorkflowTemplateInstallation(
                 id=generate_ulid(),
                 entity_id=entity_id,

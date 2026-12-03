@@ -2056,6 +2056,9 @@ async def finalize_setup(
         )
         db.add(goal)
         await db.flush()
+        from packages.core.revisions import record_created
+
+        await record_created(db, goal, summary=f"Added the goal “{goal.title}”")
         goals_created += 1
 
         # Schedule periodic measurement only for automatic sources. Manual

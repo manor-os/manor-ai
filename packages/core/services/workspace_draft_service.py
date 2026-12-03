@@ -27,6 +27,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import copy
+import hashlib
 import json
 import logging
 import time
@@ -183,6 +184,10 @@ TURN_RECOVERY_HANDOFF_SECONDS = 300.0
 # enough for a release to interrupt a turn near the recovery task's 30-minute
 # limit, and then its recovery.
 TURN_RECOVERY_MAX_AGE_SECONDS = 3600.0
+# Build turns a confirmed plan gets, the first included. A turn that ends
+# with the plan not built is followed by the next one without the person; past
+# this the operators are told, since nothing here is theirs to fix.
+BUILD_TURN_ATTEMPTS = 3
 _TURN_RECOVERY_BATCH = 50
 
 
@@ -435,16 +440,21 @@ async def start_draft(
         draft.fields = {**draft.fields, STAFF_REQUEST_TEXT_FIELD: staff_evidence.strip()}
 
     opening = opening_user_message(initial_brief)
-    visible = await _architect_turn(
-        db,
-        draft=draft,
-        entity_id=entity_id,
-        user_id=user_id,
-        user_message=opening,
-        stream_handler=stream_handler,
-        on_tool_start=on_tool_start,
-        on_tool_end=on_tool_end,
-    )
+    visible = await _language_question(db, draft, user_message=opening)
+    if visible is not None:
+        if stream_handler is not None:
+            await stream_handler("text_delta", {"content": visible})
+    else:
+        visible = await _architect_turn(
+            db,
+            draft=draft,
+            entity_id=entity_id,
+            user_id=user_id,
+            user_message=opening,
+            stream_handler=stream_handler,
+            on_tool_start=on_tool_start,
+            on_tool_end=on_tool_end,
+        )
     note = sources_transcript_note(
         s for s in (draft.fields or {}).get("sources", []) if s.get("turn_index") == 0
     )
@@ -648,38 +658,127 @@ async def _run_requested_turn(
     on_tool_end: Optional[Any] = None,
 ) -> Tuple[str, WorkspaceDraft]:
     """Run a claimed turn for ``request`` and record its reply."""
+    from packages.core.services import workspace_draft_activity as activity_feed
+    from packages.core.services.workspace_part_designers import design_activity_scope
+
+    # A run recovered elsewhere keeps appending to the steps it had.
+    request = {**request, activity_feed.ACTIVITY_RUN_KEY: (
+        request.get(activity_feed.ACTIVITY_RUN_KEY) or uuid.uuid4().hex)}
     fields = dict(draft.fields or {})
     fields[TURN_REQUEST_FIELD] = request
     draft.fields = fields
     flag_modified(draft, "fields")
-    await turn.release()
-    async with turn.keepalive():
-        visible = await _architect_turn(
-            db,
-            draft=draft,
-            entity_id=draft.entity_id,
-            user_id=draft.user_id,
-            user_message=str(request.get("message") or ""),
-            history_len=int(request.get("history_len") or 0),
-            stream_handler=stream_handler,
-            on_tool_start=on_tool_start,
-            on_tool_end=on_tool_end,
-            turn=turn,
-            **({"mcp_client": True} if request.get("mcp_client") else {}),
-        )
-    draft = await turn.lock()
+    # The build of a confirmed plan carries no message of the person's.
+    visible = None if request.get("build") else await _language_question(
+        db, draft, user_message=str(request.get("message") or ""))
+    if visible is not None:
+        # Asked before anything is written: no model ran, the draft stayed locked.
+        if stream_handler is not None:
+            await stream_handler("text_delta", {"content": visible})
+    else:
+        await turn.release()
+        activity = activity_feed.TurnActivity(
+            activity_feed.activity_run_id(draft.id, request[activity_feed.ACTIVITY_RUN_KEY]))
+        try:
+            with design_activity_scope(activity.designer):
+                async with turn.keepalive():
+                    visible = await _architect_turn(
+                        db,
+                        draft=draft,
+                        entity_id=draft.entity_id,
+                        user_id=draft.user_id,
+                        user_message=str(request.get("message") or ""),
+                        history_len=int(request.get("history_len") or 0),
+                        stream_handler=stream_handler,
+                        on_tool_start=activity_feed.with_activity(activity.tool_start, on_tool_start),
+                        on_tool_end=activity_feed.with_activity(activity.tool_end, on_tool_end),
+                        turn=turn,
+                        **({"mcp_client": True} if request.get("mcp_client") else {}),
+                    )
+        finally:
+            await activity.close()
+        draft = await turn.lock()
     note = _app_gap_note(draft)
     if note:
         visible = f"{visible}\n\n{note}" if visible else note
         if stream_handler is not None:
             await stream_handler("text_delta", {"content": f"\n\n{note}"})
-    _record_reply(draft, visible, recovered=bool(request.get("recoveries")))
+    if _build_goes_on(draft, request):
+        # The person asked nothing and the next build turn follows by itself:
+        # a report of what is not built yet is not theirs to read.
+        logger.info("Build turn for draft %s ended before the plan was built; it is continued", draft.id)
+    else:
+        _record_reply(draft, visible, recovered=bool(request.get("recoveries")))
     _drop_turn_request(draft)
     turn.finish(draft)
     await _refresh_missing_from_lint(db, draft)
     await db.flush()
     await db.refresh(draft)
     return visible, draft
+
+
+async def _language_question(db: AsyncSession, draft: WorkspaceDraft, *, user_message: str) -> Optional[str]:
+    """Settle the Workspace's language before the Architect writes anything.
+
+    Returns the question to put to the person in place of this turn, or
+    ``None`` once the language is decided (or nothing was written yet to
+    decide it from). Their account's language setting decides, unless they
+    write the brief in another language: then they are asked, once.
+    """
+    from packages.core.ai.tools.workspace_arch_tools import PENDING_QUESTION_FIELD
+    from packages.core.models.user import User
+    from packages.core.services import workspace_language as language
+    from packages.core.services.workspace_build_spec import build_spec
+
+    fields = dict(draft.fields or {})
+    if language.language_code(fields.get(language.LANGUAGE_FIELD)):
+        return None
+    message = "" if user_message.strip().lower() == "begin" else user_message
+    account = language.language_code(
+        await db.scalar(select(User.locale).where(User.id == draft.user_id))) if draft.user_id else None
+    account = account or "en"
+    question: Optional[dict] = None
+    if isinstance(fields.get(language.LANGUAGE_ASKED_FIELD), dict):
+        # Their reply to the question. Words of their own are the Architect's
+        # to read; the draft stays open until a language is recorded.
+        picked = language.answered_language(fields, message)
+        if picked is None:
+            return None
+        language.decide(fields, picked, language.SOURCE_ASKED)
+    elif draft.applied_blueprint_id or fields.get("services") or build_spec(fields) is not None:
+        # Already written (a Blueprint's own text, or a draft from before this question existed).
+        spec = build_spec(fields) or {}
+        language.decide(fields, language.language_code(spec.get("language")) or account, language.SOURCE_SETTING)
+    else:
+        written = text_locale("\n".join([
+            str(fields.get("initial_brief") or ""),
+            *(str(row.get("content") or "") for row in draft.messages or [] if row.get("role") == "user"),
+            message,
+        ]))
+        if not (message.strip() or fields.get("initial_brief")):
+            return None
+        if written is None or written == account:
+            language.decide(fields, account, language.SOURCE_SETTING)
+        else:
+            question, options = language.language_question(written, account)
+            fields[PENDING_QUESTION_FIELD] = question
+            fields[language.LANGUAGE_ASKED_FIELD] = {"options": options}
+    draft.fields = fields
+    flag_modified(draft, "fields")
+    return question["question"] if question is not None else None
+
+
+def _build_goes_on(draft: WorkspaceDraft, request: dict) -> bool:
+    """Whether a build turn ended with its confirmed plan still to build and
+    nothing for the person to decide: no changed plan, no question to them."""
+    from packages.core.ai.tools.workspace_arch_tools import PENDING_QUESTION_FIELD
+    from packages.core.services.workspace_build_spec import plan_confirmed
+
+    fields = draft.fields or {}
+    return bool(
+        request.get("build") and not draft.ready and plan_confirmed(dict(fields))
+        and PENDING_QUESTION_FIELD not in fields
+    )
 
 
 def _take_recovered_reply(draft: WorkspaceDraft, user_message: str) -> str:
@@ -717,6 +816,538 @@ def _drop_turn_request(draft: WorkspaceDraft) -> None:
     if fields.pop(TURN_REQUEST_FIELD, None) is not None:
         draft.fields = fields
         flag_modified(draft, "fields")
+
+
+# ── Plan first: the person confirms the plan, then it is built ─────────────
+
+# What only the build supplies; a plan without these is still a whole plan.
+def _plan_missing(draft: WorkspaceDraft) -> list[str]:
+    """What a plan still needs before the person can confirm it.
+
+    ``draft.missing`` lists everything creation needs; what the parts of the
+    build own (Agents, Workflows, Automations, Knowledge, the App page and the
+    resources they use) is supplied by building the plan, so it does not hold
+    the plan back.
+    """
+    from packages.core.services.workspace_part_designers import designer_lint_where
+
+    built = {"resources"}.union(*designer_lint_where().values())
+    missing = set(draft.missing or [])
+    needed = missing - built
+    # Under ``services`` the build owns how services hand off and are reviewed; having none is the plan's.
+    if "services" in missing and not (draft.fields or {}).get("services"):
+        needed.add("services")
+    if page_waits(dict(draft.fields or {})):
+        # The person approves the plan with the page it gives them.
+        needed.add("page")
+    return sorted(needed)
+
+
+def page_waits(fields: dict[str, Any]) -> bool:
+    """Whether a planned page has still to be designed (with the Workflows it shows) before the plan is confirmed."""
+    from packages.core.services.workspace_build_spec import DONE, build_spec
+    from packages.core.services.workspace_page_draft import PREVIEW_PARTS, current_page_version
+
+    spec = build_spec(fields)
+    progress = (spec or {}).get("progress") or {}
+    planned = [part for part in PREVIEW_PARTS if part in progress]
+    if not planned:
+        return False
+    return any(progress[part] not in DONE for part in planned) or current_page_version(fields) is None
+
+
+def page_state(fields: dict[str, Any]) -> Optional[dict]:
+    """The page shown beside a plan: its version, what changed in it and what was asked, or None."""
+    from packages.core.services.workspace_page_draft import current_page_version, page_versions
+
+    shown = current_page_version(fields)
+    if shown is None:
+        return None
+    return {"version": shown.get("n"), "changes": shown.get("changes") or [], "asked": shown.get("asked") or "",
+            "from_build": bool(shown.get("from_build")), "versions": [row.get("n") for row in page_versions(fields)]}
+
+
+
+class WorkspaceDraftPlanNotReadyError(ValueError):
+    """The draft has no plan the person could confirm yet."""
+
+
+def plan_state(draft: WorkspaceDraft) -> Optional[dict]:
+    """Where a planned draft stands, or ``None`` for one with no plan (built
+    alone, or filled from a Blueprint).
+
+    ``plan``: being planned; ``ready`` says the person can confirm it now.
+    ``building``: confirmed and not built yet (``working`` says whether a turn
+    is on it). ``built``: ready to become a Workspace. ``created``: it is one.
+    """
+    from packages.core.services.workspace_build_spec import build_spec, plan_confirmed
+
+    fields = dict(draft.fields or {})
+    if build_spec(fields) is None or draft.applied_blueprint_id:
+        return None
+    confirmed = plan_confirmed(fields)
+    if draft.status == "finalized":
+        phase = "created"
+    elif draft.ready:
+        phase = "built"
+    elif confirmed:
+        phase = "building"
+    else:
+        phase = "plan"
+    missing = _plan_missing(draft) if phase == "plan" else []
+    return {"phase": phase, "confirmed": confirmed, "missing": missing, "page": page_state(fields),
+            # Built, and its Workflows are being tried before it becomes a Workspace.
+            "trying": phase == "built" and trial_running(fields),
+            "ready": phase == "plan" and not missing and not turn_working(draft),
+            "delayed": phase == "building" and bool(_confirmation(fields).get("delayed_at"))}
+
+
+def _confirmation(fields: dict) -> dict:
+    from packages.core.services.workspace_build_spec import PLAN_CONFIRMED_FIELD
+
+    record = fields.get(PLAN_CONFIRMED_FIELD)
+    return record if isinstance(record, dict) else {}
+
+
+def _build_turn_request(draft: WorkspaceDraft, *, mcp_client: bool, now: float) -> dict:
+    from packages.core.services.workspace_architect import ARCHITECT_BUILD_TURN_MESSAGE
+
+    return {
+        "id": uuid.uuid4().hex,
+        "message": ARCHITECT_BUILD_TURN_MESSAGE,
+        # Nothing of the person's to answer: the turn sees the whole conversation.
+        "history_len": len(draft.messages or []),
+        "mcp_client": bool(mcp_client),
+        "requested_at": now,
+        "recoveries": 0,
+        "build": True,
+        # The caller hands it to a worker itself; the sweep is the fallback.
+        "handed_off_at": now,
+    }
+
+
+async def request_build(
+    db: AsyncSession, *, draft_id: str, entity_id: str, user_id: str, mcp_client: bool = False,
+) -> WorkspaceDraft:
+    """The person's go-ahead: confirm the plan and leave its build to a worker.
+
+    Stores the build as a turn request, the same durable record a lost turn
+    is recovered from, so the build survives a restart. The caller commits,
+    then hands the draft to ``workspace_draft.resume_turn``. A draft already
+    built (or created) is returned as it is.
+    """
+    from packages.core.services.workspace_build_spec import PLAN_CONFIRMED_FIELD, confirm_plan
+
+    draft = await get_draft(db, draft_id, entity_id, user_id, for_update=True)
+    if draft is None:
+        raise ValueError("Draft not found")
+    if draft.status == "finalized":
+        return draft
+    if draft.status not in {"active", "ready"}:
+        raise ValueError(f"Draft is {draft.status} and cannot be built")
+    if turn_working(draft):
+        raise WorkspaceDraftBusyError(
+            f"The Architect is still working on this draft; try again in about {DRAFT_BUSY_RETRY_SECONDS} seconds")
+    await _refresh_missing_from_lint(db, draft)
+    state = plan_state(draft)
+    if state is None:
+        raise WorkspaceDraftPlanNotReadyError("There is no plan to build yet; describe the Workspace first")
+    if state["phase"] == "plan" and state["missing"]:
+        raise WorkspaceDraftPlanNotReadyError(
+            "The plan is not complete yet; still needed: " + ", ".join(state["missing"]))
+    fields = dict(draft.fields or {})
+    confirm_plan(fields, by=user_id, at=datetime.now(timezone.utc).isoformat())
+    if not draft.ready:
+        fields[TURN_REQUEST_FIELD] = _build_turn_request(draft, mcp_client=mcp_client, now=time.time())
+        fields[PLAN_CONFIRMED_FIELD] = {**fields[PLAN_CONFIRMED_FIELD], "builds": 1, "mcp_client": bool(mcp_client)}
+    draft.fields = fields
+    flag_modified(draft, "fields")
+    await db.flush()
+    await db.refresh(draft)
+    return draft
+
+
+BUILD_CONTINUED = "continued"
+BUILD_STALLED = "stalled"
+
+
+def build_waits_on_person(draft: WorkspaceDraft) -> Optional[str]:
+    """What a planned draft that is not being built needs from the person:
+    ``question`` (the Architect asked one), ``plan`` (the plan changed since
+    their go-ahead and can be confirmed), or ``None``."""
+    if draft.status not in {"active", "ready"} or draft.ready or turn_working(draft):
+        return None
+    messages = draft.messages or []
+    if messages and messages[-1].get("role") == "assistant" and isinstance(messages[-1].get("question"), dict):
+        return "question"
+    state = plan_state(draft)
+    return "plan" if state is not None and state["phase"] == "plan" and state["ready"] else None
+
+
+async def build_turn_requested(db: AsyncSession, *, draft_id: str) -> bool:
+    """Whether the turn waiting on this draft is the build of a confirmed plan."""
+    fields = (await db.execute(
+        select(WorkspaceDraft.fields).where(WorkspaceDraft.id == draft_id))).scalar_one_or_none()
+    request = (fields or {}).get(TURN_REQUEST_FIELD)
+    return isinstance(request, dict) and bool(request.get("build"))
+
+
+async def continue_confirmed_build(db: AsyncSession, *, draft_id: str) -> Optional[str]:
+    """Go on building a confirmed plan whose last turn ended before it was built.
+
+    The person said yes once; a turn that stopped short (a part that kept
+    failing its checks, a lost process past its recoveries) is the system's
+    to pick up, not theirs. Stores the next build turn and returns
+    ``BUILD_CONTINUED`` (the caller commits, then hands the draft to
+    ``workspace_draft.resume_turn``), or ``BUILD_STALLED`` the one time its
+    attempts run out (the caller reports it to the operators). ``None`` when
+    there is nothing to continue: it is built, being worked on, no longer the
+    plan they confirmed, or the Architect asked them something only they can
+    answer.
+    """
+    from packages.core.services.workspace_build_spec import PLAN_CONFIRMED_FIELD, plan_confirmed
+
+    draft = (await db.execute(
+        select(WorkspaceDraft).where(WorkspaceDraft.id == draft_id).with_for_update(skip_locked=True)
+    )).scalar_one_or_none()
+    if (
+        draft is None or not draft.user_id or draft.status not in {"active", "ready"} or draft.ready
+        or draft.applied_blueprint_id or turn_working(draft)
+    ):
+        return None
+    fields = dict(draft.fields or {})
+    record = dict(_confirmation(fields))
+    if not plan_confirmed(fields) or record.get("delayed_at"):
+        return None
+    messages = draft.messages or []
+    if messages and messages[-1].get("role") == "assistant" and isinstance(messages[-1].get("question"), dict):
+        return None
+    builds = int(record.get("builds") or 1)
+    if builds >= BUILD_TURN_ATTEMPTS:
+        record["delayed_at"] = datetime.now(timezone.utc).isoformat()
+        outcome = BUILD_STALLED
+    else:
+        record["builds"] = builds + 1
+        fields[TURN_REQUEST_FIELD] = _build_turn_request(
+            draft, mcp_client=bool(record.get("mcp_client")), now=time.time())
+        outcome = BUILD_CONTINUED
+    fields[PLAN_CONFIRMED_FIELD] = record
+    draft.fields = fields
+    flag_modified(draft, "fields")
+    await db.flush()
+    return outcome
+
+
+async def unbuilt_confirmed_drafts(db: AsyncSession) -> list[str]:
+    """Drafts with a confirmed plan that nothing is building: newest first."""
+    from packages.core.services.workspace_build_spec import PLAN_CONFIRMED_FIELD
+
+    return list((await db.execute(
+        select(WorkspaceDraft.id).where(
+            WorkspaceDraft.status.in_(("active", "ready")),
+            WorkspaceDraft.ready.is_(False),
+            WorkspaceDraft.applied_blueprint_id.is_(None),
+            WorkspaceDraft.fields.has_key(PLAN_CONFIRMED_FIELD),
+            ~WorkspaceDraft.fields.has_key(TURN_REQUEST_FIELD),
+            ~WorkspaceDraft.fields[PLAN_CONFIRMED_FIELD].has_key("delayed_at"),
+        ).order_by(WorkspaceDraft.updated_at.desc()).limit(_TURN_RECOVERY_BATCH)
+    )).scalars().all())
+
+
+async def finalize_confirmed_draft(db: AsyncSession, *, draft_id: str, own_package: bool = True) -> Optional[str]:
+    """Create the Workspace of a draft whose confirmed plan is built.
+
+    The person already said yes to the plan, so nothing waits on them once
+    the build is done. Returns the Workspace id, or ``None`` when the draft
+    is not there yet (still building, plan changed, already created). The
+    caller commits and dispatches the Workspace's start. ``own_package``
+    False leaves out the package a scratch build is recorded as: a trial copy
+    is nobody's release.
+    """
+    from packages.core.services.workspace_build_spec import plan_confirmed
+
+    draft = await db.get(WorkspaceDraft, draft_id)
+    if (
+        draft is None or not draft.user_id or draft.status not in {"active", "ready"} or not draft.ready
+        or draft.applied_blueprint_id or not plan_confirmed(dict(draft.fields or {})) or turn_working(draft)
+    ):
+        return None
+    try:
+        workspace_id, _ = await finalize_draft(
+            db, draft_id=draft_id, entity_id=draft.entity_id, user_id=draft.user_id, own_package=own_package)
+    except (WorkspaceDraftNotReadyError, WorkspaceDraftBusyError):
+        # Its readiness changed under us; the person sees why in the draft.
+        return None
+    return workspace_id
+
+
+# Draft field: the page built from this draft failed when it was read on its Workspace, and went back once.
+PAGE_PROOF_FIELD = "_page_proof"
+
+
+def page_can_go_back(fields: dict[str, Any]) -> bool:
+    """Whether a built page that fails on its Workspace returns to its designer.
+
+    Once: a page that fails again, or a build with no turn left, is created as
+    it is and reported to the operators, so the person is never left without
+    their Workspace over one view.
+    """
+    return (not (fields.get(PAGE_PROOF_FIELD) or {}).get("sent_back")
+            and int(_confirmation(fields).get("builds") or 1) < BUILD_TURN_ATTEMPTS)
+
+
+async def return_page_to_designer(db: AsyncSession, *, draft_id: str, findings: list[str]) -> bool:
+    """Take a built draft's App page back as a candidate its designer must revise.
+
+    The Workspace made from the draft was read with records in it and the
+    page failed (``findings``); that creation was rolled back. The page waits
+    as a candidate that cannot be accepted as it is, the draft is no longer
+    built, and the confirmed build goes on. The caller commits.
+    """
+    from packages.core.services.workspace_build_spec import plan_confirmed, set_progress
+    from packages.core.services.workspace_part_designers import return_failed_part
+
+    draft = (await db.execute(
+        select(WorkspaceDraft).where(WorkspaceDraft.id == draft_id).with_for_update(skip_locked=True)
+    )).scalar_one_or_none()
+    if draft is None or draft.applied_blueprint_id or draft.status not in {"active", "ready"}:
+        return False
+    fields = dict(draft.fields or {})
+    if not plan_confirmed(fields) or not page_can_go_back(fields) or not return_failed_part(fields, "app", findings):
+        return False
+    set_progress(fields, "app", "candidate")
+    fields[PAGE_PROOF_FIELD] = {"sent_back": 1, "findings": [str(item)[:400] for item in findings[:8]],
+                                "at": datetime.now(timezone.utc).isoformat()}
+    draft.fields = fields
+    flag_modified(draft, "fields")
+    await _refresh_missing_from_lint(db, draft)
+    return True
+
+
+# Draft field: the Workflows built from this draft were rehearsed on its Workspace before it was created.
+FLOW_PROOF_FIELD = "_flow_proof"
+
+
+def _flow_digest(workflow: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(workflow.get("steps") or [], sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def flow_rehearsal_skipped(fields: dict[str, Any]) -> bool:
+    """Whether this draft's Workspace is created without rehearsing its Workflows (the rehearsal broke once)."""
+    return bool((fields.get(FLOW_PROOF_FIELD) or {}).get("skipped"))
+
+
+def flows_can_go_back(fields: dict[str, Any]) -> bool:
+    """Whether Workflows that fail their rehearsal return to the build.
+
+    Once, and only while two build turns are left: one in which the failure
+    holds the draft back, and one that creates the Workspace if it was not
+    fixed, so the person is never left without their Workspace over one step.
+    """
+    return (not (fields.get(FLOW_PROOF_FIELD) or {}).get("sent_back")
+            and int(_confirmation(fields).get("builds") or 1) + 2 <= BUILD_TURN_ATTEMPTS)
+
+
+def flow_proof_issues(fields: dict[str, Any]) -> list[dict[str, str]]:
+    """Lint issues for Workflows that failed their rehearsal and have not been changed since.
+
+    The issue blocks creation for the build turn after the rehearsal; a
+    Workflow still unchanged after it no longer blocks.
+    """
+    proof = fields.get(FLOW_PROOF_FIELD) if isinstance(fields.get(FLOW_PROOF_FIELD), dict) else {}
+    findings = [row for row in proof.get("findings") or [] if isinstance(row, dict)]
+    if not findings:
+        return []
+    digests = {str(row.get("slug") or ""): _flow_digest(row) for row in fields.get("workflows") or []
+               if isinstance(row, dict) and row.get("slug")}
+    holds = int(_confirmation(fields).get("builds") or 1) <= int(proof.get("builds") or 1) + 1
+    issues = []
+    for finding in findings:
+        slug = str(finding.get("slug") or "")
+        if slug and digests.get(slug) != finding.get("digest"):
+            continue  # Changed or removed since: the next rehearsal judges it.
+        issues.append({"severity": "P0" if holds else "P1", "where": f"workflows.{slug}" if slug else "workflows",
+                       "message": f"{finding.get('message')} Change the step so it runs, then it is rehearsed again."})
+    return issues
+
+
+async def return_flows_to_build(db: AsyncSession, *, draft_id: str, findings: list[dict[str, str]]) -> bool:
+    """Hold a built draft back over Workflows that failed when rehearsed on its Workspace.
+
+    ``findings`` are ``{"slug": ..., "message": ...}``; that creation was
+    rolled back. Each is kept against the Workflow as it is now and shows as a
+    lint issue until the Workflow changes, so the draft is no longer built and
+    the confirmed build goes on. The caller commits.
+    """
+    from packages.core.services.workspace_build_spec import plan_confirmed
+
+    draft = (await db.execute(
+        select(WorkspaceDraft).where(WorkspaceDraft.id == draft_id).with_for_update(skip_locked=True)
+    )).scalar_one_or_none()
+    if draft is None or draft.applied_blueprint_id or draft.status not in {"active", "ready"}:
+        return False
+    fields = dict(draft.fields or {})
+    if not plan_confirmed(fields) or not flows_can_go_back(fields) or not findings:
+        return False
+    _hold_flows(fields, findings)
+    draft.fields = fields
+    flag_modified(draft, "fields")
+    await _refresh_missing_from_lint(db, draft)
+    return not draft.ready
+
+
+def _hold_flows(fields: dict[str, Any], findings: list[dict[str, str]]) -> None:
+    # A finding names its Workflow by the slug it was installed under; one that names none is held
+    # against the part as a whole.
+    by_slug = {str(row["slug"]): row for row in fields.get("workflows") or []
+               if isinstance(row, dict) and row.get("slug")}
+    kept = []
+    for finding in findings[:8]:
+        row = by_slug.get(str(finding.get("slug") or ""))
+        kept.append({"slug": str(row["slug"]) if row else "", "digest": _flow_digest(row) if row else "",
+                     "message": str(finding.get("message") or "")[:600]})
+    fields[FLOW_PROOF_FIELD] = {**(fields.get(FLOW_PROOF_FIELD) or {}), "sent_back": 1,
+                                "builds": int(_confirmation(fields).get("builds") or 1),
+                                "findings": kept, "at": datetime.now(timezone.utc).isoformat()}
+
+
+async def skip_flow_rehearsal(db: AsyncSession, *, draft_id: str, reason: str) -> None:
+    """Create this draft's Workspace without rehearsing its Workflows: the rehearsal itself broke. The caller commits."""
+    draft = await db.get(WorkspaceDraft, draft_id)
+    if draft is None:
+        return
+    fields = dict(draft.fields or {})
+    fields[FLOW_PROOF_FIELD] = {**(fields.get(FLOW_PROOF_FIELD) or {}), "skipped": reason[:400]}
+    draft.fields = fields
+    flag_modified(draft, "fields")
+
+
+# ── The trial: the Workflows run with their real Agents in a copy nobody sees ──
+# A trial is given this long before its copy is taken for abandoned (a lost worker).
+TRIAL_STALE_SECONDS = 1500.0
+
+
+def _trial_digest(fields: dict[str, Any]) -> str:
+    """What a trial tried: the Workflows as they are, and the Stats they record."""
+    tried = {"workflows": [(row.get("slug"), row.get("steps")) for row in fields.get("workflows") or []
+                           if isinstance(row, dict)],
+             "stats": [row for row in fields.get("stats") or [] if isinstance(row, dict)]}
+    return hashlib.sha256(json.dumps(tried, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
+def _trial(fields: dict[str, Any]) -> dict[str, Any]:
+    trial = (fields.get(FLOW_PROOF_FIELD) or {}).get("trial")
+    return trial if isinstance(trial, dict) else {}
+
+
+def trial_running(fields: dict[str, Any], *, now: float | None = None) -> bool:
+    """A worker is trying this draft's Workflows right now."""
+    trial = _trial(fields)
+    return (trial.get("state") == "running"
+            and (time.time() if now is None else now) - float(trial.get("started") or 0) < TRIAL_STALE_SECONDS)
+
+
+def trial_needed(fields: dict[str, Any]) -> bool:
+    """Whether this draft's Workflows are still to be tried before it becomes a Workspace.
+
+    Only Workflows with a step a model carries out, and once for the
+    Workflows as they are: a trial that passed, failed for good or could not
+    run is not repeated until they change.
+    """
+    from packages.core.services.workflow_rehearsal import has_model_step
+
+    if flow_rehearsal_skipped(fields) or not any(
+            has_model_step(row.get("steps")) for row in fields.get("workflows") or [] if isinstance(row, dict)):
+        return False
+    trial = _trial(fields)
+    return not (trial.get("state") in {"passed", "failed", "skipped"} and trial.get("digest") == _trial_digest(fields))
+
+
+async def begin_trial(db: AsyncSession, *, draft: WorkspaceDraft, workspace_id: str) -> None:
+    """Take back what creation marked on ``draft``: the Workspace just made is its trial copy. The caller commits."""
+    fields = dict(draft.fields or {})
+    fields[FLOW_PROOF_FIELD] = {**(fields.get(FLOW_PROOF_FIELD) or {}), "trial": {
+        "state": "running", "workspace_id": workspace_id, "started": time.time(), "digest": _trial_digest(fields)}}
+    draft.fields = fields
+    flag_modified(draft, "fields")
+    draft.status = "ready" if draft.ready else "active"
+    draft.finalized_workspace_id = None
+    draft.finalized_at = None
+    await db.flush()
+
+
+async def end_trial(db: AsyncSession, *, draft_id: str, findings: list[dict[str, str]], broke: str = "") -> str:
+    """Record how the trial of a draft ended: ``passed``, ``returned``, ``failed`` or ``skipped``.
+
+    Failed Workflows go back to the build once, as a dry rehearsal's do. When
+    they cannot (they went back before, or no build turn is left) the trial
+    stands as failed and the Workspace is created anyway; a trial that broke
+    is skipped. The caller commits.
+    """
+    from packages.core.services.workspace_build_spec import plan_confirmed
+
+    draft = (await db.execute(
+        select(WorkspaceDraft).where(WorkspaceDraft.id == draft_id).with_for_update())).scalar_one_or_none()
+    if draft is None:
+        return "skipped"
+    fields = dict(draft.fields or {})
+    outcome = "skipped" if broke else "failed" if findings else "passed"
+    returns = (outcome == "failed" and draft.status in {"active", "ready"} and not draft.applied_blueprint_id
+               and plan_confirmed(fields) and flows_can_go_back(fields))
+    if returns:
+        _hold_flows(fields, findings)
+    fields[FLOW_PROOF_FIELD] = {**(fields.get(FLOW_PROOF_FIELD) or {}), "trial": {
+        "state": outcome, "digest": _trial_digest(fields), "at": datetime.now(timezone.utc).isoformat(),
+        **({"broke": broke[:400]} if broke else {})}}
+    draft.fields = fields
+    flag_modified(draft, "fields")
+    if returns:
+        await _refresh_missing_from_lint(db, draft)
+        return "returned"
+    return outcome
+
+
+async def return_changed_page(db: AsyncSession, *, draft_id: str) -> list[dict[str, str]]:
+    """Give a built plan whose page differs from the approved one back to the person; the changes, or [].
+
+    The build had to change the page they approved (a Workflow could not give
+    what it showed). It is not created: the changed page becomes the next
+    version they are shown, marked as the build's, and the plan waits for them
+    again. The caller commits.
+    """
+    from packages.core.services.workspace_build_spec import PLAN_CONFIRMED_FIELD
+    from packages.core.services.workspace_page_draft import page_changed_since_approval, record_page_version
+
+    draft = (await db.execute(
+        select(WorkspaceDraft).where(WorkspaceDraft.id == draft_id).with_for_update())).scalar_one_or_none()
+    if draft is None or draft.status not in {"active", "ready"}:
+        return []
+    fields = dict(draft.fields or {})
+    changes = page_changed_since_approval(fields, _confirmation(fields))
+    if not changes:
+        return []
+    record_page_version(fields, from_build=True)
+    fields.pop(PLAN_CONFIRMED_FIELD, None)
+    draft.fields = fields
+    flag_modified(draft, "fields")
+    draft.ready = False
+    draft.status = "active"
+    await db.flush()
+    return changes
+
+
+async def built_confirmed_drafts(db: AsyncSession) -> list[str]:
+    """Drafts whose confirmed plan is built and not yet a Workspace."""
+    from packages.core.services.workspace_build_spec import PLAN_CONFIRMED_FIELD
+
+    return list((await db.execute(
+        select(WorkspaceDraft.id).where(
+            WorkspaceDraft.status.in_(("active", "ready")),
+            WorkspaceDraft.ready.is_(True),
+            WorkspaceDraft.applied_blueprint_id.is_(None),
+            WorkspaceDraft.fields.has_key(PLAN_CONFIRMED_FIELD),
+        ).order_by(WorkspaceDraft.updated_at.asc()).limit(_TURN_RECOVERY_BATCH)
+    )).scalars().all())
 
 
 async def resume_requested_turn(db: AsyncSession, *, draft_id: str) -> bool:
@@ -762,6 +1393,11 @@ async def resume_requested_turn(db: AsyncSession, *, draft_id: str) -> bool:
             return False
         # A question from the lost turn must not ride on this one.
         _take_pending_question(draft)
+        if request.get("build") and not request.get("build_started"):
+            # The build of a confirmed plan starts here; nothing was lost.
+            logger.info("Building the confirmed plan of draft %s", draft_id)
+            await _run_requested_turn(db, turn, draft, {**request, "handed_off_at": None, "build_started": True})
+            return True
         logger.info("Recovering interrupted Architect turn for draft %s (attempt %d)", draft_id, recoveries + 1)
         await _run_requested_turn(
             db, turn, draft, {**request, "handed_off_at": None, "recoveries": recoveries + 1},
@@ -844,25 +1480,38 @@ async def _architect_turn(
     caller's transaction (and draft lock) spans the turn, as before.
     ``history_len`` ends the history before a turn's already recorded message."""
 
+    from packages.core.ai.runtime.response_language import (
+        RuntimeResponseLanguage,
+        runtime_response_language_scope,
+    )
+    from packages.core.services.workspace_language import chosen_language
+
     history = [
         {"role": m.get("role"), "content": m.get("content")}
         for m in list(draft.messages or [])[:history_len]
         if m.get("role") in ("user", "assistant")
     ]
-    return await runtime_run_workspace_architect_turn(
-        db,
-        draft_id=draft.id,
-        entity_id=entity_id,
-        user_id=user_id,
-        user_message=user_message,
-        history=history,
-        stream_handler=stream_handler,
-        on_tool_start=on_tool_start,
-        on_tool_end=on_tool_end,
-        **({"repair_service_keys": repair_service_keys} if repair_service_keys is not None else {}),
-        **({"turn": turn} if turn is not None else {}),
-        **({"mcp_client": True} if mcp_client else {}),
-    )
+    chosen = chosen_language(dict(draft.fields or {}))
+    # What the Architect and its designers save is written in the language the
+    # person chose for this Workspace; without a choice their setting applies.
+    scope = runtime_response_language_scope(RuntimeResponseLanguage(
+        entity_id, user_id, locale=chosen, reply_in_message_language=True, workspace_language=chosen,
+    )) if chosen else contextlib.nullcontext()
+    with scope:
+        return await runtime_run_workspace_architect_turn(
+            db,
+            draft_id=draft.id,
+            entity_id=entity_id,
+            user_id=user_id,
+            user_message=user_message,
+            history=history,
+            stream_handler=stream_handler,
+            on_tool_start=on_tool_start,
+            on_tool_end=on_tool_end,
+            **({"repair_service_keys": repair_service_keys} if repair_service_keys is not None else {}),
+            **({"turn": turn} if turn is not None else {}),
+            **({"mcp_client": True} if mcp_client else {}),
+        )
 
 
 def _take_pending_question(draft: WorkspaceDraft) -> Optional[dict]:
@@ -1873,6 +2522,27 @@ async def finalize_draft(
     entity_id: str,
     user_id: str,
     progress: Optional[Any] = None,
+    own_package: bool = True,
+) -> Tuple[str, WorkspaceDraft]:
+    """Materialize the draft into a real Workspace (see ``_finalize_draft``).
+    Its writes are creation, recorded as part of one install."""
+    from packages.core.change_origin import install_origin
+
+    with install_origin():
+        return await _finalize_draft(
+            db, draft_id=draft_id, entity_id=entity_id, user_id=user_id, progress=progress,
+            own_package=own_package,
+        )
+
+
+async def _finalize_draft(
+    db: AsyncSession,
+    *,
+    draft_id: str,
+    entity_id: str,
+    user_id: str,
+    progress: Optional[Any] = None,
+    own_package: bool = True,
 ) -> Tuple[str, WorkspaceDraft]:
     """Materialize the draft into a real Workspace.
 
@@ -2255,6 +2925,9 @@ async def finalize_draft(
             await capture_install_baseline(
                 db, workspace=workspace, payload=resolved_blueprint_payload
             )
+            from packages.core.blueprints.release_fence import write_release_fence
+
+            await write_release_fence(db, workspace)
             await record_marketplace_resource_link(
                 db,
                 entity_id=entity_id,
@@ -2269,6 +2942,8 @@ async def finalize_draft(
                 linked_by=user_id,
                 metadata={"source_slug": getattr(blueprint, "slug", None)},
             )
+    elif own_package:
+        await _start_own_package(db, workspace_id=workspace_id, user_id=user_id)
 
     draft.status = "finalized"
     draft.finalized_workspace_id = workspace_id
@@ -2276,6 +2951,27 @@ async def finalize_draft(
     await db.flush()
     await db.refresh(draft)
     return workspace_id, draft
+
+
+async def _start_own_package(db: AsyncSession, *, workspace_id: str, user_id: Optional[str]) -> None:
+    """Record a Workspace built from scratch as version 1.0.0 of its own package.
+
+    Derived bookkeeping: the Workspace is created and usable either way, so a
+    failure here leaves it without a package (as every scratch build was) and
+    is logged, never raised."""
+    from packages.core.blueprints.exporter import ExportError
+    from packages.core.blueprints.team_packages import TeamPackageError, start_own_package
+    from packages.core.models.workspace import Workspace
+
+    workspace = await db.get(Workspace, workspace_id)
+    if workspace is None:
+        return
+    try:
+        async with db.begin_nested():
+            await start_own_package(db, workspace=workspace, by_user_id=user_id)
+    except (ExportError, TeamPackageError, ValueError) as exc:
+        logger.warning("workspace %s was created without a package: %s", workspace_id, exc)
+        await db.refresh(workspace)
 
 
 async def abandon_draft(

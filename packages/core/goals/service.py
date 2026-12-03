@@ -237,12 +237,14 @@ async def create_goal(
     priority: int = 3,
     install_schedule: bool = True,
     sync_contract: bool = True,
+    causation_id: Optional[str] = None,
 ) -> Goal:
     """Create a Goal. If ``measurement_cadence`` and
     ``measurement_source`` are both set and ``install_schedule`` is
     true, a ScheduledJob is installed on the same DB transaction when
     the owning Workspace runtime is enabled (entity-level Goals are not
-    runtime-gated).
+    runtime-gated). ``causation_id`` names what caused the change (a
+    proposal item) on its change row.
     """
     refuse_collaborator_external_measurement(measurement_source, entity_id=entity_id)
     period = normalize_goal_period(period)
@@ -320,6 +322,9 @@ async def create_goal(
         raise
     else:
         await savepoint.commit()
+    from packages.core.revisions import record_created
+
+    await record_created(db, goal, summary=f"Added the goal “{goal.title}”", causation_id=causation_id)
 
     if install_schedule:
         # Local import to avoid circular dependency (scheduling needs
@@ -393,10 +398,12 @@ async def update_goal(
     entity_id: str,
     *,
     sync_contract: bool = True,
+    causation_id: Optional[str] = None,
     **fields,
 ) -> Optional[Goal]:
     """Update allowlisted Goal fields. ``measurement_source`` /
-    ``measurement_cadence`` changes trigger a ScheduledJob refresh."""
+    ``measurement_cadence`` changes trigger a ScheduledJob refresh.
+    ``causation_id`` names what caused the change on its change row."""
     fields = GoalUpdateCommand.from_fields(fields).values
     goal = await lock_goal_for_mutation(db, goal_id, entity_id=entity_id)
     if not goal:
@@ -473,7 +480,11 @@ async def update_goal(
     }
     if config_changed:
         from packages.core.revisions import bump_revision
-        await bump_revision(db, goal, patch=config_changed)
+        await bump_revision(
+            db, goal, patch=config_changed,
+            before={key: previous_config[key] for key in config_changed},
+            summary=f"Changed the goal “{goal.title}”", causation_id=causation_id,
+        )
     await db.flush()
 
     from packages.core.goals.scheduling import (
@@ -545,6 +556,7 @@ async def delete_goal(db: AsyncSession, goal_id: str, entity_id: str) -> bool:
     from packages.core.goals.scheduling import remove_measurement_schedule
     await remove_measurement_schedule(db, goal)
     if goal.status != GoalStatus.ABANDONED.value:
+        previous_status = goal.status
         goal.status = GoalStatus.ABANDONED.value
         from packages.core.revisions import bump_revision
 
@@ -552,6 +564,9 @@ async def delete_goal(db: AsyncSession, goal_id: str, entity_id: str) -> bool:
             db,
             goal,
             patch={"status": GoalStatus.ABANDONED.value},
+            before={"status": previous_status},
+            operation="delete",
+            summary=f"Removed the goal “{goal.title}”",
         )
     contract_changed = await _sync_workspace_goal_contract(db, goal, remove=True)
     await db.flush()

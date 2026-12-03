@@ -2105,6 +2105,16 @@ async def test_external_to_internal_workflow_removes_and_reverts_blueprint_bindi
     assert restored.workspace_id == scenario["workspace"].id
     assert restored.config["workspace_blueprint_workflow_slug"] == workflow_spec["slug"]
     assert restored.config["source"] == "blueprint"
+    # The removal and the put-back are both in the change log, in that order.
+    from packages.core.models.automation_revision import AutomationRevision
+
+    logged = list((await db_session.execute(
+        select(AutomationRevision).where(AutomationRevision.target_id == binding_id)
+        .order_by(AutomationRevision.revision)
+    )).scalars())
+    assert [row.operation for row in logged][-2:] == ["delete", "create"]
+    assert {row.source for row in logged[-2:]} == {"blueprint_upgrade"}
+    assert logged[-1].revision == restored.revision
 
 
 @pytest.mark.asyncio

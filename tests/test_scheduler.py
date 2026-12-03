@@ -719,6 +719,9 @@ async def test_create_scheduled_job_uses_lifecycle_before_workspace_lock(
     async def persist(_db, _job):
         calls.append("persist")
 
+    async def log_created(_db, _job, **_kwargs):
+        calls.append("change-log")
+
     async def ignore_push(*_args, **_kwargs):
         return None
 
@@ -738,6 +741,7 @@ async def test_create_scheduled_job_uses_lifecycle_before_workspace_lock(
         lock_resources,
     )
     monkeypatch.setattr(scheduler_service, "persist_scheduled_job", persist)
+    monkeypatch.setattr(scheduler_service, "record_created", log_created)
     monkeypatch.setattr(realtime, "push_job_update", ignore_push)
     monkeypatch.setattr(realtime, "broadcast_job_update", ignore_push)
 
@@ -750,7 +754,7 @@ async def test_create_scheduled_job_uses_lifecycle_before_workspace_lock(
         agent_id=generate_ulid(),
     )
 
-    assert calls == ["lifecycle", "workspace", "resources", "persist"]
+    assert calls == ["lifecycle", "workspace", "resources", "persist", "change-log"]
 
 
 @pytest.mark.asyncio
@@ -798,6 +802,10 @@ async def test_runtime_schedule_resolves_exact_deployment_inside_creation_locks(
             "resolved-subscription"
         )
 
+    async def log_created(_db, _job, **_kwargs):
+        return None
+
+    monkeypatch.setattr(scheduler_service, "record_created", log_created)
     monkeypatch.setattr(
         scheduler_service,
         "lock_reusable_resource_lifecycle",
@@ -1979,6 +1987,7 @@ async def test_scheduled_job_mutation_locks_lifecycle_before_job_and_resources(
     job = SimpleNamespace(
         id="job-pk",
         job_id="job-id",
+        name="Job",
         entity_id="entity-1",
         execution_target={},
         agent_id=None,
@@ -2046,6 +2055,7 @@ async def test_scheduled_job_content_mutation_skips_resource_topology_locks(
     job = SimpleNamespace(
         id="job-pk",
         job_id="job-id",
+        name="Job",
         entity_id="entity-1",
         execution_target={"skill_id": "01H00000000000000000000000"},
         agent_id=None,
@@ -5065,7 +5075,8 @@ async def test_job_api_mutations_audit_the_authenticated_user(
         .where(AutomationRevision.target_id == job_id)
         .order_by(AutomationRevision.revision.asc())
     )).scalars())
-    assert [audit.patch for audit in audits] == [
+    assert [audit.operation for audit in audits] == ["create", "update", "update"]
+    assert [audit.patch for audit in audits[1:]] == [
         {"payload_message": "Audited update"},
         {"enabled": False},
     ]

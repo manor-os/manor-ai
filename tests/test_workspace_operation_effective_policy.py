@@ -354,6 +354,8 @@ async def test_apply_uses_locked_live_policy_and_matches_its_validated_preview(m
     monkeypatch.setattr("packages.core.services.workspace_runtime.sync_workspace_runtime_schedules", AsyncMock())
     monkeypatch.setattr("packages.core.services.workspace_service.record_activity", AsyncMock())
     monkeypatch.setattr("packages.core.workspace_chat.context.invalidate", lambda *_args: None)
+    # The change row is written against the database; this unit has none.
+    monkeypatch.setattr(operations, "record_operation_change", AsyncMock())
 
     async def save_policy(_db, **kwargs):
         events.append("policy_write")

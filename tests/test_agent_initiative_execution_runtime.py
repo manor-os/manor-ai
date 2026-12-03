@@ -770,13 +770,14 @@ async def test_successful_scheduled_one_shot_completes_and_closes_driver(
     import packages.core.revisions as revisions
     from packages.core.services.scheduler_service import ScheduledJobMutationFactory
 
-    initiative = SimpleNamespace(status="muted", trigger_config=_at_trigger())
+    initiative = SimpleNamespace(status="muted", name="Launch reminder", trigger_config=_at_trigger())
     run = SimpleNamespace(id="run-1", status="succeeded", trigger_type="at")
     driver = SimpleNamespace(enabled=True, next_run_at=datetime.now(timezone.utc))
     events: list[tuple[str, object]] = []
 
     async def bump_revision(_db, record, **kwargs):
         events.append(("initiative", kwargs["patch"]))
+        assert kwargs["before"] == {"status": "muted"}
         assert record is initiative
 
     async def apply_locked(_db, record, updates, **_kwargs):

@@ -166,8 +166,16 @@ async def _retire_removed_builtin_skills(db: AsyncSession) -> None:
         for existing in existing_rows:
             if existing.status != "inactive" or existing.is_public is not False:
                 db.info[BUILTIN_SKILL_SEED_WROTE_KEY] = True
+            previous_status = existing.status
             existing.status = "inactive"
             existing.is_public = False
+            if previous_status != "inactive":
+                from packages.core.revisions import bump_revision
+
+                await bump_revision(
+                    db, existing, patch={"status": "inactive"}, before={"status": previous_status},
+                    summary=f"Manor retired the built-in skill “{existing.display_name or existing.slug}”",
+                )
 
 
 def _skill_source_sha256(skill_dir: Path) -> str:
@@ -580,9 +588,9 @@ async def seed_builtin_skills(db: AsyncSession) -> list[Skill]:
             from packages.core.revisions import (
                 SKILL_CONTENT_REVISION_FIELDS,
                 bump_revision,
-                content_patch_for,
+                content_change_for,
             )
-            content_patch = content_patch_for(
+            content_before, content_patch = content_change_for(
                 existing,
                 {
                     "system_prompt": system_prompt,
@@ -606,7 +614,10 @@ async def seed_builtin_skills(db: AsyncSession) -> list[Skill]:
             existing.tags = desired_tags
             existing.status = "active"
             if content_patch:
-                await bump_revision(db, existing, patch=content_patch)
+                await bump_revision(
+                    db, existing, patch=content_patch, before=content_before,
+                    summary=f"Manor updated the built-in skill “{display_name or slug}”",
+                )
             db.info[BUILTIN_SKILL_SEED_WROTE_KEY] = True
             results.append(existing)
             logger.info("Built-in skill updated: %s (v%s)", slug, version)

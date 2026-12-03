@@ -2113,7 +2113,8 @@ async def _mirror_change_items_on_cohort_decision(
     from packages.core.proposals.lifecycle import apply_non_task_cohort_decision
 
     async def _apply(item) -> None:
-        await apply_change_item(db, item)
+        # Only a person's id names who approved it; a system decision names nobody.
+        await apply_change_item(db, item, approved_by=actor_id if actor_kind == "user" else None)
 
     await apply_non_task_cohort_decision(
         db,

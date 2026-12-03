@@ -851,6 +851,16 @@ async def test_apply_blueprint_materializes_agent_capabilities(
     assert stat.collection_cadence == "daily"
     assert stat.current_value is None and goal.current_value is None
     assert goal.measurement_source is None and goal.measurement_cadence is None
+    # Finalizing is one install: its creations are logged as such and leave a fence.
+    from packages.core.blueprints.release_fence import fence_matches
+    from packages.core.models.automation_revision import AutomationRevision
+
+    logged = (await db_session.execute(select(AutomationRevision).where(
+        AutomationRevision.workspace_id == workspace_id))).scalars().all()
+    assert {(row.target_kind, row.target_id) for row in logged if row.operation == "create"} >= {("goal", goal.id)}
+    assert {row.source for row in logged} == {"install"}
+    assert len({(row.context or {}).get("install_id") for row in logged}) == 1
+    assert await fence_matches(db_session, workspace) is True
     assert workspace.settings["ledger_contracts"][0]["contract_id"] == (
         "manor.recruiting_ledger/v1"
     )

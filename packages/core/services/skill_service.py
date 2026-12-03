@@ -27,6 +27,7 @@ from packages.core.database_runtime import release_read_transaction
 from packages.core.models.base import generate_ulid
 from packages.core.models.permission import Visibility
 from packages.core.models.skill import Skill, AgentSkillBinding
+from packages.core.services.agent_access_log import note_agent_access
 from packages.core.services.reusable_resource_locks import (
     lock_agent_skill_binding_references,
 )
@@ -1140,6 +1141,9 @@ async def create_skill(
     db.add(skill)
     await db.flush()
     await db.refresh(skill)
+    from packages.core.revisions import record_created
+
+    await record_created(db, skill, summary=f"Created the skill “{skill.name}”")
 
     # Save files to MinIO for entity-owned skills (platform skills stay DB-only)
     if entity_id:
@@ -1220,9 +1224,9 @@ async def update_skill(
     from packages.core.revisions import (
         SKILL_CONTENT_REVISION_FIELDS,
         bump_revision,
-        content_patch_for,
+        content_change_for,
     )
-    content_patch = content_patch_for(skill, kwargs, SKILL_CONTENT_REVISION_FIELDS)
+    content_before, content_patch = content_change_for(skill, kwargs, SKILL_CONTENT_REVISION_FIELDS)
 
     changed = False
     for key, value in kwargs.items():
@@ -1233,7 +1237,10 @@ async def update_skill(
         skill.edit_version = int(skill.edit_version or 1) + 1
 
     if content_patch:
-        await bump_revision(db, skill, patch=content_patch)
+        await bump_revision(
+            db, skill, patch=content_patch, before=content_before,
+            summary=f"Changed the skill “{skill.name}”",
+        )
 
     # Auto-update slug if name changed
     if name_changed and "slug" not in kwargs:
@@ -1266,6 +1273,9 @@ async def delete_skill(db: AsyncSession, skill_id: str, entity_id: str) -> bool:
     skill = await get_skill(db, skill_id)
     if not skill or skill.entity_id != entity_id:
         return False
+    from packages.core.revisions import record_deleted
+
+    await record_deleted(db, skill, summary=f"Deleted the skill “{skill.name}”")
     await db.delete(skill)
     await db.flush()
 
@@ -2684,9 +2694,12 @@ async def bind_skill_to_agent(
     )
     binding = existing.scalar_one_or_none()
     if binding:
+        was_active = binding.status == "active"
         binding.status = "active"
         binding.config = _merge_agent_skill_binding_config(binding.config, config)
         await db.flush()
+        if not was_active:
+            await note_agent_access(db, agent_id, "skills", bound=[skill_id])
         return binding
 
     binding = AgentSkillBinding(
@@ -2698,6 +2711,7 @@ async def bind_skill_to_agent(
     )
     db.add(binding)
     await db.flush()
+    await note_agent_access(db, agent_id, "skills", bound=[skill_id])
     return binding
 
 
@@ -2714,6 +2728,9 @@ async def unbind_skill_from_agent(
     binding = result.scalar_one_or_none()
     if not binding:
         return False
+    was_active = binding.status == "active"
     await db.delete(binding)
     await db.flush()
+    if was_active:
+        await note_agent_access(db, agent_id, "skills", unbound=[skill_id])
     return True

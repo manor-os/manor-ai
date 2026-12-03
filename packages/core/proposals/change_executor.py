@@ -33,6 +33,7 @@ there is no soft-delete convention anywhere in this codebase):
 """
 from __future__ import annotations
 
+import functools
 import logging
 from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -41,6 +42,7 @@ from typing import Any, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from packages.core.change_origin import use_change_origin
 from packages.core.constants.proposal import ProposalItemKind, ProposalItemStatus
 from packages.core.constants.agents import is_master_agent
 from packages.core.models.base import generate_ulid
@@ -51,7 +53,14 @@ from packages.core.models.workflow import WorkflowBinding, WorkflowDefinition
 from packages.core.models.workspace import Workspace
 from packages.core.proposals.constants import change_patch_whitelist
 from packages.core.constants.goals import GoalStatus
-from packages.core.revisions import StaleRevisionError, assert_revision, bump_revision
+from packages.core.revisions import (
+    StaleRevisionError,
+    assert_revision,
+    bump_revision,
+    record_created,
+    record_deleted,
+    row_values,
+)
 from packages.core.services.reusable_resource_locks import (
     RESOURCE_WORKFLOW,
     lock_reusable_resource_lifecycle,
@@ -353,6 +362,25 @@ def _apply_definition_patch(definition: WorkflowDefinition, patch: dict) -> dict
     return applied
 
 
+def _strategist_change(apply):
+    """Strategist changes are the agent's: their change rows record
+    ``source=agent``, whoever let the review run. The person who approved
+    the card (``approved_by``) is named as ``on_behalf_of_user_id``; a
+    standing grant names nobody. The Strategist is not an Agent row, so
+    ``actor_id`` stays empty."""
+
+    @functools.wraps(apply)
+    async def scoped(*args: Any, approved_by: Optional[str] = None, **kwargs: Any):
+        with use_change_origin(
+            source="agent", actor_kind="agent", actor_id=None, actor_client=None,
+            context={"on_behalf_of_user_id": approved_by},
+        ):
+            return await apply(*args, **kwargs)
+
+    return scoped
+
+
+@_strategist_change
 async def _apply_automation_or_workflow(
     db: AsyncSession,
     item: ProposalItemRecord,
@@ -451,6 +479,7 @@ async def _apply_automation_or_workflow(
             "applied": result.applied,
         }
 
+    row_before = row_values(row, [column.key for column in row.__table__.columns])
     if operation in ("pause", "resume"):
         enabled = operation == "resume"
         if target_kind == "workflow_definition":
@@ -474,15 +503,27 @@ async def _apply_automation_or_workflow(
             code="INVALID_CHANGE",
         )
 
-    revision = await bump_revision(
-        db, row, patch=applied, changed_by_kind="agent", causation_id=item.id,
-    )
     if operation == "delete":
-        # Audit row is written above; the row itself goes (mirrors the
-        # existing hard-delete service paths).
+        # The change row keeps the row's content (like the service delete
+        # paths); then the row itself goes.
+        logged = await record_deleted(
+            db, row, causation_id=item.id, summary=f"The planning agent deleted “{_row_label(row)}”",
+        )
+        revision = logged.revision
         await db.delete(row)
         await db.flush()
+    else:
+        revision = await bump_revision(
+            db, row, patch=applied,
+            before={key: row_before.get(key) for key in applied},
+            changed_by_kind="agent", causation_id=item.id,
+            summary=f"The planning agent changed “{_row_label(row)}”",
+        )
     return {"target_id": str(target_id), "revision": revision, "applied": applied}
+
+
+def _row_label(row: Any) -> str:
+    return str(getattr(row, "name", None) or getattr(row, "title", None) or "an automation")
 
 
 async def _assert_deletable(db: AsyncSession, row: Any, target_kind: str) -> None:
@@ -614,6 +655,9 @@ async def _create_row(
     else:
         db.add(row)
         await db.flush()
+    await record_created(
+        db, row, causation_id=item.id, summary=f"The planning agent added “{_row_label(row)}”",
+    )
     return row
 
 
@@ -626,6 +670,7 @@ _GOAL_STATUS_BY_OPERATION = {
 }
 
 
+@_strategist_change
 async def _apply_goal_change(
     db: AsyncSession,
     item: ProposalItemRecord,
@@ -662,6 +707,7 @@ async def _apply_goal_change(
             measurement_source=patch.get("measurement_source"),
             measurement_cadence=patch.get("measurement_cadence"),
             priority=int(patch.get("priority") or 3),
+            causation_id=item.id,
         )
         return {
             "target_id": goal.id,
@@ -697,7 +743,7 @@ async def _apply_goal_change(
 
     # Goes through the goals service so the revision bump AND the
     # measurement-schedule side effects (install/remove) both fire.
-    updated = await update_goal(db, goal.id, item.entity_id, **fields)
+    updated = await update_goal(db, goal.id, item.entity_id, causation_id=item.id, **fields)
     if updated is None:
         raise ChangeApplyError(
             f"goal {target_id} could not be updated", code="INSUFFICIENT_DATA",
@@ -713,8 +759,13 @@ async def _apply_goal_change(
 # ── entry point ───────────────────────────────────────────────────────
 
 
-async def apply_change_item(db: AsyncSession, item: ProposalItemRecord) -> dict:
+async def apply_change_item(
+    db: AsyncSession, item: ProposalItemRecord, *, approved_by: Optional[str] = None,
+) -> dict:
     """Apply one approved change item; never raises.
+
+    ``approved_by`` is the person who approved the card (None for a
+    standing grant); the change rows name them as ``on_behalf_of_user_id``.
 
     Marks the item ``succeeded`` / ``failed`` (with ``finished_at`` and
     ``execution_root_id`` = the item id, per the M10 routing table), emits
@@ -760,6 +811,7 @@ async def apply_change_item(db: AsyncSession, item: ProposalItemRecord) -> dict:
                     target_id=target_id,
                     expected_revision=expected_revision,
                     patch=patch,
+                    approved_by=approved_by,
                 )
             else:
                 result = await _apply_automation_or_workflow(
@@ -769,6 +821,7 @@ async def apply_change_item(db: AsyncSession, item: ProposalItemRecord) -> dict:
                     target_id=target_id,
                     expected_revision=expected_revision,
                     patch=patch,
+                    approved_by=approved_by,
                 )
             await _record_change_event(
                 db, item,

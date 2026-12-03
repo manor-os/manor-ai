@@ -506,8 +506,15 @@ def settings_without_package_alias(settings: Any) -> Any:
     a buyer has no business reading once the listing is under a company's name.
     Nothing reads it back: ``ref`` is the identity, and it stays. The stored record
     is left alone, because its alias can't be told apart from a current one.
+    The release fence (``release_fence``) is a list of ids and numbers only drift
+    detection reads; it is left out too.
     """
+    from packages.core.blueprints.release_fence import FENCE_KEY
+
     record = settings.get(BLUEPRINT_SETTINGS_KEY) if isinstance(settings, dict) else None
+    if isinstance(record, dict) and FENCE_KEY in record:
+        record = {key: value for key, value in record.items() if key != FENCE_KEY}
+        settings = {**settings, BLUEPRINT_SETTINGS_KEY: record}
     package = record.get(PACKAGE_RECORD_KEY) if isinstance(record, dict) else None
     if not isinstance(package, dict) or "name" not in package:
         return settings

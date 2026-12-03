@@ -306,6 +306,13 @@ async def test_install_missing_components_in_place_and_revert(db_session):
     assert (await db_session.get(Skill, result["component_ids"]["skill:writer"])).status == "inactive"
     assert (await db_session.get(WorkflowDefinition, result["component_ids"]["workflow:publish"])).is_active is False
     assert workspace.id == original_id
+    from packages.core.models.automation_revision import AutomationRevision
+
+    logged = (await db_session.execute(select(AutomationRevision).where(
+        AutomationRevision.workspace_id == workspace.id))).scalars().all()
+    for kind in ("skill", "agent", "workflow_definition", "workflow_binding"):
+        assert "create" in {row.operation for row in logged if row.target_kind == kind}, kind
+    assert "delete" in {row.operation for row in logged if row.target_kind == "workflow_binding"}
 
 
 @pytest.mark.asyncio
@@ -332,6 +339,48 @@ async def test_metadata_binding_removal_and_revert_are_complete(db_session):
     assert (await db_session.execute(select(AgentToolBinding).where(AgentToolBinding.agent_id == agent_id))).scalar_one().tool_id == tool.id
     restored = await components.capture_components(db_session, workspace=workspace, payload=payload)
     assert restored["workflow:publish"]["content"]["binding"]["name"] == "Publish draft"
+
+
+@pytest.mark.asyncio
+async def test_only_a_real_edit_after_an_update_blocks_its_undo(db_session):
+    from packages.core.blueprints.upgrade import BlueprintUpgradePlanChangedError
+    from packages.core.revisions import bump_revision
+    from packages.core.services.agent_service import update_agent
+    from packages.core.services.skill_service import bind_skill_to_agent
+    from packages.core.services.workflow_service import update_binding
+
+    workspace = await _workspace(db_session)
+    payload = _payload()
+    initial = await _install(db_session, workspace, payload)
+    changed = deepcopy(payload)
+    changed["embedded"]["agents"][0]["system_prompt"] = "Use the writing Skill twice."
+    changed["embedded"]["skills"][0]["system_prompt"] = "Write very carefully."
+    changed["recipe"]["workflows"][0]["name"] = "Review draft"
+    plan = await components.plan_components(db_session, workspace=workspace, payload=changed, baseline=initial["baseline"])
+    result = await components.apply_components(db_session, workspace=workspace, payload=changed, plan=plan)
+    agent = await db_session.get(Agent, result["component_ids"]["agent:author"])
+    skill = await db_session.get(Skill, result["component_ids"]["skill:writer"])
+    binding = await db_session.scalar(select(WorkflowBinding).where(WorkflowBinding.workspace_id == workspace.id))
+
+    # An unrelated Skill, saved credentials, and a Flow paused and resumed:
+    # revisions move, what the update wrote is still there.
+    unrelated = Skill(id=generate_ulid(), entity_id=workspace.entity_id, name="Unrelated", slug="unrelated",
+                      system_prompt="Help.", status="active")
+    db_session.add(unrelated)
+    await db_session.flush()
+    await bind_skill_to_agent(db_session, agent.id, unrelated.id, workspace.entity_id)
+    await bump_revision(db_session, skill, patch={"credentials": "updated"}, before={"credentials": None})
+    for enabled in (False, True):
+        await update_binding(db_session, binding.id, workspace.entity_id, enabled=enabled)
+    await components.validate_components_restore(db_session, workspace=workspace, restore=result["restore"])
+
+    prompt = agent.system_prompt
+    await update_agent(db_session, agent.id, workspace.entity_id, system_prompt="My own prompt.")
+    with pytest.raises(BlueprintUpgradePlanChangedError):
+        await components.validate_components_restore(db_session, workspace=workspace, restore=result["restore"])
+    await update_agent(db_session, agent.id, workspace.entity_id, system_prompt=prompt)
+    await components.revert_components(db_session, workspace=workspace, restore=result["restore"])
+    assert agent.system_prompt == "Use the writing Skill."
 
 
 @pytest.mark.asyncio

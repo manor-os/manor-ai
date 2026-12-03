@@ -142,6 +142,9 @@ async def ensure_marketplace_agent_installed(
         )
         db.add(installed)
         await db.flush()
+        from packages.core.revisions import record_created
+
+        await record_created(db, installed, summary=f"Added the agent “{installed.name}” from the Marketplace")
 
     await record_marketplace_resource_link(
         db,

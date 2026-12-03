@@ -26,6 +26,7 @@ from packages.core.services.workspace_access import (
     user_readable_workspace_ids,
     user_writable_workspace_ids,
 )
+from packages.core.services.agent_access_log import one_agent_access_change
 from packages.core.services.agent_service import (
     AgentMCPActionToolIdFactory,
     AgentHasActiveWorkspaceMappingsError,
@@ -1367,10 +1368,9 @@ async def bind_agent_tools(
         for tool_id in req.tool_ids
         if AgentMCPActionToolIdFactory.parse(tool_id) is None
     ]
-    count = await bind_tools(db, agent_id, database_tool_ids)
+    operations: dict = {}
     if action_refs:
-        catalog = await _actor_agent_capability_catalog(db, user)
-        operations = _actor_mcp_operations(catalog)
+        operations = _actor_mcp_operations(await _actor_agent_capability_catalog(db, user))
         invalid = [
             f"{ref.server_key}:{ref.action}"
             for ref in action_refs
@@ -1381,7 +1381,9 @@ async def bind_agent_tools(
                 400,
                 "Unknown or inaccessible MCP actions: " + ", ".join(invalid),
             )
-        try:
+    try:
+        async with one_agent_access_change(db, agent_id):
+            count = await bind_tools(db, agent_id, database_tool_ids)
             count += await update_agent_mcp_action_refs(
                 db,
                 agent_id=agent_id,
@@ -1392,8 +1394,8 @@ async def bind_agent_tools(
                     for server_key, actions in operations.items()
                 },
             )
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     return {"bound": count}
 
 
@@ -1415,11 +1417,12 @@ async def unbind_agent_tools(
         for tool_id in req.tool_ids
         if AgentMCPActionToolIdFactory.parse(tool_id) is None
     ]
-    count = await unbind_tools(db, agent_id, database_tool_ids)
-    if action_refs:
-        catalog = await _actor_agent_capability_catalog(db, user)
-        operations = _actor_mcp_operations(catalog)
-        try:
+    operations = (
+        _actor_mcp_operations(await _actor_agent_capability_catalog(db, user)) if action_refs else {}
+    )
+    try:
+        async with one_agent_access_change(db, agent_id):
+            count = await unbind_tools(db, agent_id, database_tool_ids)
             count += await update_agent_mcp_action_refs(
                 db,
                 agent_id=agent_id,
@@ -1430,8 +1433,8 @@ async def unbind_agent_tools(
                     for server_key, actions in operations.items()
                 },
             )
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     return {"unbound": count}
 
 

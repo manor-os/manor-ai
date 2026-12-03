@@ -182,6 +182,10 @@ async def provision_custom_agent(
             ).order_by(Agent.created_at.asc()).limit(1)
         )).scalar_one_or_none()
 
+    from packages.core.services.agent_access_log import agent_access, note_agent_access_difference
+
+    # A new Agent's access is part of its creation; an existing one's is a change.
+    access_before = await agent_access(db, agent.id) if agent is not None else None
     if agent is None:
         agent_id = generate_ulid()
         from packages.core.services.agent_service import generate_agent_avatar_url
@@ -207,11 +211,14 @@ async def provision_custom_agent(
         )
         db.add(agent)
         await db.flush()
+        from packages.core.revisions import record_created
+
+        await record_created(db, agent, summary=f"Created the agent “{agent.name}”")
     else:
         from packages.core.revisions import (
             AGENT_CONTENT_REVISION_FIELDS,
             bump_revision,
-            content_patch_for,
+            content_change_for,
         )
         agent_id = agent.id
         config = dict(agent.config or {})
@@ -221,7 +228,7 @@ async def provision_custom_agent(
         ) | set(capabilities))
         # M11: re-provisioning an existing agent with the same capability set
         # is a no-op — only a widened config / reactivation bumps.
-        content_patch = content_patch_for(
+        content_before, content_patch = content_change_for(
             agent,
             {"config": config, "status": "active"},
             AGENT_CONTENT_REVISION_FIELDS,
@@ -229,7 +236,10 @@ async def provision_custom_agent(
         agent.config = config
         agent.status = "active"
         if content_patch:
-            await bump_revision(db, agent, patch=content_patch)
+            await bump_revision(
+                db, agent, patch=content_patch, before=content_before,
+                summary=f"Updated the agent “{agent.name}” for the Workspace's services",
+            )
 
     if spec.source_blueprint_id and spec.source_blueprint_component_key and spec.workspace_id:
         from packages.core.services.marketplace_resource_links import (
@@ -304,6 +314,8 @@ async def provision_custom_agent(
     )
 
     await db.flush()
+    if access_before is not None:
+        await note_agent_access_difference(db, agent_id, access_before)
     return ProvisionResult(
         agent_id=agent_id,
         agent_name=agent.name,

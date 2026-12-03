@@ -5754,6 +5754,8 @@ async def test_missing_goal_disables_job_through_revisioned_factory(monkeypatch)
     assert job.updated_at is not None
     assert audit == [{
         "patch": {"enabled": False},
+        "before": {"enabled": True},
+        "summary": f"Changed the schedule “{job.name}”",
         "changed_by_kind": "system",
         "changed_by_id": None,
         "causation_id": run.id,

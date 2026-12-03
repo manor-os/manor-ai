@@ -20,7 +20,8 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.deps import get_current_user
+from apps.api.deps import get_current_user, require_workspace_readable
+from packages.core.change_log import record_change
 from packages.core.database import get_db
 from packages.core.governance import (
     PolicyError,
@@ -28,7 +29,7 @@ from packages.core.governance import (
     list_revisions,
     update_policy,
 )
-from packages.core.governance.policy import policy_to_dict
+from packages.core.governance.policy import policy_from_dict, policy_to_dict
 from packages.core.models.governance import GovernancePolicy
 from packages.core.models.user import User
 from packages.core.services.entity_service import get_workspace
@@ -54,6 +55,9 @@ class PolicyBody(BaseModel):
     budget_caps_per_kind: dict[str, int] = Field(default_factory=dict)
 
 
+_EDITABLE_POLICY_KEYS = tuple(PolicyBody.model_fields)
+
+
 class PolicyResponse(BaseModel):
     workspace_id: str
     revision: int
@@ -77,10 +81,16 @@ class RevisionResponse(BaseModel):
 
 # ── Helpers ───────────────────────────────────────────────────────────
 
-async def _require_workspace(db: AsyncSession, workspace_id: str, entity_id: str):
-    ws = await get_workspace(db, workspace_id, entity_id)
+async def _require_workspace(db: AsyncSession, workspace_id: str, user: User):
+    """The Workspace, when ``user`` may read it (404 otherwise).
+
+    Policy and its audit chain belong to the Workspace: a members-only
+    Workspace shows them to its own members only.
+    """
+    ws = await get_workspace(db, workspace_id, user.entity_id)
     if not ws:
         raise HTTPException(404, "Workspace not found")
+    await require_workspace_readable(db, user, workspace_id)
     return ws
 
 
@@ -103,6 +113,8 @@ async def _require_workspace_manage(
         entity_role=user.role,
     ):
         return workspace
+    # A caller who cannot even read the Workspace learns nothing about it.
+    await require_workspace_readable(db, user, workspace_id)
     raise HTTPException(
         403,
         "Only an entity owner/admin or the workspace owner can manage governance",
@@ -127,7 +139,7 @@ async def get_workspace_policy(
 ):
     """Current policy + revision number. Returns the default permissive
     policy at revision=0 if the operator hasn't customised one yet."""
-    await _require_workspace(db, workspace_id, user.entity_id)
+    await _require_workspace(db, workspace_id, user)
     policy = await get_policy(db, workspace_id)
     row = await _current_row(db, workspace_id)
     return PolicyResponse(
@@ -152,6 +164,12 @@ async def put_workspace_policy(
     # Approval configuration has its own root/local CAS contract. Updating
     # budgets must preserve it, including rules derived from Workspace sources.
     new_policy = replace(current, **req.policy.model_dump())
+    # The Workspace row is locked and every local policy writer takes it first,
+    # so the stored policy (not the cached one) is what this edit replaces.
+    stored = (await db.execute(
+        select(GovernancePolicy.policy).where(GovernancePolicy.workspace_id == workspace_id)
+    )).scalar_one_or_none()
+    previous = policy_to_dict(policy_from_dict(stored)) if stored else policy_to_dict(current)
     try:
         row = await update_policy(
             db,
@@ -164,6 +182,17 @@ async def put_workspace_policy(
     except PolicyError as exc:
         raise HTTPException(400, str(exc))
     await db.refresh(row)
+    # Only this route is logged as its own kind; an applied draft or a repair
+    # carries its governance change inside the Workspace change row.
+    before = {key: previous.get(key) for key in _EDITABLE_POLICY_KEYS}
+    after = {key: (row.policy or {}).get(key) for key in _EDITABLE_POLICY_KEYS}
+    if before != after:
+        await record_change(
+            db, target_kind="governance_policy", target_id=workspace_id, workspace_id=workspace_id,
+            entity_id=user.entity_id, revision=row.revision, operation="update",
+            before=before, after=after,
+            summary=req.change_summary or "Changed the Workspace's risk limits and budgets",
+        )
     response = PolicyResponse(
         workspace_id=row.workspace_id,
         revision=row.revision,
@@ -184,7 +213,7 @@ async def retired_approval_configuration(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    await _require_workspace(db, workspace_id, user.entity_id)
+    await _require_workspace(db, workspace_id, user)
     raise HTTPException(410, detail={
         "code": "approval_configuration_retired",
         "message": "Refresh the client and use Execution & approvals settings.",
@@ -199,7 +228,7 @@ async def list_policy_revisions(
     db: AsyncSession = Depends(get_db),
 ):
     """Audit log — newest revision first."""
-    await _require_workspace(db, workspace_id, user.entity_id)
+    await _require_workspace(db, workspace_id, user)
     revs = await list_revisions(db, workspace_id, limit=limit)
     return [
         RevisionResponse(

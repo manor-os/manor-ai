@@ -14,6 +14,7 @@ from packages.core.models.channel import ChannelConfig
 from packages.core.models.document import Channel
 from packages.core.models.workflow import WorkflowBinding, WorkflowDefinition
 from packages.core.models.workspace import Agent, AgentSubscription, Workspace
+from packages.core.revisions import record_created
 from packages.core.services import site_publisher as sp
 from packages.core.services.workspace_channel_routes import new_public_channel_token
 
@@ -148,6 +149,7 @@ async def customer_service_subscription(
     )
     db.add(subscription)
     await db.flush()
+    await record_created(db, agent, summary=f"Added the agent “{agent.name}” to answer website visitors")
     return subscription
 
 
@@ -281,6 +283,8 @@ async def ensure_form_flow(
     )
     db.add(binding)
     await db.flush()
+    await record_created(db, workflow, summary=f"Created the flow “{workflow.name}”")
+    await record_created(db, binding, summary=f"Added the flow “{workflow.name}” to the Workspace")
     return binding
 
 

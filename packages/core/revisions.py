@@ -6,22 +6,23 @@ rows (``ScheduledJob`` / ``AgentInitiative`` / ``WorkflowBinding`` /
 ``bump_revision``: the integer ``revision`` column is incremented inside
 the caller's transaction (so CAS checks see a consistent value), and an
 append-only ``AutomationRevision`` audit row records what changed and
-who caused it. The audit write is best-effort — a failure there must
-never break the mutation itself.
+who caused it. The audit row is written in the same transaction
+(``change_log.record_change``): if it fails, the mutation fails too.
 
 ``assert_revision`` is the optimistic-concurrency precheck used by the
 M7 validator and the M10 apply path (``expected_revision`` CAS).
 """
 from __future__ import annotations
 
-import logging
 from typing import Any, Optional
 
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import set_committed_value
 
+from packages.core import change_log
+from packages.core.change_origin import current_change_origin
 from packages.core.models.automation_revision import AutomationRevision
-
-logger = logging.getLogger(__name__)
 
 # ORM table name → automation_revisions.target_kind discriminator.
 TARGET_KIND_BY_TABLE: dict[str, str] = {
@@ -123,6 +124,58 @@ def content_patch_for(
     return patch
 
 
+WORKFLOW_DEFINITION_CONTENT_FIELDS: frozenset[str] = frozenset({"steps", "name", "variables"})
+WORKFLOW_BINDING_CONTENT_FIELDS: frozenset[str] = frozenset({
+    "workflow_id", "workspace_id", "business_line", "name", "trigger_type",
+    "trigger_config", "variables", "config", "enabled", "status",
+})
+GOAL_CONTENT_FIELDS: frozenset[str] = frozenset({
+    "title", "metric_key", "target_value", "deadline", "period", "status", "stat_id",
+    "measurement_source", "measurement_cadence",
+})
+CONTENT_FIELDS_BY_KIND: dict[str, frozenset[str]] = {
+    "workflow_definition": WORKFLOW_DEFINITION_CONTENT_FIELDS,
+    "workflow_binding": WORKFLOW_BINDING_CONTENT_FIELDS,
+    "skill": SKILL_CONTENT_REVISION_FIELDS,
+    "agent": AGENT_CONTENT_REVISION_FIELDS,
+    "scheduled_job": SCHEDULED_JOB_CONTENT_REVISION_FIELDS,
+    "agent_initiative": AGENT_INITIATIVE_CONTENT_REVISION_FIELDS,
+    "goal": GOAL_CONTENT_FIELDS,
+}
+
+
+def row_values(row: Any, keys: Any) -> dict:
+    """The row's current values for ``keys`` — read BEFORE the setattr loop."""
+    return {key: getattr(row, key) for key in keys if hasattr(row, key)}
+
+
+def content_change_for(
+    row: Any, updates: dict, fields: frozenset[str], *, include_none: bool = False,
+) -> tuple[dict, dict]:
+    """``(before, after)`` of the behavior fields ``updates`` really changes."""
+    after = content_patch_for(row, updates, fields, include_none=include_none)
+    return row_values(row, after), dict(after)
+
+
+def content_snapshot(row: Any, fields: frozenset[str] | None = None) -> dict:
+    keys = fields if fields is not None else CONTENT_FIELDS_BY_KIND[target_kind_for(row)]
+    return {key: getattr(row, key) for key in sorted(keys) if hasattr(row, key)}
+
+
+_KIND_WORDS = {
+    "scheduled_job": ("a", "schedule"), "agent_initiative": ("an", "initiative"), "workflow_binding": ("a", "flow"),
+    "workflow_definition": ("a", "flow"), "goal": ("a", "goal"), "agent": ("an", "agent"), "skill": ("a", "skill"),
+}
+
+
+def row_label(row: Any) -> str:
+    """How a change summary names a row: ``the flow “Intake”``, or ``a flow``
+    when it has no name. Never its id."""
+    article, word = _KIND_WORDS[target_kind_for(row)]
+    name = str(getattr(row, "name", None) or getattr(row, "title", None) or "").strip()
+    return f"the {word} “{name}”" if name else f"{article} {word}"
+
+
 class StaleRevisionError(Exception):
     """The row's revision no longer matches the expected one (CAS miss)."""
 
@@ -135,18 +188,6 @@ class StaleRevisionError(Exception):
             f"{target_kind} {target_id}: expected revision {expected}, "
             f"row is at {actual}"
         )
-
-
-def _json_safe(value: Any) -> Any:
-    """Coerce a patch value into a JSONB-storable shape (Decimal / date /
-    datetime → str), recursively."""
-    if value is None or isinstance(value, (str, int, float, bool)):
-        return value
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple, set)):
-        return [_json_safe(v) for v in value]
-    return str(value)
 
 
 def target_kind_for(row: Any) -> str:
@@ -176,44 +217,132 @@ async def assert_revision(row: Any, expected: Optional[int]) -> None:
         )
 
 
+# Callers pass ``TaskActor`` kinds as ``changed_by_kind``; the change log
+# knows only user / agent / system (``change_origin.ACTOR_KINDS``).
+TASK_ACTOR_CHANGE_KINDS: dict[str, str] = {
+    "manor": "agent",  # the Manor master agent acting for the Workspace
+    "supervisor": "agent",
+    "client": "user",
+}
+
+
+def _logged_max(target_kind: str, target_id: str):
+    return (
+        select(func.coalesce(func.max(AutomationRevision.revision), 0))
+        .where(AutomationRevision.target_kind == target_kind, AutomationRevision.target_id == target_id)
+        .scalar_subquery()
+    )
+
+
+def _next_revision(model: Any, target_kind: str, row: Any, step: int):
+    # max(revision + step, every logged revision + 1)
+    return func.greatest(model.revision + step, _logged_max(target_kind, str(row.id)) + 1)
+
+
+async def _move_revision(db: AsyncSession, row: Any, target_kind: str, *, step: int) -> int:
+    """Move ``row.revision`` up by ``step`` and above every logged revision
+    of the row, in one ``UPDATE … RETURNING``, and sync the ORM row.
+
+    The log can be ahead of the row: writes before the change log bumped an
+    in-memory value and dropped failed audit inserts, and a row re-created
+    with a removed row's id starts again at 1.
+    """
+    model = type(row)
+    moved = int((await db.execute(
+        update(model)
+        .where(model.id == row.id)
+        .values(revision=_next_revision(model, target_kind, row, step))
+        .returning(model.revision)
+        .execution_options(synchronize_session=False)
+    )).scalar_one())
+    set_committed_value(row, "revision", moved)
+    return moved
+
+
 async def bump_revision(
     db: AsyncSession,
     row: Any,
     *,
     patch: dict,
-    changed_by_kind: str = "system",
+    before: Optional[dict],
+    operation: str = "update",
+    changed_by_kind: Optional[str] = None,
     changed_by_id: Optional[str] = None,
     causation_id: Optional[str] = None,
+    summary: Optional[str] = None,
 ) -> int:
-    """Increment ``row.revision`` and append the audit row.
+    """Increment ``row.revision`` in the database and append the change row.
 
-    The increment is part of the caller's transaction (roll back the
-    mutation → the bump rolls back with it). The audit insert is
-    savepointed and best-effort: it must never fail the mutation.
-    Returns the new revision.
+    The increment is one ``UPDATE … RETURNING`` (two writers never get the
+    same number) that also lands above every revision already logged for the
+    row, and the ORM row is synced to it, so ``assert_revision`` and
+    responses read the stored value. Both commit or roll back with the
+    caller's transaction. ``before`` holds the old values of ``patch``'s
+    fields and must have exactly ``patch``'s keys: the change row keeps the
+    keys whose values differ, so a key on one side only is logged as a
+    change to or from ``None``. ``None`` means unknown and the row cannot be
+    reverted. An update that leaves every field as it was (machine
+    translations aside) moves and logs nothing.
+    Returns the row's revision.
     """
     target_kind = target_kind_for(row)
-    new_revision = int(getattr(row, "revision", 1) or 1) + 1
-    row.revision = new_revision
     await db.flush()
-
-    try:
-        async with db.begin_nested():
-            db.add(AutomationRevision(
-                entity_id=getattr(row, "entity_id", None),
-                workspace_id=getattr(row, "workspace_id", None),
-                target_kind=target_kind,
-                target_id=str(row.id),
-                revision=new_revision,
-                patch=_json_safe(patch) or None,
-                changed_by_kind=changed_by_kind,
-                changed_by_id=changed_by_id,
-                causation_id=causation_id,
-            ))
-            await db.flush()
-    except Exception:
-        logger.warning(
-            "automation_revisions audit write failed for %s %s rev %s (mutation kept)",
-            target_kind, row.id, new_revision, exc_info=True,
-        )
+    if operation == "update" and before is not None and not any(
+            change_log.update_sides(target_kind, before, patch)):
+        return int(row.revision or 1)
+    new_revision = await _move_revision(db, row, target_kind, step=1)
+    # Callers pass "system" as a default (e.g. update_scheduled_job); that
+    # must not hide the person or agent the change origin names.
+    changed_by_kind = TASK_ACTOR_CHANGE_KINDS.get(changed_by_kind or "", changed_by_kind)
+    actor = None
+    if changed_by_id is not None or changed_by_kind not in (None, "system"):
+        origin = current_change_origin()
+        if changed_by_id is None and changed_by_kind == origin.actor_kind:
+            # Only the kind was named, and it is the origin's: keep its actor.
+            changed_by_id = origin.actor_id
+        if changed_by_id is not None or changed_by_kind != "user":
+            actor = (changed_by_kind or "system", changed_by_id)
+        # A person nobody can name is not an actor: the origin's stands.
+    await change_log.record_change(
+        db, target_kind=target_kind, target_id=str(row.id),
+        workspace_id=getattr(row, "workspace_id", None), entity_id=getattr(row, "entity_id", None),
+        revision=new_revision, operation=operation, before=before, after=patch, patch=patch,
+        summary=summary, causation_id=causation_id, actor=actor,
+    )
     return new_revision
+
+
+async def record_created(
+    db: AsyncSession, row: Any, *, fields: frozenset[str] | None = None,
+    summary: Optional[str] = None, causation_id: Optional[str] = None,
+):
+    """A new revisioned row: before NULL, after its content fields. A row
+    re-created with a logged id starts above that history."""
+    target_kind = target_kind_for(row)
+    await db.flush()
+    revision = await _move_revision(db, row, target_kind, step=0)
+    return await change_log.record_change(
+        db, target_kind=target_kind, target_id=str(row.id),
+        workspace_id=getattr(row, "workspace_id", None), entity_id=getattr(row, "entity_id", None),
+        revision=revision, operation="create",
+        before=None, after=content_snapshot(row, fields), summary=summary, causation_id=causation_id,
+    )
+
+
+async def record_deleted(
+    db: AsyncSession, row: Any, *, fields: frozenset[str] | None = None,
+    summary: Optional[str] = None, causation_id: Optional[str] = None,
+):
+    """A revisioned row about to be deleted: call before ``db.delete(row)``."""
+    target_kind = target_kind_for(row)
+    model = type(row)
+    await db.flush()
+    revision = int((await db.execute(
+        select(_next_revision(model, target_kind, row, 1)).where(model.id == row.id)
+    )).scalar_one())
+    return await change_log.record_change(
+        db, target_kind=target_kind, target_id=str(row.id),
+        workspace_id=getattr(row, "workspace_id", None), entity_id=getattr(row, "entity_id", None),
+        revision=revision, operation="delete",
+        before=content_snapshot(row, fields), after=None, summary=summary, causation_id=causation_id,
+    )

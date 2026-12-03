@@ -39,6 +39,7 @@ from packages.core.models.document import Channel
 from packages.core.models.goal import Goal
 from packages.core.models.integration_session import IntegrationSession
 from packages.core.models.workspace import Workspace
+from packages.core.revisions import bump_revision, row_values
 from packages.core.services.workspace_readiness import (
     BUILT_IN_CHANNEL_TYPES,
     channel_type_has_account_model,
@@ -98,6 +99,7 @@ async def _retire_simulation_measurement_sources(
         if not _is_simulation_measurement_source(source):
             continue
         previous_provider = str(source.get("provider") or "sandbox")
+        before = row_values(goal, ("measurement_source", "measurement_cadence"))
         goal.measurement_source = {
             "provider": "manual",
             "params": {
@@ -107,6 +109,10 @@ async def _retire_simulation_measurement_sources(
             },
         }
         goal.measurement_cadence = "manual"
+        await bump_revision(
+            db, goal, patch=row_values(goal, before), before=before,
+            summary=f"The goal “{goal.title}” is now measured by hand: its practice numbers stopped when the Workspace went live",
+        )
         from packages.core.goals.scheduling import remove_measurement_schedule
 
         await remove_measurement_schedule(db, goal)

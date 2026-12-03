@@ -182,6 +182,9 @@ async def setup_recurring_task(
     from packages.core.services.product_growth import persist_scheduled_job
 
     await persist_scheduled_job(db, job)
+    from packages.core.revisions import record_created
+
+    await record_created(db, job, summary=f"Scheduled “{job.name}”")
 
     # Mark template as recurring
     template.is_recurring = True
