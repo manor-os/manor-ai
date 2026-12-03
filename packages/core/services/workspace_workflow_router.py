@@ -16,7 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.core.contracts.json_schema import SchemaContractValidatorFactory
 from packages.core.models.workflow import WorkflowBinding, WorkflowDefinition
-from packages.core.services.viewer_language import binding_name_for, binding_text_for, localized, without_i18n
+from packages.core.services.viewer_language import (
+    I18N_KEY,
+    binding_name_for,
+    binding_text_for,
+    localized,
+    without_i18n,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -155,6 +161,7 @@ def normalize_chat_entrypoint(
         intent.get("minimum_confidence"),
         _DEFAULT_MINIMUM_CONFIDENCE,
     )
+    entry_steps = _entry_steps(workflow, locale)
     return WorkspaceChatEntrypoint(
         binding_id=str(binding.id),
         workflow_id=str(workflow.id),
@@ -163,8 +170,8 @@ def normalize_chat_entrypoint(
         description=description,
         placeholder=str(raw.get("placeholder") or "").strip(),
         order=order,
-        run_inputs=workflow_run_inputs(workflow, locale=locale),
-        input_rules=workflow_run_input_rules(workflow, locale=locale),
+        run_inputs=_run_inputs(entry_steps, _mapping(getattr(workflow, "variables", None))),
+        input_rules=_input_rules(entry_steps),
         intent_enabled=bool(intent.get("enabled")),
         intent_description=str(intent.get("description") or description).strip(),
         intent_examples=_strings(intent.get("examples")),
@@ -239,19 +246,40 @@ def _run_input_prefill(value: Any) -> dict[str, Any] | None:
     }
 
 
-def _entry_steps(workflow: Any, locale: str | None) -> list[dict[str, Any]]:
-    """A Flow's entry nodes (trigger/webhook), in the viewer's language.
+# The parts of an entry node's config its run inputs and input rules read.
+_ENTRY_INPUT_CONFIG_KEYS = frozenset({
+    "input_schema", "input_rules", "run_input_prefill", "run_inputs", "inputs", I18N_KEY,
+})
 
-    Only these are translated: a translation never changes a node's ``type``,
-    and translating every node of every Flow on each list dominated the cost.
+
+def _entry_input_part(step: dict[str, Any]) -> dict[str, Any]:
+    """The node with only what its inputs read, overlays kept beside it.
+
+    An overlay translates only text its base still has, so dropping the rest
+    of the node drops its translations too and changes nothing kept.
+    """
+    part = {key: step[key] for key in ("type", I18N_KEY) if key in step}
+    config = step.get("config")
+    if isinstance(config, dict):
+        part["config"] = {key: value for key, value in config.items() if key in _ENTRY_INPUT_CONFIG_KEYS}
+    return part
+
+
+def _entry_steps(workflow: Any, locale: str | None) -> list[dict[str, Any]]:
+    """A Flow's entry nodes (trigger/webhook) as read for its inputs, in the viewer's language.
+
+    Each is a fresh copy holding only the config its inputs read: copying and
+    translating whole nodes (prompts, tool settings) of every Flow on each
+    list dominated the cost.
     """
     steps = getattr(workflow, "steps", None)
     if not isinstance(steps, list):
         return []
     return [
-        localized(step, locale) if locale else without_i18n(step)
+        localized(part, locale) if locale else without_i18n(part)
         for step in steps
         if isinstance(step, dict) and str(step.get("type") or "").lower() in {"trigger", "webhook"}
+        for part in (_entry_input_part(step),)
     ]
 
 
@@ -278,12 +306,17 @@ def workflow_run_input_rules(workflow: Any, *, locale: str | None = None) -> tup
     shown on every input the rule names. The form checks them before starting
     and the run is refused without them, so a run never starts only to fail on them.
     """
-    rules: list[dict[str, Any]] = []
-    for step in _entry_steps(workflow, locale):
-        for rule in _mapping(step.get("config")).get("input_rules") or []:
-            if isinstance(rule, dict) and rule:
-                rules.append(deepcopy(rule))
-    return tuple(rules)
+    return _input_rules(_entry_steps(workflow, locale))
+
+
+def _input_rules(entry_steps: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    # The entry steps are this call's own copy, so their rules are handed out as they are.
+    return tuple(
+        rule
+        for step in entry_steps
+        for rule in _mapping(step.get("config")).get("input_rules") or []
+        if isinstance(rule, dict) and rule
+    )
 
 
 def input_rule_fields(rule: Any) -> list[str]:
@@ -325,10 +358,14 @@ def workflow_run_inputs(workflow: Any, *, locale: str | None = None) -> tuple[di
 
     With the viewer's ``locale`` the labels, hints and defaults are theirs.
     """
-    variables = _mapping(getattr(workflow, "variables", None))
+    return _run_inputs(_entry_steps(workflow, locale), _mapping(getattr(workflow, "variables", None)))
+
+
+def _run_inputs(entry_steps: list[dict[str, Any]], variables: dict[str, Any]) -> tuple[dict[str, Any], ...]:
+    # The entry steps are this call's own copy, so schemas are handed out without copying.
     seen: set[str] = set()
     result: list[dict[str, Any]] = []
-    for step in _entry_steps(workflow, locale):
+    for step in entry_steps:
         config = _mapping(step.get("config"))
         # The run is validated against input_schema; the form reads each input's
         # schema, so its constraints travel with the input and the form refuses
@@ -380,11 +417,11 @@ def workflow_run_inputs(workflow: Any, *, locale: str | None = None) -> tuple[di
                 if step_label:
                     normalized["step_label"] = step_label
             if "schema" in row:
-                normalized["schema"] = deepcopy(row["schema"])
+                normalized["schema"] = row["schema"]
             elif raw_type == "integer":
                 normalized["schema"] = {"type": "integer"}
             if isinstance(declared.get(key), dict):
-                normalized["schema"] = {**normalized.get("schema", {}), **deepcopy(declared[key])}
+                normalized["schema"] = {**normalized.get("schema", {}), **declared[key]}
             prefill = (
                 _run_input_prefill(row.get("prefill"))
                 if "prefill" in row

@@ -413,11 +413,12 @@ async def test_retried_workflow_and_nested_or_foreign_requests_do_not_add_action
         db_session.add(card)
     run = WorkflowRun(
         id=generate_ulid(), entity_id=me["entity_id"], workspace_id=workspace_id,
-        workflow_id=generate_ulid(), status="failed",
+        workflow_id=generate_ulid(), status="failed", created_at=BASE,
     )
+    # A retry starts after the run it retries ended, in a later transaction.
     retry = WorkflowRun(
         id=generate_ulid(), entity_id=me["entity_id"], workspace_id=workspace_id,
-        workflow_id=run.workflow_id, status="running",
+        workflow_id=run.workflow_id, status="running", created_at=BASE + timedelta(minutes=1),
         retry_of_run_id=None if legacy_retry else run.id,
         trigger_data={"retry_of_run_id": run.id} if legacy_retry else {},
     )
