@@ -1065,7 +1065,8 @@ function CanvasDots() {
   return <Background variant={BackgroundVariant.Dots} gap={22 / zoom} size={1.4 / zoom} color="var(--canvas-dot)" />;
 }
 
-const READABLE_ZOOM = 0.7;
+// Node names are 13px; below 1:1 they shrink under 10px and stop being readable.
+const READABLE_ZOOM = 1;
 
 /** A flow too long to read when fitted opens at its start; the fit button still shows all of it. */
 function OpenLongFlowAtItsStart() {
@@ -1100,7 +1101,7 @@ function FitRunCanvasOnResize() {
   const initialized = useNodesInitialized();
   useEffect(() => {
     if (!initialized || !width || !height) return;
-    const frame = requestAnimationFrame(() => { void fitView({ padding: 0.2 }); });
+    const frame = requestAnimationFrame(() => { void fitView({ padding: 0.2, maxZoom: READABLE_ZOOM }); });
     return () => cancelAnimationFrame(frame);
   }, [fitView, width, height, initialized]);
   return null;
@@ -1339,7 +1340,7 @@ export default function WorkflowCanvas({
         connectionRadius={30}
         elementsSelectable
         fitView
-        fitViewOptions={{ padding: 0.25 }}
+        fitViewOptions={{ padding: 0.25, maxZoom: READABLE_ZOOM }}
         minZoom={0.08}
         maxZoom={2}
         proOptions={{ hideAttribution: true }}

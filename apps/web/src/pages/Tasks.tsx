@@ -2077,9 +2077,9 @@ function KanbanColumn({
                   <span className="task-board-workspace-group-copy">
                     <strong>{group.name}</strong>
                     <span>
-                      {group.tasks.length} {t("page.tasks.tasks")}
-                      {group.overdue > 0 ? ` · ${group.overdue} overdue` : ""}
-                      {group.attention > 0 ? ` · ${group.attention} attention` : ""}
+                      {t(group.tasks.length === 1 ? "page.tasks.group_task_count_one" : "page.tasks.group_task_count_other", { count: group.tasks.length })}
+                      {group.overdue > 0 ? ` · ${t("page.tasks.group_overdue_count", { count: group.overdue })}` : ""}
+                      {group.attention > 0 ? ` · ${t("page.tasks.group_attention_count", { count: group.attention })}` : ""}
                     </span>
                   </span>
                   {expanded ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
@@ -4023,21 +4023,23 @@ export default function Tasks({ embeddedCreate }: { embeddedCreate?: EmbeddedTas
         </div>
 
         {/* View content */}
-        {view === "board" && boardMode === "kanban" && board && (boardQuery.hasNextPage || boardQuery.isError) && (
+        {/* Each column loads its own next page; the bar only speaks up when a
+            page failed to load, or for Done, which has no column of its own. */}
+        {view === "board" && boardMode === "kanban" && board && (boardQuery.isError || (statusFilter === "done" && boardQuery.hasNextPage)) && (
           <div className="task-board-pagination" role="status">
-            <span>{t("page.tasks.loaded_task_count", {
-              loaded: Object.values(board).reduce((sum, tasks) => sum + (Array.isArray(tasks) ? tasks.length : 0), 0),
-              total: totalBoardTasks,
-            })}{boardRowFiltersActive && boardQuery.hasNextPage ? ` ${t("page.tasks.partial_filter_results")}` : ""}</span>
-            <Button variant="ghost" size="sm" loading={boardQuery.isFetching} onClick={() => void boardQuery.refetch()}>
-              {t("page.tasks.refresh_tasks")}
-            </Button>
             {statusFilter === "done" && boardQuery.hasNextPage && (
               <Button variant="outline" size="sm" loading={boardQuery.isFetching} onClick={() => void boardQuery.fetchNextPage({ cancelRefetch: false })}>
                 {t(boardQuery.isFetchNextPageError ? "page.tasks.retry_load_more" : "page.tasks.load_more_tasks")}
               </Button>
             )}
-            {boardQuery.isError && <span role="alert">{t("page.tasks.load_more_failed")}</span>}
+            {boardQuery.isError && (
+              <>
+                <span role="alert">{t("page.tasks.load_more_failed")}</span>
+                <Button variant="ghost" size="sm" loading={boardQuery.isFetching} onClick={() => void boardQuery.refetch()}>
+                  {t("page.tasks.refresh_tasks")}
+                </Button>
+              </>
+            )}
           </div>
         )}
         {view === "board" && boardMode === "kanban" && boardQuery.isError && !board && (

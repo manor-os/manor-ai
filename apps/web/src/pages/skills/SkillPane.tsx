@@ -1,4 +1,5 @@
 import ChatMarkdown from "../../components/ChatMarkdown";
+import { displayNameOf, readableName } from "../../lib/readableName";
 import { useNavigate } from "react-router-dom";
 import AgentAvatar from "../../components/ui/AgentAvatar";
 import Button from "../../components/ui/Button";
@@ -34,7 +35,7 @@ export function SkillPane({ skill, editable, onInvoke, onEdit, onDetails, onCred
     <div className="skill-pane">
       <div className="skill-pane-header">
         <SkillIcon skill={skill} size={40} />
-        <h2>{skill.name}</h2>
+        <h2>{displayNameOf(skill)}</h2>
         <div className="skill-pane-actions">
           <Button variant="outline" size="sm" onClick={() => onInvoke(skill)}>{t("page.skills.try_it")}</Button>
           {editable && <Button variant="outline" size="sm" onClick={() => onEdit(skill)}>{t("action.edit")}</Button>}
@@ -60,7 +61,7 @@ export function SkillPane({ skill, editable, onInvoke, onEdit, onDetails, onCred
       {tools.length > 0 && (
         <section>
           <h3>{t("page.skills.pane_tools")}</h3>
-          <p>{tools.join(" · ")}</p>
+          <p>{tools.map(readableName).join(" · ")}</p>
         </section>
       )}
       <section>

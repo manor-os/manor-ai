@@ -1,6 +1,6 @@
 import { displayReadInterval } from "../lib/readRefreshPolicy";
 import { usePageVisible } from "../lib/usePageVisible";
-import { useState, useRef, useCallback, useEffect, useMemo, type ReactNode } from "react";
+import { Fragment, useState, useRef, useCallback, useEffect, useMemo, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { useLocation, useNavigate, useSearchParams } from "react-router-dom";
 import { useQuery, useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
@@ -40,7 +40,8 @@ import { WikiLinkedText, type WikiLinkInfo } from "../components/WikiLinkedText"
 import { pickFile, isConfigured as isGoogleDriveConfigured } from "../lib/google-drive";
 import { UploadOptionsDialog, FolderPropertiesDialog, DocumentPropertiesDialog, ShareDialog, ClassificationBadge, VisibilityIcon } from "../components/permissions";
 import type { NewExternalShareConfig } from "../components/permissions";
-import type { Document, DocumentFolderInfo, DocumentGrant, DocumentShare, UserSummary } from "../lib/types";
+import type { Document, DocumentFolderInfo, DocumentGrant, DocumentShare, HomeOwner, UserSummary } from "../lib/types";
+import { sectionsByHomeOwner } from "../lib/knowledgeOwners";
 import type { UploadOptionsValue } from "../components/permissions";
 import {
   folderDisplayName,
@@ -425,6 +426,67 @@ const STYLES = `
   color: #aeaeb2;
   font-size: 12px;
   font-weight: 600;
+}
+/* Whose items follow, inside a home several owners have. */
+.kb-owner-heading {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin: 0 0 10px;
+}
+.kb-owner-heading.is-later {
+  margin-top: 28px;
+}
+.kb-owner-hint {
+  color: var(--text-muted);
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.3;
+}
+.kb-owner-member {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 48px;
+  margin: 0 0 10px;
+  padding: 10px 14px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--surface-muted);
+  color: var(--text-default);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+.kb-owner-member:hover {
+  background: var(--surface-sunken);
+}
+.kb-owner-member-initial {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: var(--surface-sunken);
+  color: var(--text-default);
+  font-size: 12px;
+  font-weight: 600;
+}
+.kb-owner-member-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 14px;
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.kb-owner-member-count {
+  color: var(--text-muted);
+  font-size: 12px;
 }
 
 .kb-file-card {
@@ -1611,6 +1673,56 @@ function SidebarLink({
 }
 
 /* ── Folder tree node ──────────────────────────────── */
+
+/**
+ * Says whose items follow inside a home several owners have ("Unfiled": the
+ * viewer's, the account's, a member's). Another member's part is one row that
+ * opens: the viewer sees it only because they manage the account.
+ */
+function KnowledgeOwnerHeading({
+  owner,
+  first,
+  firstMember,
+  count,
+  open,
+  onToggle,
+}: {
+  owner: HomeOwner;
+  first: boolean;
+  firstMember: boolean;
+  count: number;
+  open: boolean;
+  onToggle: () => void;
+}) {
+  const later = first ? "" : " is-later";
+  if (owner.kind !== "member") {
+    return (
+      <div className={`kb-owner-heading${later}`}>
+        <h3 className="kb-section-title">{t(`page.knowledge.owner_${owner.kind === "you" ? "yours" : "account"}`)}</h3>
+        <span className="kb-owner-hint">{t(`page.knowledge.owner_${owner.kind === "you" ? "yours" : "account"}_hint`)}</span>
+      </div>
+    );
+  }
+  const name = owner.name || t("page.knowledge.owner_member_unnamed");
+  return (
+    <>
+      {firstMember && (
+        <div className={`kb-owner-heading${later}`}>
+          <h3 className="kb-section-title">{t("page.knowledge.owner_members")}</h3>
+          <span className="kb-owner-hint">{t("page.knowledge.owner_members_hint")}</span>
+        </div>
+      )}
+      <button type="button" className="kb-owner-member" aria-expanded={open} onClick={onToggle}>
+        <span className="kb-owner-member-initial" aria-hidden="true">{name.trim().charAt(0).toUpperCase()}</span>
+        <span className="kb-owner-member-name">{name}</span>
+        <span className="kb-owner-member-count">
+          {t(count === 1 ? "page.knowledge.owner_member_count_one" : "page.knowledge.owner_member_count", { count: String(count) })}
+        </span>
+        <IconChevronRight size={14} style={{ transform: open ? "rotate(90deg)" : "none", transition: "transform 0.15s" }} />
+      </button>
+    </>
+  );
+}
 
 function FolderTreeNode({
   folder,
@@ -3104,6 +3216,32 @@ export default function Knowledge() {
     [contentSearch?.items, contentSearchEnabled, data?.items, fileTypeFilter],
   );
 
+  // A home several owners have is one place: its items are listed in parts by
+  // whose they are. Any other level is one part with no heading.
+  const [openMemberSections, setOpenMemberSections] = useState<Set<string>>(() => new Set());
+  const toggleMemberSection = useCallback((key: string) => {
+    setOpenMemberSections((current) => {
+      const next = new Set(current);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  }, []);
+  const ownerSections = useMemo(() => {
+    const sections = sectionsByHomeOwner(foldersAtLevel as DocumentFolderInfo[], allDocuments);
+    const firstMemberKey = sections.find((section) => section.owner?.kind === "member")?.key;
+    return sections.map((section, index) => ({
+      ...section,
+      first: index === 0,
+      firstMember: section.key === firstMemberKey,
+      // Another member's part stays closed until asked for.
+      open: section.owner?.kind !== "member" || openMemberSections.has(section.key),
+      // What is being added goes where the viewer is: the first part.
+      uploads: index === 0 ? visibleUploadingFiles : [],
+      creatingFolder: index === 0 && creatingFolder,
+    }));
+  }, [allDocuments, creatingFolder, foldersAtLevel, openMemberSections, visibleUploadingFiles]);
+
   // Counts
   const folderCount = foldersAtLevel.length;
   const fileCount = allDocuments.length;
@@ -3765,7 +3903,7 @@ export default function Knowledge() {
                   <h3 className="text-[15px] font-bold text-stone-800">{t("page.workspaces.trash")}</h3>
                   {Array.isArray(trashData) && (
                     <p className="text-xs text-stone-400">
-                      {trashData.length} {t("page.knowledge.item")}{trashData.length !== 1 ? "s" : ""} {t("page.knowledge.in_trash")}
+                      {t(trashData.length === 1 ? "page.knowledge.item_count_one" : "page.knowledge.item_count_other", { count: trashData.length })} {t("page.knowledge.in_trash")}
                     </p>
                   )}
                 </div>
@@ -4041,20 +4179,34 @@ export default function Knowledge() {
                     ) : null}
                   </div>
                 </div>
-              ) : viewMode === "grid" ? (
+              ) : ownerSections.map((section) => (
+                <Fragment key={section.key}>
+                {section.owner && (
+                  <KnowledgeOwnerHeading
+                    owner={section.owner}
+                    first={section.first}
+                    firstMember={section.firstMember}
+                    count={section.folders.length + section.documents.length}
+                    open={section.open}
+                    onToggle={() => toggleMemberSection(section.key)}
+                  />
+                )}
+                {section.open && (viewMode === "grid" ? (
                 /* ── Grid View ──────────────────────────── */
                 <div className="space-y-7">
                   {/* Folders section */}
-                  {(foldersAtLevel.length > 0 || creatingFolder) && (
+                  {(section.folders.length > 0 || section.creatingFolder) && (
                     <section>
+                      {!section.owner && (
                       <div className="kb-section-header">
                         <h3 className="kb-section-title">
                           {t("page.knowledge.folders")}
                         </h3>
                       </div>
+                      )}
                       <div className="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-3">
                         {/* Inline folder creation card */}
-                        {creatingFolder && (
+                        {section.creatingFolder && (
                           <div className="kb-folder-card">
                             <div className="w-10 h-10 rounded-[12px] bg-[color:var(--surface-muted)] flex items-center justify-center flex-shrink-0">
                               <IconFolder size={20} className="text-[color:var(--text-muted)]" />
@@ -4077,7 +4229,7 @@ export default function Knowledge() {
                           </div>
                         )}
 
-                        {foldersAtLevel.map((folder: any) => {
+                        {section.folders.map((folder: any) => {
                           const folderManage = canManageFolderItem(folder);
                           return (
                           <div
@@ -4122,7 +4274,10 @@ export default function Knowledge() {
                             <div className="flex-1 min-w-0">
                               <p className="text-[14px] font-semibold text-stone-800 truncate">{folderDisplayName(folder)}</p>
                               <p className="text-xs text-stone-400 mt-0.5">
-                                {folder.document_count == null ? "" : `${folder.document_count} ${t("page.knowledge.item")}${folder.document_count !== 1 ? "s" : ""}`}
+                                {/* A folder another member made says whose it is. */}
+                                {folder.owner_name
+                                  ? folder.owner_name
+                                  : folder.document_count == null ? "" : t(folder.document_count === 1 ? "page.knowledge.item_count_one" : "page.knowledge.item_count_other", { count: folder.document_count })}
                               </p>
                             </div>
                             <IconChevronRight size={14} className="text-stone-300 flex-shrink-0" />
@@ -4135,17 +4290,20 @@ export default function Knowledge() {
 
                   {/* Files section */}
                   <section>
+                    {!section.owner && (
                     <div className="kb-section-header">
                       <h3 className="kb-section-title">
                         {t("page.knowledge.files")}
                       </h3>
                     </div>
-                    {allDocuments.length === 0 && visibleUploadingFiles.length === 0 ? (
-                      <p className="kb-section-empty">{t("page.knowledge.no_files_in_current_folder")}</p>
+                    )}
+                    {section.documents.length === 0 && section.uploads.length === 0 ? (
+                      // Under an owner's heading a part with only folders says nothing more.
+                      section.owner ? null : <p className="kb-section-empty">{t("page.knowledge.no_files_in_current_folder")}</p>
                     ) : (
                       <div className="grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-4">
                         {/* Uploading placeholder cards */}
-                        {visibleUploadingFiles.map((upload) => {
+                        {section.uploads.map((upload) => {
                           const typeInfo = getFileTypeInfo(upload.fileName);
                           const isFailed = upload.status === "failed";
                           const retryLabel = upload.file
@@ -4225,7 +4383,7 @@ export default function Knowledge() {
                             </div>
                           );
                         })}
-                        {allDocuments.map((doc) => {
+                        {section.documents.map((doc) => {
                       const typeInfo = getFileTypeInfo(doc.name, doc.file_type || undefined);
                       const isGenerating = doc.vector_status === VectorStatus.GENERATING;
                       const media = getMediaPreviewUrl(doc);
@@ -4321,13 +4479,15 @@ export default function Knowledge() {
                 /* ── Table View ─────────────────────────── */
                 <div className="space-y-7">
                   {/* Folder rows in table */}
-                  {(foldersAtLevel.length > 0 || creatingFolder) && (
+                  {(section.folders.length > 0 || section.creatingFolder) && (
                     <section>
+                      {!section.owner && (
                       <div className="kb-section-header">
                         <h3 className="kb-section-title">
                           {t("page.knowledge.folders")}
                         </h3>
                       </div>
+                      )}
                       <table className="glass-table">
                         <thead>
                           <tr>
@@ -4338,7 +4498,7 @@ export default function Knowledge() {
                           </tr>
                         </thead>
                         <tbody>
-                          {creatingFolder && (
+                          {section.creatingFolder && (
                             <tr>
                               {selectMode && <td />}
                               <td>
@@ -4365,7 +4525,7 @@ export default function Knowledge() {
                               <td />
                             </tr>
                           )}
-                          {foldersAtLevel.map((folder: any) => {
+                          {section.folders.map((folder: any) => {
                             const folderManage = canManageFolderItem(folder);
                             return (
                             <tr
@@ -4413,6 +4573,9 @@ export default function Knowledge() {
                                     <IconFolder size={16} className="text-[color:var(--text-muted)]" />
                                   </div>
                                   <span className="text-sm font-semibold text-stone-800">{folderDisplayName(folder)}</span>
+                                  {folder.owner_name && (
+                                    <span className="text-xs font-medium text-stone-600">{folder.owner_name}</span>
+                                  )}
                                 </div>
                               </td>
                               <td className="text-right text-xs text-stone-500">
@@ -4438,12 +4601,14 @@ export default function Knowledge() {
 
                   {/* File rows */}
                   <section>
+                    {!section.owner && (
                     <div className="kb-section-header">
                       <h3 className="kb-section-title">
                         {t("page.knowledge.files")}
                       </h3>
                     </div>
-                    {(allDocuments.length > 0 || visibleUploadingFiles.length > 0) ? (
+                    )}
+                    {(section.documents.length > 0 || section.uploads.length > 0) ? (
                       <table className="glass-table">
                         <thead>
                           <tr>
@@ -4457,7 +4622,7 @@ export default function Knowledge() {
                           </tr>
                         </thead>
                         <tbody>
-                          {visibleUploadingFiles.map((upload) => {
+                          {section.uploads.map((upload) => {
                             const typeInfo = getFileTypeInfo(upload.fileName);
                             const isFailed = upload.status === "failed";
                             const retryLabel = upload.file
@@ -4528,7 +4693,7 @@ export default function Knowledge() {
                               </tr>
                             );
                           })}
-                          {allDocuments.map((doc) => {
+                          {section.documents.map((doc) => {
                             const typeInfo = getFileTypeInfo(doc.name, doc.file_type || undefined);
                             const docCanManageMetadata = canManageDocMetadata(doc);
                             const docManage = docCanManageMetadata || canDeleteDoc(doc);
@@ -4635,11 +4800,13 @@ export default function Knowledge() {
                         </tbody>
                       </table>
                     ) : (
-                      <p className="kb-section-empty">{t("page.knowledge.no_files_in_current_folder")}</p>
+                      section.owner ? null : <p className="kb-section-empty">{t("page.knowledge.no_files_in_current_folder")}</p>
                     )}
                   </section>
                 </div>
-              )}
+                ))}
+                </Fragment>
+              ))}
               {(hasNextPage || isFetchNextPageError) && (
                 <div className="flex justify-center py-5">
                   <Button
