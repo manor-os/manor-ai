@@ -55,8 +55,10 @@ def contains_secret(text: str) -> bool:
     return redact_sensitive_text(text) != text or any(p.search(text) for p in _SECRET_SHAPES)
 
 
-def _bullet(content: str) -> str:
-    return "- " + " ".join(str(content or "").split())
+def _bullet(content: str, today: str = "") -> str:
+    from packages.core.memory.entries import dated_bullet
+
+    return dated_bullet(content, today)
 
 
 def _editable_text(layer: str, text: str) -> str:
@@ -67,16 +69,24 @@ def _editable_text(layer: str, text: str) -> str:
 
 
 def _line_text(line: str) -> str:
-    return normalized_content(re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", line))
+    """A line's statement, without its bullet marker or the day it was written."""
+    from packages.core.memory.entries import split_entry_date
+
+    return normalized_content(split_entry_date(re.sub(r"^\s*(?:[-*+]|\d+[.)])\s+", "", line))[1])
 
 
 def apply_memory_edit(
     text: str, *, layer: str, action: str, content: str = "", entry: str = "", section: str = "",
+    today: str = "",
 ) -> str:
-    """Return the file text after one add / update / remove, by Markdown section."""
+    """Return the file text after one add / update / remove, by Markdown section.
+
+    ``today`` dates the written entry, so a later reader can tell which of two
+    statements is newer and which entries are oldest.
+    """
     lines = (text or "").rstrip("\n").split("\n") if (text or "").strip() else [_FILE_TITLES[layer]]
     if action == "add":
-        bullet = _bullet(content)
+        bullet = _bullet(content, today)
         if any(_line_text(line) == _line_text(bullet) for line in lines):
             return "\n".join(lines) + "\n"
         heading = normalized_content(section.lstrip("#")).lower()
@@ -105,7 +115,7 @@ def apply_memory_edit(
     if action == "remove":
         return "\n".join(lines[:i] + lines[i + 1:]) + "\n"
     indent = re.match(r"^\s*", lines[i]).group(0)
-    return "\n".join(lines[:i] + [indent + _bullet(content)] + lines[i + 1:]) + "\n"
+    return "\n".join(lines[:i] + [indent + _bullet(content, today)] + lines[i + 1:]) + "\n"
 
 
 async def authorize_memory_write(db, scope: MemoryTurnScope, *, entity_id: str, layer: str) -> str:
@@ -143,6 +153,8 @@ async def authorize_memory_write(db, scope: MemoryTurnScope, *, entity_id: str, 
 def layer_entries(entity_id: str, layers, *, user_id: str | None = None,
                   workspace_id: str | None = None) -> list[dict]:
     """The bullet entries now in these layer files, for duplicate checks."""
+    from packages.core.memory.entries import split_entry_date
+
     paths = {}
     for layer in layers:
         if layer == "org":
@@ -154,8 +166,10 @@ def layer_entries(entity_id: str, layers, *, user_id: str | None = None,
     entries = []
     for layer, path in paths.items():
         text = _editable_text(layer, read_layer_text(path))
-        lines = [line.strip()[2:] for line in text.splitlines() if line.strip().startswith(("- ", "* "))]
-        entries.extend({"id": f"{layer}:{i}", "content": line, "layer": layer} for i, line in enumerate(lines))
+        lines = [split_entry_date(line.strip()[2:])
+                 for line in text.splitlines() if line.strip().startswith(("- ", "* "))]
+        entries.extend({"id": f"{layer}:{i}", "content": body, "layer": layer, "date": date}
+                       for i, (date, body) in enumerate(lines))
     return entries
 
 
@@ -290,8 +304,8 @@ async def remember_memory(
         staged = staged_files.get(rel_path) if staged_files is not None else None
         before = staged.strip() if staged is not None else read_layer_text(path)
         base = _editable_text(layer, before)
-        after = apply_memory_edit(base, layer=layer, action=action,
-                                  content=content, entry=entry, section=section)
+        after = apply_memory_edit(base, layer=layer, action=action, content=content, entry=entry,
+                                  section=section, today=datetime.now(UTC).date().isoformat())
         if after.strip() == base.strip():
             return {"status": "unchanged", "target": target, "note": "Already in memory."}
         if staged_files is None:
@@ -316,8 +330,13 @@ async def remember_memory(
         await db.flush()
     result = {"status": "saved", "target": target, "action": action, "write_id": row.id}
     if len(after) > SOFT_LIMITS[layer]:
-        result["note"] = (f"This file is over {SOFT_LIMITS[layer]} characters and will be shortened in prompts. "
-                          "Offer to tidy it: merge or remove old entries.")
+        from packages.core.memory.tidy import request_memory_tidy
+
+        # Prompts carry the newest entries until the file is tidied.
+        request_memory_tidy(entity_id, layer, workspace_id=scope.workspace_id if layer == "workspace" else None,
+                            user_id=scope.speaker_id if layer in ("profile", "preferences", "private") else None)
+        result["note"] = (f"This file is over {SOFT_LIMITS[layer]} characters: prompts carry its newest entries, "
+                          "and older ones are being merged in the background.")
     return result
 
 
