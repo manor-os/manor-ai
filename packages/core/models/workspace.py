@@ -274,6 +274,10 @@ class WorkspaceOperationDraft(Base, TimestampMixin):
     # The chat conversation that drafted it, written by the host (never from
     # patches). Tasks the draft materializes carry it as Task.conversation_id.
     origin_conversation_id: Mapped[Optional[str]] = mapped_column(String(26))
+    # Who staged it (``ChangeOrigin.as_json()``): source, actor, client and
+    # context. ``origin_conversation_id`` is kept one more release for readers
+    # that have not moved to ``origin.context.conversation_id``.
+    origin: Mapped[Optional[dict]] = mapped_column(JSONB, nullable=True)
     base_revision: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     status: Mapped[str] = mapped_column(
         String(20), nullable=False,

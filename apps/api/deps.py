@@ -146,6 +146,9 @@ async def authenticate_token_claims(request: Request, claims: dict, db: AsyncSes
     request.state.auth_claims = claims
     # The OAuth client (or ``pat:<id>`` access token) acting for the user; None for first-party sessions.
     request.state.auth_client = claims.get("azp") or None
+    # Every change this request writes records who asked (packages/core/change_origin).
+    from packages.core.change_origin import bind_request_origin
+    bind_request_origin(claims)
     from packages.core.services.auth_context import set_current_mfa_verified
     set_current_mfa_verified("mfa" in {
         str(method).strip().lower() for method in claims.get("amr", [])
