@@ -130,6 +130,7 @@ CHILD_REPAIR_REQUIRED = "agent_child_repair_required"
 CHILD_REQUESTER_UNAVAILABLE = "agent_child_requester_unavailable"
 CHILD_RESOURCE_WAIT_EXPIRED = "agent_child_resource_wait_expired"
 CHILD_SUSPENSION_UNSUPPORTED = "agent_child_suspension_unsupported"
+CHILD_ENGINE_UNAVAILABLE = "agent_child_engine_unavailable"
 
 # What a resumed slice of a child is told (chat's continuation wording).
 _CONTINUE_MESSAGE = (
@@ -377,6 +378,13 @@ def _child_host(
         reason_prefix=_REASON_PREFIX,
         on_close=_free_slot,
     )
+
+
+def _engine_brief(prompt: str, sub: Any) -> str:
+    """The request an engine-run teammate is given: the hand-off, then this Workspace's own notes for its role."""
+
+    custom = str(getattr(sub, "custom_prompt", "") or "").strip()
+    return f"{prompt}\n\nWorkspace instructions for your role:\n{custom}" if custom else prompt
 
 
 class _ChildAnswerContract(DelegatedAnswerLengthContract):
@@ -766,10 +774,13 @@ async def _run_child(
         "final_response_contract": _ChildAnswerContract(child.answer_max_chars, state),
         "turn_context": _answer_budget_note(answer_params),
     }
+    engine = None
     if isinstance(parked, dict):
         loop_kwargs["runtime_checkpoint"] = copy.deepcopy(parked)
     elif run_state.messages:
         loop_kwargs.update(run_state=run_state, user_message=_CONTINUE_MESSAGE)
+    elif engine:
+        pass
     else:
         if previous_messages:
             loop_kwargs["initial_messages"] = previous_messages
@@ -846,6 +857,7 @@ async def _run_child(
             host, claim, child, control=control, final_checkpoint=final_checkpoint,
             session_factory=session_factory,
         )
+    unfinished = None
     finished = runtime_delegated_child_result(
         result,
         run_id=child.id,
@@ -859,6 +871,7 @@ async def _run_child(
         tool_results=list(state.get(TOOL_OUTCOMES_KEY) or []),
         parks_when_unconfirmed=True,
         result_stored=True,
+        forced_error=unfinished,
     )
     phase = (
         TaskCoordinatorPhase.CANCELLED.value if finished.status == "cancelled"

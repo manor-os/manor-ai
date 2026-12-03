@@ -22,6 +22,9 @@ HOST_INJECTED_TOOLS: Mapping[str, frozenset[str]] = MappingProxyType({
         # Registered tool whose handler the loop overrides to park instead of block.
         "wait_media_jobs",
         "request_input",
+        # Registered tool whose handler the loop overrides when a teammate's
+        # hand-off is a run of its own under the Task (durable delegation).
+        "delegate_to_agent",
         "read_context_archive",
     }),
     "chat": frozenset({
@@ -119,6 +122,7 @@ _SCHEMAS: Mapping[str, Callable[[], dict[str, Any] | None]] = MappingProxyType({
     "wait_until": _wait_until_schema,
     "wait_media_jobs": _registered_schema("wait_media_jobs"),
     "request_input": _request_input_schema,
+    "delegate_to_agent": _registered_schema("delegate_to_agent"),
     "read_context_archive": _context_archive_schema,
     "send_channel_attachment": _channel_attachment_schema,
     "read_step_recovery": _step_recovery_schema,

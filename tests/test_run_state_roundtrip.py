@@ -427,10 +427,12 @@ def test_a_retried_checkpoint_is_derived_from_the_declarations():
         assert dropped not in retried, dropped
     assert retried[AGENT_LOOP_RETRY_KEY]["after"] == "agent_loop_max_rounds"
 
-    crashed = {**stopped, "coordinator_outcome": {"error": "agent_loop_repair_required", "details": {}}}
-    fresh = agent_loop_retry_checkpoint(crashed)
-    assert fresh["messages"] == [] and fresh["tool_evidence"] == {} and fresh["loaded_gateway_tools"] == []
-    assert fresh["task_plan"] == {"items": []} and fresh[AGENT_LOOP_RETRY_KEY]["fresh_transcript"] is True
+    # A stop the transcript itself caused: a retry on it would stop the same way.
+    for stop in ("agent_loop_repair_required", "agent_loop_context_budget_exhausted"):
+        crashed = {**stopped, "coordinator_outcome": {"error": stop, "details": {}}}
+        fresh = agent_loop_retry_checkpoint(crashed)
+        assert fresh["messages"] == [] and fresh["tool_evidence"] == {} and fresh["loaded_gateway_tools"] == []
+        assert fresh["task_plan"] == {"items": []} and fresh[AGENT_LOOP_RETRY_KEY]["fresh_transcript"] is True
 
 
 def test_task_loop_loads_a_checkpoint_written_before_run_state():

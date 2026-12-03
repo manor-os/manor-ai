@@ -131,6 +131,10 @@ AGENT_LOOP_RETRY_KEY = "retried_after"
 AGENT_LOOP_POSTED_WORK_KEY = POSTED_WORK_KEY
 
 
+#: Stops a retry on the same transcript would only repeat.
+_FRESH_TRANSCRIPT_STOPS = frozenset({"agent_loop_repair_required", "agent_loop_context_budget_exhausted"})
+
+
 def agent_loop_retry_checkpoint(checkpoint: Any) -> dict[str, Any] | None:
     """The transcript a retried agent loop continues from.
 
@@ -167,9 +171,10 @@ def agent_loop_retry_checkpoint(checkpoint: Any) -> dict[str, Any] | None:
             exc.version,
         )
         raise
-    if previous == "agent_loop_repair_required":
-        # The transcript itself may be what kept crashing. Start fresh and
-        # carry only the slots a retry keeps, with a note naming the crash.
+    if previous in _FRESH_TRANSCRIPT_STOPS:
+        # The transcript itself is what stopped the run (it kept crashing, or
+        # no longer fits the model): a retry on it would stop the same way.
+        # Start fresh and carry only the slots a retry keeps, with a note.
         details = outcome.get("details") if isinstance(outcome.get("details"), dict) else {}
         marker.update({
             "fresh_transcript": True,

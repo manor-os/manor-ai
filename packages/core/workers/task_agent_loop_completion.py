@@ -592,12 +592,21 @@ async def running_work_problems(
     entity_id: str,
     task_id: str,
     conversation_id: str | None,
+    nested_delegation: bool = True,
 ) -> list[str]:
+    """What this Task still has running.
+
+    ``nested_delegation``: the Task's teammates work nested in its own loop,
+    in sessions kept on the conversation. A Task whose teammates are runs of
+    their own does not read those sessions: they are the chat's, and one left
+    behind by a reply that was cut off would hold the Task until its lease
+    ran out (local run 11-30: two hours).
+    """
     from packages.core.models.agent_delegation_session import AgentDelegationSession
     from packages.core.models.media_job import MediaJob, MediaJobStatus
 
     problems: list[str] = []
-    if conversation_id:
+    if conversation_id and nested_delegation:
         now = datetime.now(timezone.utc)
         services = list((await db.execute(
             select(AgentDelegationSession.service_key, AgentDelegationSession.agent_id).where(
