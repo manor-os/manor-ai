@@ -503,6 +503,14 @@ async def test_an_agent_reaches_chat_records_through_the_manor_tool(client: Asyn
         conversation_id=world.my_ws_chat.id,
     ))
     assert "error" in refused
+    # Recall in that Task keeps chat closed too, whatever Workspace the conversation is stored in.
+    recalled = json.loads(await _manor_handler(
+        entity_id=world.entity_id, action="recall", query=NEEDLE,
+        _user_id_from_context=world.me.id, task_id=standalone.id, workspace_id=world.my_ws.id,
+        conversation_id=world.my_ws_chat.id,
+    ))
+    assert [hit for hit in recalled["hits"] if hit["source"] == "chat"] == []
+    assert {"source": "chat", "reason": "closed in this conversation"} in recalled["skipped"]
 
 
 @pytest.mark.asyncio
@@ -561,3 +569,64 @@ async def test_reading_a_knowledge_file_shows_what_people_said_about_it(
 
     assert "chat_mentions" not in await read(conversation_id=world.mine.id, offset=1)
     assert "chat_mentions" not in await read(conversation_id=world.mine.id, _user_id_from_context=None)
+
+
+@pytest.mark.asyncio
+async def test_a_statement_budget_leaves_the_session_timeout_as_it_was(client: AsyncClient, db_session: AsyncSession):
+    from sqlalchemy import text
+
+    from packages.core.services.statement_budget import statement_budget
+
+    async def current() -> str:
+        return (await db_session.execute(text("SHOW statement_timeout"))).scalar_one()
+
+    before = await current()
+    async with statement_budget(db_session, 1234):
+        assert await current() == "1234ms"
+    assert await current() == before
+    with pytest.raises(Exception):
+        async with statement_budget(db_session, 1):
+            await db_session.execute(text("SELECT pg_sleep(0.05)"))
+    assert await current() == before
+
+
+@pytest.mark.asyncio
+async def test_matching_search_finds_any_term_with_the_same_visibility(client: AsyncClient, db_session: AsyncSession):
+    world = await _world(client, db_session)
+    db_session.add_all([
+        world.said(world.mine, "the brochure-final.pdf is approved"),
+        world.said(world.theirs, "brochure-final.pdf in their chat"),
+    ])
+    await db_session.commit()
+    reader = history.ChatHistoryReader(user_id=world.me.id, entity_id=world.entity_id)
+
+    rows = await history.search_messages_matching(
+        db_session, reader, terms=["brochure-final.pdf", "approved", "zzz-none"])
+    assert [row["content"] for row in rows] == ["the brochure-final.pdf is approved"]
+    assert rows[0]["conversation_id"] == world.mine.id and rows[0]["kind"] == "personal"
+
+    # The same messages as the phrase search, under the same rules.
+    phrase = await history.search_messages(db_session, reader, query=NEEDLE)
+    matching = await history.search_messages_matching(db_session, reader, terms=[NEEDLE], limit=60)
+    assert {row["message_id"] for row in matching} == {hit["message_id"] for hit in phrase["hits"]}
+
+    # A Workspace conversation reads only that Workspace.
+    in_workspace = history.ChatHistoryReader(
+        user_id=world.me.id, entity_id=world.entity_id, workspace_id=world.my_ws.id)
+    rows = await history.search_messages_matching(db_session, in_workspace, terms=[NEEDLE], limit=60)
+    assert {row["conversation_id"] for row in rows} == {world.my_ws_chat.id}
+    assert await history.search_messages_matching(db_session, reader, terms=["ab"]) == []
+
+    # limit caps the merged rows, newest first; terms match regardless of case.
+    capped = await history.search_messages_matching(db_session, reader, terms=[NEEDLE.upper()], limit=2)
+    assert len(capped) == 2
+    assert [row["created_at"] for row in capped] == sorted((row["created_at"] for row in matching), reverse=True)[:2]
+
+    # A zero budget is not widened to the default.
+    with pytest.raises(history.ChatHistoryQueryTooBroad):
+        await history._bounded_rows(db_session, select(func.pg_sleep(0.2)), 0)
+    # A deadline is shared by the call's statements: a spent one runs none of them.
+    import time
+
+    with pytest.raises(history.ChatHistoryQueryTooBroad):
+        await history.search_messages_matching(db_session, reader, terms=[NEEDLE], deadline=time.monotonic())

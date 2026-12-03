@@ -230,6 +230,18 @@ MESSAGE_OPEN_CARD_CONDITION = (
     " OR jsonb_path_exists(messages.metadata,"
     " '$.hitl_requests[*] ? (exists(@.id) && (!exists(@.resolved) || @.resolved == false))'::jsonpath))"
 )
+# The planner cannot estimate MESSAGE_OPEN_CARD_CONDITION: it guesses nearly
+# every message matches, so it scans every message's metadata (TOAST included)
+# rather than use ``ix_messages_open_cards``. ``ix_messages_open_card_flag``
+# indexes the condition itself, which gives ANALYZE real statistics for it;
+# filtering with ``IS TRUE`` keeps the expression whole so the planner uses
+# them, and its estimate, to read only the open cards.
+MESSAGE_OPEN_CARD_FILTER = f"({MESSAGE_OPEN_CARD_CONDITION} IS TRUE)"
+# An Agent's saved request_input question, looked up by its request id. The
+# literal key text must match ``ix_messages_runtime_input_questions``; a bound
+# JSON key cannot use it and reads every message's metadata.
+MESSAGE_RUNTIME_INPUT_REQUEST_ID = "(messages.metadata ->> 'runtime_input_request_id')"
+MESSAGE_RUNTIME_INPUT_QUESTION_CONDITION = "((messages.metadata ->> 'runtime_input_role') = 'question')"
 
 
 class Message(Base):
@@ -262,6 +274,15 @@ class Message(Base):
             "ix_messages_open_cards",
             "conversation_id",
             postgresql_where=text(MESSAGE_OPEN_CARD_CONDITION),
+        ),
+        Index("ix_messages_open_card_flag", text(MESSAGE_OPEN_CARD_CONDITION)),
+        # Recall looks for any of several terms in the text (20261118_01).
+        Index("ix_messages_content_trgm", "content", postgresql_using="gin",
+              postgresql_ops={"content": "gin_trgm_ops"}),
+        Index(
+            "ix_messages_runtime_input_questions",
+            text(MESSAGE_RUNTIME_INPUT_REQUEST_ID),
+            postgresql_where=text(MESSAGE_RUNTIME_INPUT_QUESTION_CONDITION),
         ),
     )
 

@@ -63,6 +63,31 @@ def query_terms(query: str) -> list[str]:
     return [term for term in dict.fromkeys(terms) if term not in _STOP_TERMS]
 
 
+# pg_trgm cannot use its index for a LIKE pattern shorter than this.
+_ANCHOR_CHARS = 3
+_FUNCTION_SPLIT_RE = re.compile(f"[{re.escape(''.join(sorted(_FUNCTION_CHARS)))}]")
+
+
+def anchor_terms(query: str, *, limit: int = 12) -> list[str]:
+    """Terms a trigram index can filter on: Latin words longest first, then Chinese windows.
+
+    A Chinese run has no spaces, so it gives its three-character windows
+    between function characters.
+    """
+    text = (query or "").lower()
+    latin: list[str] = []
+    for token in _LATIN_RE.findall(text):
+        token = token.strip("._-")
+        if len(token) >= _ANCHOR_CHARS and token not in _STOP_TERMS:
+            latin.append(token)
+    windows: list[str] = []
+    for run in _CJK_RUN_RE.findall(text):
+        for piece in _FUNCTION_SPLIT_RE.split(run):
+            windows.extend(piece[i:i + _ANCHOR_CHARS] for i in range(len(piece) - _ANCHOR_CHARS + 1))
+    latin = sorted(dict.fromkeys(latin), key=len, reverse=True)
+    return list(dict.fromkeys([*latin, *windows]))[:limit]
+
+
 def score_text(terms: list[str], name: str, text: str) -> tuple[float, list[str]]:
     """Share of query terms present (name hits count double), and the hits."""
     if not terms:

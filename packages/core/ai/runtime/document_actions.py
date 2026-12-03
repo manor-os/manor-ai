@@ -278,6 +278,12 @@ def _runtime_document_scope(
     )
 
 
+def runtime_document_search_filters(*, workspace_id: str | None, person_in_chat: bool) -> dict[str, Any]:
+    """The filters search_documents applies when the caller names no location."""
+    scope = _runtime_document_scope({}, workspace_id=workspace_id, person_in_chat=person_in_chat)
+    return scope.apply(_runtime_document_query_filters({}, workspace_id=scope.workspace_id))
+
+
 def runtime_glob_names_location(pattern: str) -> bool:
     """A pattern starting with a literal name points somewhere; ``**/*.csv`` searches."""
 

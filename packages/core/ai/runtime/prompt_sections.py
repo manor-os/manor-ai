@@ -88,6 +88,11 @@ DEFAULT_RUNTIME_PROMPT_SECTIONS: tuple[RuntimePromptSectionSpec, ...] = (
         turn_scoped=True,
     ),
     RuntimePromptSectionSpec(
+        "recall_prefetch", ("full",), "memory",
+        "Earlier records matching the current message: memory, chat, Knowledge, decisions.",
+        turn_scoped=True,
+    ),
+    RuntimePromptSectionSpec(
         "available_tools_section",
         ("full", "minimal"),
         "tools",
@@ -337,6 +342,25 @@ async def workspace_file_verdicts(ctx: Any) -> str | None:
 
 async def speaker_memory(ctx: Any) -> str | None:
     return await _memory_block(ctx, "speaker_memory", per_speaker=True)
+
+
+async def recall_prefetch(ctx: Any) -> str | None:
+    from packages.core.config import get_settings
+
+    db = getattr(ctx, "db", None)
+    if db is None or not getattr(ctx, "entity_id", None) or not getattr(ctx, "active_user_message", None) \
+            or not get_settings().RECALL_PREFETCH_ENABLED:
+        return None
+    try:
+        from packages.core.services.recall import prefetch_section
+
+        # A savepoint keeps a failed read from aborting the turn's shared session.
+        async with db.begin_nested():
+            return await prefetch_section(ctx, db)
+    except Exception:
+        # Earlier records are a help, never a reason for the turn to fail.
+        logger.warning("recall prefetch failed for entity %s", ctx.entity_id, exc_info=True)
+        return None
 
 
 def available_tools_section(ctx: Any) -> str | None:
@@ -653,6 +677,7 @@ def runtime_prompt_section_renderers() -> dict[str, RuntimePromptSectionFn]:
         "memory_layers": memory_layers,
         "workspace_file_verdicts": workspace_file_verdicts,
         "speaker_memory": speaker_memory,
+        "recall_prefetch": recall_prefetch,
         "available_tools_section": available_tools_section,
         "integration_account_context": integration_account_context,
         "runtime_approval_resume_guidance": runtime_approval_resume_guidance,

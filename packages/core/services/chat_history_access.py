@@ -1,11 +1,12 @@
 """What a person may read of chat records, through one rule for every entry."""
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Sequence
 
-from sqlalchemy import and_, exists, func, not_, or_, select, text, tuple_
+from sqlalchemy import and_, exists, func, not_, or_, select, tuple_
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -22,6 +23,7 @@ from packages.core.services.conversation_records import (
 from packages.core.services.conversation_surfaces import ConversationSurfaceMetadataFactory
 from packages.core.services.conversation_visibility import is_internal_file_permission_marker
 from packages.core.services.decision_recommendation import is_internal_key_only_message
+from packages.core.services.statement_budget import statement_budget
 from packages.core.services.workspace_access import user_can_read_workspace_id, user_readable_workspace_ids
 
 KINDS = ("personal", "room", "workspace", "channel")
@@ -38,6 +40,10 @@ _READ_ROLES = ("user", "assistant")
 
 class ChatHistoryInvalid(ValueError):
     """The request cannot be served as asked; the message says what to change."""
+
+
+class ChatHistoryUnscopedRun(ChatHistoryInvalid):
+    """A Task or Workflow turn without a Workspace scope: chat stays closed."""
 
 
 class ChatHistoryNotFound(LookupError):
@@ -317,11 +323,21 @@ def _snippet(content: str, needle: str) -> str:
     return content[start:start + _SNIPPET_CHARS]
 
 
-async def _bounded_rows(db: AsyncSession, statement) -> list:
-    """Run one search statement under the time budget, leaving the session usable."""
+async def _bounded_rows(db: AsyncSession, statement, timeout_ms: int | None = None,
+                        deadline: float | None = None) -> list:
+    """Run one search statement under the time budget, leaving the session usable.
+
+    ``deadline`` (``time.monotonic()``) caps the statement at the time a whole call has left.
+    """
+    if deadline is not None:
+        left = int((deadline - time.monotonic()) * 1000)
+        if left <= 0:
+            raise ChatHistoryQueryTooBroad(
+                "The search took too long. Narrow it with after/before, kind or conversation_id."
+            )
+        timeout_ms = left if timeout_ms is None else min(timeout_ms, left)
     try:
-        async with db.begin_nested():
-            await db.execute(text(f"SET LOCAL statement_timeout = {int(_STATEMENT_TIMEOUT_MS)}"))
+        async with statement_budget(db, _STATEMENT_TIMEOUT_MS if timeout_ms is None else timeout_ms):
             return list((await db.execute(statement)).all())
     except DBAPIError as exc:
         driver = getattr(exc, "orig", exc)
@@ -397,8 +413,10 @@ async def _sender_names(db: AsyncSession, hits: list[_Hit]) -> dict[str, str]:
 
 
 async def _search_rooms(
-    db: AsyncSession, reader: ChatHistoryReader, *, like: str, floor: datetime, ceiling: datetime | None,
-    position: tuple[datetime, str] | None, sender_user_id: str | None, conversation_id: str | None, fetch: int,
+    db: AsyncSession, reader: ChatHistoryReader, *, patterns: Sequence[str], floor: datetime,
+    ceiling: datetime | None, position: tuple[datetime, str] | None, sender_user_id: str | None,
+    conversation_id: str | None, fetch: int, timeout_ms: int | None = None,
+    exclude_conversation_id: str | None = None, deadline: float | None = None,
 ) -> tuple[list[_Hit], tuple[datetime, str] | None]:
     query = (
         select(ChatRoomMessage, ChatRoom)
@@ -409,7 +427,7 @@ async def _search_rooms(
             ChatRoomMessage.created_at >= ChatRoomMember.visible_from,
             ChatRoomMessage.created_at >= floor,
             ChatRoomMessage.deleted_at.is_(None),
-            ChatRoomMessage.content.ilike(like, escape="\\"),
+            or_(*(ChatRoomMessage.content.ilike(p, escape="\\") for p in patterns)),
         )
     )
     if ceiling:
@@ -420,8 +438,10 @@ async def _search_rooms(
         query = query.where(ChatRoomMessage.sender_user_id == sender_user_id)
     if conversation_id:
         query = query.where(ChatRoomMessage.room_id == conversation_id)
+    if exclude_conversation_id:
+        query = query.where(ChatRoomMessage.room_id != exclude_conversation_id)
     rows = await _bounded_rows(db, query.order_by(
-        ChatRoomMessage.created_at.desc(), ChatRoomMessage.id.desc()).limit(fetch))
+        ChatRoomMessage.created_at.desc(), ChatRoomMessage.id.desc()).limit(fetch), timeout_ms, deadline)
     titles = await _room_titles(db, list({room.id: room for _, room in rows}.values()), reader.user_id)
     hits = [_Hit(message.created_at, message.id, "room", room.id, titles[room.id], room.kind,
                  message.content, message, None) for message, room in rows]
@@ -429,14 +449,15 @@ async def _search_rooms(
 
 
 async def _search_conversations(
-    db: AsyncSession, clause, *, like: str, floor: datetime, ceiling: datetime | None,
+    db: AsyncSession, clause, *, patterns: Sequence[str], floor: datetime, ceiling: datetime | None,
     position: tuple[datetime, str] | None, sender_user_id: str | None, conversation_id: str | None, fetch: int,
+    timeout_ms: int | None = None, exclude_conversation_id: str | None = None, deadline: float | None = None,
 ) -> tuple[list[_Hit], tuple[datetime, str] | None]:
     query = (
         select(Message, Conversation)
         .join(Conversation, Conversation.id == Message.conversation_id)
         .where(clause, Message.role.in_(_READ_ROLES), Message.created_at >= floor,
-               Message.content.ilike(like, escape="\\"))
+               or_(*(Message.content.ilike(p, escape="\\") for p in patterns)))
     )
     if ceiling:
         query = query.where(Message.created_at < ceiling)
@@ -449,12 +470,20 @@ async def _search_conversations(
         )))
     if conversation_id:
         query = query.where(Conversation.id == conversation_id)
-    rows = await _bounded_rows(db, query.order_by(Message.created_at.desc(), Message.id.desc()).limit(fetch))
+    if exclude_conversation_id:
+        query = query.where(Conversation.id != exclude_conversation_id)
+    rows = await _bounded_rows(
+        db, query.order_by(Message.created_at.desc(), Message.id.desc()).limit(fetch), timeout_ms, deadline)
     hits = [_Hit(message.created_at, message.id, conversation_kind(conv), conv.id, conv.title, None,
                  message.content or "", message, conv)
             for message, conv in rows
             if not is_hidden_message(message) and not is_stream_placeholder_message(message)]
     return hits, ((rows[-1][0].created_at, rows[-1][0].id) if len(rows) == fetch else None)
+
+
+def _like(term: str) -> str:
+    escaped = term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    return f"%{escaped}%"
 
 
 async def search_messages(
@@ -472,8 +501,7 @@ async def search_messages(
     ceiling = _parse_time(before, "before")
     position = _parse_cursor(cursor)
     size = _bounded(limit, 20, 20)
-    escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    shared = {"like": f"%{escaped}%", "floor": floor, "ceiling": ceiling, "position": position,
+    shared = {"patterns": [_like(needle)], "floor": floor, "ceiling": ceiling, "position": position,
               "sender_user_id": sender_user_id, "conversation_id": conversation_id, "fetch": size * _OVERFETCH}
 
     hits: list[_Hit] = []
@@ -510,6 +538,46 @@ async def search_messages(
     }
 
 
+async def search_messages_matching(
+    db: AsyncSession, reader: ChatHistoryReader, *, terms: Sequence[str], after: Any = None,
+    before: Any = None, limit: int = 20, timeout_ms: int | None = None,
+    exclude_conversation_id: str | None = None, min_chars: int = 3, deadline: float | None = None,
+) -> list[dict[str, Any]]:
+    """Messages this reader may read that contain any of ``terms``, newest first.
+
+    The caller ranks them itself, so each row carries the message text
+    (bounded), not a snippet. ``timeout_ms`` applies to each statement;
+    ``deadline`` (``time.monotonic()``) bounds the statements together. A
+    statement past either raises ChatHistoryQueryTooBroad.
+    Terms shorter than ``min_chars`` are dropped: below 3 the trigram index
+    cannot help, so only the statement timeout bounds the scan.
+    """
+    unique = dict.fromkeys(str(t).strip()[:100].casefold() for t in terms if t)
+    patterns = [_like(term) for term in unique if len(term) >= min_chars][:12]
+    if not patterns:
+        return []
+    kinds, workspace_id = _narrow(reader, None, None)
+    floor = _parse_time(after, "after") or datetime.now(timezone.utc) - timedelta(days=_DEFAULT_SEARCH_DAYS)
+    fetch = max(1, min(int(limit), 60))
+    shared = {"patterns": patterns, "floor": floor, "ceiling": _parse_time(before, "before"), "position": None,
+              "sender_user_id": None, "conversation_id": None, "fetch": fetch, "timeout_ms": timeout_ms,
+              "exclude_conversation_id": exclude_conversation_id, "deadline": deadline}
+    hits: list[_Hit] = []
+    if "room" in kinds:
+        hits += (await _search_rooms(db, reader, **shared))[0]
+    clause = await _conversation_clause(db, reader, kinds, workspace_id)
+    if clause is not None:
+        hits += (await _search_conversations(db, clause, **shared))[0]
+    hits.sort(key=lambda hit: (hit.created_at, hit.message_id), reverse=True)
+    hits = hits[:fetch]
+    names = await _sender_names(db, hits)
+    return [{
+        "kind": hit.kind, "room_kind": hit.room_kind, "conversation_id": hit.conversation_id,
+        "title": hit.title, "message_id": hit.message_id, "sender_name": names[hit.message_id],
+        "created_at": hit.created_at.isoformat(), "content": hit.content[:_BODY_CHARS],
+    } for hit in hits]
+
+
 async def file_mentions(
     db: AsyncSession, reader: ChatHistoryReader, *, file_name: str, after: datetime | None = None, limit: int = 5,
 ) -> list[dict[str, Any]]:
@@ -522,9 +590,9 @@ async def file_mentions(
     if len(needle) < 5:
         return []
     kinds, workspace_id = _narrow(reader, None, None)
-    escaped = needle.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-    shared = {"like": f"%{escaped}%", "floor": after or datetime.now(timezone.utc) - timedelta(days=_DEFAULT_SEARCH_DAYS),
-              "ceiling": None, "position": None, "sender_user_id": None, "conversation_id": None, "fetch": 30}
+    floor = after or datetime.now(timezone.utc) - timedelta(days=_DEFAULT_SEARCH_DAYS)
+    shared = {"patterns": [_like(needle)], "floor": floor, "ceiling": None, "position": None,
+              "sender_user_id": None, "conversation_id": None, "fetch": 30}
     hits: list[_Hit] = []
     if "room" in kinds:
         hits += (await _search_rooms(db, reader, **shared))[0]
