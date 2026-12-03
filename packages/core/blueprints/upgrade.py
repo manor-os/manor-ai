@@ -66,11 +66,15 @@ from packages.core.blueprints.workflow_dependencies import (
     WorkflowDependencyError,
     WorkflowDependencyFactory,
 )
+from packages.core.change_origin import runs_as_blueprint_upgrade
 from packages.core.revisions import (
     AGENT_CONTENT_REVISION_FIELDS,
     SKILL_CONTENT_REVISION_FIELDS,
     bump_revision,
     content_patch_for,
+    record_created,
+    record_deleted,
+    row_label,
 )
 from packages.core.services.reusable_resource_locks import (
     lock_reusable_resource_lifecycle,
@@ -1591,6 +1595,7 @@ async def _isolate_legacy_blueprint_workflow(
         )
         db.add(clone)
         await db.flush()
+        await record_created(db, clone, summary=f"Copied the flow “{clone.name}” for this Workspace")
         db.add(WorkflowTemplateInstallation(
             id=generate_ulid(),
             entity_id=entity_id,
@@ -1629,6 +1634,7 @@ async def _isolate_legacy_blueprint_workflow(
     return clone
 
 
+@runs_as_blueprint_upgrade(new_upgrade=True)
 async def apply(
     db: AsyncSession,
     *,
@@ -1646,6 +1652,8 @@ async def apply(
     require_complete_workspace: bool = False,
 ) -> dict[str, Any]:
     """Overwrite planned updates and explicitly resolved conflicts. Caller commits.
+
+    The legacy (pre-v3) upgrade: its change rows share one ``upgrade_id``.
 
     The previous values are captured before anything is written, so revert()
     has something to put back. Workspace edits remain untouched by default.
@@ -1775,6 +1783,8 @@ async def apply(
         and item.get("action") == UpgradeAction.MISSING.value
     ]
     precreated_missing_workflow_ids: dict[str, str] = {}
+    # New Flows are logged once the main pass below has settled their steps.
+    created_workflow_ids: set[str] = set()
     if missing_workflow_items:
         from packages.core.blueprints.installer import _install_workflow
 
@@ -1821,6 +1831,7 @@ async def apply(
                 installed_by=by_user_id,
                 adopt_unmapped=False,
                 authorize_existing_update=reject_changed_missing_workflow,
+                created_ids=created_workflow_ids,
             )
             if not workflow_id:
                 raise BlueprintUpgradeIncompleteError(
@@ -2104,6 +2115,7 @@ async def apply(
                 # Undo. Only an existing source mapping may be reconciled.
                 adopt_unmapped=False,
                 authorize_existing_update=authorize_existing_workflow,
+                created_ids=created_workflow_ids,
             )
             if not workflow_id:
                 continue
@@ -2119,11 +2131,15 @@ async def apply(
                     "A Blueprint Flow changed during upgrade. Review the latest plan and try again."
                 )
             item["id"] = workflow_id
+            if workflow_id in created_workflow_ids:
+                created_workflow_ids.discard(workflow_id)
+                await record_created(db, workflow_row, summary=f"Added the flow “{workflow_row.name}”")
             if existing_workflow_before is not None and existing_workflow_patch:
                 new_revision = await bump_revision(
                     db,
                     workflow_row,
                     patch=existing_workflow_patch,
+                    before={key: existing_workflow_before.get(key) for key in existing_workflow_patch},
                     changed_by_kind="user" if by_user_id else "system",
                     changed_by_id=by_user_id,
                 )
@@ -2386,6 +2402,7 @@ async def apply(
                     **dict(workflow_installation.installation_metadata or {}),
                     "source_workflow_key": slug,
                 }
+        values_before = {field: copy.deepcopy(getattr(row, field)) for field in patch}
         for field, value in patch.items():
             setattr(row, field, value)
         revision_patch = {
@@ -2396,6 +2413,7 @@ async def apply(
         if revision_patch:
             new_revision = await bump_revision(
                 db, row, patch=revision_patch,
+                before={field: values_before.get(field) for field in revision_patch},
                 changed_by_kind="user" if by_user_id else "system",
                 changed_by_id=by_user_id,
             )
@@ -2502,6 +2520,9 @@ async def apply(
                 for binding in obsolete_bindings
             ]
             for binding in obsolete_bindings:
+                await record_deleted(
+                    db, binding, summary=f"Removed {row_label(binding)} from the Workspace",
+                )
                 await db.delete(binding)
         restore_entry["after"] = _row_snapshot(row, patch)
         restore_entry["after_revision"] = new_revision
@@ -2838,8 +2859,16 @@ async def apply(
     workspace.settings = settings
     await db.flush()
 
+    from packages.core.services.delivery_auto_sync import capture_source_upgrade, record_target_upgrade
+    from packages.core.models.base import generate_ulid
+
+    revision = generate_ulid()
+    await record_target_upgrade(db, workspace, revision, fully_synchronized)
+    deliveries_queued, deliveries_held = await capture_source_upgrade(db, workspace, revision)
     return {
         "workspace_id": workspace.id,
+        "deliveries_queued": deliveries_queued,
+        "deliveries_held": deliveries_held,
         "updated": updated,
         "kept_yours": [
             item for item in intended["items"]
@@ -2851,6 +2880,7 @@ async def apply(
     }
 
 
+@runs_as_blueprint_upgrade(new_upgrade=False)
 async def revert(
     db: AsyncSession,
     *,
@@ -3261,6 +3291,10 @@ async def revert(
             binding = prepared_entry["binding"]
             if binding is not None:
                 if entry.get("binding_delete_on_revert"):
+                    await record_deleted(
+                        db, binding,
+                        summary=f"Removed {row_label(binding)} from the Workspace",
+                    )
                     await db.delete(binding)
                 else:
                     binding_before = entry.get("binding_before") or {}
@@ -3269,6 +3303,9 @@ async def revert(
                         for field, value in binding_before.items()
                         if getattr(binding, field, None) != value
                     }
+                    binding_values_before = {
+                        field: copy.deepcopy(getattr(binding, field, None)) for field in binding_patch
+                    }
                     for field, value in binding_patch.items():
                         setattr(binding, field, value)
                     if binding_patch:
@@ -3276,15 +3313,22 @@ async def revert(
                             db,
                             binding,
                             patch=binding_patch,
+                            before=binding_values_before,
                             changed_by_kind="user" if by_user_id else "system",
                             changed_by_id=by_user_id,
                         )
             for removed in prepared_entry.get("removed_bindings") or []:
-                db.add(WorkflowBinding(
+                restored_binding = WorkflowBinding(
                     id=removed["id"],
                     entity_id=workspace.entity_id,
                     **removed["before"],
-                ))
+                )
+                db.add(restored_binding)
+                # The id has a logged history (its removal): the row lands above it.
+                await record_created(
+                    db, restored_binding,
+                    summary=f"Put back {row_label(restored_binding)}",
+                )
 
             installation = prepared_entry["installation"]
             if installation is not None:
@@ -3301,6 +3345,7 @@ async def revert(
                     ).limit(1)
                 )).scalar_one_or_none()
                 if has_runs is None:
+                    await record_deleted(db, row, summary=f"Removed the flow “{row.name}”")
                     await db.delete(row)
                 else:
                     row.is_active = False
@@ -3310,6 +3355,7 @@ async def revert(
                 patch = content_patch_for(
                     row, before, WORKFLOW_CONTENT_REVISION_FIELDS,
                 )
+                values_before = {field: copy.deepcopy(getattr(row, field)) for field in patch}
                 for field, value in before.items():
                     setattr(row, field, value)
                 if patch:
@@ -3317,6 +3363,7 @@ async def revert(
                         db,
                         row,
                         patch=patch,
+                        before=values_before,
                         changed_by_kind="user" if by_user_id else "system",
                         changed_by_id=by_user_id,
                     )
@@ -3359,11 +3406,12 @@ async def revert(
 
         before = entry.get("before") or {}
         patch = content_patch_for(row, before, _fields_for(str(entry.get("kind"))))
+        values_before = {field: copy.deepcopy(getattr(row, field)) for field in patch}
         for field, value in before.items():
             setattr(row, field, value)
         if patch:
             new_revision = await bump_revision(
-                db, row, patch=patch,
+                db, row, patch=patch, before=values_before,
                 changed_by_kind="user" if by_user_id else "system",
                 changed_by_id=by_user_id,
             )
@@ -3458,4 +3506,7 @@ async def revert(
     workspace.settings = settings
     await db.flush()
 
+    from packages.core.services.delivery_auto_sync import pause_on_revert
+
+    await pause_on_revert(db, workspace)
     return {"workspace_id": workspace.id, "reverted": reverted}

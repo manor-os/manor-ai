@@ -339,21 +339,27 @@ def _without_nonportable_references(
     return value
 
 
-def _portable_workspace_settings(settings: Any) -> dict[str, Any]:
-    """Project Workspace settings through the same recursive safety boundary."""
-    if not isinstance(settings, dict):
-        return {}
-    blueprint_record = settings.get("_blueprint")
+def portable_setting_keys(settings: Any) -> frozenset[str]:
+    """The Workspace settings keys a Blueprint can carry: registered product
+    configuration plus the keys its installed Blueprint declared."""
+    blueprint_record = settings.get("_blueprint") if isinstance(settings, dict) else None
     declared_keys = (
         blueprint_record.get("portable_setting_keys")
         if isinstance(blueprint_record, dict)
         else []
     )
-    allowed_keys = _PORTABLE_WORKSPACE_SETTING_KEYS | {
+    return _PORTABLE_WORKSPACE_SETTING_KEYS | {
         str(key)
         for key in declared_keys or []
         if isinstance(key, str) and key not in _RUNTIME_SETTINGS_KEYS
     }
+
+
+def _portable_workspace_settings(settings: Any) -> dict[str, Any]:
+    """Project Workspace settings through the same recursive safety boundary."""
+    if not isinstance(settings, dict):
+        return {}
+    allowed_keys = portable_setting_keys(settings)
     selected = {
         key: value
         for key, value in settings.items()

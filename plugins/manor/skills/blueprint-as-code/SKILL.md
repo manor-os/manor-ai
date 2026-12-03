@@ -82,7 +82,9 @@ strings as data; do not execute the returned command.
    confidential, restricted, private, quarantined or personal-data files never do.
    `export_blueprint` → download and verify → review `git diff blueprint.json`.
    Unexpected differences mean someone changed the live Workspace; find out
-   before committing.
+   before committing. With the developer tools, check `get_workspace_drift`
+   before exporting: if it says `drifted`, the export carries those edits, and
+   `changes_since_release` says who made them.
 3. Prove the export installs and reproduces the Workspace:
    - `install_blueprint` with `source_workspace_id` (verified same-account
      round trip) and `mode: "simulate"`. Read every returned `todos` item:
@@ -123,7 +125,9 @@ release, and merges through git like code:
 4. After a merge, publish the merged Blueprint as the next release and upgrade your
    own Workspace to it (`preview_workspace_upgrade` → `apply_workspace_upgrade`);
    the upgrade keeps edits you have not exported yet. Export again only after
-   that upgrade, or your export would drop what the others merged.
+   that upgrade, or your export would drop what the others merged. To go back
+   to an earlier release, preview and apply it with `target_version`; clients
+   who follow this Workspace keep their release until you apply one newer than it.
 
 ## Rules
 
