@@ -576,8 +576,8 @@ async def _repair_projection_paths(
     ``conversation_id``/``task_id`` identify the producing run, so an
     ordinary Chat's new files are filed in its ``Chat sessions`` folder.
     """
+    from packages.core.services.knowledge_file_homes import mirror_produced_folder
     from packages.core.services.knowledge_sync import (
-        ensure_folder_path,
         sync_file_to_knowledge,
         trash_path,
     )
@@ -616,7 +616,9 @@ async def _repair_projection_paths(
             synced += 1
             continue
         if os.path.isdir(full_path):
-            await ensure_folder_path(entity_id, rel_path, owner_id=user_id)
+            # A folder bash made at the top of the disk is no new top-level
+            # Knowledge folder: its files below are filed in their home.
+            await mirror_produced_folder(entity_id=entity_id, user_id=user_id, rel_dir=rel_path)
             for dirpath, dirnames, filenames in os.walk(full_path):
                 dirnames[:] = [
                     name

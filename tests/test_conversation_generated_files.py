@@ -121,9 +121,10 @@ async def test_chat_output_folder_follows_title_and_keeps_file_identity(
         conversation_id=first.id, force=True, db=db_session, commit=True,
     )
     assert custom.synced and custom.document_id
+    # A folder the Chat's agent named is kept, inside the Chat's folder: never a new top-level folder.
     custom_document = await db_session.get(Document, custom.document_id)
-    assert custom_document.folder_id != folder_id
-    assert (await db_session.get(DocumentFolder, custom_document.folder_id)).name == "Campaign"
+    custom_folder = await db_session.get(DocumentFolder, custom_document.folder_id)
+    assert (custom_folder.name, custom_folder.parent_id) == ("Campaign", folder_id)
 
     existing = entity_root / "existing.md"
     existing.write_text("Existing file edited in Chat", encoding="utf-8")
@@ -191,27 +192,32 @@ async def test_every_chat_tool_files_new_default_output_in_the_chat_folder(
         await project("voice.mp3", source="elevenlabs", conversation_id=chat.id),
     }
     assert len(chat_folders) == 1 and None not in chat_folders
-    folder = await db_session.get(DocumentFolder, chat_folders.pop())
+    chat_folder_id = chat_folders.pop()
+    folder = await db_session.get(DocumentFolder, chat_folder_id)
     assert folder.name == "Launch Video"
 
-    # A Task run, a user upload and a root file edit are not the Chat's own output.
-    assert await project("task.md", source="bash", conversation_id=chat.id, task_id=generate_ulid()) is None
+    # A Task the Chat started with no Workspace files where the Chat does.
+    assert await project("task.md", source="bash", conversation_id=chat.id, task_id=generate_ulid()) == chat_folder_id
+    # A user upload and a root file edit are not the Chat's own output.
     assert await project("upload.md", source="upload", conversation_id=chat.id) is None
     assert await project("notes.md", source="agent", tool_name="patch_file", conversation_id=chat.id) is None
-    # A visible folder bash made itself is an explicit destination.
+    # A visible folder bash made itself is kept, inside the Chat's folder.
     (entity_root / "documents").mkdir()
-    documents_folder = await project("documents/brief.docx", source="bash", conversation_id=chat.id)
-    assert (await db_session.get(DocumentFolder, documents_folder)).name == "documents"
+    documents_folder = await db_session.get(
+        DocumentFolder, await project("documents/brief.docx", source="bash", conversation_id=chat.id),
+    )
+    assert (documents_folder.name, documents_folder.parent_id) == ("documents", chat_folder_id)
 
-    # Chat filing never fails the write that triggered it.
+    # Chat filing never fails the write that triggered it, and the file still gets a home.
     from packages.core.services import conversation_generated_files
 
     async def unavailable(*_args, **_kwargs):
         raise RuntimeError("Conversation Knowledge folder name is already in use")
 
     monkeypatch.setattr(conversation_generated_files, "ensure_conversation_generated_folder", unavailable)
-    assert await project("late.png", source="mcp", conversation_id=chat.id) is None
+    unfiled = await db_session.get(DocumentFolder, await project("late.png", source="mcp", conversation_id=chat.id))
+    assert (unfiled.name, unfiled.parent_id) == ("Unfiled", None)
     assert await generated_artifact_document_folder_id(
         entity_id=entity_id, user_id=user_id, workspace_id=None,
         rel_path="late-video.mp4", conversation_id=chat.id, db=db_session,
-    ) is None
+    ) == unfiled.id

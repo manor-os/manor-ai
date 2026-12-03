@@ -18,7 +18,7 @@ from packages.core.services.workspace_layout import WorkspaceArtifactDir
 
 
 _FOLDER_META_KEY = "generated_file_folder_id"
-_ROOT_NAME = "Chat sessions"
+CHAT_SESSIONS_ROOT = "Chat sessions"
 _DEFAULT_STORAGE_DIRS = WorkspaceArtifactDir.values() | {"video", "subtitles"}
 
 
@@ -32,7 +32,7 @@ def _folder_title(title: str | None) -> str:
     # Folder names are one logical Knowledge segment, not filesystem paths.
     clean = re.sub(r"[/\\\x00-\x1f\x7f]+", " ", title or "")
     name = re.sub(r"\s+", " ", clean).strip(" .")[:180] or "Untitled"
-    return name if is_user_visible_folder_path(f"{_ROOT_NAME}/{name}") else f"Session {name}"
+    return name if is_user_visible_folder_path(f"{CHAT_SESSIONS_ROOT}/{name}") else f"Session {name}"
 
 
 def _is_ordinary_chat(conv: Conversation, *, entity_id: str, user_id: str) -> bool:
@@ -104,7 +104,7 @@ async def ensure_conversation_generated_folder(
     if conv is None or not _is_ordinary_chat(conv, entity_id=entity_id, user_id=user_id):
         return None
 
-    root_id = await ensure_folder_path(entity_id, _ROOT_NAME, owner_id=user_id, db=db)
+    root_id = await ensure_folder_path(entity_id, CHAT_SESSIONS_ROOT, owner_id=user_id, db=db)
     if root_id is None:
         raise RuntimeError("Could not create Chat sessions Knowledge folder")
     # Serialize same-name sessions before selecting an available child name.
@@ -125,7 +125,7 @@ async def ensure_conversation_generated_folder(
         title=title, conversation_id=conv.id,
     )
     folder_id = await ensure_folder_path(
-        entity_id, f"{_ROOT_NAME}/{name}", owner_id=user_id, db=db,
+        entity_id, f"{CHAT_SESSIONS_ROOT}/{name}", owner_id=user_id, db=db,
     )
     if folder_id is None:
         raise RuntimeError("Could not create conversation Knowledge folder")
@@ -149,7 +149,7 @@ async def rename_conversation_generated_folder(
         DocumentFolder.id == folder.parent_id,
         DocumentFolder.entity_id == conv.entity_id,
         DocumentFolder.owner_id == conv.user_id,
-        DocumentFolder.name == _ROOT_NAME,
+        DocumentFolder.name == CHAT_SESSIONS_ROOT,
     ).with_for_update())).scalar_one_or_none()
     if parent is None:
         return

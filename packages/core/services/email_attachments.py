@@ -131,6 +131,7 @@ async def persist_workspace_email_attachment(
     )
     from packages.core.models.document import Document
     from packages.core.services.document_metadata import merge_document_metadata
+    from packages.core.services.knowledge_sync import knowledge_folder_path
 
     entity_root = runtime_entity_file_root(entity_id)
     if not entity_root:
@@ -180,6 +181,11 @@ async def persist_workspace_email_attachment(
                     raise EmailAttachmentError(
                         "Email attachment was saved but its Knowledge document is missing."
                     )
+                # Outside a Workspace the attachment is filed in its home
+                # (``knowledge_file_homes``); that folder is where the person finds it.
+                home_path = "" if directory else await knowledge_folder_path(
+                    transaction.db, entity_id=entity_id, folder_id=document.folder_id,
+                )
                 # Keep the collision/idempotency prefix in the physical path,
                 # while presenting the sender's safe filename in Knowledge.
                 document.name = safe_name
@@ -252,7 +258,9 @@ async def persist_workspace_email_attachment(
         "size": len(data),
         "content_sha256": content_sha256,
         "fs_path": rel_path,
-        "knowledge_path": f"{directory.display_path.rstrip('/')}/{safe_name}" if directory else safe_name,
+        "knowledge_path": "/".join(
+            part for part in (directory.display_path.rstrip("/") if directory else home_path, safe_name) if part
+        ),
         "document_id": str(sync.document_id),
         "viewer_url": f"/viewer/{sync.document_id}",
         **_bounded_text(extracted),

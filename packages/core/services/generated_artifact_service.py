@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -52,37 +51,22 @@ async def generated_artifact_document_folder_id(
             workspace_id=workspace_id,
             rel_path=rel_path,
         )
-    from packages.core.services.conversation_generated_files import (
-        ensure_conversation_generated_folder, is_default_chat_output_path,
-    )
-    from packages.core.services.knowledge_sync import ensure_folder_path
+    # No Workspace: the same home every producer's file gets (``knowledge_file_homes``).
+    from packages.core.services.knowledge_file_homes import produced_file_folder_id
 
-    if conversation_id and user_id and not task_id and is_default_chat_output_path(rel_path):
-        folder_id = None
-        try:
-            if db is None:
-                from packages.core.database import async_session
+    del task_id  # a Task with no Workspace files where its Chat does
+    if db is not None:
+        return await produced_file_folder_id(
+            db, entity_id=entity_id, user_id=user_id or None, conversation_id=conversation_id, rel_path=rel_path,
+        )
+    from packages.core.database import async_session
 
-                async with async_session() as owned_db:
-                    folder_id = await ensure_conversation_generated_folder(
-                        owned_db, entity_id=entity_id, user_id=user_id,
-                        conversation_id=conversation_id,
-                    )
-                    await owned_db.commit()
-            else:
-                folder_id = await ensure_conversation_generated_folder(
-                    db, entity_id=entity_id, user_id=user_id,
-                    conversation_id=conversation_id,
-                )
-        except RuntimeError:
-            # Chat filing is presentation only: never fail the artifact save.
-            logger.warning("Chat sessions filing unavailable for %s", rel_path, exc_info=True)
-        if folder_id:
-            return folder_id
-
-    rel_dir = str(Path(rel_path).parent).replace("\\", "/")
-    rel_dir = "" if rel_dir == "." else rel_dir
-    return await ensure_folder_path(entity_id, rel_dir, owner_id=user_id or None)
+    async with async_session() as owned_db:
+        folder_id = await produced_file_folder_id(
+            owned_db, entity_id=entity_id, user_id=user_id or None, conversation_id=conversation_id, rel_path=rel_path,
+        )
+        await owned_db.commit()
+    return folder_id
 
 
 async def register_generated_file_artifact(

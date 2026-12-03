@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 
 from packages.core.models.base import generate_ulid
-from packages.core.models.document import Document
+from packages.core.models.document import Document, DocumentFolder
 from packages.core.models.user import Entity, User, UserMembership
 from packages.core.models.workspace import Workspace, WorkspaceStaff
 from packages.core.services import email_attachments
@@ -295,10 +295,12 @@ async def test_email_attachment_is_atomically_saved_and_projected(
         entity_id=entity_id, workspace_id=None, user_id=owner.id,
         data=b"Root attachment", filename="root.txt", content_type="text/plain",
     )
+    # No Workspace and no Chat: on disk at the root, filed in Unfiled, never loose at the top of Knowledge.
     root_document = await db_session.get(Document, root_saved["document_id"])
-    assert root_document.folder_id is None
+    root_folder = await db_session.get(DocumentFolder, root_document.folder_id)
+    assert (root_folder.name, root_folder.parent_id) == ("Unfiled", None)
     assert "/" not in root_document.fs_path
-    assert root_saved["knowledge_path"] == "root.txt"
+    assert root_saved["knowledge_path"] == "Unfiled/root.txt"
     assert (email_attachment_fs / entity_id / root_document.fs_path).read_bytes() == b"Root attachment"
     with pytest.raises(email_attachments.EmailAttachmentError, match="cannot add files"):
         await email_attachments.persist_workspace_email_attachment(

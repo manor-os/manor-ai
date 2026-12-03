@@ -40,6 +40,9 @@ from packages.core.services.knowledge_sync import ensure_folder_path
 
 logger = logging.getLogger(__name__)
 
+#: The top-level Knowledge folder that holds every group chat's files.
+GROUP_CHAT_FILES_ROOT = "Group chat files"
+
 
 class RoomGeneratedFileError(RuntimeError):
     """A result is not eligible for publication to the current room audience."""
@@ -112,7 +115,7 @@ async def ensure_group_generated_folder(
         db, room=room, requester_user_id=requester_user_id,
     )
     entity_id = room.owner_entity_id or custodian.entity_id
-    root_id = await ensure_folder_path(entity_id, "Group chat files", db=db)
+    root_id = await ensure_folder_path(entity_id, GROUP_CHAT_FILES_ROOT, db=db)
     root = (await db.execute(select(DocumentFolder).where(
         DocumentFolder.id == root_id,
         DocumentFolder.entity_id == entity_id,
@@ -148,7 +151,7 @@ async def ensure_group_generated_folder(
         raise RoomGeneratedFileError("group_folder_not_private")
     return RoomGeneratedFolder(
         entity_id=entity_id,
-        rel_dir=f"Group chat files/{folder.name}",
+        rel_dir=f"{GROUP_CHAT_FILES_ROOT}/{folder.name}",
         folder_id=folder.id,
         owner_user_id=custodian.id,
     )
@@ -160,7 +163,7 @@ def _group_artifact_dir(rel_path: str, room_id: str) -> str:
         raise RoomGeneratedFileError("invalid_document_path")
     parts = rel_path.split("/")
     if (
-        len(parts) < 3 or parts[0] != "Group chat files"
+        len(parts) < 3 or parts[0] != GROUP_CHAT_FILES_ROOT
         or not parts[1].endswith(f"-{room_id}")
         or any(part in {"", ".", ".."} for part in parts)
     ):
@@ -188,7 +191,7 @@ async def assert_group_generated_folder(
         DocumentFolder.entity_id == document.entity_id,
     ))).scalar_one_or_none()
     if (
-        root is None or root.name != "Group chat files"
+        root is None or root.name != GROUP_CHAT_FILES_ROOT
         or root.parent_id is not None or root.client_visible
         or root.owner_id not in {None, custodian_user_id}
         or (root.visibility == "private" and root.owner_id != custodian_user_id)

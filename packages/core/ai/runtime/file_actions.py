@@ -895,6 +895,7 @@ async def runtime_sync_entity_file_to_knowledge(
     user_id: str | None = None,
     tool_name: str | None = None,
     expected_content_sha256: str | None = None,
+    home_root: str | None = None,
     db: Any | None = None,
 ) -> Any:
     """Sync an entity filesystem file into Knowledge through the Runtime boundary."""
@@ -918,6 +919,8 @@ async def runtime_sync_entity_file_to_knowledge(
     )
     if db is not None:
         sync_kwargs["db"] = db
+    if home_root:
+        sync_kwargs["home_root"] = home_root
     return await sync_file_to_knowledge(**sync_kwargs)
 
 
