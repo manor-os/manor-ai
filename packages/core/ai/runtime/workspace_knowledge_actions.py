@@ -222,6 +222,7 @@ async def _resolve_visible_documents(
             name_search=name,
             include_generated_assets=True,
             limit=20,
+            count_total=False,
         )
         exact = [
             doc for doc in candidates
