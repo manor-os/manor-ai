@@ -137,6 +137,7 @@ class RuntimeToolCallContext:
     approved_plan_version: str | None = None
     workflow_effect_deadline_at: str | None = None
     workflow_effect_deadline_action_keys: frozenset[str] = frozenset()
+    workflow_effect_deadline_project_guard: dict[str, Any] | None = None
     performance_run_id: str | None = None
     runtime_run_id: str | None = None
     runtime_tool_call_id: str | None = None
@@ -361,6 +362,10 @@ def runtime_tool_call_context_from_kwargs(
         workflow_effect_deadline_action_keys=frozenset(
             _string_set(kwargs.get("_workflow_effect_deadline_action_keys_from_context"))
         ),
+        workflow_effect_deadline_project_guard=(
+            dict(kwargs["_workflow_effect_deadline_project_guard_from_context"])
+            if isinstance(kwargs.get("_workflow_effect_deadline_project_guard_from_context"), dict) else None
+        ),
         performance_run_id=(
             str(kwargs.get("_performance_run_id_from_context") or "") or None
         ),
@@ -508,6 +513,7 @@ def runtime_injected_tool_context_args(
     runtime_validation_duration_ms: float | None = None,
     workflow_effect_deadline_at: str | None = None,
     workflow_effect_deadline_action_keys: Iterable[str] | None = None,
+    workflow_effect_deadline_project_guard: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     args: dict[str, Any] = {
         "_agent_id_from_context": agent_id,
@@ -558,6 +564,8 @@ def runtime_injected_tool_context_args(
         args["_workflow_effect_deadline_action_keys_from_context"] = list(
             _string_set(workflow_effect_deadline_action_keys)
         )
+    if workflow_effect_deadline_project_guard is not None:
+        args["_workflow_effect_deadline_project_guard_from_context"] = dict(workflow_effect_deadline_project_guard)
     if chrome_interaction_mode == "fast":
         args["_runtime_chrome_interaction_mode_from_context"] = "fast"
     if chrome_sequence_child:

@@ -566,6 +566,9 @@ async def runtime_invoke_skill_action(
             getattr(runtime_context, "workflow_effect_deadline_action_keys", ())
             or ()
         ),
+        "workflow_effect_deadline_project_guard": getattr(
+            runtime_context, "workflow_effect_deadline_project_guard", None
+        ),
     })
     if getattr(runtime_context, "runtime_run_id", None):
         runtime_tool_context.update(

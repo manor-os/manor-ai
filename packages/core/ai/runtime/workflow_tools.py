@@ -26,6 +26,7 @@ RUNTIME_WORKFLOW_CONTEXT_KEYS = (
     "approved_plan_version",
     "workflow_effect_deadline_at",
     "workflow_effect_deadline_action_keys",
+    "workflow_effect_deadline_project_guard",
 )
 RUNTIME_WORKFLOW_TOOL_CONTEXT_ARGUMENTS = {
     "workflow_run_id": "_workflow_run_id_from_context",
@@ -39,6 +40,7 @@ RUNTIME_WORKFLOW_TOOL_CONTEXT_ARGUMENTS = {
     "approved_plan_version": "_approved_plan_version_from_context",
     "workflow_effect_deadline_at": "_workflow_effect_deadline_at_from_context",
     "workflow_effect_deadline_action_keys": "_workflow_effect_deadline_action_keys_from_context",
+    "workflow_effect_deadline_project_guard": "_workflow_effect_deadline_project_guard_from_context",
 }
 
 
@@ -140,6 +142,8 @@ def runtime_workflow_run_context(run: Any) -> dict[str, str | None]:
         [key.strip() for key in action_keys if isinstance(key, str) and key.strip()]
         if isinstance(action_keys, list) else []
     )
+    guard = trusted.get("workflow_effect_deadline_project_guard")
+    context["workflow_effect_deadline_project_guard"] = dict(guard) if isinstance(guard, dict) else None
     return context
 
 
@@ -152,7 +156,7 @@ def runtime_workflow_tool_context_args(
     result = {
         argument: value
         for key, argument in RUNTIME_WORKFLOW_TOOL_CONTEXT_ARGUMENTS.items()
-        if (value := (source.get(key) if key == "workflow_effect_deadline_action_keys"
+        if (value := (source.get(key) if key in {"workflow_effect_deadline_action_keys", "workflow_effect_deadline_project_guard"}
                       else _runtime_workflow_context_value(source.get(key)))) is not None
     }
     workflow_run_id = _runtime_workflow_context_value(source.get("workflow_run_id"))
