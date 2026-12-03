@@ -564,6 +564,67 @@ async def test_blueprint_workflow_update_advances_version_and_revert_restores_it
     assert workflow.version == 9
 
 
+@pytest.mark.parametrize("installed_trigger", ["webhook", "manual"])
+async def test_upgrade_keeps_the_webhook_url_firing(
+    db_session,
+    payload,
+    installed_trigger,
+):
+    """A Blueprint never carries a binding's webhook token, so an upgrade
+    that replaced trigger_config outright silently broke the customer's URL.
+    The stored token survives; a binding that becomes a webhook gets one."""
+    from packages.core.services.workflow_service import dispatch_webhook
+
+    older = _single_workflow_payload(payload, version=9)
+    older_flow = older["recipe"]["workflows"][0]
+    # One plain step: the run starts without the original Flow's connections.
+    older_flow["steps"] = [{"id": "draft", "kind": "agent_call", "input": "Draft"}]
+    older_flow["trigger_type"] = installed_trigger
+    current = copy.deepcopy(older)
+    current_flow = current["recipe"]["workflows"][0]
+    current_flow["version"] = 11
+    current_flow["trigger_type"] = "webhook"
+    current_flow["trigger_config"] = {"event": "order.paid"}
+    workspace = await _workspace(
+        db_session,
+        generate_ulid(),
+        installed_from=older,
+    )
+    settings = copy.deepcopy(workspace.settings)
+    settings[BLUEPRINT_SETTINGS_KEY]["live_setup_requirements"] = []
+    workspace.settings = settings
+    await _installed_workflows(
+        db_session,
+        entity_id=workspace.entity_id,
+        workspace=workspace,
+        workflow_specs=older["recipe"]["workflows"],
+        source_blueprint_id=f"builtin:{SLUG}",
+    )
+    binding = (await db_session.execute(
+        select(WorkflowBinding).where(WorkflowBinding.workspace_id == workspace.id)
+    )).scalar_one()
+    installed_token = (binding.trigger_config or {}).get("webhook_token")
+    assert bool(installed_token) is (installed_trigger == "webhook")
+
+    result = await apply(
+        db_session,
+        workspace=workspace,
+        payload=current,
+        current_version="1.0.1",
+    )
+    await db_session.refresh(binding)
+
+    assert [item["kind"] for item in result["updated"]] == ["workflow"]
+    assert binding.trigger_type == "webhook"
+    assert binding.trigger_config["event"] == "order.paid"
+    token = binding.trigger_config.get("webhook_token")
+    assert token
+    if installed_token:
+        assert token == installed_token
+    runs = await dispatch_webhook(db_session, token, payload={"order": "1"})
+    assert [run.binding_id for run in runs] == [binding.id]
+
+
 async def test_blueprint_skill_update_reconciles_release_label_without_revision_bump(
     db_session,
     payload,
