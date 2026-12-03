@@ -33,6 +33,25 @@ test("a calendar deletion refreshes the collection before returning from its res
   await expect(page.getByTestId("calendar-entry-behind-the-song")).toHaveCount(0);
 });
 
+test("a post's Delete asks once and deletes the post clicked, without a form to pick another", async ({ page }) => {
+  // 2026-11-12: a post's Delete opened the Flow's form, where two posts of one title read the same.
+  page.on("pageerror", (error) => { throw error; });
+  await page.goto(`${fixture}?confirmed-delete`, { waitUntil: "domcontentloaded" });
+  await page.getByRole("button", { name: "Raise That Flag · v2", exact: true }).click();
+  await page.getByTestId("calendar-more-2026-10-22").click();
+  await page.getByTestId("calendar-day-2026-10-22").click();
+  const post = page.getByTestId("calendar-day-panel").getByTestId("calendar-entry-behind-the-song");
+  await post.getByRole("button").first().click();
+  await post.getByRole("button", { name: "Cancel this post", exact: true }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog.getByText("Delete this post?", { exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "Cancel this post", exact: true }).click();
+  await expect.poll(() => page.evaluate(() => (window as any).deleteStarts))
+    .toEqual([{ slot_project_id: "behind-the-song", delete_permanently: true }]);
+  await expect(page.getByRole("heading", { name: "Cancel a Post" })).toHaveCount(0);
+  await expect(page.getByTestId("calendar-entry-behind-the-song")).toHaveCount(0);
+});
+
 for (const [name, width, suffix] of [["desktop", 1440, ""], ["mobile", 320, ""], ["narrow container", 1440, "?narrow"]] as const) {
   test(`campaign calendar keeps its overview and day details usable on ${name}`, async ({ page }, testInfo) => {
     const missingLikes = name === "desktop";
