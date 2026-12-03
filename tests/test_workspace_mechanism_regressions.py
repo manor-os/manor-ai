@@ -648,6 +648,7 @@ async def test_workspace_agent_records_goal_measurement_value(client: AsyncClien
     from packages.core.ai.tools.workspace_agent_tools import _workspace_agent_handler
 
     headers = await _register(client, "ws_agent_goal_measurement")
+    user_id = (await client.get("/api/v1/auth/me", headers=headers)).json()["id"]
     create = await client.post(
         "/api/v1/workspaces",
         headers=headers,
@@ -672,10 +673,17 @@ async def test_workspace_agent_records_goal_measurement_value(client: AsyncClien
     assert goal.status_code == 201
     goal_id = goal.json()["id"]
 
+    refused = json.loads(await _workspace_agent_handler(
+        entity_id=entity_id, user_id="test-user", workspace_id=workspace_id,
+        conversation_id="test-conversation", action="update_goal_value",
+        params={"goal_id": goal_id, "value": 39},
+    ))
+    assert refused == {"error": "goal not found"}
+
     status = json.loads(
         await _workspace_agent_handler(
             entity_id=entity_id,
-            user_id="test-user",
+            user_id=user_id,
             workspace_id=workspace_id,
             conversation_id="test-conversation",
             action="get_goal_status",
@@ -687,7 +695,7 @@ async def test_workspace_agent_records_goal_measurement_value(client: AsyncClien
     updated = json.loads(
         await _workspace_agent_handler(
             entity_id=entity_id,
-            user_id="test-user",
+            user_id=user_id,
             workspace_id=workspace_id,
             conversation_id="test-conversation",
             action="update_goal_value",
@@ -8105,7 +8113,7 @@ async def test_workspace_agent_add_rule_updates_operating_model_and_governance(c
     headers = await _register(client, "ws_agent_rule")
     ws = await client.post("/api/v1/workspaces", headers=headers, json={"name": "Agent Rule Runtime"})
     ws_body = ws.json()
-    user_id = generate_ulid()
+    user_id = (await client.get("/api/v1/auth/me", headers=headers)).json()["id"]
     conversation_id = generate_ulid()
     db_session.add(
         Conversation(
@@ -8183,7 +8191,7 @@ async def test_workspace_operation_create_draft_returns_review_card_for_goal_cha
     headers = await _register(client, "ws_agent_goal_review")
     ws = await client.post("/api/v1/workspaces", headers=headers, json={"name": "Goal Review Runtime"})
     ws_body = ws.json()
-    user_id = generate_ulid()
+    user_id = (await client.get("/api/v1/auth/me", headers=headers)).json()["id"]
     conversation_id = generate_ulid()
     db_session.add(
         Conversation(
@@ -8236,6 +8244,17 @@ async def test_workspace_operation_create_draft_returns_review_card_for_goal_cha
     assert "goals" in result["operation"]["changed_keys"]
 
     await _persist_workspace_operation_review(db_session, conversation_id, result)
+
+    refused = await resolve_workspace_operation_review_message(
+        db_session,
+        conversation_id=conversation_id,
+        entity_id=ws_body["entity_id"],
+        user_id=generate_ulid(),
+        hitl_id=result["approval_token"],
+        action="approve",
+    )
+    assert refused and refused.startswith("[Workspace operation not applied]")
+    assert await db_session.scalar(select(Goal.id).where(Goal.workspace_id == ws_body["id"])) is None
 
     replacement = await resolve_workspace_operation_review_message(
         db_session,
