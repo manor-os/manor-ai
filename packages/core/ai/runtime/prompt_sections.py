@@ -79,6 +79,10 @@ DEFAULT_RUNTIME_PROMPT_SECTIONS: tuple[RuntimePromptSectionSpec, ...] = (
         "Organization, Workspace and (in the person's own chat) personal memory layers.",
     ),
     RuntimePromptSectionSpec(
+        "workspace_file_verdicts", ("full",), "memory",
+        "What people recently decided about the Workspace's files (accepted, rejected, superseded).",
+    ),
+    RuntimePromptSectionSpec(
         "speaker_memory", ("full",), "memory",
         "The speaking person's profile and preferences in a shared conversation.",
         turn_scoped=True,
@@ -303,6 +307,32 @@ async def _memory_block(ctx: Any, name: str, *, per_speaker: bool) -> str | None
 
 async def memory_layers(ctx: Any) -> str | None:
     return await _memory_block(ctx, "memory_layers", per_speaker=False)
+
+
+async def workspace_file_verdicts(ctx: Any) -> str | None:
+    workspace_id, db = getattr(ctx, "workspace_id", None), getattr(ctx, "db", None)
+    if not workspace_id or db is None or not getattr(ctx, "entity_id", None):
+        return None
+    try:
+        from packages.core.memory.layer_prompt import turn_scope
+        from packages.core.services.document_review import recent_workspace_verdicts
+
+        if (await turn_scope(ctx, db)).external:
+            return None
+        # A savepoint keeps a failed read from aborting the turn's shared session.
+        async with db.begin_nested():
+            lines = await recent_workspace_verdicts(db, entity_id=ctx.entity_id, workspace_id=workspace_id)
+    except Exception:
+        # A pointer to past decisions must never break the prompt.
+        logger.warning("file verdicts failed for workspace %s", workspace_id, exc_info=True)
+        return None
+    if not lines:
+        return None
+    return (
+        "## File verdicts\nWhat people decided about files in this Workspace, newest first. "
+        "A rejected or superseded file is not the one to use or deliver.\n"
+        + "\n".join(f"- {line}" for line in lines)
+    )
 
 
 async def speaker_memory(ctx: Any) -> str | None:
@@ -621,6 +651,7 @@ def runtime_prompt_section_renderers() -> dict[str, RuntimePromptSectionFn]:
         "workspace_agent_mode": workspace_agent_mode,
         "workspace_operating_memory": workspace_operating_memory,
         "memory_layers": memory_layers,
+        "workspace_file_verdicts": workspace_file_verdicts,
         "speaker_memory": speaker_memory,
         "available_tools_section": available_tools_section,
         "integration_account_context": integration_account_context,

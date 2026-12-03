@@ -418,6 +418,7 @@ async def resolve_chat_workflow_wait(
         **({"standing": True} if normalized_choice == "always_approve" else {}),
     }
     run.variables = {**dict(run.variables or {}), response_variable: response_value}
+    wait_key = step_id
     if isinstance(step, dict) and step.get("type") == "stage":
         from packages.core.ai.workflow_runner import (
             complete_workflow_stage_wait,
@@ -427,6 +428,7 @@ async def resolve_chat_workflow_wait(
         stage_wait = workflow_stage_wait_context(run, step)
         if stage_wait is None:
             return "This Workflow step is not a human wait."
+        wait_key = f"{step_id}.{stage_wait[0]}"
         complete_workflow_stage_wait(
             run,
             step,
@@ -456,6 +458,12 @@ async def resolve_chat_workflow_wait(
             **approval_metadata,
         })
         run.step_results = {**dict(run.step_results or {}), step_id: previous}
+    from packages.core.services.workflow_review_files import record_workflow_review_verdict
+
+    await record_workflow_review_verdict(
+        db, run=run, wait_key=wait_key, review=pending.get("review"), approval_metadata=approval_metadata,
+        note=note, actor_id=user_id,
+    )
     run.status = "running"
     run.error = None
 

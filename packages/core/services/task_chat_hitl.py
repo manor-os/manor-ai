@@ -45,7 +45,7 @@ def _task_url(task_id: str) -> str:
     return f"/tasks/{task_id}"
 
 
-def _review_material(task: Task) -> object:
+def task_review_material(task: Task) -> object:
     details = dict(task.details or {})
     for key in ("review_material", "review", "approval_material", "deliverable"):
         if details.get(key) is not None:
@@ -165,7 +165,7 @@ async def ensure_task_approval_hitl(
 
     payload = {
         "action_description": f"Review “{task.title}”",
-        "diff": _review_material(task),
+        "diff": task_review_material(task),
         "why": "This task is waiting for your review before it can be closed.",
         "action_to_take": "Open the task to inspect the material, then approve it or request changes.",
         "action_link": _task_url(task.id),

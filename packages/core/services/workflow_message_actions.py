@@ -522,6 +522,14 @@ async def _resolve_wait(
         })
         step_results[str(pending_action["step_id"])] = previous
         run.step_results = step_results
+    if approval_metadata:
+        from packages.core.services.workflow_review_files import record_workflow_review_verdict
+
+        await record_workflow_review_verdict(
+            db, run=run, review=pending_action.get("review"), approval_metadata=approval_metadata,
+            note=note, actor_id=user.id,
+            wait_key=str(pending_action["step_id"]) + (f".{stage_wait[0]}" if stage_wait is not None else ""),
+        )
     run.status = "running"
     run.error = None
     await _project_run(db, run)
