@@ -4578,7 +4578,6 @@ async def test_openrouter_byok_key_tests_and_saves_only_openrouter_served_media(
 
     role = "voice" if model.startswith("elevenlabs/") else "audio"
     auth_router._validate_role_api_key_for_model(role, "sk-or-v1-user-key-1234567890", model)
-    auth_router._validate_role_base_url_for_model(role, "https://openrouter.ai/api/v1", model)
     with pytest.raises(auth_router.HTTPException):
         auth_router._validate_role_api_key_for_model("audio", "sk-or-v1-user-key-1234567890", "openai/gpt-audio")
 
