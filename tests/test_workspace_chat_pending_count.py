@@ -601,6 +601,36 @@ async def test_workflow_retry_count_accepts_user_variable_shapes(
 
 
 @pytest.mark.asyncio
+async def test_sidebar_counts_each_kind_once_from_one_read(client, db_session):
+    """The list reads Tasks, Goals, Agents and open approvals together; each
+    count lands in its own stat and spent approvals do not count."""
+    from packages.core.models.goal import Goal
+    from packages.core.models.task import Task
+
+    headers = await _register(client, "ws_sidebar_counts")
+    me = (await client.get("/api/v1/auth/me", headers=headers)).json()
+    workspace_id = await _workspace(client, headers)
+    db_session.add_all([
+        *(Task(id=generate_ulid(), entity_id=me["entity_id"], workspace_id=workspace_id,
+               title=f"Task {status}", status=status)
+          for status in ("pending", "in_progress", "completed")),
+        Goal(id=generate_ulid(), entity_id=me["entity_id"], workspace_id=workspace_id,
+             title="Grow", metric_key="orders", target_value=10, status="active"),
+        *(HitlRequest(
+            id=generate_ulid(), entity_id=me["entity_id"], workspace_id=workspace_id,
+            action_key="external.social.publish", resource_kind="platform", risk_level="high",
+            origin_kind="tool_call", status=status, dedup_key=f"tool:{generate_ulid()}",
+        ) for status in ("pending", "consumed")),
+    ])
+    await db_session.commit()
+
+    stats = await _sidebar_stats(client, headers, workspace_id)
+    assert (stats["tasks"], stats["tasks_active"], stats["goals"]) == (3, 2, 1)
+    assert stats["open_approval_requests"] == 1
+    assert stats["hitl_tasks"] == 0
+
+
+@pytest.mark.asyncio
 async def test_pending_actions_is_the_badge_and_waiting_tasks_stay_a_separate_stat(client, db_session):
     """``pending_actions`` used to add waiting Tasks with no card, so it read 2
     while the badge and the chat both showed nothing to open."""

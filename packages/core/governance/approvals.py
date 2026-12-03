@@ -1487,6 +1487,22 @@ async def count_open_requests(db, *, workspace_id: str) -> int:
     return len(rows)
 
 
+def open_requests_by_workspace_query(workspace_ids: list[str]):
+    """``(workspace_id, count)`` of open requests per Workspace, as a select.
+
+    A list can run it together with its other counts in one statement.
+    """
+    from sqlalchemy import func
+
+    return select(HitlRequest.workspace_id, func.count().label("count")).where(
+        HitlRequest.workspace_id.in_(workspace_ids),
+        HitlRequest.status == ApprovalStatus.PENDING,
+        ~HitlRequest.context.has_key(  # type: ignore[attr-defined]
+            COORDINATOR_OUTER_APPROVAL_CONTEXT_KEY
+        ),
+    ).group_by(HitlRequest.workspace_id)
+
+
 async def count_open_requests_by_workspace(
     db,
     *,
@@ -1495,17 +1511,7 @@ async def count_open_requests_by_workspace(
     """Batch variant for the workspace-list sidebar stats."""
     if not workspace_ids:
         return {}
-    rows = list((await db.execute(
-        select(HitlRequest).where(
-            HitlRequest.workspace_id.in_(workspace_ids),
-            HitlRequest.status == ApprovalStatus.PENDING,
-            ~HitlRequest.context.has_key(  # type: ignore[attr-defined]
-                COORDINATOR_OUTER_APPROVAL_CONTEXT_KEY
-            ),
-        )
-    )).scalars().all())
-    counts: dict[str, int] = {}
-    for request in rows:
-        workspace_key = str(request.workspace_id or "")
-        counts[workspace_key] = counts.get(workspace_key, 0) + 1
-    return counts
+    return {
+        str(workspace_id or ""): int(count)
+        for workspace_id, count in (await db.execute(open_requests_by_workspace_query(workspace_ids))).all()
+    }
