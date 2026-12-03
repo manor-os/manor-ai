@@ -1414,8 +1414,70 @@ class AssistantBlocksBuilder:
         self._finished_duration_ms: int | None = None
         # Tool calls still being written: stream key -> step id.
         self._drafts: dict[str, str] = {}
+        # Steps a resumed turn carried over while still running (the call the
+        # turn parked on): its finish completes them instead of adding a copy.
+        self._carried_running: set[str] = set()
         if started_at_ms is not None:
             self._ensure_process()
+
+    def restore(self, blocks: Any) -> None:
+        """Continue the timeline a durable turn saved before it parked.
+
+        A turn that parks (on a sandbox, an external agent, an approval) is
+        resumed by a new stream; without this the resumed stream's blocks
+        replace everything the turn showed before the park.
+        """
+
+        if not isinstance(blocks, list):
+            return
+        restored = [deepcopy(block) for block in blocks if isinstance(block, dict)]
+        if not restored:
+            return
+        self._blocks = restored
+        self._active_text = None
+        self._has_final_text = False
+        # The resumed stream writes the reply's final text; what the turn
+        # already showed as final before the park was progress toward it.
+        steps_before = sum(len(block.get("steps") or ()) for block in self._blocks if block.get("type") == "process")
+        for block in self._blocks:
+            if block.get("type") == "text" and block.get("phase") == "final":
+                block["phase"] = "progress"
+                block.setdefault("after_step_seq", steps_before)
+
+        def max_seq(prefix: str, ids: list[Any]) -> int:
+            values = [int(match.group(1)) for value in ids
+                      if (match := re.fullmatch(re.escape(prefix) + r"(\d+)", str(value or "")))]
+            return max(values, default=0)
+
+        block_ids = [block.get("id") for block in self._blocks]
+        steps = [step for block in self._blocks if block.get("type") == "process"
+                 for step in block.get("steps") or () if isinstance(step, dict)]
+        self._text_seq = max(self._text_seq, max_seq("blk_text_", block_ids))
+        self._process_seq = max(self._process_seq, max_seq("blk_process_", block_ids))
+        self._visualization_seq = max(self._visualization_seq, max_seq("blk_visualization_", block_ids))
+        self._surface_seq = max(self._surface_seq, max_seq("blk_surface_", block_ids))
+        self._step_seq = max(self._step_seq, max_seq("step_", [step.get("id") for step in steps]),
+                             max((int(step.get("seq") or 0) for step in steps), default=0))
+        self._process = next((block for block in reversed(self._blocks) if block.get("type") == "process"), None)
+        if self._process is not None:
+            self._process["status"] = "running"
+            self._process["lifecycle_status"] = self._lifecycle_status
+            self._process.pop("ended_at_ms", None)
+            self._process.pop("duration_ms", None)
+            for step in self._process.get("steps") or ():
+                if isinstance(step, dict) and step.get("status") in {"running", "waiting"}:
+                    step["status"] = "running"
+                    self._carried_running.add(str(step.get("id")))
+        self._drafts = {}
+
+    def _take_carried_step(self, name: str) -> dict[str, Any] | None:
+        """The carried-over running step for ``name``, consumed once."""
+
+        for step in (self._process or {}).get("steps") or ():
+            if step.get("id") in self._carried_running and step.get("name") == (name or "tool"):
+                self._carried_running.discard(step["id"])
+                return step
+        return None
 
     def map_text(self, transform: Callable[[str], str]) -> None:
         """Rewrite text already in the timeline, dropping blocks left empty."""
@@ -1573,6 +1635,11 @@ class AssistantBlocksBuilder:
     ) -> None:
         process = self._ensure_process()
         self._active_text = None
+        if not _draft and (carried := self._take_carried_step(name)) is not None:
+            # A resumed turn re-runs the call it parked on: same step.
+            self._tool_arguments[carried["id"]] = arguments
+            self._refresh_process_status()
+            return
         if not _draft:
             # The finished call continues the step that showed it being written.
             drafts = [item for item in process.get("steps") or () if item.get("drafting")]
@@ -1652,6 +1719,10 @@ class AssistantBlocksBuilder:
             ):
                 step = candidate
                 break
+        if step is None:
+            # A resumed turn's stored result for the call it parked on ends
+            # the step shown before the park (it never starts again).
+            step = self._take_carried_step(wanted)
         if step is None:
             self.start_tool(wanted, arguments)
             step = process["steps"][-1]
