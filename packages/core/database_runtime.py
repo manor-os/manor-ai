@@ -77,6 +77,15 @@ class DatabaseFailureKind(StrEnum):
         return None
 
 
+# Averaging window of DatabaseAdmission.demand_average(); a hosted deployment's
+# API autoscaler may scale on it.
+ADMISSION_DEMAND_WINDOW_SECONDS = 30.0
+
+
+def _demand_clock() -> float:
+    return time.monotonic()
+
+
 @dataclass(frozen=True)
 class AdmissionPolicy:
     limit: int
@@ -100,10 +109,30 @@ class DatabaseAdmission:
     nested_admissions: int = 0
     semaphore: asyncio.Semaphore = field(init=False)
     holders: dict[object, int] = field(init=False)
+    # Time-weighted average of permits wanted (held + waited for). Autoscaling
+    # reads it every few seconds: the instantaneous counts of a page's burst
+    # last a second or two and are mostly zero whenever they are sampled.
+    _demand_average: float = field(default=0.0, init=False)
+    _demand_measured_at: float = field(default_factory=lambda: _demand_clock(), init=False)
 
     def __post_init__(self):
         self.semaphore = asyncio.Semaphore(self.policy.limit)
         self.holders = {}
+
+    def _account_demand(self) -> None:
+        # Called before every change to active/waiting, so the level that held
+        # since the last call is the current one.
+        now = _demand_clock()
+        elapsed = now - self._demand_measured_at
+        if elapsed > 0:
+            kept = math.exp(-elapsed / ADMISSION_DEMAND_WINDOW_SECONDS)
+            self._demand_average = self._demand_average * kept + (self.active + self.waiting) * (1 - kept)
+            self._demand_measured_at = now
+
+    def demand_average(self) -> float:
+        """Permits held or waited for, averaged over about the last 30 seconds."""
+        self._account_demand()
+        return self._demand_average
 
     def holds(self, owner: object | None) -> bool:
         return owner is not None and self.holders.get(owner, 0) > 0
@@ -129,6 +158,7 @@ class DatabaseAdmission:
             self.queue_full += 1
             raise DatabaseBusyError("Database admission queue is full")
         start = time.monotonic()
+        self._account_demand()
         self.waiting += 1
         if self.semaphore.locked():
             self.peak_waiting = max(self.peak_waiting, self.waiting)
@@ -140,6 +170,7 @@ class DatabaseAdmission:
             self.wait_timeouts += 1
             raise DatabaseBusyError("Database admission wait timed out") from exc
         finally:
+            self._account_demand()
             self.waiting -= 1
             self.max_wait_seconds = max(self.max_wait_seconds, time.monotonic() - start)
         self.active += 1
@@ -154,6 +185,7 @@ class DatabaseAdmission:
                 self.holders[owner] = remaining
             else:
                 self.holders.pop(owner, None)
+        self._account_demand()
         self.active -= 1
         self.semaphore.release()
 
@@ -519,6 +551,8 @@ class DatabaseRuntime:
             "max_waiters": self.policy.max_waiters if gate is not None else None,
             "admission_timeout_seconds": self.policy.timeout if gate is not None else None,
             "active_transactions": gate.active if gate is not None else None,
+            # Autoscaling signal: permits held or waited for, ~30s average.
+            "admission_demand_avg": round(gate.demand_average(), 3) if gate is not None else None,
             "waiting": gate.waiting if gate is not None else None,
             "rejected": gate.rejected if gate is not None else None,
             "queue_full": gate.queue_full if gate is not None else None,
