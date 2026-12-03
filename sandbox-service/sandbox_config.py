@@ -100,9 +100,15 @@ class Config:
     MAX_EXECUTION_HISTORY: int = int(
         os.getenv("SANDBOX_MAX_EXECUTION_HISTORY", "200")
     )
-    # Absolute path prefixes that files/tail may read (append-only logs).
+    # Absolute path prefixes that files/tail may read (append-only logs): the
+    # external agent's log on a dedicated pool runner (/work) and on a general
+    # runner (EXTERNAL_AGENT_WORK_ROOT in the shared /workspace).
     TAIL_ALLOWED_PREFIXES: tuple[str, ...] = tuple(
-        p for p in os.getenv("SANDBOX_TAIL_ALLOWED_PREFIXES", "/work/.agent/").split(",") if p
+        p
+        for p in os.getenv(
+            "SANDBOX_TAIL_ALLOWED_PREFIXES", "/work/.agent/,/workspace/external-agent/.agent/",
+        ).split(",")
+        if p
     )
     EXECUTION_HISTORY_TTL_SECONDS: int = int(
         os.getenv("SANDBOX_EXECUTION_HISTORY_TTL_SECONDS", "3600")
