@@ -671,7 +671,7 @@ async def test_a_partial_failure_returns_every_childs_status(harness):
     def finish(messages, _tools):
         seen["result"] = json.loads(_tool_result(messages, "deleg"))
         return ("", [_call("done", "complete_task", {
-            **COMPLETE_ARGS, "outcome": "blocked", "blocked_reason": "The analyst failed.",
+            **COMPLETE_ARGS, "outcome": "blocked", "blocked_reason": "The analyst failed.", "blocked_on": "system",
         })])
 
     h.scripts["root"] = [
@@ -1072,7 +1072,7 @@ async def test_a_root_woken_on_a_broken_batch_gets_an_honest_unavailable_result(
     def finish(messages, _tools):
         seen["result"] = json.loads(_tool_result(messages, "deleg"))
         return ("", [_call("done", "complete_task", {
-            **COMPLETE_ARGS, "outcome": "blocked", "blocked_reason": "Lost the delegated results.",
+            **COMPLETE_ARGS, "outcome": "blocked", "blocked_reason": "Lost the delegated results.", "blocked_on": "system",
         })])
 
     h.scripts["root"] = [
