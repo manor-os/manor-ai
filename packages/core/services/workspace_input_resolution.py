@@ -22,10 +22,18 @@ INPUT_CHOICES = frozenset({"respond", "provide_answers", "submit", "ok"})
 
 
 class WorkspaceInputResolutionError(ValueError):
-    def __init__(self, status_code: int, detail: str):
+    """``card_is_dead``: what the card asks about is gone or already settled,
+    so no later answer can go through either. ``origin_ended``: it is dead
+    because the Step or Task it waited for has moved on."""
+
+    def __init__(
+        self, status_code: int, detail: str, *, card_is_dead: bool = False, origin_ended: bool = False,
+    ):
         super().__init__(detail)
         self.status_code = status_code
         self.detail = detail
+        self.card_is_dead = card_is_dead or origin_ended
+        self.origin_ended = origin_ended
 
 
 @dataclass
@@ -129,7 +137,7 @@ async def resolve_workspace_input_message(
             Task.workspace_id == workspace_id,
         ).with_for_update().execution_options(populate_existing=True))
         if task is None:
-            raise WorkspaceInputResolutionError(404, "Task not found in this Workspace.")
+            raise WorkspaceInputResolutionError(404, "Task not found in this Workspace.", origin_ended=True)
     elif commitment_id and not pending.get("step_id"):
         commitment = await db.scalar(select(HumanCommitment).where(
             HumanCommitment.id == commitment_id, HumanCommitment.workspace_id == workspace_id,
@@ -167,7 +175,7 @@ async def resolve_workspace_input_message(
             HitlRequest.action_key == TASK_INPUT_ACTION_KEY,
         ).with_for_update().execution_options(populate_existing=True))
         if task_request is None:
-            raise WorkspaceInputResolutionError(409, "This task input request is stale. Use its current input card.")
+            raise WorkspaceInputResolutionError(409, "This task input request is stale. Use its current input card.", card_is_dead=True)
     message = await db.scalar(message_query.with_for_update(of=Message).execution_options(populate_existing=True))
     if message is None or message.pending_action != pending:
         raise WorkspaceInputResolutionError(409, "The input request changed. Refresh it before replying.")
@@ -175,9 +183,9 @@ async def resolve_workspace_input_message(
     if message.resolved_at is not None:
         return result
     if request is not None and request.status != ApprovalStatus.PENDING.value:
-        raise WorkspaceInputResolutionError(409, "This input request has already been answered.")
+        raise WorkspaceInputResolutionError(409, "This input request has already been answered.", card_is_dead=True)
     if task_request is not None and task_request.status != ApprovalStatus.PENDING.value:
-        raise WorkspaceInputResolutionError(409, "This task input request has already been answered.")
+        raise WorkspaceInputResolutionError(409, "This task input request has already been answered.", card_is_dead=True)
     if require_user_reply:
         reply = await db.scalar(select(Message.id).where(
             Message.conversation_id == conversation_id, Message.author_kind == "user",
@@ -218,7 +226,7 @@ async def resolve_workspace_input_message(
             }, enqueue=False,
         )
         if not result.plan_id:
-            raise WorkspaceInputResolutionError(409, "This step is no longer waiting for an answer.")
+            raise WorkspaceInputResolutionError(409, "This step is no longer waiting for an answer.", origin_ended=True)
     elif pending.get("task_id"):
         from packages.core.services.task_input_resume import apply_task_input_answer
         from packages.core.workspace_chat.service import resolve_pending_action
@@ -233,13 +241,13 @@ async def resolve_workspace_input_message(
             request_id=str(pending.get("approval_request_id") or "") or None,
         )
         if not applied["resumed"]:
-            raise WorkspaceInputResolutionError(409, "This task is no longer waiting for an answer.")
+            raise WorkspaceInputResolutionError(409, "This task is no longer waiting for an answer.", origin_ended=True)
         result.task_dispatch = (task.id, applied["dispatch_agent_id"])
     elif commitment_id:
         from packages.core.humans import participant_can, resolve_commitment
         from packages.core.services.human_queue_resume import workspace_awaits_proposal_decision
         if commitment is None or commitment.status != "waiting":
-            raise WorkspaceInputResolutionError(409, "This human request is no longer waiting for an answer.")
+            raise WorkspaceInputResolutionError(409, "This human request is no longer waiting for an answer.", card_is_dead=True)
         if commitment.participant_id and commitment.participant_id != user.id:
             raise WorkspaceInputResolutionError(403, "This request is assigned to another participant.")
         if not commitment.participant_id and commitment.role_required and not await participant_can(
@@ -261,7 +269,7 @@ async def resolve_workspace_input_message(
             result.strategist_dispatch = dict(workspace_id=workspace_id, user_id=user.id,
                                              commitment_id=commitment.id, status="fulfilled")
     elif kind == PendingActionKind.NEEDS_INPUT:
-        raise WorkspaceInputResolutionError(409, "This form has no resumable step.")
+        raise WorkspaceInputResolutionError(409, "This form has no resumable step.", card_is_dead=True)
 
     from packages.core.workspace_chat.service import resolve_pending_action
     await resolve_pending_action(db, message_id=message.id, user_id=user.id,

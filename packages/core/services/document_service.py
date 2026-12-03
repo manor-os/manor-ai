@@ -70,6 +70,16 @@ class StorageLimitExceeded(Exception):
         self.limit = limit
         self.current = current
 
+    def plan_limit_detail(self) -> dict[str, object]:
+        """The ``detail`` of the 402 answer this error becomes."""
+        return {
+            "message": self.message,
+            "plan": self.plan,
+            "limit": self.limit,
+            "current": self.current,
+            "kind": "storage",
+        }
+
 
 class DocumentMutationConflictError(RuntimeError):
     """The document's lifecycle or policy scope changed during admission."""
@@ -277,7 +287,8 @@ def _workspace_chat_upload_clause(
 
 async def list_documents(
     db: AsyncSession, entity_id: str, *,
-    name_search: str | None = None,
+    name_search: str | Sequence[str] | None = None,
+    name_only: bool = False,
     folder_id: str | None = None,
     folder_ids: Sequence[str] | None = None,
     workspace_id: str | None = None,
@@ -304,6 +315,7 @@ async def list_documents(
     conditions = _document_scope_conditions(
         entity_id,
         name_search=name_search,
+        name_only=name_only,
         workspace_id=workspace_id,
         workspace_ids=workspace_ids,
         file_types=file_types,
@@ -443,7 +455,8 @@ def _media_kind_clause(kind: str):
 
 def _document_scope_conditions(
     entity_id: str, *,
-    name_search: str | None = None,
+    name_search: str | Sequence[str] | None = None,
+    name_only: bool = False,
     workspace_id: str | None = None,
     workspace_ids: Sequence[str] | None = None,
     file_types: Sequence[str] | None = None,
@@ -499,16 +512,17 @@ def _document_scope_conditions(
         # Files made on the way to a result (QA frames, recipes, timelines); a file with no role stays.
         role = func.lower(Document.metadata_["artifact"]["role"].astext)
         conditions.append(or_(role.is_(None), role.not_in(sorted(WORK_ARTIFACT_ROLES))))
-    if name_search:
-        search = f"%{name_search}%"
-        conditions.append(or_(
-            Document.name.ilike(search),
-            Document.fs_path.ilike(search),
-            Document.file_type.ilike(search),
-            Document.mime_type.ilike(search),
-            Document.source.ilike(search),
-            Document.metadata_.cast(String).ilike(search),
-        ))
+    # Several terms match a document that contains any one of them.
+    terms = [name_search] if isinstance(name_search, str) else list(name_search or ())
+    searches = [f"%{term}%" for term in terms if term]
+    if searches:
+        # ``name_only`` keeps to the column ix_documents_name_trgm serves; the
+        # metadata text has no index and costs a scan of the entity's files.
+        columns = (Document.name,) if name_only else (
+            Document.name, Document.fs_path, Document.file_type, Document.mime_type,
+            Document.source, Document.metadata_.cast(String),
+        )
+        conditions.append(or_(*(column.ilike(search) for search in searches for column in columns)))
     if workspace_values:
         from packages.core.models.workspace import Workspace
         from packages.core.services.workspace_artifacts import (
@@ -780,8 +794,15 @@ async def _get_document_for_policy_mutation(
     mutation_authorizer: (
         Callable[[AsyncSession, Document], Awaitable[None]] | None
     ) = None,
+    policy_read: bool = False,
 ) -> Optional[Document]:
-    """Lock Workspace/folder policy before one Document mutation."""
+    """Lock Workspace/folder policy before one Document mutation.
+
+    ``policy_read`` takes the Workspace and folder policy rows in share mode:
+    a read must still exclude policy changes, but not other readers of the
+    same Workspace. The Document row stays exclusive because a read may
+    repair its file metadata, and two share holders upgrading would deadlock.
+    """
 
     from packages.core.services.document_access import (
         document_entity_is_unavailable,
@@ -817,6 +838,7 @@ async def _get_document_for_policy_mutation(
                 db,
                 entity_id=entity_id,
                 workspace_ids=scope.workspace_ids,
+                read=policy_read,
             )
             if await document_entity_is_unavailable(db, document):
                 await savepoint.commit()
@@ -826,6 +848,7 @@ async def _get_document_for_policy_mutation(
                 entity_id=entity_id,
                 folder_id=document.folder_id,
                 folder_ids=scope.folder_ids,
+                read=policy_read,
             )
             document = (await db.execute(
                 base_stmt.with_for_update().execution_options(populate_existing=True)
@@ -880,6 +903,7 @@ async def get_document_for_read(
         is_trashed=False,
         require_visible_path=True,
         allow_workspace_chat_upload=True,
+        policy_read=True,
     )
 
 
@@ -989,10 +1013,14 @@ async def create_document(
         doc.owner_id = owner_id
     if metadata:
         doc.metadata_ = merge_document_metadata(metadata)
+    from packages.core.services.approval_staged_outputs import hold_new_document
+
+    # A run whose files await approval: the row stays hidden until it is approved.
+    held = hold_new_document(doc)
     db.add(doc)
     await db.flush()
 
-    if emit_created_event:
+    if emit_created_event and not held:
         from packages.core.services.event_emitter import emit_in_session
 
         await emit_in_session(
@@ -1071,9 +1099,13 @@ async def upsert_document_by_fs_path_result(
         # A filesystem write can recreate a path that was previously soft
         # deleted. In that case the filesystem is the source of truth again, so
         # revive the Knowledge projection instead of leaving it hidden in Trash.
-        doc.is_trashed = False
-        doc.trashed_at = None
-        doc.trashed_by = None
+        # A row held for an approval stays hidden: only the approval reveals it.
+        from packages.core.services.approval_staged_outputs import pending_approval_id
+
+        if pending_approval_id(doc) is None:
+            doc.is_trashed = False
+            doc.trashed_at = None
+            doc.trashed_by = None
         if not doc.source:
             doc.source = source
         await bump_tool_cache_version(entity_id, "documents")
@@ -1574,16 +1606,6 @@ async def get_document_content(
     )
     if not doc:
         return None
-    from packages.core.services.stickman_topic_ledger import (
-        render_topic_ledger_markdown,
-        topic_ledger_workspace_id_for_document,
-    )
-    ledger_workspace_id = topic_ledger_workspace_id_for_document(doc)
-    if ledger_workspace_id:
-        return await render_topic_ledger_markdown(
-            entity_id=entity_id,
-            workspace_id=ledger_workspace_id,
-        )
     if not doc.fs_path or not allow_filesystem:
         return _metadata_text_content(doc)
     from packages.core.config import get_settings

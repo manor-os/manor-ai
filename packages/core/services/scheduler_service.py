@@ -29,6 +29,9 @@ from packages.core.services.reusable_resource_locks import (
     reusable_resource_ids_from_payload,
 )
 from packages.core.services.product_growth import persist_scheduled_job
+from packages.core.services.scheduled_job_delivery import (  # noqa: F401 — re-exported
+    scheduled_job_delivery_mode,
+)
 from packages.core.services.workspace_autonomy import (
     scheduled_job_is_independent,
     workspace_allows_configured_work,
@@ -38,7 +41,10 @@ from packages.core.revisions import (
     SCHEDULED_JOB_SCHEDULE_REVISION_FIELDS,
     assert_revision,
     bump_revision,
-    content_patch_for,
+    content_change_for,
+    record_created,
+    record_deleted,
+    row_label,
 )
 
 
@@ -242,6 +248,19 @@ def keeps_running_through_failures(job: object) -> bool:
     )
 
 
+# Clocks derived from briefing and Stat settings, beside the ones
+# ``is_runtime_derived_scheduled_job`` knows.
+_DERIVED_CLOCK_PREFIXES = ("br:", "wsstat:", "stat-review:")
+
+
+def is_derived_clock(job: object) -> bool:
+    """A schedule something else owns and re-creates (an Initiative's driver, a
+    Workspace's own clocks): the change log has the owner's rows instead."""
+    return keeps_running_through_failures(job) or str(
+        getattr(job, "job_id", "") or ""
+    ).startswith(_DERIVED_CLOCK_PREFIXES)
+
+
 def _assert_scheduled_job_mutation_authority(
     job: object,
     *,
@@ -283,12 +302,15 @@ def back_off_failing_initiative_driver(
     owner sees matches the clock; only the next attempt moves later. Returns
     whether the clock moved. The caller holds the Job row lock.
     """
+    if not keeps_running_through_failures(job):
+        return False
+    return _back_off_next_run(job, now=now)
+
+
+def _back_off_next_run(job: ScheduledJob, *, now: datetime | None = None) -> bool:
+    """Move a job failing for reasons nobody on its side can fix further out."""
     errors = int(job.consecutive_errors or 0)
-    if (
-        not keeps_running_through_failures(job)
-        or not bool(job.enabled)
-        or errors < SCHEDULED_JOB_AUTO_PAUSE_ERROR_THRESHOLD
-    ):
+    if not bool(job.enabled) or errors < SCHEDULED_JOB_AUTO_PAUSE_ERROR_THRESHOLD:
         return False
     now = now or datetime.now(timezone.utc)
     steps = errors - SCHEDULED_JOB_AUTO_PAUSE_ERROR_THRESHOLD
@@ -303,7 +325,7 @@ def back_off_failing_initiative_driver(
         return False
     job.next_run_at = retry_at
     logger.warning(
-        "Initiative driver %s backed off after %s consecutive failures; "
+        "Scheduled job %s backed off after %s consecutive failures; "
         "next attempt %s",
         job.job_id,
         errors,
@@ -322,6 +344,11 @@ def _report_initiative_failures_after_commit(
     from sqlalchemy import event as sa_event
 
     initiative = is_agent_initiative_driver(job)
+    label = (
+        "An Agent Initiative" if initiative
+        else "A Workspace runtime schedule" if keeps_running_through_failures(job)
+        else "An automation"
+    )
     initiative_id = str(getattr(job, "agent_initiative_id", None) or job.job_id)
     context = {
         "initiative_id": initiative_id,
@@ -340,8 +367,7 @@ def _report_initiative_failures_after_commit(
             target=f"initiative:{initiative_id}" if initiative else f"schedule:{job.job_id}",
             code=INITIATIVE_REPEATED_FAILURE_FAULT_CODE,
             summary=(
-                ("An Agent Initiative" if initiative else "A Workspace runtime schedule") + " failed "
-                f"{context['consecutive_errors']} runs in a row. Its driver "
+                f"{label} failed {context['consecutive_errors']} runs in a row. Its driver "
                 "is backing off; the owner was not notified."
             ),
             context=context,
@@ -360,19 +386,32 @@ def _report_initiative_failures_after_commit(
 _INITIATIVE_FAILURE_REPORTS: set = set()
 
 
-def project_scheduled_job_outcome(job: ScheduledJob, status: str) -> bool:
+def project_scheduled_job_outcome(
+    job: ScheduledJob,
+    status: str,
+    *,
+    error: str | None = None,
+) -> bool:
     """Project one terminal run onto its parent job.
 
     Returns ``True`` only when this failure crosses the auto-pause threshold.
     Callers must first establish that they own the terminal transition and that
     the run is the newest run before using this helper.
     """
+    from packages.core.services.automation_failure_owner import (
+        FailureOwner,
+        failure_owner_from_error,
+    )
+
     normalized_status = str(status or "").strip().lower()
     job.last_status = normalized_status
     if normalized_status == "error":
         job.consecutive_errors = (job.consecutive_errors or 0) + 1
         if keeps_running_through_failures(job):
             back_off_failing_initiative_driver(job)
+            return False
+        if failure_owner_from_error(str(error or "")) is FailureOwner.PLATFORM:
+            _back_off_next_run(job)
             return False
         if (
             job.consecutive_errors >= SCHEDULED_JOB_AUTO_PAUSE_ERROR_THRESHOLD
@@ -440,6 +479,10 @@ async def reconcile_scheduled_job_run_projection(
     independent of worker completion order. An unresolved newest occurrence
     keeps the previously established streak until its terminal fact arrives.
     """
+    from packages.core.services.automation_failure_owner import (
+        FailureOwner,
+        scheduled_run_failure_owner,
+    )
 
     runs = list((await db.execute(
         select(ScheduledJobRun)
@@ -472,11 +515,12 @@ async def reconcile_scheduled_job_run_projection(
     )
 
     previous_errors = int(job.consecutive_errors or 0)
-    consecutive_errors = 0
+    failed_runs: list[ScheduledJobRun] = []
     for run in runs:
         if str(run.status or "").strip().lower() != "error":
             break
-        consecutive_errors += 1
+        failed_runs.append(run)
+    consecutive_errors = len(failed_runs)
 
     # Some legacy/dispatch failures have no ScheduledJobRun. Preserve that
     # established prefix when the newly finalized newest occurrence fails.
@@ -498,11 +542,25 @@ async def reconcile_scheduled_job_run_projection(
             and back_off_failing_initiative_driver(job)
         ):
             _report_initiative_failures_after_commit(db, job)
-    elif (
-        consecutive_errors >= SCHEDULED_JOB_AUTO_PAUSE_ERROR_THRESHOLD
-        and bool(job.enabled)
-    ):
-        auto_paused = True
+    elif failed_runs and scheduled_run_failure_owner(newest) is FailureOwner.PLATFORM:
+        # Ours to recover: the customer is neither stopped nor asked to fix it.
+        auto_paused = False
+        if (
+            not disable_after_terminal_run
+            and finalized_run_id == newest.id
+            and consecutive_errors >= SCHEDULED_JOB_AUTO_PAUSE_ERROR_THRESHOLD
+        ):
+            _back_off_next_run(job)
+            _report_initiative_failures_after_commit(db, job)
+    elif failed_runs:
+        # Failures with no run row of their own count with the newest one.
+        customer_errors = (consecutive_errors - len(failed_runs)) + sum(
+            scheduled_run_failure_owner(run) is FailureOwner.CUSTOMER for run in failed_runs
+        )
+        auto_paused = (
+            customer_errors >= SCHEDULED_JOB_AUTO_PAUSE_ERROR_THRESHOLD
+            and bool(job.enabled)
+        )
     else:
         auto_paused = False
     if disable_after_terminal_run or auto_paused:
@@ -562,6 +620,10 @@ async def finalize_scheduled_workflow_run(
         return False
 
     error = str(getattr(workflow_run, "error", "") or "").strip()
+    from packages.core.services.automation_failure_owner import (
+        FAILURE_OWNER_KEY,
+        workflow_run_failure_owner,
+    )
     from packages.core.services.scheduled_run_lifecycle import (
         ScheduledRunOutcome,
         apply_scheduled_run_outcome,
@@ -576,6 +638,10 @@ async def finalize_scheduled_workflow_run(
                 "workflow_run_id": str(getattr(workflow_run, "id", "") or ""),
                 "status": workflow_status,
                 **({"error": error} if error else {}),
+                **(
+                    {FAILURE_OWNER_KEY: workflow_run_failure_owner(workflow_run).value}
+                    if scheduler_status is ScheduledRunStatus.ERROR else {}
+                ),
             },
         ),
     )
@@ -608,7 +674,7 @@ async def notify_scheduled_job_auto_paused(
     *,
     failure_key: str,
 ) -> None:
-    """Notify the owning user once when repeated failures pause a job.
+    """Notify the owning user once when failures only they can fix pause a job.
 
     With ``attention_delivery`` on, a Workspace's automation is told by
     attention delivery instead (automation_paused).
@@ -634,11 +700,10 @@ async def notify_scheduled_job_auto_paused(
         user_id=user_id,
         workspace_id=getattr(job, "workspace_id", None),
         type="automation_paused",
-        title="Automation paused after repeated failures",
+        title="An automation needs you",
         body=(
-            f'"{job.name or job.job_id}" was paused after '
-            f"{job.consecutive_errors} consecutive failures. Review the latest "
-            "run, fix the cause, then resume it."
+            f'"{job.name or job.job_id}" has stopped because it needs something '
+            "from you. Open it to see what, then turn it back on."
         ),
         link=f"/jobs?job={job.job_id}",
         meta={
@@ -650,14 +715,6 @@ async def notify_scheduled_job_auto_paused(
             f"scheduled-job:auto-paused:{job.id}:{failure_key}"
         )[:255],
     )
-
-
-def scheduled_job_delivery_mode(job: Any) -> str:
-    """Where a Job's result goes; a Workspace's own automation reports where its people read."""
-    return str(
-        job.default_delivery_mode
-        or ("workspace_chat" if str(job.job_id or "").startswith("wa:") else "")
-    ).strip()
 
 
 def scheduled_job_references(
@@ -839,6 +896,8 @@ async def create_scheduled_job(
     idempotency_key: str | None = None,
 ) -> ScheduledJob:
     scheduled_job_workspace_scope(workspace_id, execution_target)
+    # Without its kind a Job has no clock: it would save as enabled and never run.
+    schedule_kind = schedule_kind or {"cron": "cron", "interval": "every", "once": "at"}.get(job_type)
     if isinstance(stop_after, str):
         stop_after = datetime.fromisoformat(stop_after)
     if stop_after is not None:
@@ -983,6 +1042,8 @@ async def create_scheduled_job(
             datetime.now(timezone.utc) if workspace_active else None
         )
     await persist_scheduled_job(db, job)
+    if not is_agent_initiative_driver(job):
+        await record_created(db, job, summary=f"Scheduled “{job.name}”")
 
     if publish_realtime:
         # Real-time push so Automations page refreshes without a poll.
@@ -1618,7 +1679,7 @@ class ScheduledJobMutationFactory:
             for key, value in valid_updates.items()
             if getattr(locked, key) != value
         }
-        content_patch = content_patch_for(
+        content_before, content_patch = content_change_for(
             locked,
             applied,
             SCHEDULED_JOB_CONTENT_REVISION_FIELDS,
@@ -1692,9 +1753,11 @@ class ScheduledJobMutationFactory:
                 db,
                 locked,
                 patch=content_patch,
+                before=content_before,
                 changed_by_kind=changed_by_kind,
                 changed_by_id=changed_by_id,
                 causation_id=causation_id,
+                summary=f"Changed the schedule “{locked.name}”",
             )
         generation_inputs_changed = bool(
             {"payload_message", "agent_id"}.intersection(content_patch)
@@ -1849,6 +1912,7 @@ async def delete_scheduled_job(
     await db.execute(
         delete(ScheduledJobRun).where(ScheduledJobRun.job_id == job.job_id)
     )
+    await record_deleted(db, job, summary=f"Deleted the schedule “{job.name}”")
     await db.delete(job)
     await db.flush()
 
@@ -2059,12 +2123,21 @@ async def _pause_workspace_automation_definitions(
                 WorkflowBinding.trigger_type.not_in(("manual", "mcp")),
             )
         )).scalars().all())
+        from packages.core.revisions import WORKFLOW_BINDING_CONTENT_FIELDS, bump_revision, content_change_for
+
         now = datetime.now(timezone.utc)
         for binding in bindings:
             if binding.enabled or binding.status == "active":
+                paused = {"enabled": False, "status": "paused"}
+                before, patch = content_change_for(binding, paused, WORKFLOW_BINDING_CONTENT_FIELDS)
                 binding.enabled = False
                 binding.status = "paused"
                 binding.updated_at = now
+                if patch:
+                    await bump_revision(
+                        db, binding, patch=patch, before=before,
+                        summary=f"Paused {row_label(binding)} until it is started",
+                    )
                 paused_bindings += 1
 
     await db.flush()
@@ -2197,9 +2270,22 @@ async def delete_workspace_automations(
         await db.execute(
             delete(ScheduledJobRun).where(ScheduledJobRun.job_id.in_(job_ids))
         )
+    # A deleted Workspace can be restored: each removed row keeps its content
+    # in the change log, like a one-by-one delete.
+    from packages.core.revisions import record_deleted
+
     for job in jobs:
+        if not is_derived_clock(job):
+            await record_deleted(
+                db, job, causation_id=workspace_id,
+                summary=f"Deleted {row_label(job)} with the Workspace",
+            )
         await db.delete(job)
     for binding in bindings:
+        await record_deleted(
+            db, binding, causation_id=workspace_id,
+            summary=f"Removed {row_label(binding)} with the Workspace",
+        )
         await db.delete(binding)
     await db.flush()
 

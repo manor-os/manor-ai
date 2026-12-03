@@ -33,7 +33,9 @@ from packages.core.services.workspace_app_media import (
     media_companions, media_details, media_facts, media_file_list, timeline_segments,
 )
 from packages.core.services.viewer_language import RUN_DISPLAY_I18N_KEY, localized, run_names_for
+from packages.core.services.workspace_translation import app_view_with_current_translations
 from packages.core.services.workflow_project_select import project_title, selected_project_ids
+from packages.core.services.workflow_step_needs_person import needs_input_run_result, step_stopped_for_person
 from packages.core.services.workspace_layout import PROJECT_TAKES_SEGMENT
 from packages.core.stats.service import stat_freshness_status
 from packages.core.services.workspace_app_charts import (
@@ -180,7 +182,10 @@ def _project(
     return {"id": row.id, "_cursor": _project_cursor(row, source), "project_type": row.project_type, "schema_version": row.schema_version,
             "project_key": row.project_key, "label": label, "stage": row.current_stage, "updated_at": _iso(row.updated_at),
             "created_at": _iso(row.created_at), "fields": values, "execution": execution, "display": display,
-            "parent_id": _parent_id(row, source)}
+            "parent_id": _parent_id(row, source), "_last_run_id": row.last_run_id,
+            # A calendar item's reschedule reads its revision and current schedule; see _present_items.
+            "_schedule": {"revision": row.revision, "prepare_at": _value_at(row.state or {}, ["prepare_at"]),
+                          "publication_deadline_at": _value_at(row.state or {}, ["publication_deadline_at"])}}
 
 
 def _parent_id(row: WorkflowProject, source: dict[str, Any] | None) -> str | None:
@@ -316,6 +321,14 @@ async def _project_executions(
                  "href": f"/flows/{run.workflow_id}/runs/{run.id}"}
         for run in selected_by_id.values()
     }
+    # A run that finished asking for input (a sign-in, a correction) is retried from the item, like a failed one.
+    completed_ids = [run.id for run in selected_by_id.values() if run.status == "completed"]
+    if completed_ids:
+        declared = WorkflowRun.variables["__result"]["status"].astext
+        for run_id, outcome in (await db.execute(select(WorkflowRun.id, declared).where(
+            WorkflowRun.id.in_(completed_ids), declared.in_(_RETRYABLE_OUTCOMES),
+        ))).all():
+            by_id[run_id]["outcome"] = outcome
     # A run paused on a sub-flow that waits for a person is answered in that sub-flow, so the item names it.
     waiting, working, failed = await _waiting_child_runs(
         db, entity_id=entity_id, workspace_id=workspace_id,
@@ -337,6 +350,8 @@ async def _project_executions(
 
 
 _ACTIVE_RUN_STATUSES = frozenset({"running", "paused", "failed"})
+# Outcomes a finished run declares when it stops for a person and can be retried.
+_RETRYABLE_OUTCOMES = ("needs_input", "revision_required")
 
 
 def _workflow_name(run: Any) -> str | None:
@@ -367,6 +382,19 @@ def _with_child_run(execution: dict[str, Any], child: Any) -> dict[str, Any]:
         return {**execution, "current_step_label": step, "waiting_run": {
             "run_id": child.id, "status": child.status, "current_step_id": child.current_step_id, "href": href}}
     if child.status == "failed":
+        result = (child.variables or {}).get("__result")
+        if not isinstance(result, dict) and (stopped := step_stopped_for_person(child.step_results)):
+            # A sub-flow that stopped for a person before it also recorded the outcome.
+            result = needs_input_run_result(stopped[1])
+        if isinstance(result, dict) and result.get("status") == "needs_input":
+            # A sub-flow fails when it stops to ask a person, so its parent's error route still runs, but the item
+            # waits for that person. Continuing the sub-flow with what it asked for carries its parent on.
+            return {**execution, "outcome": "needs_input", "current_step_id": child.current_step_id,
+                    "current_step_label": step, "href": href,
+                    "error": str(result.get("summary") or "")[:_PROJECT_EXECUTION_ERROR_LIMIT] or None,
+                    "ask": str(result.get("next_step") or "")[:_PROJECT_EXECUTION_ERROR_LIMIT] or None,
+                    "waiting_run": {"run_id": child.id, "status": child.status,
+                                    "current_step_id": child.current_step_id, "href": href}}
         return {**execution, "error": _failure_in_words(child), "current_step_id": child.current_step_id,
                 "current_step_label": step, "href": href}
     return {**execution, "status": "running", "current_step_id": child.current_step_id, "workflow_name": _workflow_name(child),
@@ -574,6 +602,16 @@ async def _named_records(
             WorkflowProject.workspace_id == workspace.id,
         ))).scalars()
         named.update({row.id: {"project_type": row.project_type, "label": _record_label(row)} for row in found})
+    # The runs ``while_run`` fields wait on (each record's last writer), keyed ``run:<id>``:
+    # a run of another Workspace is not found, so it counts as not going.
+    waits = any(isinstance(field, dict) and field.get("while_run") for field in fields or [])
+    run_ids = {row["_last_run_id"] for row in rows if waits and row.get("_last_run_id")}
+    if run_ids:
+        for run_id, status in (await db.execute(select(WorkflowRun.id, WorkflowRun.status).where(
+            WorkflowRun.id.in_(run_ids), WorkflowRun.entity_id == user.entity_id,
+            WorkflowRun.workspace_id == workspace.id,
+        ))).all():
+            named[f"run:{run_id}"] = {"status": status}
     member_ids = ids_of("member", _record_ids)
     if member_ids:
         named.update({f"member:{member_id}": member
@@ -766,6 +804,10 @@ def _present_items(block: dict[str, Any], rows: list[dict[str, Any]], *, window:
             if block["type"] == "gallery" and isinstance(configured, dict) and configured["format"] == "image":
                 continue  # The tile is that picture.
             if isinstance(configured, dict):
+                if not _field_shown_at_stage(configured, row.get("stage")):
+                    continue
+                if configured.get("while_run") and not _run_still_going((records or {}).get(f"run:{row.get('_last_run_id')}")):
+                    continue
                 value = row_fields.get(".".join(configured["field"]))
                 if list(configured["field"]) == ["held_reason"]:
                     # A held reason outlives its hold: a retry that leases the item again keeps the stored text.
@@ -806,7 +848,7 @@ def _present_items(block: dict[str, Any], rows: list[dict[str, Any]], *, window:
             display = row.get("display") or {}
             item = {"id": row.get("id"), "_cursor": row.get("_cursor", row.get("id")), "label": row.get("label") or row.get("name") or row.get("job_id") or row.get("id"),
                               "status": row.get("stage") or job_state or ("enabled" if row.get("enabled") else "paused" if "enabled" in row else None),
-                              "detail": display.get("summary") or row.get("project_type") or row.get("name") or row.get("last_status"), "updated_at": row.get("updated_at") or row.get("last_run_at"),
+                              "detail": display.get("summary") or (None if "project_type" in row else row.get("name") or row.get("last_status")), "updated_at": row.get("updated_at") or row.get("last_run_at"),
                               "fields": selected_fields, "execution": row.get("execution"), "parent_id": row.get("parent_id"),
                               **({"status_label": display["status"]} if display.get("status") else {})}
             for key in ("state", "enabled", "last_status", "last_run_at", "next_run_at", "stop_after"):
@@ -815,6 +857,8 @@ def _present_items(block: dict[str, Any], rows: list[dict[str, Any]], *, window:
             item.update(_collection_values(block, row, row_fields))
             if "calendar_at" in row:
                 item["calendar_at"] = row["calendar_at"]
+                # The reschedule dialog's revision (its expected_revision) and the item's current schedule.
+                item.update(row.get("_schedule") or {})
             if "calendar_lane" in row:
                 item["calendar_lane"] = row["calendar_lane"]
                 if preview_platform(row["calendar_lane"]):
@@ -838,6 +882,7 @@ def _present_items(block: dict[str, Any], rows: list[dict[str, Any]], *, window:
                               "binding_id": row.get("binding_id"),
                               "title": row.get("label"), "status": row.get("state"), "fields": selected_fields,
                               "media": row.get("media") or [], "updated_at": row.get("updated_at"),
+                              **({"downloadable": True} if row.get("downloadable") else {}),
                               **({"group": row["group"]} if (block.get("media") or {}).get("group") and row.get("group") else {}),
                               **{key: row[key] for key in ("version", "versions") if key in row},
                               **({"progress_percent": row["progress_percent"]} if "progress_percent" in row else {})})
@@ -1095,6 +1140,17 @@ def _present_configured_field(
         # The renderer resolves the logo from the raw key; the label stays configurable.
         key = value.strip().lower() if isinstance(value, str) else None
         item.update(value=configured.get("labels", {}).get(key, value) if key else None, provider=key)
+    elif field_format == "provider_list":
+        values = re.split(r"\s*[·,]\s*", value) if isinstance(value, str) else value
+        providers = []
+        for name in values if isinstance(values, list) else []:
+            if not isinstance(name, str) or not name.strip():
+                continue
+            key = name.strip().lower().replace(" ", "_")
+            if any(provider["provider"] == key for provider in providers):
+                continue
+            providers.append({"provider": key, "label": configured.get("labels", {}).get(key, name.strip())})
+        item.update(providers=providers, value=" · ".join(provider["label"] for provider in providers))
     elif field_format == "link":
         href = _public_href(value)
         item.update(value=value if href else None, href=href)
@@ -1220,6 +1276,8 @@ def _present_configured_field(
         item["copy"] = True
     if configured.get("bar"):
         item["bar"] = True
+    if configured.get("fold"):
+        item["fold"] = True
     if field_format in {"image", "images", "video", "audio", "clips"}:
         item.update(media_companions(configured, lookup or (lambda _path: None), _public_href))
     present = (bool(item.get("href") or item.get("links") or item.get("records") or item.get("members")
@@ -1232,8 +1290,22 @@ def _present_configured_field(
     return None if configured["hide_when_empty"] and not present else item
 
 
-def _present_summary(block: dict[str, Any], rows: list[dict[str, Any]],
-                     records: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
+def _run_still_going(run: dict[str, Any] | None) -> bool:
+    """Whether the run a ``while_run`` field waits on is still going (not finished, failed, cancelled or unknown)."""
+    return bool(run) and run.get("status") in {"pending", "running", "paused"}
+
+
+def _field_shown_at_stage(configured: dict[str, Any], stage: Any) -> bool:
+    """Whether a field with ``stages`` or ``exclude_stages`` shows for an item at this stage."""
+    if "stages" in configured:
+        return stage in configured["stages"]
+    return stage not in configured.get("exclude_stages", ())
+
+
+def _present_summary(
+    block: dict[str, Any], rows: list[dict[str, Any]], related_rows: dict[str, list[dict[str, Any]]] | None = None,
+    records: dict[str, dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
     """Project one selected WorkflowProject into renderer-neutral summary fields."""
     if not rows:
         return []
@@ -1241,7 +1313,10 @@ def _present_summary(block: dict[str, Any], rows: list[dict[str, Any]],
     values = row.get("fields") if isinstance(row.get("fields"), dict) else {}
     fields = []
     for configured in block["fields"]:
-        value = values.get(".".join(configured["field"]))
+        if not _field_shown_at_stage(configured, row.get("stage")):
+            continue
+        path = ".".join(configured["field"])
+        value = [child["fields"].get(path) for child in (related_rows or {}).get(configured["source"], [])] if configured.get("source") else values.get(path)
         item = _present_configured_field(configured, value, lambda path: values.get(".".join(path)), records=records)
         if item is not None:
             fields.append(item)
@@ -1300,6 +1375,14 @@ async def _filter_choices(db: Any, *, entity_id: str, workspace_id: str, source:
         choices.append({"key": str(index), "label": configured["label"],
                         "options": [{"value": value, "label": labels.get(value, value)} for value in values]})
     return choices
+
+
+async def _summary_related_rows(db: Any, workspace: Any, user: Any, sources: dict[str, Any],
+                                block: dict[str, Any], context: dict[str, str], cache: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    # Read current related projects through the same scoped, filtered source as
+    # the detail list. A cancelled item's provider must not survive on its card.
+    return {name: await _all_source_rows(db, workspace, user, sources, name, context, cache, window=None)
+            for name in dict.fromkeys(field["source"] for field in block["fields"] if field.get("source"))}
 
 
 async def _projects(
@@ -1466,7 +1549,7 @@ async def component_contexts(
     locale: str | None = None,
 ) -> dict[str, Any]:
     """The contexts one component declares, named in the viewer's ``locale``."""
-    config = normalize_app_view_config((workspace.operating_model or {}).get("app_view"))
+    config = normalize_app_view_config(app_view_with_current_translations((workspace.operating_model or {}).get("app_view")))
     try:
         validate_app_view_data_contract(config["data_sources"], config["components"],
                                         catalog=await load_workspace_app_data_catalog(db, workspace))
@@ -1644,6 +1727,70 @@ async def _resolve_project_context(
     return row
 
 
+async def dismissible_component_project(
+    db: Any, workspace: Any, user: Any, component_key: str, project_id: str,
+    *, block_key: str | None = None, context_id: str | None = None,
+):
+    """Resolve an explicitly removable App project; callers still enforce write authority."""
+    config = normalize_app_view_config((workspace.operating_model or {}).get("app_view"))
+    validate_app_view_data_contract(config["data_sources"], config["components"],
+                                   catalog=await load_workspace_app_data_catalog(db, workspace))
+    component = next((item for item in config["components"] if item["key"] == component_key), None)
+    if not component:
+        raise AppDataError("component_not_found", "This App component does not allow removing projects.")
+    if bool(block_key) != bool(context_id):
+        raise ValueError("Removing an item requires both its block and parent context.")
+    declaration = next((item for item in component["blocks"] if item["key"] == block_key), None) if block_key else component["context"]
+    if not declaration or not declaration.get("dismiss"):
+        raise AppDataError("component_not_found", "This App component does not allow removing these projects.")
+    source = config["data_sources"][declaration["source"]]
+    # Permit replay after removal, retaining all the other configured source boundaries.
+    removal_stages = {"cancelled", "ended"} if declaration["dismiss"].get("completed") else {"cancelled"}
+    replay_source = {**source, "exclude_stages": [stage for stage in source.get("exclude_stages", []) if stage not in removal_stages]}
+    if source.get("stages"):
+        replay_source["stages"] = [*source["stages"], *sorted(removal_stages)]
+    if block_key:
+        replay_sources = dict(config["data_sources"])
+        parent_source_name = component["context"]["source"]
+        parent_source = replay_sources[parent_source_name]
+        # The final child's removal may already have removed its parent. A
+        # repeat still validates the exact relation, scope and source schema.
+        if declaration["dismiss"].get("remove_empty_context"):
+            replay_sources[parent_source_name] = {
+                **parent_source,
+                "exclude_stages": [stage for stage in parent_source.get("exclude_stages", []) if stage != "cancelled"],
+                **({"stages": [*parent_source["stages"], "cancelled"]} if parent_source.get("stages") else {}),
+            }
+        rows = await _related_projects(
+            db, workspace, user, replay_sources, declaration["source"], replay_source,
+            {"kind": "project", "id": context_id, "source": component["context"]["source"]},
+            after_id=None, limit=1, only_id=project_id,
+        )
+    else:
+        rows = await _projects(db, entity_id=user.entity_id, workspace_id=workspace.id,
+                               source=replay_source, project_ids={project_id}, limit=1)
+    if not rows:
+        raise AppDataError("context_not_found", "The selected project is not available.")
+    project = rows[0]
+    executions = await _project_executions(db, entity_id=user.entity_id, workspace_id=workspace.id,
+                                         rows=[project], source=source)
+    return project, executions.get(project.id, {}).get("run_id"), declaration["dismiss"]
+
+
+async def dismissible_context_is_empty(db: Any, workspace: Any, user: Any, component_key: str,
+                                      block_key: str, context_id: str) -> bool:
+    """Check the same filtered child source the App uses, including off-page items."""
+    config = normalize_app_view_config((workspace.operating_model or {}).get("app_view"))
+    component = next(item for item in config["components"] if item["key"] == component_key)
+    block = next(item for item in component["blocks"] if item["key"] == block_key)
+    rows = await _related_projects(
+        db, workspace, user, config["data_sources"], block["source"], config["data_sources"][block["source"]],
+        {"kind": "project", "id": context_id, "source": component["context"]["source"]},
+        after_id=None, limit=1,
+    )
+    return not rows
+
+
 async def _verified_launch_projects(
     db: Any, workspace: Any, user: Any, source: dict[str, Any], run_id: str,
 ) -> list[WorkflowProject]:
@@ -1709,6 +1856,9 @@ async def _source_rows(
         result = [_project(row, source["fields"], source.get("label_fields"), executions.get(row.id), source) for row in rows]
     elif kind == "workflow_results":
         result = await _workflow_result_rows(db, workspace, user, source, limit=page_limit)
+    elif kind == "ledger_records":
+        from packages.core.services.workspace_app_ledger import ledger_source_rows
+        result = await ledger_source_rows(workspace, user, source, after_id=after_id, limit=page_limit)
     elif kind == "related_projects":
         rows = await _related_projects(db, workspace, user, sources, name, source, context,
                                        after_id=after_id, limit=page_limit)
@@ -1977,8 +2127,10 @@ async def _running_progress(db: Any, entity_id: str, run_ids: list[str]) -> dict
         done_total[1] += count
         if status in ("completed", "failed"):
             done_total[0] += count
-    progress = {}
+    progress = await _production_progress(db, entity_id, runs)
     for run in runs:
+        if run.id in progress:
+            continue
         try:
             counts = workflow_run_stage_counts(run, workflow_execution_steps(run))
         except Exception:  # a run whose trace cannot be read shows no figure, not an error
@@ -1990,6 +2142,75 @@ async def _running_progress(db: Any, entity_id: str, run_ids: list[str]) -> dict
         share = done / made if made else 0.0
         progress[run.id] = max(1, min(99, int(100 * (min(counts.get("processed_count") or 0, total) + share) / (total + 1))))
     return progress
+
+
+async def _production_progress(db: Any, entity_id: str, runs: list[WorkflowRun]) -> dict[str, int]:
+    """The percent of runs whose Workflow declares a production, as their run page counts it.
+
+    The run page weighs the declared stages and the units made across the run's
+    family (its earlier versions' clips count); a card shows the same figure.
+    """
+    from packages.core.models.media_job import MediaJob
+    from packages.core.models.workflow import WorkflowDefinition
+    from packages.core.services.workflow_chat_projection import workflow_progress_steps
+    from packages.core.services.workflow_production import (
+        clip_unit_id, production_percent, production_reused_stages, production_units, production_units_share,
+        run_production_steps, workflow_production_config,
+        workflow_run_local_clips,
+    )
+
+    if not runs:
+        return {}
+    definitions = dict((await db.execute(select(WorkflowDefinition.id, WorkflowDefinition.steps).where(
+        WorkflowDefinition.entity_id == entity_id, WorkflowDefinition.id.in_({run.workflow_id for run in runs}),
+    ))).all())
+    configs = {workflow_id: workflow_production_config(steps) for workflow_id, steps in definitions.items()}
+    made = [run for run in runs if configs.get(run.workflow_id)]
+    if not made:
+        return {}
+    await _load_run_columns(db, made, "variables", "execution_snapshot")
+    # Each run counts the stages it follows (its snapshot's), as its run page does.
+    run_configs = {run.id: workflow_production_config(run_production_steps(run, definitions[run.workflow_id]))
+                   or configs[run.workflow_id] for run in made}
+    roots = {run.id: run.lineage_root_run_id or run.id for run in made}
+    families: dict[str, set[str]] = {root: {root} for root in roots.values()}
+    for run_id, root in (await db.execute(select(WorkflowRun.id, WorkflowRun.lineage_root_run_id).where(
+        WorkflowRun.entity_id == entity_id, WorkflowRun.lineage_root_run_id.in_(set(roots.values())),
+    ))).all():
+        families.setdefault(root, {root}).add(run_id)
+    for run in made:
+        families[roots[run.id]].add(run.id)
+    family_ids = set().union(*families.values())
+    run_key = MediaJob.params["run_id"].as_string()
+    jobs_by_run: dict[str, list[dict[str, Any]]] = {}
+    for job_id, status, kind, params, created_at in (await db.execute(select(
+        MediaJob.id, MediaJob.status, MediaJob.kind, MediaJob.params, MediaJob.created_at,
+    ).where(MediaJob.entity_id == entity_id, run_key.in_(family_ids)))).all():
+        params = params if isinstance(params, dict) else {}
+        progress = params.get("progress") if isinstance(params.get("progress"), dict) else {}
+        jobs_by_run.setdefault(str(params.get("run_id") or ""), []).append({
+            "id": job_id, "status": status, "kind": kind, "unit_id": params.get("unit_id"),
+            "output_name": params.get("output_name"), "lineage_root": params.get("lineage_root"),
+            "phase": progress.get("phase"), "created_at": created_at.isoformat() if created_at else "",
+        })
+    local = await workflow_run_local_clips(db, entity_id=entity_id, run_ids=sorted(family_ids))
+    result = {}
+    for run in made:
+        config = production_reused_stages(run_configs[run.id], run.variables)
+        family = families[roots[run.id]]
+        jobs = [job for run_id in family for job in jobs_by_run.get(run_id, [])]
+        unit_ids = [unit["id"] for unit in production_units(config, run.variables)]
+        made_locally = {unit_id for clip in local if clip["kind"] == config["media"]
+                        and (unit_id := clip_unit_id(clip, unit_ids))}
+        try:
+            steps = workflow_progress_steps(run, activity_status=str(run.status or ""))
+        except Exception:  # a run whose trace cannot be read shows no figure, not an error
+            continue
+        share = production_units_share(config, run.variables, jobs, made_locally) if any(
+            stage.get("counts_units") for stage in config["stages"]) else None
+        percent = production_percent(config, steps, run.current_step_id, str(run.status or ""), share)
+        result[run.id] = max(1, min(99, percent))
+    return result
 
 
 async def _workflow_result_rows(
@@ -2005,9 +2226,22 @@ async def _workflow_result_rows(
     paths = list(dict.fromkeys(tuple(path) for path in [
         *source.get("fields", []), *source.get("label_fields", []), *(entry["field"] for entry in source.get("media", []))]))
     columns = [WorkflowRun.variables[path].label(f"v{index}") for index, path in enumerate(paths)]
+    # A collection is a shared Workflow output contract, independent of the
+    # page's cover selection. Return only availability; downloads re-read the
+    # exact shown run and authorize each Document through its normal route.
+    from packages.core.services.file_collections import FILE_COLLECTION_SCHEMA_VERSION
+
+    collection = WorkflowRun.variables["__result"]
+    downloadable = and_(
+        WorkflowRun.status == "completed",
+        collection["schema_version"].astext == FILE_COLLECTION_SCHEMA_VERSION,
+        collection["delivery_verified"].astext == "true",
+        collection["preparation_completed"].astext == "true",
+        collection["files"][0]["document_id"].astext.is_not(None),
+    ).label("downloadable")
     rows = (await db.execute(select(
         WorkflowRun.id, WorkflowRun.workflow_id, WorkflowRun.binding_id, WorkflowRun.status, WorkflowRun.lineage_root_run_id,
-        WorkflowRun.created_at, WorkflowRun.completed_at, *columns,
+        WorkflowRun.created_at, WorkflowRun.completed_at, downloadable, *columns,
     ).where(
         WorkflowRun.entity_id == user.entity_id, WorkflowRun.workspace_id == workspace.id,
         WorkflowRun.workflow_id.in_(definition_ids),
@@ -2079,6 +2313,7 @@ async def _workflow_result_rows(
                "binding_id": latest.binding_id,
                "label": label, "state": state, "media": media,
                "fields": fields,
+               "downloadable": shown.downloadable is True,
                "updated_at": _iso(latest.completed_at or latest.created_at),
                **({"progress_percent": progress[latest.id]} if latest.id in progress else {})}
         if family_id in earlier:
@@ -2326,7 +2561,9 @@ async def _production_stages(db: Any, entity_id: str, runs: list[WorkflowRun]) -
     """The production stage each run is working in, named as its run page names it."""
     from packages.core.i18n import get_locale
     from packages.core.models.workflow import WorkflowDefinition
-    from packages.core.services.workflow_production import production_active_stage, workflow_production_config
+    from packages.core.services.workflow_production import (
+        production_active_stage, run_production_steps, workflow_production_config,
+    )
     from packages.core.services.workflow_run_trace import workflow_execution_steps
     from packages.core.services.viewer_language import without_i18n
 
@@ -2340,9 +2577,14 @@ async def _production_stages(db: Any, entity_id: str, runs: list[WorkflowRun]) -
     locale = get_locale()
     configs = {workflow_id: workflow_production_config(localized(steps, locale) if locale else without_i18n(steps))
                for workflow_id, steps in definitions.items()}
+    made = [run for run in runs if configs.get(run.workflow_id)]
+    await _load_run_columns(db, made, "execution_snapshot")
     result = {}
-    for run in runs:
-        config = configs.get(run.workflow_id)
+    for run in made:
+        # The stages the run follows (its snapshot's), as its run page names them.
+        steps = run_production_steps(run, None)
+        config = (workflow_production_config(localized(steps, locale) if locale else without_i18n(steps))
+                  if steps is not None else None) or configs[run.workflow_id]
         stage = production_active_stage(config, workflow_execution_steps(run), run.current_step_id) if config else None
         if stage:
             result[run.id] = stage
@@ -2404,12 +2646,12 @@ async def _context_cards(
     db: Any, workspace: Any, user: Any, sources: dict[str, Any], component: dict[str, Any],
     rows: list[WorkflowProject], items: list[dict[str, Any]],
 ) -> None:
-    """What a project's card shows: its first image reference (else the first
-    picture its display names) and how many children are done."""
+    """A project's configured summary, first image reference and child completion."""
     context = component["context"]
     blocks = {block["key"]: block for block in component["blocks"]}
     cover_block = blocks.get(context.get("cover") or "")
     progress_block = blocks.get(context.get("progress") or "")
+    summary_block = blocks.get(context.get("summary") or "")
     by_id = {item["id"]: item for item in items}
     named = {row.id: [file["document_id"] for file in project_display(row.state).get("media", [])] for row in rows}
     pictures = await _readable_media(db, workspace, user, {doc_id for ids in named.values() for doc_id in ids})
@@ -2417,6 +2659,14 @@ async def _context_cards(
         item = by_id.get(row.id)
         if item is None:
             continue
+        if summary_block is not None:
+            source = sources[context["source"]]
+            related_rows = await _summary_related_rows(db, workspace, user, sources, summary_block,
+                {"kind": "project", "id": row.id, "source": context["source"]}, {})
+            summary_rows = [_project(row, source["fields"], source.get("label_fields"))]
+            summary = _present_summary(summary_block, summary_rows, related_rows,
+                await _named_records(db, workspace, user, summary_block["fields"], summary_rows))
+            item["card_fields"] = summary[0]["fields"] if summary else []
         if cover_block is not None:
             references = await _project_reference_rows(
                 db, workspace, user, sources[cover_block["source"]], [{"id": row.id}], {row.id: row},
@@ -2591,9 +2841,12 @@ async def _planned_total(
 _IN_PROGRESS_STAGES = frozenset({"leased", "running", "in_progress", "processing", "producing"})
 
 
-def _execution_display_stage(stage: str, execution_status: str | None, completed: frozenset[str]) -> str:
+def _execution_display_stage(
+    stage: str, execution_status: str | None, completed: frozenset[str], outcome: str | None = None,
+) -> str:
     """The stage an item shows, matching the App calendar's own reading of one item."""
-    if stage in completed:
+    # A run that stopped to ask a person for input has not failed the item: it keeps its stage.
+    if stage in completed or outcome == "needs_input":
         return stage
     if execution_status in {"failed", "cancelled"}:
         return execution_status
@@ -2610,7 +2863,8 @@ def _execution_adjusted_counts(
     adjusted = dict(counts)
     for row in rows:
         stage = str(row.current_stage or "")
-        display = _execution_display_stage(stage, (executions.get(row.id) or {}).get("status"), completed)
+        execution = executions.get(row.id) or {}
+        display = _execution_display_stage(stage, execution.get("status"), completed, execution.get("outcome"))
         if display != stage and adjusted.get(stage, 0) > 0:
             adjusted[stage] -= 1
             adjusted[display] = adjusted.get(display, 0) + 1
@@ -2696,6 +2950,8 @@ async def _calendar_context_summaries(
         values = context_values[row.id]
         fields = []
         for configured in context_block["fields"]:
+            if not _field_shown_at_stage(configured, row.current_stage):
+                continue
             item = _present_configured_field(configured, values.get(".".join(configured["field"])),
                                               lambda path, values=values: values.get(".".join(path)), records=records)
             if item is not None:
@@ -2960,7 +3216,7 @@ async def component_data(
     On a tree block, ``tree_parent`` with ``tree_level`` (1 or 2) reads the projects under one record instead."""
     if window not in {None, "7d", "30d", "90d"}:
         raise AppDataError("invalid_window", "This component supports 7d, 30d, or 90d comparison windows.")
-    config = normalize_app_view_config((workspace.operating_model or {}).get("app_view"))
+    config = normalize_app_view_config(app_view_with_current_translations((workspace.operating_model or {}).get("app_view")))
     try:
         validate_app_view_data_contract(config["data_sources"], config["components"],
                                         catalog=await load_workspace_app_data_catalog(db, workspace))
@@ -3044,8 +3300,9 @@ async def component_data(
             elif block["type"] == "summary":
                 rows = await _source_rows(db, workspace, user, config["data_sources"], block["source"],
                                           source_context, cache, page_limit=1, window=window)
-                page, next_cursor = _present_summary(
-                    block, rows, await _named_records(db, workspace, user, block["fields"], rows[:1])), None
+                related_rows = await _summary_related_rows(db, workspace, user, config["data_sources"], block, source_context, cache)
+                page, next_cursor = _present_summary(block, rows, related_rows,
+                    await _named_records(db, workspace, user, block["fields"], rows[:1])), None
             elif block["type"] == "project_rollup":
                 rollup = await _project_rollup(
                     db, workspace, user, config["data_sources"], block["source"], block_source, source_context,
@@ -3119,7 +3376,11 @@ async def component_data(
                     _plan_packs(items, await _source_rows(db, workspace, user, config["data_sources"], block["plan"],
                                                           source_context, cache, page_limit=101, window=window))
                 if block["type"] == "gallery" and block_source["type"] != "workflow_results":
+                    records_read = len(items)
                     items = await _gallery_tiles(db, workspace, user, block, items)
+                    if records_read and not items:
+                        # Empty for another reason than having no records: none of them shows a picture.
+                        extra["unpictured"] = records_read
                 if block.get("totals") and not cursor:
                     extra["totals"] = await _block_totals(db, workspace, user, block_source, block, narrowing)
             if block["type"] == "chart" or extra.get("tree_level"):

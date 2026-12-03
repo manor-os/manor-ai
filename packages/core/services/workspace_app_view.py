@@ -8,6 +8,7 @@ from typing import Any
 
 from packages.core.contracts.project_display import PROJECT_DISPLAY_PATHS
 from packages.core.services.viewer_language import localized, sanitize_i18n
+from packages.core.services.workspace_translation import app_view_with_current_translations, staged_app_view_translated
 
 _ACTION_KEY = re.compile(r"^(workflow|service|automation|action):[A-Za-z0-9_.:-]{1,128}$")
 _ACTION_KEY_FORMS = "workflow:<id>, service:<key>, automation:<id> or action:<id>"
@@ -25,21 +26,27 @@ _DATA_SOURCE_TYPES = {
     # What a Flow's runs made (a song, a music video), read from each run's own
     # results: the latest version of each, never a failed or cancelled attempt.
     "workflow_results",
+    # The current rows of an installed Workspace Ledger (brands, ads, customers),
+    # read-only, on a workspace view's progress or records block.
+    "ledger_records",
 }
+# What a ledger_records source lists in: a progress or records block of a workspace view.
+_LEDGER_BLOCK_TYPES = ("progress", "records")
+_LEDGER_VIEWS = ("list", "table", "board")
 _DATA_BLOCK_TYPES = {"progress", "records", "documents", "metrics", "summary", "project_rollup", "references", "packs",
                      "gallery", "chart"}
 PUBLICATION_STAT_COLLECTOR_TYPES = ("public_post", "manual")
 DEFAULT_PUBLICATION_STAT_COLLECTOR_TYPES = ["public_post"]
 _DATA_CONTEXT_KINDS = {"project", "launch_run", "workspace"}
 # The options a data_view's context and each of its blocks accept.
-_DATA_CONTEXT_OPTIONS = ("kind", "source", "label", "display", "cover", "progress")
+_DATA_CONTEXT_OPTIONS = ("kind", "source", "label", "display", "cover", "progress", "summary", "dismiss")
 _DATA_CONTEXT_DISPLAYS = ("select", "cards")
 # ``grid`` is a dashboard: charts and numbers two to a row, a list or table across the row; one per row on a phone.
 _DATA_DISPLAY_LAYOUTS = ("stack", "tabs", "grid")
 _DATA_BLOCK_OPTIONS = (
     "key", "type", "source", "title", "fields", "metric_keys", "limit", "metrics_source", "metrics_display",
     "record_display", "count_by_stage", "first", "empty_message", "completion", "stage_labels", "plan",
-    "item_action", "item_actions", "result_action", "plan_action", "add_action", "filters", "search", "view",
+    "item_action", "item_actions", "result_action", "plan_action", "add_action", "filters", "search", "view", "dismiss",
     "media", "preview", "group_by", "select", "export", "totals", "timeline", "places", "tree", "chart",
 )
 # How a gallery block presents its files (``media``). ``layout``: tiles in a grid (default), a masonry wall of
@@ -103,13 +110,13 @@ _CHART_SOURCES = ("workflow_projects", "related_projects", "project_records", "w
 _CHART_TARGET_KINDS = ("line", "area", "bar", "stacked_bar", "stacked_area")
 # How much of the calendar shows at once; the person can switch to the other.
 _DATA_CALENDAR_SPANS = ("month", "week")
-_SECTION_OPTIONS = ("id", "block", "source", "view", "limit", "items", "title")
+_SECTION_OPTIONS = ("id", "block", "source", "view", "limit", "items", "title", "mime_types")
 _DATA_COMPONENT_OPTIONS = ("type", "schema_version", "key", "title", "description", "context", "blocks", "display", "visibility")
-_DATA_DISPLAY_OPTIONS = ("layout", "groups", "hidden", "hidden_blocks", "calendar")
-_DATA_FIELD_OPTIONS = ("field", "label", "format", "hide_when_empty", "labels", "secondary", "project_type", "currency",
+_DATA_DISPLAY_OPTIONS = ("layout", "groups", "hidden", "hidden_blocks", "calendar", "empty_message", "hide_when_empty")
+_DATA_FIELD_OPTIONS = ("field", "label", "format", "hide_when_empty", "labels", "secondary", "project_type", "currency", "source",
                        "scale", "end_field", "relative", "max", "max_field", "unit", "copy",
                        "aspect", "layout", "transparent", "compare_field", "compare", "captions_field",
-                       "transcript_field", "chapters_field", "bar")
+                       "transcript_field", "chapters_field", "bar", "stages", "exclude_stages", "fold", "while_run")
 # ``image`` shows a Document id (or ``{document_id}``) as its picture; ``record`` shows the
 # Workspace records (project ids, one or a list) a field holds by their names, of ``project_type`` when set;
 # ``money`` reads in its ``currency``. ``percent`` reads a share on its ``scale`` (1: 0–1, 100: 0–100);
@@ -119,7 +126,7 @@ _DATA_FIELD_OPTIONS = ("field", "label", "format", "hide_when_empty", "labels", 
 # ``color`` a #rrggbb swatch; ``audio`` a Document id to play; ``images`` several Document ids as a strip;
 # ``clips`` several video or audio Document ids (a video's shots, one line in several voices), each played in
 # place; ``timeline`` a list of segments ``{start, end|duration, label, track}`` in seconds, laid out in time.
-_DATA_FIELD_FORMATS = ("text", "status", "date", "link", "link_list", "document", "provider", "image", "record",
+_DATA_FIELD_FORMATS = ("text", "status", "date", "link", "link_list", "document", "provider", "provider_list", "image", "record",
                        "number", "money", "boolean", "rating", "video", "percent", "duration", "date_range",
                        "phone", "email", "address", "tags", "progress", "member", "file_size", "color", "audio",
                        "images", "code", "clips", "timeline", "sparkline")
@@ -153,6 +160,9 @@ _DATA_SOURCE_FIELDS: dict[str, dict[str, tuple[str, ...]]] = {
     "project_files": {"required": ("parent",), "optional": ("results_only", "fields", "producer_workflows")},
     "project_references": {"required": ("parent",), "optional": ("reference_kind", "fields", "producer_workflows")},
     "workflow_results": {"required": ("producer_workflows",), "optional": ("fields", "label_fields", "media", "versions")},
+    # producer_workflows is accepted only empty: a normalized source carries it, but no Flow makes Ledger rows here.
+    "ledger_records": {"required": ("ledger", "fields", "key_field"), "optional": (
+        "filter", "label_fields", "stage_field", "stages", "producer_workflows")},
 }
 
 
@@ -243,8 +253,9 @@ async def load_workspace_app_data_catalog(db: Any, workspace: Any, *, user: Any 
     stats = set((await db.execute(select(WorkspaceStat.key).where(
         WorkspaceStat.entity_id == entity_id, WorkspaceStat.workspace_id == workspace.id,
     ))).scalars())
+    from packages.core.services.ledger_query_service import workspace_queryable_ledger_configs
     return {"workflow_definitions": {row.id for row in definitions}, "workflow_bindings": bindings,
-            "stat_keys": stats,
+            "stat_keys": stats, "ledgers": set(workspace_queryable_ledger_configs(workspace.settings)),
             "workflows": [{"id": row.id, "slug": row.id, "steps": row.steps or []} for row in definitions]}
 
 
@@ -270,6 +281,20 @@ def _result_path(value: Any, *, field: str) -> list[str]:
     if isinstance(value, list) and value[:1] == ["__result"]:
         return ["__result", *(_path(value[1:], field=field) if len(value) > 1 else [])]
     return _path(value, field=field)
+
+
+def _field_stages(item: dict[str, Any], btype: str, source_type: str | None) -> dict[str, list[str]]:
+    """A field's ``stages`` or ``exclude_stages``: the project stages it shows at."""
+    present = [key for key in ("stages", "exclude_stages") if key in item]
+    if not present:
+        return {}
+    if len(present) > 1 or source_type not in {"workflow_projects", "related_projects"}:
+        raise ValueError(f"a {btype} field takes stages or exclude_stages, not both, and only over a project source")
+    stages = item[present[0]]
+    if (not isinstance(stages, list) or not stages or len(stages) > 32
+            or any(not isinstance(stage, str) or not stage.strip() or len(stage) > 80 for stage in stages)):
+        raise ValueError(f"{btype} field {present[0]} must be a list of 1–32 stage names, not {_shown(stages)}")
+    return {present[0]: list(dict.fromkeys(stage.strip() for stage in stages))}
 
 
 def _secondary_paths(item: dict[str, Any], *, field: str) -> dict[str, list[list[str]]]:
@@ -728,6 +753,62 @@ def app_data_project_sources(sources: dict[str, Any], name: str) -> list[str]:
     return []
 
 
+def _normalize_ledger_source(raw: dict[str, Any], fields: list[list[str]]) -> dict[str, Any]:
+    """A ``ledger_records`` source: which installed Ledger, which rows (a ``query_ledger`` filter) and which
+    of their fields. Only the fields a Ledger lets a page read are allowed; ``key_field`` names each row."""
+    from copy import deepcopy
+
+    from packages.core.services.ledger_query import LedgerQueryError, query_ledger_rows
+    from packages.core.services.ledger_query_service import (
+        LEDGER_APP_READABLE_FIELDS,
+        ledger_app_field_error,
+        queryable_ledger_contract_id,
+    )
+
+    ledger = raw.get("ledger")
+    contract_id = queryable_ledger_contract_id(ledger)
+    if contract_id is None:
+        raise ValueError(f"ledger_records.ledger must name a queryable Workspace Ledger "
+                         f"(content_ledger, finance_ledger, recruiting_ledger or relationship_ledger), not {_shown(ledger)}")
+    filters = raw.get("filter") or {}
+    if not isinstance(filters, dict):
+        raise ValueError(f"ledger_records.filter must be an object in the query_ledger filter language, not {_shown(filters)}")
+    try:
+        query_ledger_rows([], contract_id=contract_id, filters=filters)
+        json.dumps(filters)
+    except (LedgerQueryError, TypeError, ValueError) as exc:
+        raise ValueError(f"ledger_records.filter is invalid: {exc}") from None
+    if raw.get("producer_workflows"):
+        raise ValueError("ledger_records reads an installed Ledger, not a Flow's projects: drop producer_workflows")
+    if not fields:
+        raise ValueError("ledger_records requires fields: the row fields the page shows, such as "
+                         f'[["display_name"], ["stage"], ["payload", "owner"]] '
+                         f"(readable: {', '.join(sorted(LEDGER_APP_READABLE_FIELDS[contract_id]))}, payload.<name>)")
+    refused = [error for path in fields if (error := ledger_app_field_error(contract_id, path))]
+    if refused:
+        raise ValueError("ledger_records fields: " + "; ".join(refused))
+    item: dict[str, Any] = {"ledger": str(ledger).strip(), "filter": deepcopy(filters)}
+    for option in ("key_field", "stage_field"):
+        if option not in raw:
+            continue
+        path = _path(raw[option], field=f"ledger_records.{option}")
+        if path not in fields:
+            raise ValueError(f"ledger_records.{option} {'.'.join(path)} must be one of its fields: add it to fields")
+        item[option] = path
+    if "key_field" not in item:
+        raise ValueError('ledger_records requires key_field, the field that names each row (["identity_key"]): '
+                         "it becomes the item id and the card action input")
+    stages = raw.get("stages")
+    if stages is not None:
+        if "stage_field" not in item:
+            raise ValueError("ledger_records.stages lists rows at those stages, so it needs stage_field")
+        if (not isinstance(stages, list) or not stages or len(stages) > 32
+                or any(not isinstance(stage, str) or not stage.strip() or len(stage) > 80 for stage in stages)):
+            raise ValueError(f"ledger_records.stages must be a list of 1–32 stage names, not {_shown(stages)}")
+        item["stages"] = list(dict.fromkeys(stage.strip() for stage in stages))
+    return item
+
+
 def _normalize_data_source(raw: dict[str, Any], sources: dict[str, Any], found: list[str]) -> dict[str, Any]:
     """One source. An unsupported field goes on ``found`` and the rest is still read, so what else is wrong shows too."""
     source_type = raw.get("type")
@@ -827,6 +908,8 @@ def _normalize_data_source(raw: dict[str, Any], sources: dict[str, Any], found: 
         raise ValueError(f"fields must be a list of at most 24 field paths, not {_shown(fields)}")
     path_of = _result_path if source_type == "workflow_results" else _path
     item["fields"] = [path_of(path, field="fields entry") for path in fields]
+    if source_type == "ledger_records":
+        item.update(_normalize_ledger_source(raw, item["fields"]))
     if source_type in {"workflow_projects", "related_projects"}:
         # ``stages`` lists only those stages; ``exclude_stages`` leaves some out (an ended
         # or cancelled project kept for its history but hidden from the list).
@@ -895,7 +978,8 @@ def _card_action(field: str, value: Any, *, record_fields: list[list[str]] | Non
     filled with the record's values (``prefill``: Flow input -> a field the source reads). On a gallery's
     file (``media``) its ``input`` gets that file, and ``time_input`` (or ``start_input`` with
     ``end_input``) the seconds the person picked on its player."""
-    allowed = {"action", "label", "input", "stages", "input_from", "confirm", *(("prefill",) if record_fields is not None else ()),
+    allowed = {"action", "label", "input", "stages", "input_from", "confirm", "confirm_input",
+               *(("prefill",) if record_fields is not None else ()),
                *(_MEDIA_ACTION_INPUTS if media else ())}
     if (not isinstance(value, dict) or set(value) - allowed):
         raise ValueError(f"{field} takes {', '.join(sorted(allowed))}, not {_shown(value)}")
@@ -914,8 +998,14 @@ def _card_action(field: str, value: Any, *, record_fields: list[list[str]] | Non
     confirm = value.get("confirm")
     if confirm is not None and (not isinstance(confirm, str) or not confirm.strip() or len(confirm) > 300):
         raise ValueError(f"{field} confirm is a sentence of at most 300 characters, not {_shown(confirm)}")
+    # The Flow's own yes/no confirmation (confirm deletion) is answered by that question: it runs with it true.
+    confirm_input = value.get("confirm_input")
+    if confirm_input is not None and (not confirm or not isinstance(confirm_input, str)
+                                      or not _DATA_KEY.fullmatch(confirm_input) or confirm_input == action_input):
+        raise ValueError(f"{field} confirm_input names another Flow input the confirm question answers yes, "
+                         f"and needs confirm, not {_shown(confirm_input)}")
     prefill = value.get("prefill") or {}
-    if not isinstance(prefill, dict) or len(prefill) > 12 or action_input in prefill or any(
+    if not isinstance(prefill, dict) or len(prefill) > 12 or action_input in prefill or confirm_input in prefill or any(
             not isinstance(name, str) or not _DATA_KEY.fullmatch(name) for name in prefill):
         raise ValueError(f"{field}.prefill maps at most 12 Flow inputs, other than input, to fields, not {_shown(prefill)}")
     prefill = {name: _path(path, field=f"{field}.prefill.{name}") for name, path in prefill.items()}
@@ -935,6 +1025,7 @@ def _card_action(field: str, value: Any, *, record_fields: list[list[str]] | Non
             **({"stages": [stage.strip() for stage in stages]} if stages else {}),
             **({"input_from": input_from} if input_from != "item" else {}),
             **({"confirm": confirm.strip()} if confirm else {}),
+            **({"confirm_input": confirm_input} if confirm_input else {}),
             **({"prefill": prefill} if prefill else {})}
 
 
@@ -996,6 +1087,36 @@ def _record_fields(sources: "_CheckedSources", name: Any) -> list[list[str]]:
     return [path for path in (source or {}).get("fields") or [] if isinstance(path, list)]
 
 
+# What a list of Ledger rows cannot do, and why: each reads projects, a Flow's files or a whole query.
+_LEDGER_BLOCK_REFUSALS = (
+    ("filters", "filters and search read project records"),
+    ("search", "filters and search read project records"),
+    ("totals", "totals add up project records"),
+    ("add_action", "an Add button belongs to a list of project records"),
+    ("tree", "a tree lists projects and what is under them"),
+    ("timeline", "it lists as list, table or board"),
+    ("places", "it lists as list, table or board"),
+    ("dismiss", "a Ledger row is not removed from a page"),
+    ("preview", "a post preview reads a project's files"),
+    ("metrics_source", "publication metrics read a project's receipts"),
+    ("record_display", "record_display reads a project's own fields"),
+)
+
+
+def _check_ledger_block(block: dict[str, Any], btype: Any, source_name: str) -> None:
+    """A block over a ``ledger_records`` source: a progress or records list of rows, nothing more."""
+    if btype not in _LEDGER_BLOCK_TYPES:
+        raise ValueError(f"{btype} blocks cannot read ledger_records source {source_name!r}: a ledger_records source "
+                         f"lists in a {' or '.join(_LEDGER_BLOCK_TYPES)} block")
+    for option, reason in _LEDGER_BLOCK_REFUSALS:
+        if block.get(option) is not None:
+            raise ValueError(f"{option} cannot read ledger_records source {source_name!r}: {reason}")
+    view = block.get("view")
+    if view is not None and view not in _LEDGER_VIEWS:
+        raise ValueError(f"view {view} cannot read ledger_records source {source_name!r}: "
+                         f"it lists as {', '.join(_LEDGER_VIEWS)}")
+
+
 def _normalize_block(block: Any, sources: _CheckedSources, block_keys: set[str], found: list[str]) -> dict[str, Any]:
     """One block. An unsupported field goes on ``found`` and the rest is still read."""
     if not isinstance(block, dict):
@@ -1014,6 +1135,8 @@ def _normalize_block(block: Any, sources: _CheckedSources, block_keys: set[str],
         if not sources.declared(bsource):
             problems.append(f"source {bsource!r} is not a declared data_source (the page declares {_names(sources.names())})")
         raise ValueError("block references are invalid: " + "; ".join(problems))
+    if bsource not in sources.broken and sources.items[bsource]["type"] == "ledger_records":
+        _check_ledger_block(block, btype, bsource)
     limit = block.get("limit", 20)
     if type(limit) is not int or not 1 <= limit <= 100:
         raise ValueError(f"limit must be 1–100, not {_shown(limit)}")
@@ -1052,6 +1175,34 @@ def _normalize_block(block: Any, sources: _CheckedSources, block_keys: set[str],
         raise ValueError(f"plan of a packs or project_rollup block must name a project_records source; this {btype} block has {_shown(plan)}")
 
     item_action = block.get("item_action")
+    item_dismiss = block.get("dismiss")
+    if item_dismiss is not None:
+        if (btype != "progress" or not sources.is_type(bsource, "related_projects")
+                or "cancelled" not in sources.items.get(bsource, {}).get("exclude_stages", [])
+                or not isinstance(item_dismiss, dict)
+                or set(item_dismiss) - {"label", "description", "completed", "remove_empty_context"}):
+            raise ValueError("app_view block dismiss requires related project progress excluding cancelled projects")
+        completed = item_dismiss.get("completed")
+        if completed is not None:
+            if (not isinstance(completed, dict) or set(completed) != {"stages", "label", "description"}
+                    or "ended" not in sources.items[bsource].get("exclude_stages", [])
+                    or not isinstance(completed.get("stages"), list) or not 1 <= len(completed["stages"]) <= 32
+                    or any(not isinstance(stage, str) or not stage.strip() or len(stage) > 80 for stage in completed["stages"])):
+                raise ValueError("app_view completed dismissal requires stages and a source excluding ended projects")
+            completed = {
+                "stages": list(dict.fromkeys(stage.strip() for stage in completed["stages"])),
+                "label": _short_text(completed.get("label"), field="completed dismiss label", limit=80, required=True),
+                "description": _short_text(completed.get("description"), field="completed dismiss description", limit=300, required=True),
+            }
+        remove_empty = item_dismiss.get("remove_empty_context", False)
+        if not isinstance(remove_empty, bool):
+            raise ValueError("app_view remove_empty_context requires a dismissible parent context")
+        item_dismiss = {
+            "label": _short_text(item_dismiss.get("label"), field="block dismiss label", limit=80, required=True),
+            "description": _short_text(item_dismiss.get("description"), field="block dismiss description", limit=300, required=True),
+            **({"completed": completed} if completed is not None else {}),
+            **({"remove_empty_context": True} if remove_empty else {}),
+        }
     if item_action is not None:
         # A pack, a scheduled item or a summarised project (a calendar's
         # open campaign) opens an App action with itself as the input.
@@ -1181,6 +1332,12 @@ def _normalize_block(block: Any, sources: _CheckedSources, block_keys: set[str],
             field_format = item.get("format", "text")
             if field_format not in _DATA_FIELD_FORMATS:
                 raise ValueError(f"{btype} field format {_shown(field_format)} must be one of {', '.join(_DATA_FIELD_FORMATS)}")
+            field_source = item.get("source")
+            if field_source is not None and (
+                    btype != "summary" or field_format != "provider_list" or item.get("secondary")
+                    or not sources.declared(field_source) or not sources.is_type(field_source, "related_projects")
+                    or (not sources.broken and bsource not in app_data_project_sources(sources.items, field_source)[1:])):
+                raise ValueError("app_view summary provider_list source must be a related project collection")
             labels = item.get("labels", {})
             if (not isinstance(labels, dict) or len(labels) > 24
                     or any(not isinstance(key, str) or not isinstance(value, str)
@@ -1190,6 +1347,17 @@ def _normalize_block(block: Any, sources: _CheckedSources, block_keys: set[str],
             hide_when_empty = item.get("hide_when_empty", False)
             if type(hide_when_empty) is not bool:
                 raise ValueError(f"{btype} field hide_when_empty must be boolean, not {_shown(hide_when_empty)}")
+            # A folded field waits behind the item's Details, so a list shows each item in a line or two.
+            fold = item.get("fold", False)
+            if type(fold) is not bool or (fold and btype != "progress"):
+                raise ValueError(f"{btype} field fold must be boolean, and only a progress block folds fields, not {_shown(fold)}")
+            # A field that describes a run in progress ("Posts are being written") shows only while the run
+            # that last updated the record is still going, so it never outlives a cancelled or finished run.
+            while_run = item.get("while_run", False)
+            if type(while_run) is not bool or (while_run and (
+                    btype != "progress" or not sources.is_type(bsource, "workflow_projects", "related_projects"))):
+                raise ValueError(f"{btype} field while_run must be boolean, and only a progress block over a project "
+                                 f"source takes it, not {_shown(while_run)}")
             # A price reads in its currency (CNY, USD), named once by the page, never guessed from the value.
             currency = item.get("currency")
             if (currency is None) != (field_format != "money") or (
@@ -1199,16 +1367,23 @@ def _normalize_block(block: Any, sources: _CheckedSources, block_keys: set[str],
             if "project_type" in item and field_format != "record":
                 raise ValueError(f"{btype} field project_type needs format record, not {_shown(field_format)}")
             record_type = _short_text(item.get("project_type"), field=f"{btype} field project_type", limit=80)
+            # A field that is only true at some stages, such as when automatic recovery stops trying,
+            # shows only there: ``stages`` lists them, ``exclude_stages`` leaves some out.
+            field_stages = _field_stages(item, btype, sources.items.get(bsource, {}).get("type"))
             field_path = _result_path if btype == "gallery" else _path
             summary_fields.append({
                 "label": _short_text(item.get("label"), field=f"{btype} field label", limit=80, required=True),
                 "field": field_path(item.get("field"), field=f"{btype} field path"),
                 "format": field_format,
                 "hide_when_empty": hide_when_empty,
+                **({"fold": True} if fold else {}),
+                **({"while_run": True} if while_run else {}),
+                **({"source": field_source} if field_source is not None else {}),
                 **({"labels": {key.strip(): value.strip() for key, value in labels.items()}} if labels else {}),
                 **({"currency": currency} if currency else {}),
                 **_secondary_paths(item, field=f"{btype} field secondary"),
                 **({"project_type": record_type} if record_type else {}),
+                **field_stages,
                 **_format_options(item, field_format, where=f"{btype} field", path=field_path),
             })
     else:
@@ -1282,6 +1457,7 @@ def _normalize_block(block: Any, sources: _CheckedSources, block_keys: set[str],
                   **({"stage_labels": stage_labels} if stage_labels is not None else {}),
                   **({"plan": plan} if plan is not None else {}),
                   **({"item_action": item_action} if item_action is not None else {}),
+                  **({"dismiss": item_dismiss} if item_dismiss is not None else {}),
                   **({"item_actions": item_actions} if item_actions is not None else {}),
                   **({"filters": filters} if filters is not None else {}),
                   **({"search": search} if search is not None else {}),
@@ -1309,6 +1485,9 @@ def _normalize_component_context(raw: dict[str, Any], sources: _CheckedSources) 
     if not isinstance(context.get("kind"), str) or context["kind"] not in _DATA_CONTEXT_KINDS:
         raise ValueError(f"context.kind must be one of {', '.join(sorted(_DATA_CONTEXT_KINDS))}, not {_shown(context.get('kind'))}")
     source = context.get("source")
+    if isinstance(source, str) and sources.items.get(source, {}).get("type") == "ledger_records":
+        raise ValueError(f"context.source cannot be ledger_records source {source!r}: a view's context picks projects; "
+                         "list Ledger rows in a progress or records block of a workspace view")
     project_source_types = ("workflow_projects",) if context["kind"] == "launch_run" else ("workflow_projects", "related_projects")
     if context["kind"] in {"project", "launch_run"} and (not sources.declared(source) or not sources.is_type(source, *project_source_types)):
         raise ValueError(f"project and launch-run component contexts require a project source: context.source is "
@@ -1318,6 +1497,17 @@ def _normalize_component_context(raw: dict[str, Any], sources: _CheckedSources) 
     context_display = context.get("display", "select")
     if context_display not in _DATA_CONTEXT_DISPLAYS or (context_display == "cards" and context["kind"] != "project"):
         raise ValueError(f"context.display must be select, or cards for projects, not {_shown(context_display)} on a {context['kind']} context")
+    dismiss = context.get("dismiss")
+    if dismiss is not None:
+        if (context["kind"] != "project" or context_display != "cards"
+                or not isinstance(dismiss, dict) or set(dismiss) != {"label", "description"}
+                or not sources.is_type(source, "workflow_projects")
+                or "cancelled" not in sources.items.get(source, {}).get("exclude_stages", [])):
+            raise ValueError("app_view context dismiss requires project cards excluding cancelled projects")
+        context = {**context, "dismiss": {
+            "label": _short_text(dismiss.get("label"), field="context dismiss label", limit=80, required=True),
+            "description": _short_text(dismiss.get("description"), field="context dismiss description", limit=300, required=True),
+        }}
     return context
 
 
@@ -1371,7 +1561,19 @@ def _normalize_component_display(raw: dict[str, Any], block_keys: set[str]) -> d
         raise ValueError(f"display groups must cover every block exactly once: {_names(block_keys - grouped_blocks)} in no group")
     if display_layout == "tabs" and not groups:
         raise ValueError("display tabs require groups: layout tabs needs groups of {key, title, blocks}")
-    return {"layout": display_layout, "groups": normalized_groups, "hidden": component_hidden, "hidden_blocks": list(hidden_blocks)}
+    # What the view says, or that it steps aside, when it has nothing to show: no project to pick yet, or every block empty.
+    empty_message = _short_text(display.get("empty_message"), field="display.empty_message", limit=300)
+    hide_when_empty = display.get("hide_when_empty", False)
+    if type(hide_when_empty) is not bool:
+        raise ValueError(f"display.hide_when_empty must be boolean, not {_shown(hide_when_empty)}")
+    if hide_when_empty and empty_message is not None:
+        raise ValueError("display.empty_message is shown when the view is empty and display.hide_when_empty hides it then: set one of them")
+    if (empty_message is not None or hide_when_empty) and display.get("calendar") is not None:
+        raise ValueError("a display.calendar shows its own empty schedule: put empty_message on its block, "
+                         "not display.empty_message or display.hide_when_empty")
+    return {"layout": display_layout, "groups": normalized_groups, "hidden": component_hidden, "hidden_blocks": list(hidden_blocks),
+            **({"empty_message": empty_message} if empty_message is not None else {}),
+            **({"hide_when_empty": True} if hide_when_empty else {})}
 
 
 def _normalize_component_links(
@@ -1402,7 +1604,14 @@ def _normalize_component_links(
     # with completion); one opens the component for that project.
     context_display = context.get("display", "select")
     card_options: dict[str, str] = {}
-    for option, block_type in (("cover", "references"), ("progress", "project_rollup")):
+    for block in normalized_blocks:
+        if block.get("dismiss"):
+            if (context["kind"] != "project" or context_display != "cards"
+                    or context.get("source") not in app_data_project_sources(sources.items, block["source"])[1:]):
+                raise ValueError("app_view block dismiss requires related project progress excluding cancelled projects")
+            if block["dismiss"].get("remove_empty_context") and not context.get("dismiss"):
+                raise ValueError("app_view remove_empty_context requires a dismissible parent context")
+    for option, block_type in (("cover", "references"), ("progress", "project_rollup"), ("summary", "summary")):
         value = context.get(option)
         if value is None:
             continue
@@ -1411,6 +1620,8 @@ def _normalize_component_links(
                 option == "progress" and not target.get("completion")):
             raise ValueError(f"context.{option} requires cards and a {block_type} block"
                              + (" with completion" if option == "progress" else "") + f", not {_shown(value)}")
+        if option == "summary" and target["source"] != context.get("source"):
+            raise ValueError("app_view component context summary must read the context's own project source")
         card_options[option] = value
     calendar = raw.get("display", {}).get("calendar")
     if calendar is not None:
@@ -1423,13 +1634,19 @@ def _normalize_component_links(
         # once their extra items exist (a publish time's card gives way to its platform posts).
         # span opens it on a month (the default) or a week; the person can switch to the other.
         # lane_field lays the week out as a schedule, a row per value (a platform) and a column per day.
-        calendar_optional = {"extra_blocks", "hide_stages", "span", "lane_field"} | (calendar_fields - required)
+        calendar_optional = {"extra_blocks", "hide_stages", "span", "lane_field", "reschedule"} | (calendar_fields - required)
         if (context["kind"] not in {"project", "workspace"} or not isinstance(calendar, dict)
                 or not required <= set(calendar) <= required | calendar_optional):
             raise ValueError(f"display.calendar needs a project context and {_names(calendar_fields)}, or a workspace "
                              f"context and {_names(calendar_fields - {'rollup_block', 'context_block'})} with an optional "
-                             f"rollup_block; optionally {_names({'extra_blocks', 'hide_stages', 'span', 'lane_field'})}; "
+                             f"rollup_block; optionally {_names({'extra_blocks', 'hide_stages', 'span', 'lane_field', 'reschedule'})}; "
                              f"not {_shown(calendar)}")
+        # reschedule lets a person move a scheduled item's time from the calendar; it is off unless enabled is true.
+        if calendar is not None and "reschedule" in calendar and (
+                not isinstance(calendar["reschedule"], dict) or set(calendar["reschedule"]) != {"enabled"}
+                or type(calendar["reschedule"]["enabled"]) is not bool):
+            raise ValueError('display.calendar.reschedule must be {"enabled": true} or {"enabled": false}, '
+                             f"not {_shown(calendar['reschedule'])}")
         calendar_block = next((block for block in normalized_blocks if block["key"] == calendar.get("block")), None)
         rollup_block = next((block for block in normalized_blocks if block["key"] == calendar.get("rollup_block")), None)
         context_block = next((block for block in normalized_blocks if block["key"] == calendar.get("context_block")), None)
@@ -1503,6 +1720,7 @@ def _normalize_component_links(
             "collection_title": collection_title,
             **optional_calendar,
             **({"span": span} if span != "month" else {}),
+            **({"reschedule": {"enabled": calendar["reschedule"]["enabled"]}} if "reschedule" in calendar else {}),
         }
     return visibility, card_options, calendar
 
@@ -1584,7 +1802,8 @@ def _normalize_component(
             "description": description,
             "context": {"kind": context["kind"], **({"source": source} if source else {}),
                         **({"label": label} if context.get("label") else {}),
-                        **({"display": "cards", **card_options} if context.get("display", "select") == "cards" else {})},
+                        **({"display": "cards", **card_options} if context.get("display", "select") == "cards" else {}),
+                        **({"dismiss": context["dismiss"]} if context.get("dismiss") is not None else {})},
             "blocks": normalized_blocks,
             **({"visibility": visibility} if visibility is not None else {}),
             "display": {**display, **({"calendar": calendar} if calendar is not None else {})}}
@@ -1602,6 +1821,10 @@ def _check_block_declared_fields(component: dict[str, Any], block: dict[str, Any
                          ("totals", "totals add up every record of the Workspace")):
         if block.get(option) and component["context"]["kind"] != "workspace":
             raise ValueError(f"{what}: it needs a workspace context, not {component['context']['kind']}")
+    ledger_rows = sources[block["source"]]["type"] == "ledger_records"
+    if ledger_rows and component["context"]["kind"] != "workspace":
+        raise ValueError(f"ledger_records source {block['source']!r} lists the Workspace's Ledger rows: it needs a "
+                         f"workspace context, not {component['context']['kind']}")
     if block.get("preview"):
         # A receipt is the post that went out: its parts read the post's own project, the receipt's parent.
         record_source = sources[block["source"]]
@@ -1623,17 +1846,20 @@ def _check_block_declared_fields(component: dict[str, Any], block: dict[str, Any
                              f"{_shown(component['context'].get('source'))}")
         # Progress fields are presented per project row, so any context
         # may list projects with them; summary describes one selection.
-        if block["type"] == "progress" and not source_is_project:
-            raise ValueError(f"progress structured fields require a project source: {block['source']!r} is {sources[block['source']]['type']}")
-        # Labeled record fields read the record itself: a plain list's items or
-        # projects listed as records. A versioned receipt keeps its own presentation.
+        # Ledger rows are presented the same way, one row per item.
+        if block["type"] == "progress" and not source_is_project and not ledger_rows:
+            raise ValueError("progress structured fields require a project or ledger_records source: "
+                             f"{block['source']!r} is {sources[block['source']]['type']}")
+        # Labeled record fields read the record itself: a plain list's items,
+        # projects or Ledger rows listed as records. A versioned receipt keeps its own presentation.
         record_source = sources[block["source"]]
-        if block["type"] == "records" and not source_is_project and (
+        if block["type"] == "records" and not source_is_project and not ledger_rows and (
                 record_source["type"] != "project_records" or record_source.get("record_schema") is not None):
-            raise ValueError("records structured fields require a plain project_records or project source: "
-                             f"{block['source']!r} is {record_source['type']}")
+            raise ValueError("records structured fields require a plain project_records, project or ledger_records "
+                             f"source: {block['source']!r} is {record_source['type']}")
         declared = sources[block["source"]].get("fields", [])
-        absent = [path for field in block["fields"] for path in field_paths(field) if path not in declared]
+        absent = [path for field in block["fields"] for path in field_paths(field)
+                  if path not in sources[field.get("source", block["source"])].get("fields", [])]
         if absent:
             raise ValueError(f"{block['type']} fields must be declared by their project source: add {_dotted(absent)} to "
                              f"the fields of source {block['source']!r}, which lists {_dotted(declared) or 'none'}")
@@ -1789,9 +2015,11 @@ def validate_app_view_data_contract(data_sources: dict[str, Any], components: li
     definitions_present = "workflow_definitions" in catalog
     bindings_present = "workflow_bindings" in catalog
     stats_present = "stat_keys" in catalog
+    ledgers_present = "ledgers" in catalog
     definitions = set(catalog.get("workflow_definitions", ()))
     bindings = set(catalog.get("workflow_bindings", ()))
     stats = set(catalog.get("stat_keys", ()))
+    ledgers = set(catalog.get("ledgers", ()))
     workflows = {
         str(row.get("slug") or row.get("id") or ""): row
         for row in catalog.get("workflows", ()) if isinstance(row, dict)
@@ -1885,6 +2113,12 @@ def validate_app_view_data_contract(data_sources: dict[str, Any], components: li
             if bindings_present and ref not in bindings:
                 raise ValueError(f"app_view source {source_name!r} references an unavailable workflow binding: "
                                  f"{launch['workflow']} (the Workspace has {_names(bindings)})")
+        if source["type"] == "ledger_records" and ledgers_present:
+            from packages.core.services.ledger_query_service import queryable_ledger_contract_id
+            if queryable_ledger_contract_id(source["ledger"]) not in ledgers:
+                raise ValueError(f"app_view source {source_name!r} reads the {source['ledger']} Ledger, which this "
+                                 f"Workspace has not installed (it has {_names(ledgers)}): install it in the "
+                                 "Workspace's ledger_contracts")
         if source["type"] == "workspace_stats" and stats_present:
             missing = set(source["stat_keys"]) - stats
             if missing:
@@ -1946,8 +2180,8 @@ def validate_app_view_data_contract(data_sources: dict[str, Any], components: li
     # Blocks can only present their configured source category. This prevents a
     # valid-looking block from silently turning a document source into metrics.
     compatible = {
-        "progress": {"workflow_projects", "related_projects", "owned_automations"},
-        "records": {"project_records", "workflow_projects", "related_projects", "owned_automations"},
+        "progress": {"workflow_projects", "related_projects", "owned_automations", "ledger_records"},
+        "records": {"project_records", "workflow_projects", "related_projects", "owned_automations", "ledger_records"},
         "documents": {"project_documents", "project_files"},
         # One card per child project: its latest version's results together.
         "packs": {"project_files"},
@@ -1975,7 +2209,13 @@ def validate_app_view_data_contract(data_sources: dict[str, Any], components: li
                 raise ValueError(f"app_view summary blocks require the selected project source: this one reads "
                                  f"{block['source']!r}, the component's context is {component['context'].get('kind')} over "
                                  f"{_shown(component['context'].get('source'))}")
-            requested_fields = [path for field in block.get("fields", []) for path in field_paths(field)]
+            requested_fields = [path for field in block.get("fields", []) if not field.get("source") for path in field_paths(field)]
+            for field in (field for field in block.get("fields", []) if field.get("source")):
+                related = data_sources.get(field["source"], {})
+                if (related.get("type") != "related_projects" or field.get("format") != "provider_list"
+                        or block["source"] not in app_data_project_sources(data_sources, field["source"])[1:]
+                        or tuple(field["field"]) not in {tuple(path) for path in related.get("fields", [])}):
+                    raise ValueError("app_view summary reads an undeclared related provider field")
         elif block["type"] == "project_rollup":
             if component["context"].get("kind") != "project":
                 raise ValueError("project_rollup blocks require a selected project context, not "
@@ -2047,6 +2287,11 @@ def validate_app_view_data_contract(data_sources: dict[str, Any], components: li
 _SECTION_ID =re.compile(r"^[a-z][a-z0-9_-]{0,39}$")
 # A tracked number a metrics section names: a Stat by its key, or a Goal by its key.
 _METRIC_REF = re.compile(r"^(stat|goal):[A-Za-z0-9_.:-]{1,120}$")
+# A Workspace outputs section can show only the files of these media types (a MIME type each).
+# Text types too: a Workspace that makes web pages, reports or data files
+# (text/html, text/markdown, text/csv) lists those the same way.
+_MIME_TYPE = re.compile(r"^(image|video|audio|application|text)/[a-z0-9][a-z0-9.+-]{0,63}$")
+_MAX_MIME_TYPES = 4
 # The glyphs an App entry may name; the web maps each to one icon. An entry
 # without one gets the glyph its name suggests.
 APP_ENTRY_ICONS: tuple[str, ...] = (
@@ -2092,19 +2337,38 @@ DEFAULT_APP_SECTIONS: tuple[dict[str, Any], ...] = (
 )
 
 
+# What a block lists and the options that change it, for whoever composes a
+# page: a section titled "Saved files" that lists only App-started work stays
+# empty in a Workspace whose files were made in chat or by Tasks.
+_APP_BLOCK_NOTES: dict[str, dict[str, Any]] = {
+    "outputs": {
+        "lists": ("On source workspace: work started from this page (its entries and Flows), newest first, with "
+                  "the files each made. On source workflow:<slug>: that Flow's runs. Files made elsewhere in the "
+                  "Workspace (in chat, by a Task) are not listed unless mime_types is set."),
+        "options": {
+            "mime_types": (f"On source workspace only: 1-{_MAX_MIME_TYPES} file types (image/gif, video/mp4, text/html, "
+                           "text/markdown, application/pdf). The section then lists the Workspace's own saved files "
+                           "of those types, one per file, wherever they were made."),
+        },
+    },
+}
+
+
 def app_block_catalog() -> list[dict[str, Any]]:
     """The block contract as data, so clients never hard-code it."""
     return [{
         "block": block, "zone": spec["zone"], "views": list(spec["views"]), "default_source": spec["default_source"],
         "source_kinds": list(spec["source_kinds"]), "multiple": spec["multiple"], "removable": spec["removable"],
         "limit": {"default": spec["limit"][0], "max": spec["limit"][1]} if spec["limit"] else None,
+        **_APP_BLOCK_NOTES.get(block, {}),
     } for block, spec in APP_SECTION_BLOCKS.items()]
 
 
 # Every page-level field an App config accepts (normalize_app_view_config).
 APP_VIEW_FIELDS: tuple[str, ...] = (
     "version", "eyebrow", "title", "description", "hero", "order", "hidden", "labels", "descriptions", "forms",
-    "targets", "entries", "prompts", "presets", "asks", "choices", "icons", "visual", "layout", "cover_image_url",
+    "targets", "entries", "prompts", "presets", "asks", "choices", "icons", "one_page_forms", "visual", "layout",
+    "cover_image_url",
     "motion_cover_url", "motion_cover_source_url", "data_sources", "components", "sections", "open_as", "i18n",
     "theme",
 )
@@ -2281,6 +2545,17 @@ def _normalize_section(item: Any) -> dict[str, Any]:
         # Only a section that names its numbers carries the list, so older
         # configs keep their normalized form.
         normalized["items"] = list(items)
+    if item.get("mime_types") is not None:
+        mime_types = item["mime_types"]
+        if block != "outputs" or source != "workspace":
+            raise ValueError("app_view mime_types filter the Workspace's own outputs section only")
+        if (not isinstance(mime_types, list) or not 1 <= len(mime_types) <= _MAX_MIME_TYPES
+                or any(not isinstance(value, str) or not _MIME_TYPE.fullmatch(value) for value in mime_types)
+                or len(set(mime_types)) != len(mime_types)):
+            raise ValueError(f"app_view mime_types must be 1–{_MAX_MIME_TYPES} distinct file types such as image/gif "
+                             f"or text/html, not {_shown(mime_types)}")
+        # Only a section that names its media types carries the list, like items.
+        normalized["mime_types"] = list(mime_types)
     if item.get("title") is not None:
         title = item["title"].strip() if isinstance(item["title"], str) else ""
         if not 1 <= len(title) <= 60:
@@ -2390,9 +2665,14 @@ class AppViewPreview:
         return getattr(self._workspace, name)
 
 
-async def app_view_draft_preview(db: Any, workspace: Any, draft_id: str) -> AppViewPreview | None:
-    """The Workspace as an open draft of it would show its App, or None."""
+async def app_view_draft_preview(db: Any, workspace: Any, draft_id: str, *, translated: bool = False
+                                 ) -> AppViewPreview | None:
+    """The Workspace as an open draft of it would show its App, or None.
+
+    ``translated``: a person reads it, in their language (``staged_app_view_translated``).
+    """
     from packages.core.constants.workspace_operations import WorkspaceOperationDraftStatus
+    from packages.core.i18n import get_locale
     from packages.core.models.workspace import WorkspaceOperationDraft
 
     draft = await db.get(WorkspaceOperationDraft, draft_id)
@@ -2400,7 +2680,13 @@ async def app_view_draft_preview(db: Any, workspace: Any, draft_id: str) -> AppV
             or draft.status != WorkspaceOperationDraftStatus.OPEN.value):
         return None
     page = ((draft.current_state or {}).get("operating_model") or {}).get("app_view")
-    return AppViewPreview(workspace, page) if isinstance(page, dict) else None
+    if not isinstance(page, dict):
+        return None
+    if translated:
+        # Read beside the saved page, which is in the viewer's language, so the change is too.
+        page = await staged_app_view_translated(page, get_locale(), entity_id=workspace.entity_id,
+                                                workspace_id=workspace.id)
+    return AppViewPreview(workspace, page)
 
 
 async def load_workspace_app_view(
@@ -2658,10 +2944,10 @@ def _normalize_app_view_page(value: dict[str, Any]) -> tuple[dict[str, Any], dic
         seen: set[str] = set()
         for field in fields:
             if not isinstance(field, dict) or set(field) - {
-                "key", "label", "type", "required", "placeholder", "options", "option_labels", "option_images",
+                "key", "label", "type", "required", "placeholder", "options", "option_labels", "option_images", "default",
             }:
                 raise ValueError(
-                    f"app_view.forms[{key}] field takes key, label, type, required, placeholder, options, "
+                    f"app_view.forms[{key}] field takes key, label, type, required, placeholder, options, default, "
                     f"option_labels and option_images, not {_shown(field)}"
                 )
             field_key = field.get("key")
@@ -2697,6 +2983,14 @@ def _normalize_app_view_page(value: dict[str, Any]) -> tuple[dict[str, Any], dic
             }
             if field_type == "picture_choice":
                 normalized.update(_picture_choice_options(key, field_key, normalized["options"], field))
+            # The answer the question starts with; a field without one keeps its normalized form.
+            if field.get("default") is not None:
+                default = field["default"]
+                if (field_type == "file" or not isinstance(default, str) or not default.strip() or len(default) > 500
+                        or (field_type in ("select", "picture_choice") and default.strip() not in normalized["options"])):
+                    raise ValueError(f"app_view.forms[{key}].{field_key} default must be one of its options (a select or "
+                                     f"picture choice) or short text, and a file question takes none, not {_shown(default)}")
+                normalized["default"] = default.strip()
             seen.add(field_key)
             normalized_fields.append(normalized)
         normalized_forms[key] = normalized_fields
@@ -2763,6 +3057,13 @@ def _normalize_app_view_page(value: dict[str, Any]) -> tuple[dict[str, Any], dic
         if icon not in APP_ENTRY_ICONS:
             raise ValueError(f"app_view icons must be one of: {', '.join(APP_ENTRY_ICONS)}")
     choices = _normalize_app_view_choices(value.get("choices", {}))
+    # Chat entries whose form asks every question on one page instead of one question per step.
+    one_page_forms = value.get("one_page_forms") or []
+    if (not isinstance(one_page_forms, list) or len(one_page_forms) > 50
+            or any(not isinstance(key, str) or key not in normalized_forms for key in one_page_forms)
+            or len(set(one_page_forms)) != len(one_page_forms)):
+        raise ValueError("app_view.one_page_forms lists distinct action keys that have a form in app_view.forms "
+                         f"({_names(set(normalized_forms)) or 'none'}), not {_shown(one_page_forms)}")
 
     page = {
         "version": 1,
@@ -2796,6 +3097,8 @@ def _normalize_app_view_page(value: dict[str, Any]) -> tuple[dict[str, Any], dic
         optional["cover_image_url"] = cover_image_url
     if theme:
         optional["theme"] = theme
+    if one_page_forms:
+        optional["one_page_forms"] = list(one_page_forms)
     return page, optional
 
 
@@ -2923,7 +3226,7 @@ def project_workspace_app_view(
     """
     model = workspace.operating_model if isinstance(workspace.operating_model, dict) else {}
     try:
-        stored = normalize_app_view_config(model.get("app_view"))
+        stored = normalize_app_view_config(app_view_with_current_translations(model.get("app_view")))
     except ValueError:
         stored = normalize_app_view_config(None)
     config = localized(stored, locale)
@@ -3002,6 +3305,7 @@ def project_workspace_app_view(
             "source_description": str(service.get("description") or "").strip(),
             "description": config["descriptions"].get(key, str(service.get("description") or "").strip()),
             "prompt": config["prompts"].get(key) or name, "inputs": config["forms"].get(key, []),
+            **({"one_page": True} if key in config.get("one_page_forms", ()) else {}),
         }
         if default_agent:
             action.update(agent_id=default_agent["id"], agent_name=default_agent["name"],
@@ -3024,6 +3328,7 @@ def project_workspace_app_view(
             "description": config["descriptions"].get(key, ""),
             "prompt": config["prompts"].get(key) or entry["title"],
             "inputs": config["forms"].get(key, []), "available": False,
+            **({"one_page": True} if key in config.get("one_page_forms", ()) else {}),
         })
 
     for action in actions:
@@ -3040,9 +3345,11 @@ def project_workspace_app_view(
             action.pop(field, None)
         action["kind"] = kind
         action["inputs"] = []
+        action.pop("one_page", None)
         if kind == "chat":
             agent = agents_by_id.get(action.get("default_agent_id") if target_id == "default" else target_id)
             action.update(prompt=config["prompts"].get(key) or action["source_title"], inputs=config["forms"].get(key, []),
+                          **({"one_page": True} if key in config.get("one_page_forms", ()) else {}),
                           description=config["descriptions"].get(key, action["source_description"]),
                           available=target_id == "default" or agent is not None)
             if agent:

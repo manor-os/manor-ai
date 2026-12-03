@@ -2,11 +2,15 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import or_, select, update
+from sqlalchemy import ColumnElement, or_, select, update
+from sqlalchemy import inspect as sa_inspect
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import defer
+from sqlalchemy.orm.attributes import set_committed_value
 
 from packages.core.cache import cache
 from packages.core.models.base import generate_ulid
@@ -103,7 +107,10 @@ async def update_entity(db: AsyncSession, entity_id: str, **fields) -> Optional[
             raise ProtectedApprovalSettingsError('Use execution and approval settings')
         if 'approval_defaults' in current:
             requested['approval_defaults'] = current['approval_defaults']
-        fields['settings'] = requested
+        # Members read settings without key values, so a client that sends the
+        # settings back must not erase the keys; they change through their own routes.
+        from packages.core.services.byok_provider_keys import with_model_keys_kept
+        fields['settings'] = with_model_keys_kept(current, requested)
     for k, v in fields.items():
         if hasattr(entity, k) and v is not None:
             setattr(entity, k, v)
@@ -116,14 +123,35 @@ async def update_entity(db: AsyncSession, entity_id: str, **fields) -> Optional[
 # ── Workspace ──
 
 async def list_workspaces(
-    db: AsyncSession, entity_id: str, *, initialize_artifact_folder: bool = True,
+    db: AsyncSession,
+    entity_id: str,
+    *,
+    initialize_artifact_folder: bool = True,
+    json_parts: Mapping[str, ColumnElement] | None = None,
 ) -> list[Workspace]:
-    result = await db.execute(
-        select(Workspace)
-        .where(Workspace.entity_id == entity_id, Workspace.deleted_at.is_(None))
+    """The entity's live Workspaces, newest first.
+
+    ``json_parts`` maps JSON columns (``settings``, ``operating_model``) to SQL
+    expressions that read only the part a caller uses, so the whole documents,
+    tens of kilobytes per installed Workspace, stay in the database. Those
+    Workspaces come back detached, holding just those parts: they cannot be
+    written back, and a later read of one in this session loads it whole. A
+    Workspace this session already holds is returned whole instead.
+    """
+    from packages.core.services.workspace_rehearsal_copy import not_a_rehearsal_copy
+
+    query = select(Workspace)
+    held: set = set()
+    if json_parts:
+        query = query.options(*(defer(getattr(Workspace, name)) for name in json_parts))
+        query = query.add_columns(*json_parts.values())
+        held = set(db.identity_map.keys())
+    rows = (await db.execute(
+        query
+        .where(Workspace.entity_id == entity_id, Workspace.deleted_at.is_(None), not_a_rehearsal_copy())
         .order_by(Workspace.created_at.desc())
-    )
-    workspaces = list(result.scalars().all())
+    )).all()
+    workspaces = [row[0] for row in rows]
     missing = [
         workspace for workspace in workspaces
         if initialize_artifact_folder and not workspace.artifact_folder_id
@@ -135,6 +163,16 @@ async def list_workspaces(
             # Updating the binding expires server-managed columns such as
             # ``updated_at``. Refresh before API serializers access them.
             await db.refresh(workspace)
+    for row in rows if json_parts else ():
+        workspace, state = row[0], sa_inspect(row[0])
+        if state.key in held:
+            unloaded = [name for name in json_parts if name in state.unloaded]
+            if unloaded:
+                await db.refresh(workspace, attribute_names=unloaded)
+            continue
+        for name, value in zip(json_parts, row[1:]):
+            set_committed_value(workspace, name, value)
+        db.expunge(workspace)
     return workspaces
 
 
@@ -224,6 +262,20 @@ async def create_workspace(
     return ws
 
 
+async def _log_workspace_settings(db: AsyncSession, ws: Workspace, before: dict) -> None:
+    """One ``workspace_operation`` row when the Workspace's purpose or basic
+    settings moved (its ``workspace_settings`` key, as a Blueprint update logs
+    it). Older operation drafts rebase over it."""
+    from packages.core.blueprints.reconfigure import workspace_settings_fields
+    from packages.core.change_log import changed_only, record_operation_change, update_sides
+
+    old, new = changed_only(before, workspace_settings_fields(ws))
+    if not any(update_sides("workspace_operation", {"workspace_settings": old}, {"workspace_settings": new})):
+        return
+    ws.operation_revision = int(ws.operation_revision or 0) + 1
+    await record_operation_change(db, ws, before={"workspace_settings": old}, after={"workspace_settings": new})
+
+
 async def update_workspace(
     db: AsyncSession,
     workspace_id: str,
@@ -257,6 +309,9 @@ async def update_workspace(
     framing_touched = False
     clear_fields = clear_fields or set()
     fields = dict(fields)
+    from packages.core.blueprints.reconfigure import workspace_settings_fields
+
+    settings_before = workspace_settings_fields(ws)
     if (
         "settings" in fields
         and (fields["settings"] is not None or "settings" in clear_fields)
@@ -274,6 +329,7 @@ async def update_workspace(
             if k in framing_fields and old != v:
                 framing_touched = True
             setattr(ws, k, v)
+    await _log_workspace_settings(db, ws, settings_before)
     await db.flush()
     if "name" in fields or not ws.artifact_folder_id:
         from packages.core.services.workspace_artifacts import ensure_workspace_artifact_folder
@@ -351,8 +407,48 @@ async def soft_delete_workspace(
         WorkflowActionGrant.workspace_id == workspace_id,
     ))
     await delete_workspace_automations(db, workspace_id, entity_id)
+    await _stop_open_workspace_work(db, workspace_id=workspace_id, entity_id=entity_id)
     await db.flush()
     return True
+
+
+async def _stop_open_workspace_work(db: AsyncSession, *, workspace_id: str, entity_id: str) -> None:
+    """Cancel the Workflow runs a deleted workspace still has open, and stop their media jobs.
+
+    Runs use the same cancel steps as the cancel API: the state change, claim
+    revocation, and a pending terminal-effects sweep. Rows are kept; a job a
+    provider already accepted keeps its generation id and usage for reconciliation.
+    """
+    from packages.core.ai.workflow_runner import mark_workflow_terminal_effects_pending
+    from packages.core.constants.task import CancelSource
+    from packages.core.constants.workflow import WORKFLOW_RUN_OPEN_STATUSES
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.services.media_job_control import (
+        stop_open_media_jobs_for_run,
+        stop_open_media_jobs_for_workspace,
+    )
+    from packages.core.services.workflow_chat_projection import project_workflow_run_status
+    from packages.core.services.workflow_run_control import cancel_run
+    from packages.core.services.workflow_run_execution_claim import revoke_workflow_run_execution_claims
+
+    runs = (await db.execute(
+        select(WorkflowRun).where(
+            WorkflowRun.entity_id == entity_id,
+            WorkflowRun.workspace_id == workspace_id,
+            WorkflowRun.status.in_(WORKFLOW_RUN_OPEN_STATUSES),
+        )
+        .with_for_update()
+    )).scalars().all()
+    for run in runs:
+        # A cascade from the platform, not a person cancelling this run.
+        cancel_run(run, actor_id="system", source=CancelSource.SYSTEM)
+        mark_workflow_terminal_effects_pending(run)
+    await revoke_workflow_run_execution_claims(db, [run.id for run in runs])
+    # The workspace is the reason for the stop, so its message wins over a run's cancel message.
+    await stop_open_media_jobs_for_workspace(db, entity_id=entity_id, workspace_id=workspace_id)
+    for run in runs:
+        await stop_open_media_jobs_for_run(db, entity_id=entity_id, run_id=str(run.id))
+        await project_workflow_run_status(db, run=run)
 
 
 async def restore_workspace(
@@ -431,10 +527,22 @@ async def _unmap_deleted_agents(db: AsyncSession, ws: Workspace) -> list[dict]:
     await db.flush()
     operating_model = dict(ws.operating_model or {})
     if "agent_mappings" in operating_model:
+        previous = operating_model["agent_mappings"]
         operating_model["agent_mappings"] = await get_workspace_agent_mappings(
             db, ws.id, ws.entity_id,
         )
         ws.operating_model = operating_model
+        if previous != operating_model["agent_mappings"]:
+            from packages.core.change_log import record_operation_change
+
+            # A configuration change, like repair: older drafts must rebase.
+            ws.operation_revision = int(ws.operation_revision or 0) + 1
+            await record_operation_change(
+                db, ws, before={"agent_mappings": previous},
+                after={"agent_mappings": operating_model["agent_mappings"]},
+                summary="Agents that no longer exist were taken off the Workspace",
+                causation_id=str(unmapped[0]["agent_id"])[:64], source="system", actor=("system", None),
+            )
     return unmapped
 
 
@@ -509,11 +617,14 @@ async def list_trashed_workspaces(
     db: AsyncSession, entity_id: str,
 ) -> list[Workspace]:
     """Workspaces in the 30-day soft-delete grace window."""
+    from packages.core.services.workspace_rehearsal_copy import not_a_rehearsal_copy
+
     result = await db.execute(
         select(Workspace)
         .where(
             Workspace.entity_id == entity_id,
             Workspace.deleted_at.is_not(None),
+            not_a_rehearsal_copy(),
         )
         .order_by(Workspace.deleted_at.desc())
     )
@@ -2073,6 +2184,15 @@ async def purge_workspace(
     ]:
         await db.execute(sa_delete(model).where(model.workspace_id == workspace_id))
 
+    # Private Blueprint drafts exported from this Workspace have nothing left
+    # to re-export from; published, shared or sold Blueprints stay.
+    from packages.core.services.blueprint_cleanup import (
+        purge_workspace_private_drafts,
+    )
+    await purge_workspace_private_drafts(
+        db, entity_id=ws.entity_id, workspace_id=workspace_id,
+    )
+
     # ── Level 3: Workspace itself ──
     # Documents, versions, files and folders in the Workspace artifact tree
     # belong to the Workspace and go with it. Knowledge filed outside that tree
@@ -2085,6 +2205,11 @@ async def purge_workspace(
         RuntimeFileCommit.entity_id == ws.entity_id,
         RuntimeFileCommit.owner["workspace_id"].astext == workspace_id,
     ))
+    # The Workspace's own database lives outside this transaction. Dropping it
+    # is repeatable, so a purge that fails after this point finishes on retry.
+    from packages.core.services import workspace_database, workspace_service_runner
+    await workspace_service_runner.remove(db, workspace_id=workspace_id)
+    await workspace_database.drop(db, workspace_id=workspace_id)
     await _purge_workspace_artifact_knowledge(db, ws)
     await db.delete(ws)
     await db.flush()

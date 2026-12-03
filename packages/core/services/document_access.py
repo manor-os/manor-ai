@@ -1295,6 +1295,31 @@ async def user_can_read_folder_path(
     return True
 
 
+async def user_can_read_document_group(
+    db: AsyncSession,
+    *,
+    group: DocumentGroup,
+    entity_id: str,
+    user_id: str | None,
+) -> bool:
+    """Whether a person may see a Knowledge group, as the group listing decides.
+
+    A Workspace's group follows that Workspace's read access; a company group
+    outside any Workspace needs the right to manage all documents.
+    """
+
+    if not user_id or str(group.entity_id) != str(entity_id):
+        return False
+    if group.workspace_id:
+        from packages.core.services.workspace_access import user_can_read_workspace_id
+
+        return await user_can_read_workspace_id(
+            db, workspace_id=str(group.workspace_id), entity_id=entity_id, user_id=user_id,
+        )
+    access = await DocumentAccessContext.load(db, entity_id=entity_id, user_id=user_id)
+    return bool(access.can_manage_all_documents)
+
+
 def _merge_document_folder_policy(
     document: Document | DocumentFolder,
     folders: list[DocumentFolder],
@@ -1976,6 +2001,9 @@ class DocumentAccessContext:
         self._ws_readable: dict[str, bool] = {}
         self._workspace_roles: dict[str, str] = {}
         self._workspace_by_artifact_folder_id: dict[str, str] = {}
+        # Set when the context holds every folder of the entity: the folders
+        # that are a Workspace's root, deleted Workspaces included.
+        self.every_folder_workspace_roots: frozenset[str] | None = None
         self._doc_group_links: dict[str, set[str]] = {}
         self.entity_available = True
         # Live-granted Workspaces when the actor is an external collaborator.
@@ -1991,8 +2019,13 @@ class DocumentAccessContext:
         role: str | None = None,
         folder_ids: set[str] | None = None,
         document_ids: set[str] | None = None,
+        entity_folders: list[DocumentFolder] | None = None,
         _actor: ResolvedUserActor | None = None,
     ) -> "DocumentAccessContext":
+        """``entity_folders``: every folder of the entity, already read by the
+        caller in this authorization. The context uses those rows instead of
+        reading the folders again, and reads their Workspace roots and folder
+        grants in one statement each."""
         actor = _actor or (
             await _resolve_current_actor_for_entity(
                 db,
@@ -2069,7 +2102,9 @@ class DocumentAccessContext:
                 _actor=actor,
             )
         )
-        if folder_ids is None:
+        if entity_folders is not None:
+            folders = list(entity_folders)
+        elif folder_ids is None:
             folders = (
                 await db.execute(
                     select(DocumentFolder)
@@ -2100,21 +2135,43 @@ class DocumentAccessContext:
                     if folder.parent_id and folder.parent_id not in loaded
                 )
         ctx._folder_by_id = {folder.id: folder for folder in folders}
+        if entity_folders is not None:
+            ctx.every_folder_workspace_roots = frozenset()
         if folders:
             from packages.core.models.workspace import Workspace
 
             workspace_rows = []
-            for artifact_folder_ids in _id_batches(set(ctx._folder_by_id)):
-                workspace_rows.extend((await db.execute(
-                    select(
-                        Workspace.id,
-                        Workspace.artifact_folder_id,
-                        Workspace.deleted_at,
-                    ).where(
-                        Workspace.entity_id == entity_id,
-                        Workspace.artifact_folder_id.in_(artifact_folder_ids),
-                    )
-                )).all())
+            if entity_folders is not None:
+                # Every folder is here, so every Workspace root of the entity
+                # is one of them (a root whose folder is gone is skipped).
+                workspace_rows = [
+                    row for row in (await db.execute(
+                        select(
+                            Workspace.id,
+                            Workspace.artifact_folder_id,
+                            Workspace.deleted_at,
+                        ).where(
+                            Workspace.entity_id == entity_id,
+                            Workspace.artifact_folder_id.isnot(None),
+                        )
+                    )).all()
+                    if row.artifact_folder_id in ctx._folder_by_id
+                ]
+                ctx.every_folder_workspace_roots = frozenset(
+                    str(row.artifact_folder_id) for row in workspace_rows
+                )
+            else:
+                for artifact_folder_ids in _id_batches(set(ctx._folder_by_id)):
+                    workspace_rows.extend((await db.execute(
+                        select(
+                            Workspace.id,
+                            Workspace.artifact_folder_id,
+                            Workspace.deleted_at,
+                        ).where(
+                            Workspace.entity_id == entity_id,
+                            Workspace.artifact_folder_id.in_(artifact_folder_ids),
+                        )
+                    )).all())
             ctx._workspace_by_artifact_folder_id = {
                 str(artifact_folder_id): str(workspace_id)
                 for workspace_id, artifact_folder_id, deleted_at in workspace_rows
@@ -2144,6 +2201,16 @@ class DocumentAccessContext:
                     (ResourceType.DOCUMENT_FOLDER, set(ctx._folder_by_id)),
                     (ResourceType.DOCUMENT, set(document_ids or ())),
                 )
+                if entity_folders is not None:
+                    # Every folder of the entity: its folder grants in one read.
+                    grants.extend((
+                        await db.execute(
+                            grant_query.where(
+                                ResourceGrant.resource_type == ResourceType.DOCUMENT_FOLDER,
+                            ).execution_options(populate_existing=True)
+                        )
+                    ).scalars().all())
+                    scoped_resources = scoped_resources[1:]
                 for resource_type, resource_ids in scoped_resources:
                     for resource_batch in _id_batches(resource_ids):
                         grants.extend((
@@ -2170,6 +2237,11 @@ class DocumentAccessContext:
                 for folder_id, rows in folder_rows.items()
             }
         return ctx
+
+    @property
+    def every_folder_by_id(self) -> dict[str, DocumentFolder] | None:
+        """Every folder of the entity by id, when the context was loaded with them all."""
+        return self._folder_by_id if self.every_folder_workspace_roots is not None else None
 
     # ── folder rules ─────────────────────────────────────────────────────
 
@@ -3313,6 +3385,15 @@ async def get_visible_document(
         allow_workspace_chat_upload=True,
         workspace_id=workspace_id,
     )
+    if document is None and actor_type == "user":
+        from packages.core.services.approval_staged_outputs import reviewable_pending_document
+
+        # A file waiting on approval opens only for whoever decides that approval.
+        pending = await reviewable_pending_document(
+            db, document_id=doc_id, entity_id=entity_id, user_id=user_id,
+        )
+        if pending is not None:
+            return pending
     if await user_can_read_document(
         db,
         document,
@@ -3440,7 +3521,8 @@ async def list_visible_documents(
     workspace_id: str | None = None,
     execution_workspace_id: str | None = None,
     actor_type: str = "user",
-    name_search: str | None = None,
+    name_search: str | Sequence[str] | None = None,
+    name_only: bool = False,
     folder_id: str | None = None,
     folder_ids: Sequence[str] | None = None,
     workspace_ids: Sequence[str] | None = None,
@@ -3458,6 +3540,7 @@ async def list_visible_documents(
     exclude_work_artifacts: bool = False,
     limit: int | None = 100,
     offset: int = 0,
+    count_total: bool = True,
 ) -> tuple[list[Document], int]:
     """Documents the actor may read, filtered and paged after the ACL.
 
@@ -3465,6 +3548,10 @@ async def list_visible_documents(
     does not: it is the Workspace a run reads from when it looks beyond it, so
     the ACL is judged as in that run and files of other Workspaces, which such
     a run cannot open, stay out of the results.
+
+    ``count_total=False`` is for callers that only need the page: the listing
+    stops once the page is full and returns 0 as the total, as list_documents does.
+    ``name_only`` matches ``name_search`` against file names alone, which an index serves.
     """
     from packages.core.services.document_service import list_documents
 
@@ -3474,6 +3561,9 @@ async def list_visible_documents(
     visible_page: list[Document] = []
     visible_total = 0
     raw_offset = 0
+    first_page_only = not count_total and limit is not None
+    # Readable documents are usually most of the candidates, so a few pages' worth fills the page.
+    batch_size = min(_INTERNAL_FILTER_LIMIT, max((offset + limit) * 4, 50)) if first_page_only else _INTERNAL_FILTER_LIMIT
     requested_workspace_ids = {
         str(value) for value in (workspace_ids or ()) if value
     }
@@ -3484,6 +3574,7 @@ async def list_visible_documents(
             db,
             entity_id,
             name_search=name_search,
+            name_only=name_only,
             folder_id=folder_id,
             folder_ids=folder_ids,
             workspace_id=workspace_id,
@@ -3500,8 +3591,9 @@ async def list_visible_documents(
             include_generated_assets=include_generated_assets,
             media_kinds=media_kinds,
             exclude_work_artifacts=exclude_work_artifacts,
-            limit=_INTERNAL_FILTER_LIMIT,
+            limit=batch_size,
             offset=raw_offset,
+            count_total=not first_page_only,
         )
         if not candidates:
             break
@@ -3541,10 +3633,14 @@ async def list_visible_documents(
             ):
                 visible_page.append(document)
             visible_total += 1
+            if first_page_only and len(visible_page) >= limit:
+                return visible_page, 0
         raw_offset += raw_batch_count
-        if raw_offset >= raw_total:
+        if first_page_only and raw_batch_count < batch_size:
             break
-    return visible_page, visible_total
+        if not first_page_only and raw_offset >= raw_total:
+            break
+    return visible_page, 0 if first_page_only else visible_total
 
 
 async def visible_storage_usage(

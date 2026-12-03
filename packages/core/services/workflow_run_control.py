@@ -26,6 +26,13 @@ def _now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def superseded_run_id(trigger_data: Any) -> str | None:
+    """The run that took over a run set aside for its next version (``revise_review_on_current_workflow``), from its trigger data."""
+    control = trigger_data.get(CONTROL_KEY) if isinstance(trigger_data, dict) else None
+    value = control.get("superseded_by_run_id") if isinstance(control, dict) else None
+    return str(value) if value else None
+
+
 def inherited_cancel_source(value: Any) -> CancelSource:
     """The source a cascade carries from the run that started it.
 
@@ -45,6 +52,32 @@ def control_state(run: Any) -> str | None:
         return None
     state = str(control.get("state") or "").strip()
     return state or None
+
+
+def workflow_label(name: object) -> str:
+    """A Workflow's name as a person reads it; generated ones are slugs."""
+    from packages.core.ai.workflow_failure import strip_record_ids
+
+    text = " ".join(strip_record_ids(str(name or "")).split())[:80]
+    return text.replace("_", " ").capitalize() if "_" in text and " " not in text else text
+
+
+def run_wait_label(run: Any, workflow_name: object = None) -> str:
+    """What a run paused on a person asks, in one line: "Workflow · what it asks".
+
+    A step id ("approve", "changes") is never the whole answer when the run or
+    its Workflow says more.
+    """
+    from packages.core.ai.workflow_failure import strip_record_ids
+
+    result = (run.step_results or {}).get(run.current_step_id)
+    result = result if isinstance(result, dict) else {}
+    asked = " ".join(strip_record_ids(str(result.get("review_title") or result.get("output") or "")).split())[:160]
+    name = workflow_label(workflow_name)
+    if name and asked:
+        # Staging 2026-11-04: "client_article · Review finished Word 01M6G400…".
+        return f"{name} · {asked}"
+    return name or asked or str(run.current_step_id or "")
 
 
 def is_manually_paused(run: Any) -> bool:
@@ -89,6 +122,10 @@ def run_resume_action(run: Any, *, locale: str | None = None) -> dict[str, Any] 
     if is_manually_paused(run):
         return action
     result = (run.step_results or {}).get(run.current_step_id) or {}
+    from packages.core.services.viewer_language import card_text_for, card_text_i18n_key
+
+    # What the card says, in the viewer's language when it was translated as made.
+    card_prompt = card_text_for(result.get("output"), result.get(card_text_i18n_key("output")), locale)
     from packages.core.services.workflow_connection_wait import is_connection_wait
 
     if is_connection_wait(result):
@@ -104,7 +141,15 @@ def run_resume_action(run: Any, *, locale: str | None = None) -> dict[str, Any] 
     config = step.get("config") or {}
     wait_type = config.get("wait_type", "approval")
     if wait_type == "event":
-        return {**action, "prompt": result.get("output")}
+        return {**action, "prompt": card_prompt}
+    if wait_type in {"input", "approval"}:
+        from packages.core.services.attention_display import attention_display_context, normalize_attention_context
+        from packages.core.services.workflow_chat_projection import workflow_run_display_name
+
+        action["attention_context"] = normalize_attention_context(result.get("attention_context"))
+        action["display_context"] = attention_display_context(
+            action, result=result, workflow_name=workflow_run_display_name(run), started_at=run.started_at,
+        )
     if wait_type == "input":
         collection_fields = result.get("collection_fields")
         if isinstance(collection_fields, list):
@@ -113,7 +158,7 @@ def run_resume_action(run: Any, *, locale: str | None = None) -> dict[str, Any] 
                 "kind": "workflow_input",
                 "options": ["submit"],
                 "response_variable": config.get("response_variable") or "inputs",
-                "prompt": result.get("output"),
+                "prompt": card_prompt,
                 "inputs": collection_fields,
                 "values": result.get("collection_values") or {},
                 "collection_round": result.get("collection_round"),
@@ -131,7 +176,7 @@ def run_resume_action(run: Any, *, locale: str | None = None) -> dict[str, Any] 
             "kind": "workflow_input",
             "options": ["submit"],
             "response_variable": config.get("response_variable") or "inputs",
-            "prompt": result.get("output"),
+            "prompt": card_prompt,
             "input_schema": input_schema,
         }
     if wait_type != "approval":
@@ -155,7 +200,7 @@ def run_resume_action(run: Any, *, locale: str | None = None) -> dict[str, Any] 
         "kind": "workflow_approval",
         "options": options,
         "response_variable": config.get("response_variable") or "decision",
-        "prompt": result.get("output"),
+        "prompt": card_prompt,
         "review": result.get("review"),
         "review_title": result.get("review_title"),
         # Native run pages only expose the constrained editable-review contract.
