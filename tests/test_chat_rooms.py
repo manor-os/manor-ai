@@ -2060,6 +2060,17 @@ async def test_owner_lifecycle_blocks_company_room(client: AsyncClient, db_sessi
     await db_session.commit()
     assert (await client.get(f"/api/v1/chat/rooms/{created.json()['id']}", headers=headers)).status_code in {401, 403, 404}
 
+    # A member from another company still signs in, and no longer lists it.
+    guest_headers, guest = await _register(client, "room_lifecycle_guest")
+    db_session.add(ChatRoomMember(
+        id=generate_ulid(), room_id=created.json()["id"], user_id=guest["id"],
+        role="member", status="active", visible_from=datetime.now(timezone.utc),
+    ))
+    await db_session.commit()
+    listed = await client.get("/api/v1/chat/rooms", headers=guest_headers)
+    assert listed.status_code == 200, listed.text
+    assert created.json()["id"] not in {room["id"] for room in listed.json()}
+
 
 @pytest.mark.asyncio
 async def test_chat_invite_allows_customer_signup_without_company_membership(client: AsyncClient, db_session, monkeypatch):

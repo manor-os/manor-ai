@@ -17,7 +17,7 @@ from pydantic import BaseModel, Field, StrictBool
 from sqlalchemy import delete, func, or_, select, tuple_, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.orm import defer
+from sqlalchemy.orm import aliased, defer
 
 from apps.api.deps import get_current_user
 from apps.api.file_responses import PinnedFileStreamingResponse, room_file_snapshot_budget
@@ -351,8 +351,15 @@ async def _room_view(db: AsyncSession, room: ChatRoom, user_id: str) -> dict:
     return (await _room_views(db, [room], user_id))[0]
 
 
-async def _room_views(db: AsyncSession, rooms: list[ChatRoom], user_id: str) -> list[dict]:
-    """Room views in order, reading each kind of room data once for all rooms."""
+async def _room_views(
+    db: AsyncSession, rooms: list[ChatRoom], user_id: str,
+    *, latest_message_at: dict[str, datetime] | None = None,
+) -> list[dict]:
+    """Room views in order, reading each kind of room data once for all rooms.
+
+    ``latest_message_at`` is each room's latest message time, when the caller
+    read it with the rooms.
+    """
     if not rooms:
         return []
     room_ids = [room.id for room in rooms]
@@ -369,11 +376,12 @@ async def _room_views(db: AsyncSession, rooms: list[ChatRoom], user_id: str) -> 
         ChatRoomAgentBinding.status == "active",
     ).order_by(ChatRoomAgentBinding.created_at, ChatRoomAgentBinding.id))).scalars().all():
         bindings_by_room[binding.room_id].append(binding)
-    latest_message_at = dict((await db.execute(
-        select(ChatRoomMessage.room_id, func.max(ChatRoomMessage.created_at))
-        .where(ChatRoomMessage.room_id.in_(room_ids))
-        .group_by(ChatRoomMessage.room_id)
-    )).all())
+    if latest_message_at is None:
+        latest_message_at = dict((await db.execute(
+            select(ChatRoomMessage.room_id, func.max(ChatRoomMessage.created_at))
+            .where(ChatRoomMessage.room_id.in_(room_ids))
+            .group_by(ChatRoomMessage.room_id)
+        )).all())
     subscriptions = await _binding_subscriptions(db, {
         binding.subscription_id for bindings in bindings_by_room.values() for binding in bindings
     })
@@ -691,25 +699,35 @@ async def list_rooms(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    latest_message_at = (select(ChatRoomMessage.created_at).where(
-        ChatRoomMessage.room_id == ChatRoom.id,
-    ).order_by(ChatRoomMessage.created_at.desc(), ChatRoomMessage.id.desc()).limit(1)
-        .correlate(ChatRoom).scalar_subquery())
-    rooms = (await db.execute(
-        select(ChatRoom)
-        .join(ChatRoomMember, ChatRoomMember.room_id == ChatRoom.id)
-        .where(ChatRoomMember.user_id == user.id, ChatRoomMember.status == "active", ChatRoom.status == "active")
-        .order_by(func.coalesce(latest_message_at, ChatRoom.created_at).desc())
+    def latest_message_at(room):
+        return (select(ChatRoomMessage.created_at).where(
+            ChatRoomMessage.room_id == room.id,
+        ).order_by(ChatRoomMessage.created_at.desc(), ChatRoomMessage.id.desc()).limit(1)
+            .correlate(room).scalar_subquery())
+
+    # The 100 most recent active rooms the person belongs to.
+    candidate = aliased(ChatRoom)
+    recent = (
+        select(candidate.id)
+        .join(ChatRoomMember, ChatRoomMember.room_id == candidate.id)
+        .where(ChatRoomMember.user_id == user.id, ChatRoomMember.status == "active", candidate.status == "active")
+        .order_by(func.coalesce(latest_message_at(candidate), candidate.created_at).desc())
         .limit(100)
-    )).scalars().all()
-    # The same membership check and share lock as ``_active_room``, for every room at once.
-    live_ids = set((await db.execute(
-        select(ChatRoom.id)
+    )
+    # Of those, the ones that pass the same membership check and share lock
+    # as ``_active_room``, read in the same statement.
+    latest = latest_message_at(ChatRoom)
+    rows = (await db.execute(
+        select(ChatRoom, latest)
         .join(ChatRoomMember, active_member_clause(user.id))
-        .where(ChatRoom.id.in_([room.id for room in rooms]), live_room_clause())
+        .where(ChatRoom.id.in_(recent), live_room_clause())
+        .order_by(func.coalesce(latest, ChatRoom.created_at).desc())
         .with_for_update(read=True, of=(ChatRoom, ChatRoomMember))
-    )).scalars().all()) if rooms else set()
-    visible = await _room_views(db, [room for room in rooms if room.id in live_ids], user.id)
+    )).all()
+    visible = await _room_views(
+        db, [room for room, _at in rows], user.id,
+        latest_message_at={room.id: at for room, at in rows if at is not None},
+    )
     online_by_room = await _online_room_members(db, [room["id"] for room in visible])
     unread_by_room = await _unread_room_counts(db, user.id, [room["id"] for room in visible])
     for room in visible:
