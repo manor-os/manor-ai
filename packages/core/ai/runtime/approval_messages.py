@@ -491,15 +491,26 @@ def describe_runtime_approval_action(tool_name: str, arguments: dict[str, Any]) 
         msg = _trunc(_str("message"))
         return f'Publish Facebook post: "{msg}"'
 
+    if tool_name in (
+        "mcp__gmail__create_draft",
+        "mcp__outlook__create_draft",
+        "mcp__email__create_draft",
+        "mcp__gmail__update_draft",
+        "mcp__email__update_draft",
+    ):
+        # Who it goes to and its subject: the body is the card's own preview.
+        to = _str("to") or _str("recipient") or "(unspecified)"
+        subject = _trunc(_str("subject"), 80) or "(no subject)"
+        return f'Prepare email to {to}: "{subject}"'
     if tool_name in ("mcp__gmail__send_draft", "mcp__email__send_draft"):
         draft_id = _str("draft_id") or _str("id") or "?"
         to = _str("to") or _str("recipient")
         subject = _trunc(_str("subject"), 80)
         if to and subject:
-            return f'Send prepared Gmail draft to {to}: "{subject}"'
+            return f'Send prepared draft to {to}: "{subject}"'
         if to:
-            return f"Send prepared Gmail draft to {to}"
-        return f"Send prepared Gmail draft ({draft_id})"
+            return f"Send prepared draft to {to}"
+        return f"Send prepared draft ({draft_id})"
     if tool_name in (
         "mcp__gmail__send_email",
         "mcp__gmail__send_message",
