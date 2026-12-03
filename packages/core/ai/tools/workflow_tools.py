@@ -367,7 +367,9 @@ CANCEL_RUN_SCHEMA = _schema(
 )
 RESUME_RUN_SCHEMA = _schema(
     "resume_workflow_run",
-    "Resume a paused workflow and optionally supply approval/event variables.",
+    "Resume a paused workflow and optionally supply approval/event variables. A change asked at a review "
+    "of a run whose Workflow has changed since it started is made by the run's next version on the current "
+    "Workflow; the returned run is that version.",
     {
         "run_id": {"type": "string"},
         "inputs": {"type": "object"},
@@ -1758,6 +1760,11 @@ async def _resume_workflow_run(entity_id: str = "", user_id: str = "", **kwargs:
         return _error(f"Could not resume workflow run: {outcome}")
     async with async_session() as db:
         run = await svc.get_run(db, run_id, entity_id)
+        if outcome == "revised" and run is not None:
+            from packages.core.services.workflow_run_control import superseded_run_id
+
+            # The change is made by the run's next version, on the Workflow as it is now.
+            run = await svc.get_run(db, superseded_run_id(run.trigger_data) or "", entity_id) or run
         return _dump({"ok": True, "run": _run_dict(run) if run else None})
 
 

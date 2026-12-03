@@ -379,6 +379,16 @@ async def _resolve_wait(
     if kind == PendingActionKind.WORKFLOW_APPROVAL.value and choice == "approve":
         if workflow_review_revision_note(current_config, review_for_decision):
             _fail(422, "Submit the video change request or clear it before approving this post")
+    if revising:
+        from packages.core.services.workflow_service import revise_review_on_current_workflow
+
+        # A run on an older Workflow makes its next version on the current one.
+        revised = await revise_review_on_current_workflow(
+            db, run=run, step_id=str(pending_action["step_id"]), choice=choice, note=note, user_id=user.id,
+        )
+        if revised is not None:
+            await _project_run(db, run)
+            return revised.id
     if (
         kind == PendingActionKind.WORKFLOW_APPROVAL.value
         and submitted_review is not None
@@ -616,5 +626,11 @@ async def resolve_workflow_message_action(
         _fail(404, "message not found")
 
     await db.commit()
-    await _enqueue_run(db, run, run_to_enqueue)
+    # A review sent to the current Workflow starts the run's next version; that one is queued.
+    queued = run if run_to_enqueue in {None, run.id} else await db.get(WorkflowRun, run_to_enqueue)
+    await _enqueue_run(db, queued or run, run_to_enqueue)
+    if queued is not None and queued is not run:
+        from packages.core.ai.workflow_runner import finalize_workflow_terminal_effects_best_effort
+
+        await finalize_workflow_terminal_effects_best_effort(run, db, context="review sent to the current Workflow")
     return WorkflowMessageActionResult(resolved, run, str(run.workspace_id))

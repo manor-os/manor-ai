@@ -386,7 +386,8 @@ export default function MediaJobCard({ resultJson }: { resultJson: string }) {
             <button
               key={item.id || index}
               type="button"
-              onClick={() => setSelectedId(item.id)}
+              // An adjustment is drafted from one version; another version starts its own.
+              onClick={() => { setSelectedId(item.id); setDraft(null); }}
               aria-pressed={index === selected}
               className="mono"
               style={{

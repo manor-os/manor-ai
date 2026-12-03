@@ -156,6 +156,39 @@ async def test_master_chat_cannot_stage_after_workspace_becomes_inactive(db_sess
                                  agent_id="master", execution_payload={})
 
 
+async def test_a_run_waiting_only_for_a_person_does_not_hold_the_upgrade(db_session):
+    # Local 2026-11-13: a music video paused at its final review held the Workspace's upgrade for as long
+    # as nobody answered. It answers from its own frozen steps, so the upgrade leaves it as it is.
+    from types import SimpleNamespace
+
+    from packages.core.blueprints.upgrade_activity import open_runs
+    from packages.core.services.workflow_run_trace import build_execution_snapshot
+
+    workspace = await workspace_fixture(db_session)
+    steps = [{"id": "review", "type": "wait", "config": {"wait_type": "approval"}},
+             {"id": "hear", "type": "wait", "config": {"wait_type": "event"}},
+             {"id": "make", "type": "agent", "config": {}}]
+
+    def run(step_id, *, snapshot=True, status=WorkflowRunStatus.PAUSED):
+        workflow_id = generate_ulid()
+        frozen = build_execution_snapshot(SimpleNamespace(id=workflow_id, version=1, steps=steps, variables={})) \
+            if snapshot else None
+        return WorkflowRun(id=generate_ulid(), workflow_id=workflow_id, entity_id=workspace.entity_id,
+                           workspace_id=workspace.id, status=status, current_step_id=step_id,
+                           execution_snapshot=frozen, step_results={step_id: {"status": "paused"}})
+
+    review, legacy, event, working = run("review"), run("review", snapshot=False), run("hear"), \
+        run("make", status=WorkflowRunStatus.RUNNING)
+    db_session.add_all([review, legacy, event, working])
+    await db_session.flush()
+
+    blocking, waiting = await open_runs(db_session, workspace=workspace)
+    assert [item["id"] for item in waiting] == [review.id] and waiting[0]["workflow_id"] == review.workflow_id
+    # A run with no snapshot checks the live Workflow when answered; an event or a running step is not a person.
+    assert {item["id"] for item in blocking} == {legacy.id, event.id, working.id}
+    assert review.id not in {item["id"] for item in await active_runs(db_session, workspace=workspace)}
+
+
 async def test_open_work_is_listed_by_the_name_people_know_it_by(db_session):
     workspace = await workspace_fixture(db_session)
     task = Task(id=generate_ulid(), entity_id=workspace.entity_id, workspace_id=workspace.id,

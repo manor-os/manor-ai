@@ -441,6 +441,7 @@ function WorkflowSchemaFieldTree({
                 clipSeconds={ui.clip_seconds || 30}
                 minSeconds={ui.min_seconds}
                 maxSeconds={ui.max_seconds}
+                fixedSeconds={ui.length_field ? workflowValueAtPath(value, [...path, ui.length_field]) : undefined}
                 disabled={disabled}
                 describedBy={describedBy}
                 onChange={(start, end) => onChange(childPath, { ...clip, auto: false, start_seconds: start, end_seconds: end })}

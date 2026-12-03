@@ -119,6 +119,36 @@ async def test_omni_without_a_video_reports_a_blocked_prompt(monkeypatch):
     assert "no video" in result["error"]
 
 
+@pytest.mark.asyncio
+async def test_omni_retries_a_submit_that_never_connected_but_not_one_dropped_after_sending():
+    # Local 2026-11-13: a third of Omni jobs failed on ConnectError within seconds and the run
+    # re-sent them by hand; a connection never made reaches no provider and is safe to try again.
+    import httpx
+
+    def raising(error):
+        class Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return None
+
+            async def post(self, url, json=None, headers=None):
+                raise error
+        runtime = media_tasks._video_adapter_runtime()
+        return video_adapters.VideoAdapterRuntime(**{**runtime.__dict__, "http_client_cls": Client})
+
+    adapter = video_adapters.GoogleInteractionsVideoAdapter()
+    with pytest.raises(video_adapters.ProviderSubmitUnavailable):
+        await adapter.submit(_job(), "AIza-user-key", "", raising(httpx.ConnectError("connection refused")))
+    # Sent and then dropped: the provider may have started the paid generation, so it is not retried here.
+    with pytest.raises(httpx.RemoteProtocolError):
+        await adapter.submit(_job(), "AIza-user-key", "", raising(httpx.RemoteProtocolError("Server disconnected")))
+
+
 def test_google_video_routes_and_capabilities():
     from packages.core.constants.models import video_model_capabilities
 

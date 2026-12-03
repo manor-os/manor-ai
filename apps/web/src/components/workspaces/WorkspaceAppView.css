@@ -427,6 +427,11 @@
 .workspace-app-flow__panel--attention { background: color-mix(in srgb, var(--app-status-attention) 13%, var(--glass-card)); }
 .workspace-app-flow__panel--attention h3 { display: flex; align-items: center; gap: 12px; color: var(--app-status-attention); font-size: 28px; font-weight: 650; letter-spacing: -.03em; }
 .workspace-app-flow__panel--attention .workspace-app-flow__kicker { color: var(--app-status-attention); }
+/* What a finished run asks of the person, and the button that answers it, above what it made. */
+.workspace-app-flow__attention { display: grid; gap: 10px; min-width: 0; }
+.workspace-app-flow__panel .workspace-app-flow__attention-problem { color: var(--text-strong); font-size: 16px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.workspace-app-flow__panel .workspace-app-flow__attention-change { color: var(--text-default); font-size: 14px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.workspace-app-flow__attention-change strong { color: var(--text-strong); font-weight: 650; }
 .workspace-app-flow__attention-dot { flex: 0 0 12px; width: 12px; height: 12px; border-radius: 50%; background: var(--app-status-attention); box-shadow: 0 0 0 5px color-mix(in srgb, var(--app-status-attention) 22%, transparent); }
 .workspace-app-flow__running-indicator { position: relative; display: inline-block; flex: 0 0 12px; width: 12px; height: 12px; border-radius: 50%; background: var(--text-default); }
 .workspace-app-flow__running-indicator::after { content: ""; position: absolute; inset: -5px; border: 1px solid var(--text-muted); border-radius: 50%; animation: workspace-app-running-pulse 2.2s ease-out infinite; }

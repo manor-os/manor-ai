@@ -301,6 +301,8 @@ export interface WorkflowHistoryRun {
   id: string;
   /** A newer run has made this run's project since; it is not continued. */
   superseded?: boolean;
+  /** Set aside so a change asked at its review is made on the current Workflow: the run making it. */
+  superseded_by_run_id?: string | null;
   workflow_id?: string;
   binding_id?: string;
   workspace_id?: string;

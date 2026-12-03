@@ -95,8 +95,9 @@ trial with maintainer access), use the same review the upgrade dialog shows:
 
 1. `preview_workspace_upgrade`: latest by default, or `target_version` for any
    listed release, including an older one. Read `version_change` (the semver
-   step and why), `changelog` and `active_runs`; an open or paused run blocks
-   applying.
+   step and why), `changelog`, `active_runs` and `waiting_runs`; an open run blocks
+   apply, while a run waiting only for a person's review or input (`waiting_runs`)
+   does not: it finishes on its current configuration, and undo waits for it.
 2. Show the user each item whose action is `update`, `keep_yours` or `missing`
    and get their choice. `keep_yours` means both sides changed it; never pick
    `use_blueprint` for those without asking.

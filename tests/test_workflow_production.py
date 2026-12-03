@@ -170,3 +170,116 @@ def test_saving_a_workflow_refuses_an_invalid_production():
                    for error in validate_workflow_steps(take)["errors"])
 
 
+
+
+# The Make a Music Video stages and weights; the run page weighs them the same way.
+MUSIC_VIDEO = normalize_workflow_production({
+    "unit": {"name": "Shots"}, "units_from": "storyboard.shots", "unit_fields": {"id": "shot_id"},
+    "stages": [
+        {"label": "Storyboard", "steps": ["scope_song", "create_storyboard"], "weight": 1.5},
+        {"label": "Your approval", "steps": ["review_storyboard"], "weight": 0.5},
+        {"label": "Shots", "steps": ["produce"], "counts_units": True, "weight": 5},
+        {"label": "Lyrics and mix", "steps": ["compose"], "weight": 1},
+        {"label": "Check", "steps": ["quality_check"], "weight": 0.5},
+        {"label": "Your review", "steps": ["watch"], "weight": 0.5},
+        {"label": "Ready", "steps": ["done"], "weight": 0.25},
+    ],
+})
+
+
+def test_a_run_counts_the_same_percent_as_its_run_page():
+    # Prod 2026-11-13: the card counted every step alike and read 18% while the run page read 6%.
+    from packages.core.services.workflow_production import production_percent, production_units_share
+
+    steps = [{"id": "scope_song", "status": "completed"}, {"id": "create_storyboard", "status": "running"},
+             {"id": "produce", "status": "pending"}]
+    assert production_percent(MUSIC_VIDEO, steps, "create_storyboard", "running", None) == 6
+    # Making shots: 2 of 4 made, one generating (0.5), one queued.
+    variables = {"storyboard": {"shots": [{"shot_id": f"S0{n}"} for n in range(1, 5)]}}
+    jobs = [{"id": "a", "status": "completed", "kind": "video", "unit_id": "S01", "created_at": "1"},
+            {"id": "b", "status": "completed", "kind": "video", "unit_id": "S02", "created_at": "2"},
+            {"id": "c", "status": "processing", "kind": "video", "unit_id": "S03", "phase": "generating", "created_at": "3"},
+            {"id": "d", "status": "pending", "kind": "video", "unit_id": "S04", "created_at": "4"}]
+    share = production_units_share(MUSIC_VIDEO, variables, jobs, set())
+    assert share == 2.5 / 4
+    shots = [{"id": "scope_song", "status": "completed"}, {"id": "create_storyboard", "status": "completed"},
+             {"id": "review_storyboard", "status": "completed"}, {"id": "produce", "status": "running"}]
+    # (1.5 + 0.5 + 5 * 0.625) / 9.25
+    assert production_percent(MUSIC_VIDEO, shots, "produce", "running", share) == 55
+    # A shot remade after it was made counts as being made again; a failed request without a clip is no part.
+    remade = jobs[:1] + [{"id": "a2", "status": "processing", "kind": "video", "lineage_root": "a", "unit_id": "S01",
+                          "phase": "saving", "created_at": "5"}]
+    assert production_units_share(MUSIC_VIDEO, variables, remade, {"S02"}) == (0.9 + 1) / 4
+    unplanned = [{"id": "x", "status": "failed", "kind": "video", "output_name": "videos/s1.mp4", "created_at": "1"},
+                 {"id": "y", "status": "completed", "kind": "video", "output_name": "videos/s1.mp4", "created_at": "2"},
+                 {"id": "z", "status": "completed", "kind": "video", "output_name": "videos/s1-r01.mp4", "created_at": "3"}]
+    assert production_units_share(MUSIC_VIDEO, {}, unplanned, set()) == 1.0
+    assert production_units_share(MUSIC_VIDEO, {}, unplanned[:1], set()) is None
+
+
+def test_a_later_stage_step_that_ran_early_does_not_skip_the_stages_before_it():
+    # Prod 2026-11-13: lyrics written before the storyboard review marked Shots done: 7/7 "Ready" and 72%,
+    # then 22% once the storyboard was approved.
+    from copy import deepcopy
+
+    from packages.core.services.workflow_production import production_percent, production_stage_states
+
+    config = deepcopy(MUSIC_VIDEO)
+    config["stages"][3]["steps"] = ["write_lyrics", "compose"]
+    steps = [{"id": "scope_song", "status": "completed"}, {"id": "create_storyboard", "status": "completed"},
+             {"id": "write_lyrics", "status": "completed"}, {"id": "review_storyboard", "status": "paused"},
+             {"id": "produce", "status": "pending"}, {"id": "compose", "status": "pending"}]
+    states = production_stage_states(config, steps, "review_storyboard", "paused")
+    assert states[:4] == ["done", "active", "pending", "pending"]
+    # Storyboard (1.5) over 9.25: Shots no longer counts as made.
+    assert production_percent(config, steps, "review_storyboard", "paused", 0.0) == 16
+    # A stage the run went around is still behind it once the run works in a later one.
+    later = [*steps[:2], {"id": "review_storyboard", "status": "completed"}, {"id": "quality_check", "status": "running"}]
+    assert production_stage_states(MUSIC_VIDEO, later, "quality_check", "running")[:5] == [
+        "done", "done", "done", "done", "active"]
+    # Local 2026-11-13: after a final-review change the trace still showed the storyboard review
+    # "paused" from the first round, so "Your approval" read active at 71% while the check ran.
+    stale = [*later[:2], {"id": "review_storyboard", "status": "paused"}, later[3]]
+    assert production_stage_states(MUSIC_VIDEO, stale, "quality_check", "running")[:5] == [
+        "done", "done", "done", "done", "active"]
+
+
+def test_a_run_shows_the_stages_it_froze_not_a_later_definition():
+    from types import SimpleNamespace
+
+    from packages.core.services.workflow_production import run_production_steps
+
+    later = [{**STEPS[0], "config": {**STEPS[0]["config"], "production": {
+        **PRODUCTION, "stages": [{"label": "Your change", "steps": ["gate"]}, *PRODUCTION["stages"]]}}}, *STEPS[1:]]
+    frozen = SimpleNamespace(execution_snapshot={"steps": STEPS})
+    labels = [stage["label"] for stage in workflow_run_production(run_production_steps(frozen, later), {})["stages"]]
+    assert labels == ["Script", "Scenes"]
+    # A run with no snapshot shows the current definition.
+    legacy = SimpleNamespace(execution_snapshot=None)
+    assert workflow_run_production(run_production_steps(legacy, later), {})["stages"][0]["label"] == "Your change"
+
+
+def test_a_stage_a_revision_keeps_counts_as_done_from_its_start():
+    # Local 2026-11-13: a note about subtitle placement restarted the bar at 6% "Storyboard",
+    # though only the lyrics and the mix were made again.
+    from packages.core.services.workflow_production import (
+        production_percent, production_reused_stages, production_stage_states,
+    )
+
+    # A second, unrelated production: a podcast whose script a voice-only change keeps.
+    podcast = normalize_workflow_production({"stages": [
+        {"label": "Script", "steps": ["plan", "write_script"], "reused_when": "change.script == false", "weight": 2},
+        {"label": "Voices", "steps": ["record"], "weight": 2},
+    ]})
+    steps = [{"id": "plan", "status": "running"}, {"id": "write_script", "status": "pending"}, {"id": "record", "status": "pending"}]
+    kept = production_reused_stages(podcast, {"change": {"script": False}})
+    assert [stage.get("reused", False) for stage in kept["stages"]] == [True, False]
+    # The routing step running again inside the kept stage does not make it active; the next stage is to do.
+    assert production_stage_states(kept, steps, "plan", "running") == ["done", "pending"]
+    assert production_percent(kept, steps, "plan", "running", None) == 50
+    fresh = production_reused_stages(podcast, {"change": {"script": True}})
+    assert production_stage_states(fresh, steps, "plan", "running") == ["active", "pending"]
+    # A first run has no change: nothing is reused, and an unreadable expression reuses nothing.
+    assert not any(stage.get("reused") for stage in production_reused_stages(podcast, {})["stages"])
+    with pytest.raises(ValueError):
+        normalize_workflow_production({"stages": [{"label": "Script", "steps": ["plan"], "reused_when": ""}]})

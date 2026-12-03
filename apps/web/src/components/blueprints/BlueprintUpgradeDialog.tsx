@@ -190,6 +190,7 @@ export default function BlueprintUpgradeDialog({ open, onClose, workspaceId, wor
     }
   }
   const activeRuns = plan?.active_runs ?? [];
+  const waitingRuns = plan?.waiting_runs ?? [];
   const canApply = plan?.variables_ready === true && setupPreflight?.ready === true
     && !missingRequiredVariable && invalidVariableKeys.size === 0 && activeRuns.length === 0;
 
@@ -238,7 +239,8 @@ export default function BlueprintUpgradeDialog({ open, onClose, workspaceId, wor
   const busy = applyMutation.isPending || revertMutation.isPending;
   const canRevert = applied?.canRevert ?? plan?.can_revert ?? false;
   const revertButton = canRevert ? (
-    <Button variant="outline" loading={revertMutation.isPending} disabled={busy || activeRuns.length > 0}
+    // Undo may retire Workflows the update added, so it waits for runs waiting on a person too.
+    <Button variant="outline" loading={revertMutation.isPending} disabled={busy || activeRuns.length > 0 || waitingRuns.length > 0}
       onClick={() => revertMutation.mutate()}>
       {t("page.blueprints.upgrade_revert")}
     </Button>
@@ -327,6 +329,14 @@ export default function BlueprintUpgradeDialog({ open, onClose, workspaceId, wor
             <Button variant="outline" onClick={refetchPlan} disabled={busy || currentPlanQuery.isFetching}>
               {t("page.blueprints.refresh_status")}
             </Button>
+          </section>}
+          {waitingRuns.length > 0 && <section aria-label={t("page.blueprints.upgrade_waiting_runs_title")}
+            className="rounded-xl bg-stone-50 p-3">
+            <h3 className="font-semibold">{t("page.blueprints.upgrade_waiting_runs_title")}</h3>
+            <p className="mt-1 text-xs leading-relaxed text-stone-600">{t("page.blueprints.upgrade_waiting_runs_help")}</p>
+            <ul className="mt-3 space-y-1 text-xs">
+              {waitingRuns.map((run) => <li key={`${run.kind}:${run.id}`} className="break-words">{run.name}</li>)}
+            </ul>
           </section>}
           {installVariables.length > 0 && <section className="rounded-xl bg-stone-50 p-3">
             <h3 className="font-semibold">{t("component.install_blueprint_modal.workspace_settings")}</h3>

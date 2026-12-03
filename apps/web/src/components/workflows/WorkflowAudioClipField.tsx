@@ -39,8 +39,8 @@ function seconds(value: unknown): number | null {
 }
 
 export default function WorkflowAudioClipField({
-  id, source, start, end, clipSeconds, minSeconds = 5, maxSeconds = 60, disabled, onChange, describedBy,
-  allowAuto = false, auto = false, onAutoChange,
+  id, source, start, end, clipSeconds: defaultSeconds, minSeconds: shortestAllowed = 5, maxSeconds: longestAllowed = 60,
+  fixedSeconds, disabled, onChange, describedBy, allowAuto = false, auto = false, onAutoChange,
 }: {
   id: string;
   source: AudioClipSource | null;
@@ -50,6 +50,8 @@ export default function WorkflowAudioClipField({
   /** The shortest and longest part that may be picked, in seconds. */
   minSeconds?: number;
   maxSeconds?: number;
+  /** The part's length chosen in another input (seconds, or a number as text): the window keeps it and only moves. */
+  fixedSeconds?: unknown;
   disabled?: boolean;
   onChange: (start: number, end: number) => void;
   describedBy?: string;
@@ -67,7 +69,11 @@ export default function WorkflowAudioClipField({
   const audio = useRef<HTMLAudioElement>(null);
   const track = useRef<HTMLDivElement>(null);
   const drag = useRef<{ mode: "move" | "start" | "end"; x: number; start: number; end: number; moved: boolean } | null>(null);
-  const longest = Math.max(minSeconds, maxSeconds);
+  const fixed = seconds(fixedSeconds);
+  const setLength = fixed !== null && fixed > 0 ? fixed : null;
+  const clipSeconds = setLength ?? defaultSeconds;
+  const minSeconds = setLength ?? shortestAllowed;
+  const longest = setLength ?? Math.max(shortestAllowed, longestAllowed);
 
   useEffect(() => {
     if (!source) return;
@@ -93,15 +99,29 @@ export default function WorkflowAudioClipField({
     const from = seconds(start);
     const to = seconds(end);
     if (from === null || to === null || to <= from) return { start: 0, end: Math.min(clipSeconds, longest, duration || clipSeconds) };
+    if (setLength !== null) {
+      // The length is set elsewhere: the part keeps its start and that length, moved back when it would run past the end.
+      const begin = duration ? Math.max(0, Math.min(from, duration - setLength)) : from;
+      return { start: begin, end: duration ? Math.min(begin + setLength, duration) : begin + setLength };
+    }
     // A part picked before the limit existed (or typed in) is kept to the longest allowed.
     const capped = Math.min(to, from + longest);
     return { start: from, end: duration ? Math.min(capped, duration) : capped };
-  }, [start, end, clipSeconds, duration, longest]);
+  }, [start, end, clipSeconds, duration, longest, setLength]);
   useEffect(() => {
     // Only a hand-picked part is filled in; with the AI picking there is nothing to set.
     if (allowAuto && auto) return;
     if (duration && (seconds(start) === null || seconds(end) === null)) onChange(picked.start, picked.end);
   }, [duration, auto]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    // Another length chosen elsewhere resizes the part already picked, so what is sent matches what is shown.
+    if ((allowAuto && auto) || setLength === null || !duration) return;
+    const from = seconds(start);
+    const to = seconds(end);
+    if (from === null || to === null) return;
+    const round = (value: number) => Math.round(value * 10) / 10;
+    if (round(from) !== round(picked.start) || round(to) !== round(picked.end)) onChange(round(picked.start), round(picked.end));
+  }, [setLength, duration, auto, start, end]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     const player = audio.current;
@@ -236,10 +256,13 @@ export default function WorkflowAudioClipField({
       >
         {playing && time >= picked.start && time <= picked.end && <span className="workflow-audio-clip__playhead" aria-hidden="true"
           style={{ left: `${((time - picked.start) / Math.max(0.1, picked.end - picked.start)) * 100}%` }} />}
-        <span className="workflow-audio-clip__edge workflow-audio-clip__edge--start" aria-hidden="true"
-          onPointerDown={grab("start")} onPointerMove={move} onPointerUp={release} onPointerCancel={release} />
-        <span className="workflow-audio-clip__edge workflow-audio-clip__edge--end" aria-hidden="true"
-          onPointerDown={grab("end")} onPointerMove={move} onPointerUp={release} onPointerCancel={release} />
+        {/* A part whose length is set elsewhere has no edges to drag. */}
+        {setLength === null && <>
+          <span className="workflow-audio-clip__edge workflow-audio-clip__edge--start" aria-hidden="true"
+            onPointerDown={grab("start")} onPointerMove={move} onPointerUp={release} onPointerCancel={release} />
+          <span className="workflow-audio-clip__edge workflow-audio-clip__edge--end" aria-hidden="true"
+            onPointerDown={grab("end")} onPointerMove={move} onPointerUp={release} onPointerCancel={release} />
+        </>}
       </div>
     </div>
     <span className="workflow-audio-clip__time mono">

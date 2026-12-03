@@ -1577,11 +1577,16 @@ class GoogleInteractionsVideoAdapter(VideoGenerationAdapter):
         # Generation runs inside this one request, so its read timeout is generous.
         timeout = httpx.Timeout(connect=30.0, read=900.0, write=180.0, pool=30.0)
         async with runtime.http_client_cls(timeout=timeout) as client:
-            resp = await client.post(
-                url,
-                json=payload,
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-            )
+            try:
+                resp = await client.post(
+                    url,
+                    json=payload,
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                )
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                # No connection was made, so the provider never saw the job: the submit is retried.
+                # A connection dropped after the request was sent is not, since it may already be paid.
+                raise ProviderSubmitUnavailable(f"Gemini video generation could not connect: {exc}") from exc
         try:
             data = resp.json()
         except Exception:
