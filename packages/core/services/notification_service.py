@@ -96,6 +96,32 @@ async def list_notifications(
     limit: int = 50,
     offset: int = 0,
 ) -> tuple[list[Notification], int]:
+    items, total, _unread = await notification_page(
+        db, entity_id, user_id,
+        entity_ids=entity_ids,
+        restricted_workspace_entity_ids=restricted_workspace_entity_ids,
+        readable_workspace_ids=readable_workspace_ids,
+        unread_only=unread_only, limit=limit, offset=offset,
+    )
+    return items, total
+
+
+async def notification_page(
+    db: AsyncSession, entity_id: str, user_id: str, *,
+    entity_ids: Sequence[str] | None = None,
+    restricted_workspace_entity_ids: Sequence[str] | None = None,
+    readable_workspace_ids: Sequence[str] | None = None,
+    unread_only: bool = False,
+    limit: int = 50,
+    offset: int = 0,
+) -> tuple[list[Notification], int, int]:
+    """One page of the bell, how many it lists in all, and how many are unread.
+
+    The bell is polled by every signed-in tab, so the page and both counts
+    come back in one statement: the counts are uncorrelated subqueries,
+    computed once beside the page. Only a page past the end, which carries no
+    row to hold them, reads the counts on their own.
+    """
     # ``dispatch_status='pending'`` rows are scheduled for the future
     # and shouldn't appear on the bell until the sweeper flips them to
     # 'dispatched'. 'canceled' and 'failed' likewise stay hidden — they
@@ -109,41 +135,51 @@ async def list_notifications(
         if scoped_entity_ids
         else Notification.entity_id == entity_id
     )
-    q = select(Notification).where(
-        entity_filter,
-        Notification.user_id == user_id,
-        visible,
-    )
-    count_q = select(func.count()).select_from(Notification).where(
-        entity_filter,
-        Notification.user_id == user_id,
-        visible,
-    )
+    listed = [entity_filter, Notification.user_id == user_id, visible]
     workspace_filter = _workspace_access_filter(
         restricted_entity_ids=restricted_workspace_entity_ids,
         readable_workspace_ids=readable_workspace_ids,
     )
     if workspace_filter is not None:
-        q = q.where(workspace_filter)
-        count_q = count_q.where(workspace_filter)
-
+        listed.append(workspace_filter)
+    unread = [*listed, Notification.read_at.is_(None)]
     if unread_only:
-        q = q.where(Notification.read_at.is_(None))
-        count_q = count_q.where(Notification.read_at.is_(None))
+        listed = unread
 
-    q = q.order_by(Notification.created_at.desc()).limit(limit).offset(offset)
+    # Uncorrelated on purpose: each count runs once for the whole list.
+    total_q = select(func.count()).select_from(Notification).where(*listed).correlate(None)
+    unread_q = select(func.count()).select_from(Notification).where(*unread).correlate(None)
+    q = (
+        select(
+            Notification,
+            total_q.scalar_subquery().label("total"),
+            unread_q.scalar_subquery().label("unread"),
+        )
+        .where(*listed)
+        .order_by(Notification.created_at.desc())
+        .limit(limit)
+        .offset(offset)
+    )
 
     try:
-        result = await db.execute(q)
-        count_result = await db.execute(count_q)
+        rows = (await db.execute(q)).all()
+        if rows:
+            total, unread_count = rows[0].total, rows[0].unread
+        elif offset:
+            total, unread_count = (await db.execute(
+                select(total_q.scalar_subquery(), unread_q.scalar_subquery())
+            )).one()
+        else:
+            # An empty first page: nothing is listed, so nothing listed is unread.
+            total = unread_count = 0
     except ProgrammingError as exc:
         # Likely a missing column from an unapplied migration. Roll back
         # the failed transaction so subsequent operations on the session
         # don't poison-pill, log once, and return an empty page.
         await db.rollback()
         _warn_once(exc)
-        return [], 0
-    return list(result.scalars().all()), count_result.scalar_one()
+        return [], 0, 0
+    return [row[0] for row in rows], total, unread_count
 
 
 async def create_notification(

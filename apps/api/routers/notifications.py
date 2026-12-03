@@ -17,8 +17,8 @@ from packages.core.database import get_db
 from packages.core.models.channel import ChannelConfig, ChannelContact
 from packages.core.models.user import User
 from packages.core.services.notification_service import (
-    list_notifications, create_notification, mark_read,
-    mark_all_read, delete_notification, count_unread,
+    notification_page, create_notification, mark_read,
+    mark_all_read, delete_notification,
 )
 from packages.core.services.auth_service import list_user_memberships
 from packages.core.services.workspace_access import readable_workspace_ids_for_user
@@ -126,20 +126,12 @@ async def list_my_notifications(
     entity_ids, restricted_entity_ids, readable_workspace_ids = (
         await _notification_access_scope(db, user)
     )
-    items, total = await list_notifications(
+    items, total, unread = await notification_page(
         db, user.entity_id, user.id,
         entity_ids=entity_ids,
         restricted_workspace_entity_ids=restricted_entity_ids,
         readable_workspace_ids=readable_workspace_ids,
         unread_only=unread_only, limit=limit, offset=offset,
-    )
-    unread = await count_unread(
-        db,
-        user.entity_id,
-        user.id,
-        entity_ids=entity_ids,
-        restricted_workspace_entity_ids=restricted_entity_ids,
-        readable_workspace_ids=readable_workspace_ids,
     )
     return NotificationListResponse(
         items=[_to_response(n) for n in items],
