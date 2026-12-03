@@ -3,6 +3,9 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
+from httpx import ASGITransport, AsyncClient
+from redis.exceptions import TimeoutError as RedisTimeoutError
 from sqlalchemy import select
 
 from apps.api.routers import nango_webhooks
@@ -11,8 +14,9 @@ from packages.core.services import nango_bootstrap
 
 
 class _FakeAdapter:
-    def __init__(self) -> None:
+    def __init__(self, external_message_id: str | None = "evt-1") -> None:
         self.calls: list[str] = []
+        self.external_message_id = external_message_id
 
     async def parse_inbound(self, cc, *, headers, query, body):
         self.calls.append(cc.id)
@@ -20,7 +24,7 @@ class _FakeAdapter:
             source_id="U123",
             reply_to="D123",
             content="hello",
-            external_message_id="evt-1",
+            external_message_id=self.external_message_id,
             message_type="text",
             sender_name="Tester",
         )
@@ -33,7 +37,9 @@ class _SessionContext:
     async def __aenter__(self):
         return self.db_session
 
-    async def __aexit__(self, *_args):
+    async def __aexit__(self, exc_type, _exc, _traceback):
+        if exc_type is not None:
+            await self.db_session.rollback()
         return False
 
 
@@ -134,10 +140,6 @@ def _patch_nango_dispatch_dependencies(
         lambda: _SessionContext(db_session),
     )
     monkeypatch.setattr(channels, "get_adapter", lambda _channel_type: adapter)
-    async def fake_handle(*_args, **_kwargs):
-        return SimpleNamespace(id="receipt-1")
-
-    monkeypatch.setattr(nango_webhooks, "handle_inbound_message", fake_handle)
     monkeypatch.setattr(
         nango_webhooks.dispatch_inbound_task,
         "delay",
@@ -150,12 +152,16 @@ def _patch_nango_dispatch_dependencies(
     monkeypatch.setattr(db_module, "async_session", lambda: _SessionContext(db_session))
 
 @pytest.mark.asyncio
-async def test_nango_dispatch_passes_durable_receipt_to_worker(db_session, monkeypatch):
+@pytest.mark.parametrize("legacy_receipt", [False, True], ids=["new", "legacy"])
+async def test_nango_dispatch_passes_durable_receipt_to_worker(
+    db_session, monkeypatch, legacy_receipt,
+):
     from packages.core.models.base import generate_ulid
-    from packages.core.models.channel import ChannelConfig
+    from packages.core.models.channel import ChannelConfig, MessageLog
+    from packages.core.services.channel_inbound_receipts import read_dispatch_metadata
 
-    entity_id = "entity-nango-receipt"
-    connection_id = "conn-receipt"
+    entity_id = "entity-nango-receipt-old" if legacy_receipt else "entity-nango-receipt"
+    connection_id = "conn-receipt-old" if legacy_receipt else "conn-receipt"
     config = ChannelConfig(
         id=generate_ulid(),
         entity_id=entity_id,
@@ -166,7 +172,17 @@ async def test_nango_dispatch_passes_durable_receipt_to_worker(db_session, monke
         credentials={},
         status="active",
     )
+    config_id = config.id
     db_session.add(config)
+    if legacy_receipt:
+        db_session.add(MessageLog(
+            entity_id=entity_id,
+            channel_config_id=config_id,
+            direction="inbound",
+            channel_type="slack",
+            external_id="evt-1",
+            status="received",
+        ))
     await db_session.commit()
 
     adapter = _FakeAdapter()
@@ -181,7 +197,20 @@ async def test_nango_dispatch_passes_durable_receipt_to_worker(db_session, monke
     )
 
     assert result["ok"] is True
-    assert calls and calls[0]["inbound_message_log_id"] == "receipt-1"
+    receipt = await db_session.scalar(
+        select(MessageLog).where(MessageLog.channel_config_id == config_id)
+    )
+    if legacy_receipt:
+        assert result["duplicate"] is True
+        assert calls == []
+        assert receipt.status == "received"
+        assert read_dispatch_metadata(receipt.attachments) is None
+    else:
+        publish, = calls
+        assert publish["inbound_message_log_id"] == receipt.id
+        metadata = read_dispatch_metadata(receipt.attachments)
+        assert publish["dispatch_claim_id"] == metadata["claim_id"]
+        assert metadata["published_at"]
 
 
 @pytest.mark.asyncio
@@ -208,7 +237,7 @@ async def test_nango_dispatch_rolls_back_receipt_when_queue_is_unavailable(
     await db_session.commit()
     config_id = config.id
 
-    adapter = _FakeAdapter()
+    adapter = _FakeAdapter(external_message_id=None)
     monkeypatch.setattr(
         nango_webhooks,
         "async_session",
@@ -239,6 +268,97 @@ async def test_nango_dispatch_rolls_back_receipt_when_queue_is_unavailable(
     assert rows == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["publish_timeout", "confirmation_lost"])
+async def test_nango_webhook_retries_the_same_committed_receipt(db_session, monkeypatch, fault):
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.channel import ChannelConfig, MessageLog
+    from packages.core.models.document import Integration
+    from packages.core.models.nango_webhook_event import NangoWebhookEvent
+    from packages.core.services.channel_inbound_receipts import read_dispatch_metadata
+
+    entity_id = "nango-http-retry"
+    connection_id = f"nango-http-retry-{fault}"
+    config_id = generate_ulid()
+    metadata = {"nango": {"connection_id": connection_id}}
+    db_session.add_all([
+        Integration(entity_id=entity_id, provider="slack", config=metadata),
+        ChannelConfig(
+            id=config_id,
+            entity_id=entity_id,
+            channel_type="slack",
+            provider="slack",
+            config=metadata,
+            status="active",
+        ),
+    ])
+    await db_session.commit()
+    monkeypatch.setenv("NANGO_CONNECT_HMAC_KEY", "c" * 64)
+    calls: list[dict] = []
+    _patch_nango_dispatch_dependencies(monkeypatch, db_session, _FakeAdapter())
+    original_mark_published = nango_webhooks.mark_inbound_dispatch_published
+
+    def publish(**kwargs):
+        calls.append(kwargs)
+        if fault == "publish_timeout" and len(calls) == 1:
+            raise RedisTimeoutError("synthetic timeout after possible acceptance")
+
+    async def lose_confirmation(**kwargs):
+        assert await original_mark_published(**kwargs)
+        raise RuntimeError("synthetic error after confirmation commit")
+
+    monkeypatch.setattr(nango_webhooks.dispatch_inbound_task, "delay", publish)
+    if fault == "confirmation_lost":
+        monkeypatch.setattr(nango_webhooks, "mark_inbound_dispatch_published", lose_confirmation)
+
+    receipts = select(MessageLog).where(MessageLog.channel_config_id == config_id)
+    audit_events = select(NangoWebhookEvent).where(
+        NangoWebhookEvent.connection_id == connection_id,
+    )
+    app = FastAPI()
+    app.include_router(nango_webhooks.router)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        request = {
+            "params": {"nango_webhook_token": nango_bootstrap._derive_webhook_token()},
+            "json": {
+                "type": "forward",
+                "provider": "slack",
+                "connectionId": connection_id,
+                "payload": {"event": "message"},
+            },
+        }
+        failed = await client.post("/api/v1/nango/webhook", **request)
+        assert failed.status_code == 503
+        assert failed.json() == {"detail": "Webhook dispatch temporarily unavailable"}
+        first_audit = (await db_session.scalars(audit_events)).one()
+        assert first_audit.processing_status == "unhandled"
+        assert first_audit.processing_detail == "temporary_enqueue_failure"
+        receipt = (await db_session.scalars(receipts)).one()
+        first_publish, = calls
+        assert first_publish["inbound_message_log_id"] == receipt.id
+        first_claim_id = first_publish["dispatch_claim_id"]
+        assert first_claim_id
+        receipt_id = receipt.id
+        if fault == "publish_timeout":
+            assert receipt.status == "received"
+            assert not read_dispatch_metadata(receipt.attachments).get("claim_id")
+        else:
+            assert receipt.status == "queued"
+            assert read_dispatch_metadata(receipt.attachments)["published_at"]
+
+        replay = await client.post("/api/v1/nango/webhook", **request)
+        duplicate = await client.post("/api/v1/nango/webhook", **request)
+        assert replay.status_code == duplicate.status_code == 200
+        assert replay.json()["dispatched"] and duplicate.json()["dispatched"]
+    assert len(calls) == (2 if fault == "publish_timeout" else 1)
+    if fault == "publish_timeout":
+        assert calls[1]["inbound_message_log_id"] == receipt_id
+        assert calls[1]["dispatch_claim_id"] != first_claim_id
+    final_receipt = (await db_session.scalars(receipts)).one()
+    assert final_receipt.id == receipt_id
+    assert read_dispatch_metadata(final_receipt.attachments)["published_at"]
+
+
 def test_nango_036_bare_post_accepts_derived_query_token_without_header(monkeypatch) -> None:
     monkeypatch.setenv("NANGO_CONNECT_HMAC_KEY", "a" * 64)
     monkeypatch.setenv("NANGO_SECRET_KEY", "fresh-nango-secret")
@@ -263,6 +383,48 @@ def test_nango_webhook_token_rejects_non_ascii_value(monkeypatch) -> None:
     monkeypatch.setenv("NANGO_CONNECT_HMAC_KEY", "a" * 64)
 
     assert nango_webhooks._verify_webhook_token("invalid-\N{SNOWMAN}") is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("values", "expected_status"),
+    [
+        pytest.param(("valid",), 200, id="single"),
+        pytest.param(("wrong", "valid"), 403, id="wrong-first"),
+        pytest.param(("valid", "wrong"), 403, id="wrong-last"),
+        pytest.param(("valid", "valid"), 403, id="identical"),
+    ],
+)
+async def test_nango_webhook_rejects_duplicate_authentication_query(
+    db_session, monkeypatch, values, expected_status,
+):
+    from packages.core.models.nango_webhook_event import NangoWebhookEvent
+
+    monkeypatch.setenv("NANGO_CONNECT_HMAC_KEY", "d" * 64)
+    monkeypatch.setattr(nango_webhooks, "async_session", lambda: _SessionContext(db_session))
+    token = nango_bootstrap._derive_webhook_token()
+    assert token
+    before = set((await db_session.scalars(select(NangoWebhookEvent.id))).all())
+    app = FastAPI()
+    app.include_router(nango_webhooks.router)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            "/api/v1/nango/webhook",
+            params=[("nango_webhook_token", token if item == "valid" else "wrong-fixture") for item in values],
+            json={"type": "auth"},
+        )
+    assert response.status_code == expected_status
+    rows = (await db_session.scalars(
+        select(NangoWebhookEvent).where(NangoWebhookEvent.id.not_in(before)),
+    )).all()
+    event, = rows
+    if expected_status == 403:
+        assert response.json() == {"detail": "Bad webhook token"}
+        assert event.processing_status == "rejected"
+        assert set(event.payload) == {"raw_len"}
+    else:
+        assert response.json()["event_id"] == event.id
+        assert event.processing_status == "dispatched"
 
 
 @pytest.mark.asyncio

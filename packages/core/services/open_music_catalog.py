@@ -12,16 +12,20 @@ from __future__ import annotations
 
 import asyncio
 import html
-import ipaddress
 import logging
 import math
 import os
 import re
-import socket
 from dataclasses import asdict, dataclass
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
 import httpx
+
+from packages.core.services.dashboard_http import (
+    DashboardHttpError,
+    create_public_https_transport,
+    resolve_public_https_target,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -614,46 +618,6 @@ async def get_open_music_track(track_id: str) -> OpenMusicTrack:
     raise OpenMusicCatalogUnavailable("Open music track could not be resolved")
 
 
-def _validate_public_audio_url(value: str) -> str:
-    parsed = urlsplit(_clean_text(value))
-    if parsed.scheme.casefold() != "https" or not parsed.hostname or parsed.username or parsed.password:
-        raise OpenMusicDownloadError("Music source must be a public HTTPS URL")
-    try:
-        port = parsed.port
-    except ValueError as exc:
-        raise OpenMusicDownloadError("Music source port is invalid") from exc
-    if port not in {None, 443}:
-        raise OpenMusicDownloadError("Music source must use the standard HTTPS port")
-    hostname = parsed.hostname.rstrip(".").casefold()
-    if hostname in {"localhost", "localhost.localdomain"} or hostname.endswith((".local", ".internal", ".localhost")):
-        raise OpenMusicDownloadError("Private music hosts are not available")
-    try:
-        address = ipaddress.ip_address(hostname)
-    except ValueError:
-        address = None
-    if address is not None and not address.is_global:
-        raise OpenMusicDownloadError("Private music addresses are not available")
-    return value
-
-
-async def _resolve_public_audio_host(url: str) -> None:
-    hostname = urlsplit(url).hostname or ""
-    try:
-        results = await asyncio.to_thread(socket.getaddrinfo, hostname, 443, type=socket.SOCK_STREAM)
-    except OSError as exc:
-        raise OpenMusicDownloadError("Music source could not be resolved") from exc
-    addresses = {str(item[4][0]) for item in results if item and len(item) > 4 and item[4]}
-    if not addresses:
-        raise OpenMusicDownloadError("Music source did not resolve")
-    for raw in addresses:
-        try:
-            address = ipaddress.ip_address(raw)
-        except ValueError as exc:
-            raise OpenMusicDownloadError("Music source resolved unexpectedly") from exc
-        if not address.is_global:
-            raise OpenMusicDownloadError("Music source resolved to a private network")
-
-
 def _audio_extension(content_type: str, url: str) -> str:
     normalized = content_type.split(";", 1)[0].strip().casefold()
     by_mime = {
@@ -682,21 +646,34 @@ async def download_open_music_track(
 ) -> DownloadedOpenMusic:
     current_url = track.preview_url
     allowed_hosts = OPEN_MUSIC_DOWNLOAD_HOSTS.get(track.catalog)
+    cookies = httpx.Cookies()
     try:
-        async with httpx.AsyncClient(
-            timeout=httpx.Timeout(90.0, connect=10.0),
-            follow_redirects=False,
-            trust_env=False,
-            headers={"Accept": "audio/*,application/octet-stream", "User-Agent": OPEN_MUSIC_USER_AGENT},
-        ) as client:
-            for redirect_index in range(MAX_OPEN_MUSIC_REDIRECTS + 1):
-                current_url = _validate_public_audio_url(current_url)
-                if allowed_hosts is not None and (
-                    (urlsplit(current_url).hostname or "").rstrip(".").casefold() not in allowed_hosts
-                ):
-                    raise OpenMusicDownloadError("Music source left the catalog's download host")
-                await _resolve_public_audio_host(current_url)
+        for redirect_index in range(MAX_OPEN_MUSIC_REDIRECTS + 1):
+            endpoint = await resolve_public_https_target(current_url)
+            current_url = endpoint.url
+            if allowed_hosts is not None and endpoint.hostname not in allowed_hosts:
+                raise OpenMusicDownloadError("Music source left the catalog's download host")
+            # Resolve and pin each hop separately; validating DNS before an
+            # ordinary client request would allow a second, private answer.
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(90.0, connect=10.0),
+                follow_redirects=False,
+                trust_env=False,
+                transport=create_public_https_transport(endpoint),
+                cookies=cookies,
+                headers={
+                    "Accept": "audio/*,application/octet-stream",
+                    "Accept-Encoding": "identity",
+                    "User-Agent": OPEN_MUSIC_USER_AGENT,
+                },
+            ) as client:
                 async with client.stream("GET", current_url) as response:
+                    # httpx decodes before aiter_bytes yields chunks. Reject
+                    # compressed responses before reading any body bytes so
+                    # decompression cannot outrun the streamed size limit.
+                    if response.headers.get("content-encoding", "").strip().casefold() not in {"", "identity"}:
+                        raise OpenMusicDownloadError("Compressed music responses are not accepted")
+                    cookies = client.cookies
                     if response.is_redirect:
                         if redirect_index >= MAX_OPEN_MUSIC_REDIRECTS:
                             raise OpenMusicDownloadError("Music source redirected too many times")
@@ -734,6 +711,8 @@ async def download_open_music_track(
                     )
     except OpenMusicCatalogError:
         raise
+    except DashboardHttpError as exc:
+        raise OpenMusicDownloadError("Music source must be a public HTTPS URL") from exc
     except httpx.HTTPError as exc:
         raise OpenMusicDownloadError(
             f"Music file could not be downloaded (source {_http_failure_reason(exc)})",

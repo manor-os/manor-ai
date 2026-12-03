@@ -30,10 +30,20 @@ from fastapi import APIRouter, HTTPException, Request
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 
+from packages.core.constants.channels import uses_durable_inbound_receipt
 from packages.core.database import async_session
 from packages.core.models.channel import ChannelConfig, MessageLog
 from packages.core.models.document import Integration
 from packages.core.models.nango_webhook_event import NangoWebhookEvent
+from packages.core.services.channel_inbound_receipts import (
+    WEBHOOK_ROUTER_SOURCE,
+    InboundDispatchClaimOutcome,
+    claim_inbound_dispatch,
+    mark_inbound_dispatch_published,
+    read_dispatch_metadata,
+    release_inbound_dispatch_claim,
+    write_dispatch_metadata,
+)
 from packages.core.services.channel_service import handle_inbound_message
 from packages.core.services.nango_bootstrap import _derive_webhook_token
 from packages.core.tasks.channel_tasks import dispatch_inbound_task
@@ -59,7 +69,8 @@ def _verify_webhook_token(token: Optional[str]) -> bool:
 async def nango_webhook(request: Request) -> dict:
     body = await request.body()
 
-    if not _verify_webhook_token(request.query_params.get("nango_webhook_token")):
+    tokens = request.query_params.getlist("nango_webhook_token")
+    if len(tokens) != 1 or not _verify_webhook_token(tokens[0]):
         # Log the rejection too so admins can see token mismatches
         # while debugging webhook setup.
         async with async_session() as db:
@@ -143,6 +154,12 @@ async def nango_webhook(request: Request) -> dict:
         inner_payload=inner_payload,
         envelope=envelope,
     )
+    if handled.get("retryable_enqueue"):
+        try:
+            await _mark_status(evt_id, "unhandled", "temporary_enqueue_failure")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not record Nango enqueue failure (%s)", type(exc).__name__)
+        raise HTTPException(503, "Webhook dispatch temporarily unavailable")
     if handled.get("ok"):
         await _mark_status(
             evt_id, "dispatched",
@@ -202,6 +219,48 @@ async def _apply_auth_outcome(integration_id: str, *, success: bool, envelope: d
             reason = str(error.get("type") or envelope.get("operation") or "auth_failed")
             row.config = open_incident(config, reason=reason, now=datetime.now(timezone.utc))
         await db.commit()
+
+
+async def _publish_nango_receipt(receipt_id: str, external_id: str, dispatch: dict) -> bool:
+    """Publish a committed receipt through the shared, fenced claim."""
+    try:
+        claim = await claim_inbound_dispatch(
+            config_id=dispatch["channel_config_id"],
+            channel_type=dispatch["channel_type"],
+            external_id=external_id,
+            expected_receipt_id=receipt_id,
+            session_factory=async_session,
+        )
+        if claim.outcome in (
+            InboundDispatchClaimOutcome.ALREADY_PUBLISHED,
+            InboundDispatchClaimOutcome.PROCESSED,
+            InboundDispatchClaimOutcome.FAILED,
+        ):
+            return True
+        if not claim.acquired or not claim.claim_id:
+            return False
+
+        try:
+            dispatch_inbound_task.delay(
+                **dispatch, inbound_message_log_id=receipt_id, dispatch_claim_id=claim.claim_id,
+            )
+        except Exception:  # noqa: BLE001
+            # Release only an unpublished claim whose worker has not started.
+            # Any copy of the old task then fails the worker's claim fence.
+            await release_inbound_dispatch_claim(
+                message_log_id=receipt_id,
+                claim_id=claim.claim_id,
+                session_factory=async_session,
+            )
+            raise
+        return await mark_inbound_dispatch_published(
+            message_log_id=receipt_id,
+            claim_id=claim.claim_id,
+            session_factory=async_session,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Could not confirm Nango inbound publish (%s)", type(exc).__name__)
+        return False
 
 
 # Map Nango provider keys → Manor channel adapter type. Add rows here
@@ -330,21 +389,35 @@ async def _try_dispatch_to_channel(
     if not parsed:
         return {"ok": False, "reason": f"{channel_type} adapter rejected payload"}
 
-    # Mirror the canonical pipeline: log → dispatch. Keep both operations in
-    # one transaction so a broker failure rolls the receipt back and lets the
-    # provider retry the event instead of treating it as already handled.
-    inbound_log = None
+    config_id = target_cc.id
+    external_id = parsed.external_message_id
+    durable_id = (
+        uses_durable_inbound_receipt(channel_type)
+        and isinstance(external_id, str)
+        and bool(external_id.strip())
+    )
+    dispatch = {
+        "entity_id": target_cc.entity_id,
+        "channel_config_id": config_id,
+        "channel_type": channel_type,
+        "sender_id": parsed.source_id,
+        "sender_name": parsed.sender_name,
+        "chat_id": parsed.reply_to,
+        "content": parsed.content,
+    }
+    outcome = {"ok": True, "channel_type": channel_type, "channel_config_id": config_id}
+    durable_receipt_id = None
     try:
         async with async_session() as db:
             inbound_log = await handle_inbound_message(
                 db,
-                entity_id=target_cc.entity_id,
-                channel_config_id=target_cc.id,
+                entity_id=dispatch["entity_id"],
+                channel_config_id=config_id,
                 payload={
                     "from": parsed.source_id,
                     "to": parsed.reply_to,
                     "content": parsed.content,
-                    "message_id": parsed.external_message_id,
+                    "message_id": external_id,
                     "channel_type": channel_type,
                     "metadata": {
                         "message_type": parsed.message_type,
@@ -353,49 +426,60 @@ async def _try_dispatch_to_channel(
                     },
                 },
             )
-            try:
-                dispatch_inbound_task.delay(
-                    entity_id=target_cc.entity_id,
-                    channel_config_id=target_cc.id,
-                    channel_type=channel_type,
-                    sender_id=parsed.source_id,
-                    sender_name=parsed.sender_name,
-                    chat_id=parsed.reply_to,
-                    content=parsed.content,
-                    inbound_message_log_id=inbound_log.id if inbound_log is not None else None,
+            if (
+                durable_id
+                and inbound_log is not None
+                and inbound_log.channel_type == channel_type
+                and inbound_log.external_id == external_id
+            ):
+                # Commit before sending so an ambiguously accepted publish
+                # always refers to a real row, even if the provider retries.
+                inbound_log.attachments = write_dispatch_metadata(
+                    inbound_log.attachments,
+                    source=WEBHOOK_ROUTER_SOURCE,
+                    nango_webhook=True,
                 )
-            except Exception:  # noqa: BLE001
-                await db.rollback()
-                logger.exception("nango webhook: failed to enqueue inbound %s", channel_type)
-                return {"ok": False, "reason": "failed to enqueue inbound dispatch"}
+                durable_receipt_id = inbound_log.id
+            else:
+                try:
+                    dispatch_inbound_task.delay(
+                        **dispatch,
+                        inbound_message_log_id=inbound_log.id if inbound_log is not None else None,
+                    )
+                except Exception:  # noqa: BLE001
+                    await db.rollback()
+                    logger.exception("nango webhook: failed to enqueue inbound %s", channel_type)
+                    return {"ok": False, "reason": "failed to enqueue inbound dispatch"}
             await db.commit()
     except IntegrityError:
-        # Provider retries are acknowledged after the durable receipt already
-        # exists; only the original receipt may enqueue an agent turn.
+        # Only receipts created by this path can be resumed here. Older or
+        # native receipts might already have an implicitly claimed task.
         async with async_session() as db:
-            duplicate_id = await db.scalar(
-                select(MessageLog.id).where(
-                    MessageLog.channel_config_id == target_cc.id,
+            duplicate = await db.scalar(
+                select(MessageLog).where(
+                    MessageLog.channel_config_id == config_id,
                     MessageLog.direction == "inbound",
                     MessageLog.channel_type == channel_type,
-                    MessageLog.external_id == parsed.external_message_id,
+                    MessageLog.external_id == external_id,
                 )
             )
-        if duplicate_id is not None:
-            return {
-                "ok": True,
-                "channel_type": channel_type,
-                "channel_config_id": target_cc.id,
-                "duplicate": True,
-            }
-        logger.exception("nango webhook: failed to log inbound %s", channel_type)
-        return {"ok": False, "reason": "failed to persist inbound receipt"}
+            if duplicate is None:
+                logger.exception("nango webhook: failed to log inbound %s", channel_type)
+                return {"ok": False, "reason": "failed to persist inbound receipt"}
+            metadata = read_dispatch_metadata(duplicate.attachments) or {}
+            if (
+                not durable_id
+                or metadata.get("source") != WEBHOOK_ROUTER_SOURCE
+                or metadata.get("nango_webhook") is not True
+            ):
+                return {**outcome, "duplicate": True}
+            durable_receipt_id = duplicate.id
     except Exception:  # noqa: BLE001
         logger.exception("nango webhook: failed to log inbound %s", channel_type)
         return {"ok": False, "reason": "failed to persist inbound receipt"}
 
-    return {
-        "ok": True,
-        "channel_type": channel_type,
-        "channel_config_id": target_cc.id,
-    }
+    if durable_receipt_id and not await _publish_nango_receipt(
+        durable_receipt_id, external_id, dispatch,
+    ):
+        return {"ok": False, "retryable_enqueue": True}
+    return outcome

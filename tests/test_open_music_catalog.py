@@ -1,11 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import gzip
+import ipaddress
 import json
+from pathlib import Path
+import socket
+import ssl
+from tempfile import TemporaryDirectory
 import time
 
+import httpcore
 import httpx
 import pytest
+from httpcore._backends.auto import AutoBackend
 
 from packages.core.services import open_music_catalog as catalog
 
@@ -369,10 +377,9 @@ async def test_commons_track_id_round_trips_to_its_catalog(monkeypatch, track_ca
 
 @pytest.mark.asyncio
 async def test_commons_download_stays_on_the_wikimedia_upload_host(monkeypatch, tmp_path):
-    async def public_host(_url):
-        return None
-
-    monkeypatch.setattr(catalog, "_resolve_public_audio_host", public_host)
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, **_: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+    ])
     track = catalog.normalize_commons_track(_commons_page(7))
 
     def handler(request: httpx.Request):
@@ -381,7 +388,7 @@ async def test_commons_download_stays_on_the_wikimedia_upload_host(monkeypatch, 
             return httpx.Response(302, headers={"location": "https://upload.wikimedia.org/mirror/Track_7.mp3"})
         return httpx.Response(200, content=b"ID3music", headers={"content-type": "audio/mpeg"})
 
-    _mock_http(monkeypatch, handler)
+    monkeypatch.setattr(catalog, "create_public_https_transport", lambda _: httpx.MockTransport(handler))
     downloaded = await catalog.download_open_music_track(track, str(tmp_path / "ok"), max_bytes=1024)
     assert (downloaded.file_size, downloaded.extension) == (8, "mp3")
 
@@ -389,6 +396,147 @@ async def test_commons_download_stays_on_the_wikimedia_upload_host(monkeypatch, 
         assert request.url.host == "upload.wikimedia.org"
         return httpx.Response(302, headers={"location": "https://elsewhere.example.com/Track_7.mp3"})
 
-    _mock_http(monkeypatch, off_host)
+    monkeypatch.setattr(catalog, "create_public_https_transport", lambda _: httpx.MockTransport(off_host))
     with pytest.raises(catalog.OpenMusicDownloadError, match="download host"):
         await catalog.download_open_music_track(track, str(tmp_path / "bad"), max_bytes=1024)
+
+
+@pytest.mark.asyncio
+async def test_music_download_pins_validated_addresses_across_redirects(monkeypatch, tmp_path):
+    dns_calls = []
+    connections = []
+    requests = []
+    tls_hosts = []
+    closed = []
+    responses = iter([
+        b"HTTP/1.1 302 Found\r\nLocation: https://assets.example.com/final.mp3\r\n"
+        b"Set-Cookie: music=fixture; Domain=example.com; Path=/\r\nContent-Length: 0\r\n\r\n",
+        b"HTTP/1.1 200 OK\r\nContent-Type: audio/mpeg\r\nContent-Length: 3\r\n\r\nmp3",
+    ])
+
+    def rebinding_dns(host, port, **_kwargs):
+        dns_calls.append((host, port))
+        address = "93.184.216.34" if dns_calls.count((host, port)) == 1 else "127.0.0.1"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
+
+    class Stream(httpcore.AsyncMockStream):
+        async def write(self, buffer, timeout=None):
+            requests.append(buffer)
+
+        async def start_tls(self, ssl_context, server_hostname=None, timeout=None):
+            assert ssl_context.check_hostname is True
+            assert ssl_context.verify_mode == ssl.CERT_REQUIRED
+            tls_hosts.append(server_hostname)
+            return self
+
+        async def aclose(self):
+            closed.append(True)
+            await super().aclose()
+
+    class NetworkBoundary:
+        async def connect_tcp(self, host, port, **_kwargs):
+            try:
+                ipaddress.ip_address(host)
+                address = host
+            except ValueError:
+                # Model the resolver used by an unpinned transport: its second
+                # answer is private, without opening any real socket.
+                address = rebinding_dns(host, port)[0][4][0]
+            connections.append((address, port))
+            return Stream([next(responses)])
+
+    async def unpinned_connect(_self, host, port, **kwargs):
+        return await NetworkBoundary().connect_tcp(host, port, **kwargs)
+
+    monkeypatch.setattr(socket, "getaddrinfo", rebinding_dns)
+    monkeypatch.setattr(httpcore, "AnyIOBackend", NetworkBoundary)
+    monkeypatch.setattr(AutoBackend, "connect_tcp", unpinned_connect)
+    destination = tmp_path / "music.mp3"
+    result = await catalog.download_open_music_track(
+        catalog.normalize_open_music_track(_track_payload()), str(destination), max_bytes=10,
+    )
+
+    assert dns_calls == [("cdn.example.com", 443), ("assets.example.com", 443)]
+    assert connections == [("93.184.216.34", 443), ("93.184.216.34", 443)]
+    assert tls_hosts == ["cdn.example.com", "assets.example.com"]
+    assert b"Host: cdn.example.com\r\n" in b"".join(requests)
+    assert b"Host: assets.example.com\r\n" in b"".join(requests)
+    assert b"Cookie: music=fixture\r\n" in b"".join(requests)
+    assert len(closed) == 2
+    assert destination.read_bytes() == b"mp3"
+    assert result == catalog.DownloadedOpenMusic(3, "audio/mpeg", "mp3")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redirect", [
+    "http://cdn.example.com/track.mp3",
+    "https://127.0.0.1/track.mp3",
+    "https://private.example.com/track.mp3",
+])
+async def test_music_download_revalidates_redirect_target(monkeypatch, tmp_path, redirect):
+    requested = []
+
+    def resolve(host, port, **_kwargs):
+        address = "10.0.0.4" if host == "private.example.com" else "93.184.216.34"
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port))]
+
+    def response(request):
+        requested.append(str(request.url))
+        return httpx.Response(302, headers={"location": redirect})
+
+    monkeypatch.setattr(socket, "getaddrinfo", resolve)
+    monkeypatch.setattr(catalog, "create_public_https_transport", lambda _: httpx.MockTransport(response))
+    destination = tmp_path / "music.mp3"
+    with pytest.raises(catalog.OpenMusicDownloadError, match="public HTTPS"):
+        await catalog.download_open_music_track(
+            catalog.normalize_open_music_track(_track_payload()), str(destination), max_bytes=10,
+        )
+    assert requested == ["https://cdn.example.com/track.mp3"]
+    assert not destination.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["declared-size", "streamed-size", "cancelled", "encoded-response"])
+async def test_music_download_closes_stream_on_limit_or_cancellation(monkeypatch, tmp_path, failure):
+    closed = []
+    body_reads = []
+    accept_encoding = []
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            body_reads.append(True)
+            yield gzip.compress(b"audio") if failure == "encoded-response" else b"audio"
+            if failure == "cancelled":
+                raise asyncio.CancelledError
+
+        async def aclose(self):
+            closed.append(True)
+
+    def response(request):
+        accept_encoding.append(request.headers.get("accept-encoding"))
+        headers = {"content-type": "audio/mpeg"}
+        if failure == "declared-size":
+            headers["content-length"] = "5"
+        if failure == "encoded-response":
+            headers["content-encoding"] = "gzip"
+        return httpx.Response(200, headers=headers, stream=Body())
+
+    monkeypatch.setattr(socket, "getaddrinfo", lambda host, port, **_: [
+        (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
+    ])
+    monkeypatch.setattr(catalog, "create_public_https_transport", lambda _: httpx.MockTransport(response))
+    error = asyncio.CancelledError if failure == "cancelled" else catalog.OpenMusicDownloadError
+    # The API route owns a TemporaryDirectory around the download. Preserve
+    # cancellation propagation and close both the stream and file so its
+    # existing cleanup can remove partial downloads.
+    with TemporaryDirectory(dir=tmp_path) as temporary:
+        destination = Path(temporary) / "track.download"
+        with pytest.raises(error):
+            await catalog.download_open_music_track(
+                catalog.normalize_open_music_track(_track_payload()), str(destination), max_bytes=4,
+            )
+        assert closed == [True]
+        if failure == "encoded-response":
+            assert body_reads == []
+            assert accept_encoding == ["identity"]
+    assert not destination.exists()

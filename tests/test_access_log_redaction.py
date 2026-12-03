@@ -92,6 +92,7 @@ def test_redacts_sensitive_query_values_from_log_record_args():
     assert "tab=goals" in rendered
 
 
+@pytest.mark.parametrize("cached_traceback", [False, True], ids=["exc-info", "exc-text"])
 @pytest.mark.parametrize(
     ("path", "secret", "redacted_query", "context"),
     [
@@ -103,7 +104,13 @@ def test_redacts_sensitive_query_values_from_log_record_args():
     ],
     ids=["websocket", "group-download"],
 )
-def test_uvicorn_access_formatter_keeps_required_arguments_after_redaction(path, secret, redacted_query, context):
+def test_uvicorn_access_formatter_keeps_required_arguments_after_redaction(
+    path, secret, redacted_query, context, cached_traceback,
+):
+    try:
+        raise ValueError("password=access-exception-secret")
+    except ValueError:
+        exc_info = sys.exc_info()
     record = logging.LogRecord(
         name="uvicorn.access",
         level=logging.INFO,
@@ -117,8 +124,11 @@ def test_uvicorn_access_formatter_keeps_required_arguments_after_redaction(path,
             "1.1",
             200,
         ),
-        exc_info=None,
+        exc_info=exc_info,
     )
+    if cached_traceback:
+        record.exc_text = logging.Formatter().formatException(exc_info)
+    record.stack_info = "client_secret=access-stack-secret"
 
     assert SensitiveQueryStringFilter().filter(record) is True
 
@@ -130,6 +140,9 @@ def test_uvicorn_access_formatter_keeps_required_arguments_after_redaction(path,
     assert context in rendered
     assert "GET" in rendered
     assert "200 OK" in rendered
+    assert "ValueError" in rendered
+    assert "access-exception-secret" not in rendered
+    assert "access-stack-secret" not in rendered
 
 
 def test_filter_installed_on_uvicorn_websocket_logger():
@@ -155,6 +168,26 @@ def test_filter_redacts_rendered_format_arguments(message, arguments):
     assert "<redacted>" in rendered
     if "count=" in message:
         assert "count=0007" in rendered
+
+
+def test_payment_provider_diagnostics_redact_bare_stripe_secrets():
+    credentials = (
+        "sk_test_" + "SyntheticCase000001",
+        "sk_live_" + "SyntheticCase000002",
+        "whsec_" + "SyntheticCase000003",
+    )
+    diagnostic = "Provider rejected " + ", ".join(credentials) + " for pi_synthetic"
+
+    assert redact_sensitive_log_text(diagnostic) == (
+        "Provider rejected <redacted>, <redacted>, <redacted> for pi_synthetic"
+    )
+    record = logging.LogRecord(
+        "billing", logging.ERROR, __file__, 1, "Failure: %s", (diagnostic,), None
+    )
+    assert SensitiveQueryStringFilter().filter(record)
+    assert record.getMessage() == (
+        "Failure: Provider rejected <redacted>, <redacted>, <redacted> for pi_synthetic"
+    )
 
 
 def test_filter_redacts_traceback_and_stack_info():
