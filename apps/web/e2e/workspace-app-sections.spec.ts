@@ -79,7 +79,7 @@ test("idle outputs discover new results without page activity and pause while hi
   });
   await page.goto("/e2e/fixtures/workspace-app-pane.html");
   await expect.poll(() => reads).toBe(1);
-  await expect(app(page).getByRole("region", { name: "Functions" })).toBeVisible();
+  await expect(app(page).locator(".workspace-app-view__banner-primary")).toBeVisible();
   await expect(app(page).getByRole("region", { name: "Recent outputs" })).toHaveCount(0);
 
   // A scheduler or another client creates a result; this page gets no event.
@@ -165,14 +165,17 @@ test("default App page shows pending decisions and recent outputs after its acti
   await expect(outputs.locator(".workspace-app-outputs__stages i.is-done")).toHaveCount(1);
   await expect(outputs.getByRole("link", { name: "linkedin · Launch post ↗" })).toHaveAttribute("href", "https://www.linkedin.com/feed/update/1");
   await expect(outputs.getByText("Not verified yet")).toBeVisible();
-  // The four zones, always in this order: notices, functions, data, outputs.
+  // The brand cover first, then the zones in their order: notices, data, outputs. The cover
+  // holds the only function, so no functions zone is left.
   const order = await app(page).locator("section[aria-label]").evaluateAll(
     (nodes) => nodes.map((node) => node.getAttribute("aria-label")),
   );
-  expect(order.indexOf("Needs you")).toBeLessThan(order.indexOf("Functions"));
-  expect(order.indexOf("Functions")).toBeLessThan(order.indexOf("Key metrics"));
+  expect(order.indexOf("Needs you")).toBeGreaterThan(0);
+  expect(order).not.toContain("Functions");
+  expect(order.indexOf("Needs you")).toBeLessThan(order.indexOf("Key metrics"));
   expect(order.indexOf("Key metrics")).toBeLessThan(order.indexOf("Recent outputs"));
-  await expect(app(page).getByRole("region", { name: "Functions" }).locator(".workspace-app-view__hero")).toHaveCount(1);
+  // The main function sits on the brand cover above the zones, once.
+  await expect(app(page).locator(".workspace-app-view__banner-primary")).toHaveCount(1);
   await app(page).screenshot({ path: testInfo.outputPath("workspace-app-sections.png"), animations: "disabled" });
 
   // Decisions now open the shared review card in a dialog within the App.

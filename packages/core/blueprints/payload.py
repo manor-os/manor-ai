@@ -667,9 +667,17 @@ def _validate_scheduled_jobs(recipe: dict[str, Any]) -> None:
                 if isinstance(target, dict)
                 else ""
             ).strip()
-            if not service_key:
+            # A Job is run by one service's Agent, or by the Workspace's own
+            # main Agent (what chat saves for "remind me every Friday").
+            main_agent = target.get("main_agent") if isinstance(target, dict) else None
+            if main_agent is not None and not isinstance(main_agent, bool):
+                raise PayloadError(f"{path}.execution_target.main_agent must be a boolean")
+            if service_key and main_agent:
+                raise PayloadError(f"{path} names both a service and the main Agent")
+            if not service_key and not main_agent:
                 raise PayloadError(
-                    f"{path} requires a portable Agent service_key target"
+                    f"{path} requires a portable Agent target: execution_target.service_key, "
+                    "or main_agent: true for the Workspace's main Agent"
                 )
         if job.get("agent_id"):
             raise PayloadError(

@@ -48,18 +48,21 @@ function mix(color: Rgb, toward: Rgb, amount: number): Rgb {
 }
 
 /** ``accent`` moved toward black (on a light panel) or white (on a dark one)
- *  until it reads at 4.5:1 against that panel. */
-export function readableAccent(accent: string, dark: boolean): string {
+ *  until it reads at ``ratio`` (4.5:1 by default) against that panel. */
+export function readableAccent(accent: string, dark: boolean, ratio = 4.5): string {
   const start = parseHex(accent);
   if (!start) return accent;
   const panel = dark ? DARK_PANEL : LIGHT_PANEL;
   const target: Rgb = dark ? [255, 255, 255] : [0, 0, 0];
   for (let step = 0; step <= 20; step += 1) {
     const candidate = toHex(mix(start, target, step / 20));
-    if (contrastRatio(candidate, panel) >= 4.5) return candidate;
+    if (contrastRatio(candidate, panel) >= ratio) return candidate;
   }
   return toHex(target);
 }
+
+// The shop's colour for what a page reads out (numbers, attention marks): deep enough to read as text.
+const STRONG_ACCENT_CONTRAST = 7;
 
 function rgba(hex: string, alpha: number): string {
   const rgb = parseHex(hex) ?? [0, 0, 0];
@@ -90,15 +93,13 @@ export function appThemeStyle(theme: AppTheme | null | undefined, appearanceDark
       "--accent-soft": rgba(accent, dark ? 0.16 : 0.1),
       "--accent-soft-border": rgba(accent, dark ? 0.28 : 0.22),
       "--accent-ring": rgba(accent, 0.24),
+      "--app-accent-strong": readableAccent(theme.accent, dark, STRONG_ACCENT_CONTRAST),
     });
     const hue = accentHue(parseHex(theme.accent)!);
     if (hue !== null) {
       style["--app-cover-hue"] = String(hue);
       style["--app-cover-accent"] = String((hue + 346) % 360);
       style["--app-cover-saturation"] = "48%";
-    }
-    if (theme.surface === "tinted") {
-      style["--app-surface-tint"] = rgba(accent, dark ? 0.1 : 0.06);
     }
   }
   return style;

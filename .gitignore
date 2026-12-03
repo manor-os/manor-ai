@@ -30,6 +30,7 @@ build/
 node_modules/
 .tmp-npm-cache/
 apps/web/dist/
+apps/web/dist-shot/
 docs-site/.docusaurus/
 docs-site/build/
 .next/

@@ -47,7 +47,8 @@ export function formatWorkspaceStatValue(
   const formatted = number.toLocaleString(undefined, { maximumFractionDigits });
   if (stat.value_type === "percent") return `${formatted}%`;
   if (stat.value_type === "currency") return `${stat.unit || ""}${formatted}`;
-  return stat.unit ? `${formatted} ${stat.unit}` : formatted;
+  // "count" is the stored word for a plain number: shown, it read "25,500 count".
+  return stat.unit && stat.unit !== "count" ? `${formatted} ${stat.unit}` : formatted;
 }
 
 export function workspaceStatAssessmentNote(stat: WorkspaceStatDefinition): string | null {

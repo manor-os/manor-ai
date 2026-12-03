@@ -165,6 +165,11 @@ class WorkflowDesignContext:
                       for row in candidate["automations"] if row.get("workflow") not in known)
         errors.extend(_scheduled_twice(fields["workflows"], candidate["automations"], self.scheduled_jobs))
         errors.extend(self.spec_issues(fields))
+        # A Flow's name titles its runs and results on the App page ("daily_operations_report", bakery 2026-11-20).
+        errors.extend(
+            f"workflows.{row['slug']}: name {row.get('name')!r} is an identifier; give it the name a person reads, "
+            "in the Workspace's language (\"经营日报\")"
+            for row in normalized if _IDENTIFIER.fullmatch(str(row.get("name") or row["slug"])))
         return (None if errors else candidate), errors, warnings
 
     def spec_issues(self, fields: dict[str, Any]) -> list[str]:
@@ -177,6 +182,7 @@ class WorkflowDesignContext:
         stat_keys = {row["key"] for row in fields["stats"]}
         issues.extend(f"the spec's Stat {row['key']!r} is not recorded by any Workflow"
                       for row in self.spec.get("stats") or [] if row.get("workflow") and row["key"] not in stat_keys)
+        issues.extend(_record_reading_issues(self.spec.get("workflows") or [], fields["workflows"]))
         by_slug = {row["slug"]: row for row in fields["workflows"]}
         for planned in self.spec.get("workflows") or []:
             pending = {slug for slug in slugs if slug == planned["slug"] or slug.startswith(f"{planned['slug']}_")}
@@ -412,6 +418,47 @@ def logic_step_issues(workflows: list[dict[str, Any]], *, checked: set[str] | No
 
 # Field names that hold a file, a decision log, or a moment the run reached.
 _FILE_FIELD = re.compile(r"(?:^|_)(?:file|doc|document)(?:_id)?$")
+def _project_types(workflows: list[dict[str, Any]], slug: str, operations: set[str]) -> set[str]:
+    """The project types a planned Workflow's built Flows (``slug`` or ``slug_<part>``) touch with ``operations``."""
+    return {str((step.get("config") or {}).get("project_type") or "")
+            for row in workflows if row["slug"] == slug or row["slug"].startswith(f"{slug}_")
+            for step in row.get("steps") or []
+            if step.get("type") == "workflow_project"
+            and str((step.get("config") or {}).get("operation") or "") in operations} - {""}
+
+
+def _record_reading_issues(planned: list[dict[str, Any]], workflows: list[dict[str, Any]]) -> list[str]:
+    """A planned record collection saves records, and a Workflow that reads it reads them.
+
+    Bakery 2026-11-20: the figures the owner pasted stayed in a chat, and the
+    scheduled report searched for them for twenty rounds and recorded nothing.
+    """
+    issues = []
+    for row in planned:
+        if row.get("keeps_records") and not _project_types(workflows, row["slug"], {"create"}):
+            issues.append(f"the spec's Workflow {row['slug']!r} keeps records, and none of its Flows saves one: "
+                          "build it with wf_pattern_record_collection")
+        # The entry a person opens says so: a schedule is not asked of it, and its records are a log, not dated work.
+        unmarked = sorted(
+            flow["slug"] for flow in workflows
+            if row.get("keeps_records") and (flow["slug"] == row["slug"] or flow["slug"].startswith(f"{row['slug']}_"))
+            and any(step.get("type") == "workflow_project" and (step.get("config") or {}).get("operation") == "create"
+                    for step in flow.get("steps") or [] if isinstance(step, dict))
+            and not (flow.get("binding_config") or {}).get("started_by_person"))
+        if unmarked:
+            issues.append(f"{', '.join(unmarked)} saves the records a person enters: keep how they start it in "
+                          "binding_config:{started_by_person:'<their words>'}, as wf_pattern_record_collection does")
+        for read in row.get("reads") or []:
+            kept = _project_types(workflows, read, {"create"})
+            if kept and not kept & _project_types(workflows, row["slug"], {"list", "get"}):
+                issues.append(f"the spec's Workflow {row['slug']!r} reads the records of {read!r} "
+                              f"({', '.join(sorted(kept))}) and no step of it reads them: build it with "
+                              f"wf_pattern_report_stat and records_type {sorted(kept)[0]!r}")
+    return issues
+
+
+# A machine name (snake_case, no spaces), not one a person reads.
+_IDENTIFIER = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)+")
 _FILES_FIELD = re.compile(r"(?:^|_)(?:(?:files|docs|documents)(?:_ids?)?|(?:file|doc|document)_ids)$")
 _HISTORY_FIELD = re.compile(r"(?:^|_)history$")
 _MOMENT_FIELD = re.compile(r"(?:_at|timestamp|_time)$")
@@ -637,6 +684,27 @@ def _build_pattern(context: WorkflowDesignContext, library: dict[str, dict[str, 
     slug = _text(args, "slug")
     if not slug:
         return {"ok": False, "errors": ["slug is required: a snake_case prefix for the pattern's Workflows"]}, None
+    # The plan's checks find a Workflow by its slug; one built under another name fails them only at submit,
+    # and renaming it then cost a confirmed plan its build (bakery, 2026-11-20: store_records vs store_daily_records).
+    # Helper Flows may carry other names; the record collections and Stat reports the plan names may not.
+    pinned = {"wf_pattern_record_collection": lambda row: bool(row.get("keeps_records")),
+              "wf_pattern_report_stat": lambda row: bool(row.get("stat_keys"))}.get(name)
+    planned = [str(row.get("slug") or "") for row in (context.spec or {}).get("workflows") or []
+               if pinned and pinned(row) and row.get("slug")]
+    if planned and not any(slug == row or slug.startswith(f"{row}_") for row in planned):
+        return {"ok": False, "errors": [
+            f"slug {slug!r} names none of the plan's Workflows this pattern builds: use its planned slug "
+            f"({', '.join(planned)})"]}, None
+    # A list a pattern requires is what it is built from: given empty, its steps would be about nothing
+    # (a report that records no Stat wrote "For each of , follow its rubric" into a Flow).
+    parameters = next((tool["function"]["parameters"] for tool in WORKFLOW_DESIGNER_TOOL_SCHEMAS
+                       if tool["function"]["name"] == name), {})
+    empty = [key for key in parameters.get("required", [])
+             if (parameters.get("properties") or {}).get(key, {}).get("type") == "array" and not args.get(key)]
+    if empty:
+        return {"ok": False, "errors": [
+            f"{name} needs at least one of {', '.join(empty)}: with none this pattern has nothing to build; "
+            "use another pattern or write the Workflow's steps yourself"]}, None
     try:
         if name == "wf_pattern_content_calendar":
             item, period = _text(args, "item_word", "item"), _text(args, "period_word", "period")
@@ -712,7 +780,7 @@ def _build_pattern(context: WorkflowDesignContext, library: dict[str, dict[str, 
                 slug=slug, name=_text(args, "name", "Weekly report"), service_key=_text(args, "service_key"),
                 prompt=_text(args, "prompt"), stats=[row for row in args.get("stats") or [] if isinstance(row, dict)],
                 cron_expr=_text(args, "cron_expr", "0 9 * * 1"), timezone=_text(args, "timezone", "UTC"),
-                report_word=_text(args, "report_word", "report"),
+                report_word=_text(args, "report_word", "report"), records_type=_text(args, "records_type"),
             )
         elif name == "wf_pattern_project_tree":
             result = patterns.project_tree_flows(
@@ -794,9 +862,11 @@ WORKFLOW_DESIGNER_TOOL_SCHEMAS = [
            "window_hours": {"type": "integer"}, "action_keys": _LIST},
           ["slug", "service_key", "make_prompt", "channel", "cron_expr", "timezone"]),
     _tool("wf_pattern_report_stat",
-          "Pattern: a recurring report whose run records Stats from the Workspace's evidence, then saves the report.",
+          "Pattern: a recurring report whose run records Stats from the Workspace's evidence, then saves the report. "
+          "When the person enters the figures, give records_type: the project type of the record collection they "
+          "enter them in (wf_pattern_record_collection); the run reads the latest of those records first.",
           {"slug": _S, "name": _S, "service_key": _S, "prompt": _S, "cron_expr": _S, "timezone": _S,
-           "report_word": _S,
+           "report_word": _S, "records_type": _S,
            "stats": {"type": "array", "items": {"type": "object", "properties": {
                "key": _S, "name": _S, "rubric": _S, "unit": _S, "maximum": {"type": "number"}}}}},
           ["slug", "service_key", "prompt", "stats", "cron_expr", "timezone"]),

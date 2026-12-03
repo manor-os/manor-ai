@@ -120,6 +120,29 @@ def _waits_on_person(workflow: dict[str, Any]) -> bool:
                for step in workflow.get("steps") or [])
 
 
+_KEEPING_STEPS = frozenset({"trigger", "workflow_project", "end"})
+_PROJECT_READS = frozenset({"list", "get"})
+
+
+def _only_keeps(workflow: dict[str, Any], *, creates: bool) -> bool:
+    """A Flow that only keeps records: it saves what a person entered (or changed in a form) and
+    nothing else. No Agent, approval or other Flow acts on the record, nothing leases it by a due
+    date, and the Flow that creates one does not carry it on to a later stage itself.
+    """
+    steps = [step for step in workflow.get("steps") or [] if isinstance(step, dict)]
+    for step in steps:
+        kind = step.get("type") or step.get("kind")
+        config = step.get("config") if isinstance(step.get("config"), dict) else {}
+        if kind == "wait" and config.get("wait_type") == "input":
+            continue
+        if kind not in _KEEPING_STEPS:
+            return False
+        operation = str(config.get("operation") or "")
+        if operation in {"lease_due", "complete_lease"} or (creates and operation == "patch"):
+            return False
+    return True
+
+
 def _workflow_projects(workflow: dict[str, Any]) -> list[dict[str, Any]]:
     """The projects a Workflow keeps, read from its ``workflow_project`` steps."""
     from packages.core.ai.workflow_runner import HISTORY_EVENT_STAMPS
@@ -136,6 +159,7 @@ def _workflow_projects(workflow: dict[str, Any]) -> list[dict[str, Any]]:
             "project_type": project_type, "operations": [], "fields": {}, "lists": [], "written_lists": [],
             "list_item_fields": {}, "document_fields": [], "stages": [], "has_folder": False,
             "child_of_another_project": False, "remade_in_takes": False, "display_fields": [], "date_fields": [],
+            "stamp_fields": [], "saves_pictures": False,
         })
         operation = str(config.get("operation") or "")
         if operation and operation not in project["operations"]:
@@ -193,7 +217,50 @@ def _workflow_projects(workflow: dict[str, Any]) -> list[dict[str, Any]]:
             if isinstance(name, str) and name not in project["written_lists"]:
                 project["written_lists"].append(name)
         project["remade_in_takes"] = project["remade_in_takes"] or config.get("production") == "take"
+        # ``display.media`` is where a Workflow puts the pictures a page shows. A state, patch or display
+        # that is one run value may carry them too; an empty list written there carries none.
+        whole = [value for value in (config.get("state"), config.get("patch"), state.get(PROJECT_DISPLAY_KEY),
+                                     patch.get(PROJECT_DISPLAY_KEY)) if isinstance(value, str) and value.strip()]
+        media = [display.get("media") for display in (state.get(PROJECT_DISPLAY_KEY), patch.get(PROJECT_DISPLAY_KEY))
+                 if isinstance(display, dict)]
+        project["saves_pictures"] = bool(
+            project["saves_pictures"] or project["remade_in_takes"] or whole or any(media)
+            or any(str(path or "").startswith(f"{PROJECT_DISPLAY_KEY}.media") for path in written))
+    stamped, planned = _clock_writes(workflow)
+    for project_type, project in projects.items():
+        # Bookkeeping, like created_at: it says when the record changed, so it dates no work.
+        project["stamp_fields"] = sorted(stamped.get(project_type, set()) - planned.get(project_type, set()))
+        project["date_fields"] = [name for name in project["date_fields"] if name not in project["stamp_fields"]]
     return list(projects.values())
+
+
+def _clock_writes(workflow: dict[str, Any]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """Per project type, the fields a Workflow fills from the clock and the ones it fills with anything else.
+
+    A ``datetime`` step that takes no value gives the time the run got there:
+    a field only ever filled from one records when something happened
+    (confirmed_at, sent_at), and is no date the work is planned for.
+    """
+    steps = [step for step in workflow.get("steps") or [] if isinstance(step, dict)]
+    clocks = {str(step.get("id")) for step in steps
+              if (step.get("type") or step.get("kind")) == "datetime"
+              and str((step.get("config") or {}).get("operation") or "now").lower() in {"now", "format"}
+              and not (step.get("config") or {}).get("value")}
+    stamped: dict[str, set[str]] = {}
+    planned: dict[str, set[str]] = {}
+    for step in steps:
+        config = step.get("config") if isinstance(step.get("config"), dict) else {}
+        project_type = str(config.get("project_type") or "").strip()
+        if (step.get("type") or step.get("kind")) != "workflow_project" or not project_type:
+            continue
+        for values in (config.get("state"), config.get("patch")):
+            for name, value in (values if isinstance(values, dict) else {}).items():
+                match = _WHOLE_REFERENCE.fullmatch(value.strip()) if isinstance(value, str) else None
+                if match and match.group(1).split(".")[0] in clocks:
+                    stamped.setdefault(project_type, set()).add(name)
+                elif value not in (None, "", [], {}):
+                    planned.setdefault(project_type, set()).add(name)
+    return stamped, planned
 
 
 _WHOLE_REFERENCE = re.compile(r"\{\{\s*([A-Za-z_][\w-]*(?:\.[\w-]+)*)\s*\}\}")
@@ -420,6 +487,30 @@ def unlabeled_choice_issue(where: str, configured: dict[str, Any], choices: dict
             f"field labels for every value, e.g. labels: {json.dumps(suggested, ensure_ascii=False)}{status_fix}")
 
 
+def unlabeled_stage_issue(where: str, block: dict[str, Any], source: dict[str, Any],
+                          project: dict[str, Any] | None, *, language: str | None) -> str | None:
+    """Why a progress block would show people a record's stage in another language, if it would.
+
+    Each record in a progress block carries its stage; it reads through the
+    block's ``stage_labels``, else the words the Workflow writes on the record
+    (a ``status`` display field), else as its stored name, which reads as
+    English. Local 2026-11-24: a Chinese bakery's waiting copy read "Pending Review".
+    """
+    if (not language or language.startswith("en") or block.get("type") != "progress" or project is None
+            or "status" in project["display_fields"]):
+        return None
+    excluded = set(source.get("exclude_stages") or [])
+    labels = block.get("stage_labels") or {}
+    unnamed = [stage for stage in source.get("stages") or project["stages"]
+               if stage not in excluded and stage not in labels]
+    if not unnamed:
+        return None
+    return (f"{where} shows each {project['project_type']}'s stage, but its stage_labels do not name "
+            f"{', '.join(unnamed)}, so a person reads the stored name ({unnamed[0]!r} shows as "
+            f"{unnamed[0].replace('_', ' ').title()!r}) in a Workspace whose people work in {language}: name every "
+            f"stage it shows in stage_labels, in {language}")
+
+
 def project_display_issues(workflows: list[dict[str, Any]]) -> list[str]:
     """Projects a Workflow set makes without saying what a person sees of them.
 
@@ -530,6 +621,8 @@ class AppDesignContext:
     automations: list[dict[str, str]] = field(default_factory=list)
     agents: list[str] = field(default_factory=list)
     stats: list[str] = field(default_factory=list)
+    # The Stats a Workflow's report records (assessed by one of its steps), which a page must show.
+    reported_stats: list[str] = field(default_factory=list)
     goals: list[str] = field(default_factory=list)
     approval_rules: bool = False
     app_view: dict[str, Any] | None = None
@@ -537,6 +630,8 @@ class AppDesignContext:
     uploaded_pictures: list[str] = field(default_factory=list)
     # The Workspace's own cover, which a page shows when it names none.
     workspace_cover: bool = False
+    # The language its people work in (a code such as "zh"), when one is set: stored names read as English.
+    language: str | None = None
     purpose: dict[str, str] = field(default_factory=dict)
     people: list[dict[str, Any]] = field(default_factory=list)
     roles: list[dict[str, Any]] = field(default_factory=list)
@@ -547,6 +642,10 @@ class AppDesignContext:
     usage: dict[str, Any] = field(default_factory=dict)
     # Reads a candidate on the live Workspace (see ``workspace_app_selfcheck``); a Draft has nothing to read.
     read_probe: Callable[..., Awaitable[dict[str, dict[str, Any]] | None]] | None = field(default=None, repr=False)
+    # Draws a candidate and looks at it (see ``workspace_page_shot``): (config, samples) -> findings.
+    page_shot: Callable[..., Awaitable[dict[str, Any]]] | None = field(default=None, repr=False)
+    # The Draft's fields, for a page drawn before its Workspace exists.
+    draft_fields: dict[str, Any] | None = field(default=None, repr=False)
 
     @classmethod
     def from_draft_fields(cls, fields: dict[str, Any]) -> "AppDesignContext":
@@ -556,8 +655,11 @@ class AppDesignContext:
         # names stay usable, and new entries reach an Agent through agent:default.
         agents = sorted({str(target).removeprefix("agent:") for target in (current.get("targets") or {}).values()
                          if str(target).startswith("agent:") and target != "agent:default"})
+        from packages.core.services.workspace_language import LANGUAGE_FIELD, language_code
+
         return cls(
             purpose=_purpose(fields),
+            language=language_code(fields.get(LANGUAGE_FIELD)),
             roles=_service_roles(fields.get("services")),
             approvals=_approval_rules(rules),
             agents=agents,
@@ -569,10 +671,13 @@ class AppDesignContext:
             automations=[{"id": str(row["job_id"]), "name": str(row.get("name") or row["job_id"])}
                          for row in fields.get("scheduled_jobs") or [] if isinstance(row, dict) and row.get("job_id")],
             stats=[str(row["key"]) for row in fields.get("stats") or [] if isinstance(row, dict) and row.get("key")],
+            reported_stats=[str(row["key"]) for row in fields.get("stats") or []
+                            if isinstance(row, dict) and row.get("key") and row.get("collector_type") == "agent_review"],
             goals=[str(row.get("title") or row.get("goal_key")) for row in fields.get("goals") or []
                    if isinstance(row, dict)],
             approval_rules=any(rule.get("rule_type") == "approval_required" for rule in rules),
             app_view=copy.deepcopy(fields["app_view"]) if isinstance(fields.get("app_view"), dict) else None,
+            draft_fields=copy.deepcopy(fields),
         )
 
     def _workflow(self, slug: str) -> dict[str, Any] | None:
@@ -584,15 +689,30 @@ class AppDesignContext:
     def projects(self) -> dict[str, dict[str, Any]]:
         """Each project type the Workflows keep, merged across them, with the Flows that make it."""
         projects: dict[str, dict[str, Any]] = {}
+        stamped: dict[str, set[str]] = {}
+        planned: dict[str, set[str]] = {}
         for workflow in self.workflows:
+            for found, kept in zip(_clock_writes(workflow), (stamped, planned)):
+                for project_type, names in found.items():
+                    kept.setdefault(project_type, set()).update(names)
             # A Flow that stops for a person's decision or answer keeps its projects waiting on them.
             waits = _waits_on_person(workflow)
             for row in _workflow_projects(workflow):
                 merged = projects.setdefault(row["project_type"], {
                     "project_type": row["project_type"], "made_by": [], "fields": {}, "document_fields": [],
-                    "list_item_fields": {}, "has_folder": False, "waits_in": [], "display_fields": [], "date_fields": []})
-                if {"create", "claim"} & set(row["operations"]):
+                    "list_item_fields": {}, "has_folder": False, "waits_in": [], "display_fields": [], "date_fields": [],
+                    "stages": [], "saves_pictures": False, "only_kept": True})
+                creates = bool({"create", "claim"} & set(row["operations"]))
+                # A record every Flow only keeps is a log entry: its date says which day it is about, not when
+                # work is due. A Flow that only reads it (a report) does not work on it.
+                if set(row["operations"]) - _PROJECT_READS:
+                    merged["only_kept"] = merged["only_kept"] and _only_keeps(workflow, creates=creates)
+                if creates:
                     merged["made_by"].append(workflow["slug"])
+                    # Only what a person enters by hand (a record collection's entry says so) is a kept record:
+                    # items a plan creates look the same in their steps and are work on dates.
+                    merged["only_kept"] = merged["only_kept"] and bool(
+                        (workflow.get("binding_config") or {}).get("started_by_person"))
                     if waits:
                         merged["waits_in"].append(workflow["slug"])
                 merged["fields"] = {**row["fields"], **merged["fields"]}
@@ -601,8 +721,15 @@ class AppDesignContext:
                 merged["document_fields"] += [path for path in row["document_fields"]
                                               if path not in merged["document_fields"]]
                 merged["has_folder"] = merged["has_folder"] or row["has_folder"]
+                merged["saves_pictures"] = merged["saves_pictures"] or row["saves_pictures"]
                 merged["display_fields"] += [name for name in row["display_fields"] if name not in merged["display_fields"]]
                 merged["date_fields"] += [name for name in row["date_fields"] if name not in merged["date_fields"]]
+                merged["stages"] += [stage for stage in row["stages"] if stage not in merged["stages"]]
+        for project_type, merged in projects.items():
+            # One Flow may declare a field another only stamps (published_at): no Flow plans a date in it.
+            stamps = stamped.get(project_type, set()) - planned.get(project_type, set())
+            merged["date_fields"] = [name for name in merged["date_fields"] if name not in stamps]
+            merged["only_kept"] = bool(merged["made_by"]) and merged["only_kept"]
         return projects
 
     def coverage(self, config: dict[str, Any]) -> tuple[list[str], list[str]]:
@@ -710,6 +837,9 @@ class AppDesignContext:
                         if issue := unlabeled_choice_issue(where, entry,
                                                            choices_of(entry["source"]).get(tuple(entry["field"]))):
                             errors.append(issue)
+                    if issue := unlabeled_stage_issue(where, block, sources[block["source"]],
+                                                      project_of.get(block["source"]), language=self.language):
+                        errors.append(issue)
                     # A platform the preview has no frame for shows as a plain post: say which, so the page
                     # either fixes the Workflow's names or knows it.
                     preview_fields = (block.get("preview") or {}).get("fields") or {}
@@ -821,6 +951,7 @@ class AppDesignContext:
         """What ``app_read_context`` returns to the sub-agent."""
         from packages.core.services.workspace_app_view import app_module_catalog, normalize_app_view_config
 
+        kept = {project_type: project["only_kept"] for project_type, project in self.projects().items()}
         return {
             **self.audience(),
             "keys": {
@@ -839,7 +970,9 @@ class AppDesignContext:
                 **({"description": row["description"]} if row.get("description") else {}),
                 "runnable_from_app": not row.get("internal"),
                 "inputs": _workflow_inputs(row),
-                "projects": _workflow_projects(row),
+                # ``kept_only``: records a person only keeps, a log by date and not work for a calendar.
+                "projects": [{**project, **({"kept_only": True} if kept.get(project["project_type"]) else {})}
+                             for project in _workflow_projects(row)],
             } for row in self.workflows],
             # What the page cannot show until the Workflows change; report it, never work around it.
             "workflow_structure_issues": project_structure_issues(self.workflows),
@@ -1009,8 +1142,23 @@ class AppDesignContext:
         if len(shown) > 1 and bare:
             errors.append(f"{', '.join(bare)} {'has' if len(bare) == 1 else 'have'} no icon, so similar names get the "
                           "same glyph: give each shown entry its own from entry_icons")
-        # A dated project shown only as a list: a calendar reads it better.
         sources = config["data_sources"]
+        # A gallery makes one tile per picture: over projects whose Flows save none it stays empty for good,
+        # with the records there (local, 2026-11-19: a "card grid" of text replies showed "none yet" over two).
+        for component in config["components"]:
+            for block in component["blocks"]:
+                source = sources.get(block.get("source")) or {}
+                project = self.projects().get(source.get("project_type"))
+                if (block["type"] == "gallery" and project is not None and not project["saves_pictures"]
+                        and source.get("type") in {"workflow_projects", "related_projects"}
+                        and not any(isinstance(field, dict) and field.get("format") == "image"
+                                    for field in block.get("fields") or [])):
+                    errors.append(
+                        f"{component['key']}.{block['key']} is a gallery over {source['project_type']}, whose Flows "
+                        "save no picture (display.media) and which names no image field: a gallery makes one tile "
+                        "per picture, so it would stay empty while the records are there. List them with a "
+                        "progress or records block")
+        # A dated project shown only as a list: a calendar reads it better.
         on_calendar = {sources[block["source"]].get("project_type")
                        for component in config["components"]
                        for block in component["blocks"]
@@ -1019,7 +1167,17 @@ class AppDesignContext:
                   for component in config["components"] for block in component["blocks"]
                   if sources.get(block["source"], {}).get("type") in {"workflow_projects", "related_projects"}}
         for project_type, project in sorted(self.projects().items()):
-            if project["date_fields"] and project_type in listed and project_type not in on_calendar:
+            # Records a person only keeps (a day's figures) are a log by date, not work on a date:
+            # nothing asks for a calendar of them, and one made anyway is sent back (bakery 2026-11-20,
+            # a "store record calendar" nobody asked for).
+            if project["only_kept"] and project_type in on_calendar:
+                errors.append(
+                    f"{project_type} is on a calendar, but its records are only kept: no Flow works on one after "
+                    "it is saved, so its date says which day it is about, not when something is due. Remove the "
+                    f"calendar and list the records newest first (order by {(project['date_fields'] or ['the date'])[0]}), "
+                    "or chart their numbers by that date")
+            if (project["date_fields"] and project_type in listed and project_type not in on_calendar
+                    and not project["only_kept"]):
                 warnings.append(
                     f"{project_type} is dated ({', '.join(project['date_fields'])}) but only listed: show it on a "
                     "calendar, with app_pattern_content_calendar when a period project holds it, otherwise a "
@@ -1048,7 +1206,34 @@ class AppDesignContext:
                     f"[{project['date_fields'][0]}], bucket: month}}, value: {{agg: sum, field: [{numbers[0]}]}}}}, or "
                     "add totals to its table")
         errors.extend(self._unreachable_record_changes(config, shown, listed))
+        unseen = self._unseen_stats(config, sources)
+        if unseen:
+            errors.append(
+                f"the Workspace records the numbers {unseen}, which this page does not show: add a metrics section "
+                "(sections: {block: metrics, items: [stat:<key>, ...]}) or a metrics or chart block over a "
+                "workspace_stats source, so what its reports record is where the person looks")
         return errors, warnings
+
+    def _unseen_stats(self, config: dict[str, Any], sources: dict[str, Any]) -> list[str]:
+        """Stats a report records that the page leaves out: recorded and then shown nowhere (bakery, 2026-11-20).
+
+        Only what a Workflow's report assesses: a number someone keeps by hand or a counter behind a Goal
+        is the page author's to place.
+        """
+        if not self.reported_stats:
+            return []
+        shown: set[str] = set()
+        for section in config.get("sections") or []:
+            if isinstance(section, dict) and section.get("block") == "metrics":
+                items = section.get("items")
+                shown |= set(self.stats) if not items else {
+                    str(item).removeprefix("stat:") for item in items if str(item).startswith("stat:")}
+        for component in config["components"]:
+            for block in component["blocks"]:
+                spec = sources.get(block.get("source")) or {}
+                if block["type"] in {"metrics", "chart"} and spec.get("type") == "workspace_stats":
+                    shown |= set(spec.get("stat_keys") or self.stats)
+        return [key for key in self.reported_stats if key not in shown]
 
     def _unreachable_record_changes(self, config: dict[str, Any], shown: list[str], listed: set[Any]) -> list[str]:
         """Records the page lists that people add or change by hand, with no way on the page to do it.
@@ -1552,6 +1737,7 @@ class AppDesignResult:
     notes: str
     attempts: int
     self_check: dict[str, Any] | None = None
+    page_shot: dict[str, Any] | None = None
 
     @property
     def candidate(self) -> dict[str, Any] | None:
@@ -1562,7 +1748,12 @@ class AppDesignResult:
         from packages.core.services.workspace_app_selfcheck import compact_self_check
 
         return {"recipes": self.recipes,
-                **({"self_check": compact_self_check(self.self_check)} if self.self_check else {})}
+                **({"self_check": compact_self_check(self.self_check)} if self.self_check else {}),
+                **({"page_shot": self.page_shot} if self.page_shot else {})}
+
+
+# Times what the drawn page shows sends a candidate back before it goes on as warnings.
+_SHOT_RETURNS = 2
 
 
 def app_designer_executor(context: AppDesignContext, state: dict[str, Any]):
@@ -1593,6 +1784,18 @@ def app_designer_executor(context: AppDesignContext, state: dict[str, Any]):
             if report["read_failures"] and get_settings().WORKSPACE_APP_SELF_CHECK_BLOCKS:
                 return json.dumps({"ok": False, "errors": report["read_failures"]}, ensure_ascii=False)
             warnings = [*report["read_failures"], *warnings]
+            if context.page_shot is not None:
+                from packages.core.services.workspace_app_selfcheck import sample_projects
+
+                shot = await context.page_shot(config, sample_projects(context, config))
+                state["page_shot"] = shot
+                # What the drawn page shows goes back to be fixed; twice, then it goes on as warnings.
+                if shot["errors"] and state.get("shot_returns", 0) < _SHOT_RETURNS:
+                    state["shot_returns"] = state.get("shot_returns", 0) + 1
+                    return json.dumps({"ok": False, "errors": shot["errors"],
+                                       "seen": "on the page as drawn at a phone's and a desktop's width"},
+                                      ensure_ascii=False)
+                warnings = [*shot["errors"], *shot["warnings"], *warnings]
             state["candidate"] = config
             state["recipes"] = [str(item) for item in (args or {}).get("recipes") or []]
             state["warnings"] = warnings
@@ -1618,6 +1821,13 @@ async def run_app_designer(
     sent_back: dict[str, Any] | None = None,
 ) -> AppDesignResult:
     """Run the App design sub-agent once and return its last passing candidate."""
+    from packages.core.config import get_settings
+
+    if context.page_shot is None and get_settings().WORKSPACE_APP_PAGE_SHOT:
+        from packages.core.services.workspace_page_shot import candidate_page_shot
+
+        context.page_shot = candidate_page_shot(entity_id=entity_id, user_id=user_id, workspace_id=workspace_id,
+                                                draft_fields=context.draft_fields)
     result = await run_part_designer(
         APP_DESIGNER, context, brief=brief, feedback=feedback, entity_id=entity_id, user_id=user_id,
         workspace_id=workspace_id, surface=surface, sent_back=sent_back,
@@ -1625,7 +1835,8 @@ async def run_app_designer(
     report = result.state.get("self_check")
     notes = "\n\n".join(filter(None, [result.notes, report["summary"] if report else None]))
     return AppDesignResult(app_view=result.candidate, recipes=result.state.get("recipes") or [],
-                           warnings=result.warnings, notes=notes, attempts=result.attempts, self_check=report)
+                           warnings=result.warnings, notes=notes, attempts=result.attempts, self_check=report,
+                           page_shot=result.state.get("page_shot"))
 
 
 # ── Who uses the page (a live Workspace) ────────────────────────────────────
@@ -1825,10 +2036,11 @@ async def workspace_app_design_context(db: Any, workspace: Any) -> AppDesignCont
             AgentSubscription.status == "active",
         )
     )).scalars().all()
-    stats = (await db.execute(select(WorkspaceStat.key).where(
+    stat_rows = (await db.execute(select(WorkspaceStat.key, WorkspaceStat.collector_type).where(
         WorkspaceStat.workspace_id == workspace.id, WorkspaceStat.entity_id == workspace.entity_id,
         WorkspaceStat.status == "active",
-    ))).scalars().all()
+    ))).all()
+    stats = [key for key, _ in stat_rows]
     rules = [rule for rule in model.get("rules") or [] if isinstance(rule, dict)]
     slug_of = {binding.id: slug for _, binding, slug, _ in
                await _workspace_workflow_export_rows(db, workspace.entity_id, workspace.id) if binding is not None}
@@ -1839,9 +2051,12 @@ async def workspace_app_design_context(db: Any, workspace: Any) -> AppDesignCont
             return f"workflow:{slug_of.get(identity, identity)}"
         return f"automation:{identity.removesuffix(f'-{workspace.id[-8:]}')}" if kind == "automation" else str(key)
 
+    from packages.core.services.workspace_language import workspace_language
+
     people, names = await _workspace_people(db, workspace)
     return AppDesignContext(
         purpose=_purpose(workspace),
+        language=await workspace_language(workspace.id, db=db),
         people=people,
         roles=_service_roles(model.get("services")),
         approvals=_approval_rules(rules),
@@ -1855,6 +2070,7 @@ async def workspace_app_design_context(db: Any, workspace: Any) -> AppDesignCont
                      for job in jobs if app_lists_scheduled_job(job)],
         agents=sorted({_portable_agent_slug(agent) for agent in agents}),
         stats=sorted(set(stats)),
+        reported_stats=sorted({key for key, collector in stat_rows if collector == "agent_review"}),
         goals=[str(row.get("title") or row.get("goal_key")) for row in model.get("goals") or [] if isinstance(row, dict)],
         approval_rules=any(rule.get("rule_type") == "approval_required" for rule in rules),
         app_view=current,
@@ -1964,6 +2180,7 @@ async def design_workspace_app_view(
         "ok": True, "draft": draft_to_dict(draft), "candidate": app_view_candidate_summary(result.app_view),
         "recipes": result.recipes, "warnings": result.warnings, "design_notes": result.notes,
         "self_check": compact_self_check(result.self_check) if result.self_check else None,
+        "page_shot": result.page_shot,
     }
 
 
@@ -2073,4 +2290,5 @@ APP_DESIGNER = PartDesigner(
     lint_where=("app_view",),
     depends_on=("workflows",),
     legacy_slot=("app_view_candidate", "app_view"),
+    accepted_field="app_view",
 )

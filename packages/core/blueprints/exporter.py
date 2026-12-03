@@ -52,6 +52,7 @@ from packages.core.blueprints.knowledge_templates import (
 from packages.core.blueprints.payload import (
     BLUEPRINT_VERSION,
     LOCAL_RUNTIME_REFERENCE_KEYS,
+    PayloadError,
     _is_secret_shape,
     validate_payload,
 )
@@ -853,8 +854,13 @@ async def export_workspace(
     _assert_no_blueprint_credentials(payload)
 
     # Last-line defence: validate (catches any future divergence
-    # between exporter helpers and the payload schema).
-    validate_payload(payload)
+    # between exporter helpers and the payload schema). Callers answer
+    # ExportError with a readable refusal; a PayloadError would reach the
+    # person as a server error.
+    try:
+        validate_payload(payload)
+    except PayloadError as exc:
+        raise ExportError(f"this Workspace cannot be exported as it is: {exc}") from exc
     return payload
 
 
@@ -1203,6 +1209,13 @@ async def _export_scheduled_jobs(
                     "portable in this Blueprint export"
                 )
             execution_target["service_key"] = service_key
+        elif (
+            j.execution_type in {None, "", "agent", "agent_message"}
+            and not str(execution_target.get("service_key") or "").strip()
+        ):
+            # No service behind it: the Workspace's own main Agent runs this
+            # Job, the same Agent in every Workspace.
+            execution_target["main_agent"] = True
         out.append({
             # Remove this installation's generated suffix from the portable key.
             "job_id": j.job_id.removesuffix(f"-{workspace_id[-8:]}"),

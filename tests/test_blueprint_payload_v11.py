@@ -261,7 +261,7 @@ def test_scheduled_workflow_requires_declared_portable_target():
     [
         # Installed as an Agent Job, so it needs the Agent target even when unnamed.
         ({"schedule_kind": "cron", "cron_expr": "0 9 * * 1", "execution_target": {"workflow_slug": "gone"}},
-         "portable Agent service_key target"),
+         "requires a portable Agent target"),
         # A cadence the installer does not read would install a Job with no clock.
         ({"schedule": "0 9 * * 1", "execution_target": {"service_key": "social.x.poster"}}, "schedule_kind is required"),
         ({"schedule_kind": "cron", "cron_expr": "0 25 * * *", "execution_target": {"service_key": "social.x.poster"}},
@@ -423,16 +423,35 @@ def test_workflow_proposal_authorization_rejects_untrusted_scope(patch, match):
 
 
 @pytest.mark.parametrize("execution_type", ["agent", "agent_message"])
-def test_scheduled_agent_requires_portable_service_target(execution_type):
+@pytest.mark.parametrize("target, error", [
+    ({}, "requires a portable Agent target"),
+    ({"main_agent": False}, "requires a portable Agent target"),
+    ({"main_agent": "yes"}, "main_agent must be a boolean"),
+    ({"service_key": "support", "main_agent": True}, "names both a service and the main Agent"),
+])
+def test_scheduled_agent_requires_one_portable_agent_target(execution_type, target, error):
     payload = _v11_payload()
     payload["recipe"]["scheduled_jobs"] = [{
         "job_id": "targetless-agent",
         "execution_type": execution_type,
-        "execution_target": {},
+        "execution_target": target,
     }]
 
-    with pytest.raises(PayloadError, match="portable Agent service_key target"):
+    with pytest.raises(PayloadError, match=error):
         validate_payload(payload)
+
+
+def test_scheduled_agent_may_be_the_workspace_main_agent():
+    payload = _v11_payload()
+    payload["recipe"]["scheduled_jobs"] = [{
+        "job_id": "friday-reminder",
+        "schedule_kind": "cron",
+        "cron_expr": "0 16 * * 5",
+        "execution_target": {"main_agent": True},
+        "payload_message": "Remind the requester to send this week's material.",
+    }]
+
+    validate_payload(payload)
 
 
 # ── Migration: v1.0 → v1.1 ────────────────────────────────────────────

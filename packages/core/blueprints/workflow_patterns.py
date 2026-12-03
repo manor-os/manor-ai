@@ -764,7 +764,8 @@ print(json.dumps({{"key": key, "at": now.isoformat(), "date": now.strftime("%Y-%
 # ── Report that records Stats ───────────────────────────────────────────────
 
 def report_stat_flows(*, slug: str, name: str, service_key: str, prompt: str, stats: list[dict[str, Any]],
-                      cron_expr: str, timezone: str, report_word: str = "report") -> dict[str, Any]:
+                      cron_expr: str, timezone: str, report_word: str = "report",
+                      records_type: str = "") -> dict[str, Any]:
     """A recurring report whose run records each Stat from the Workspace's evidence.
 
     ``stats`` are ``{key, name, rubric, unit?, maximum?}``: each becomes an
@@ -772,8 +773,17 @@ def report_stat_flows(*, slug: str, name: str, service_key: str, prompt: str, st
     record a number only from evidence it read (missing evidence is
     ``insufficient_evidence``, never zero). The ``write`` step then saves the
     report as a file.
+
+    ``records_type`` names the records the person enters the figures in (a
+    record collection's project type): the run reads the latest of them first
+    and hands them to ``assess``, which no longer searches the Workspace for
+    what was pasted in a chat (bakery, 2026-11-20: it searched twenty rounds,
+    found nothing and recorded nothing).
     """
     keys = [str(stat["key"]) for stat in stats]
+    if not keys:
+        raise ValueError("a Stat report records at least one stat ({key, name, rubric}); a report that records "
+                         "no number is an Agent step that writes the file")
     definitions = []
     for stat in stats:
         scale: dict[str, Any] = {"minimum": 0}
@@ -790,14 +800,31 @@ def report_stat_flows(*, slug: str, name: str, service_key: str, prompt: str, st
         f"{prompt.strip()}\n\nRead get_stat_status, then the Workspace's evidence for this {report_word} "
         f"(its files, projects and results). For each of {', '.join(keys)}, follow its rubric and record it "
         "with record_stat_assessment, using this run's id plus the metric key as the idempotency key. A number "
-        "needs evidence you read; when there is none, record insufficient_evidence with value null and the gaps."
+        "needs evidence you read; when there is none, record insufficient_evidence with value null and the gaps. "
+        # Bakery 2026-11-20: the owner pasted three stores' sales and the assessor recorded nothing,
+        # unsure whether "元" was a currency, so the page and every trend stayed empty.
+        "A figure the person gave in their own words is evidence of itself: record it as they gave it (adding "
+        "up the parts they gave when the rubric asks for a total), and put any doubt about its definition in "
+        "gaps instead of withholding the number. Only figures nobody gave are insufficient evidence."
     )
+    if records_type:
+        assess_prompt += (
+            f"\n\nThe figures the person entered for this {report_word}, newest first: {{{{read.projects}}}}. "
+            "Use the records of the period this run reports on (by their date, else when they were entered); "
+            "when there are none, record insufficient_evidence and say in gaps that nothing was entered yet."
+        )
     write_prompt = (
         f"Write the {report_word} from what was just recorded and the evidence behind it: the numbers with what "
         "changed, what worked, what to do next, and the gaps. Save it as a file."
     )
+    read = [{"id": "read", "type": "workflow_project", "name": "Read what was entered", "next": ["assess"],
+             # Read as they were saved: the collection's own Flows hold the records' schema.
+             "config": {"operation": "list", "project_type": records_type, "limit": 20, "newest": True,
+                        "state_schema": {"type": "object"}, "schema_version": 1,
+                        "output_var": "read"}}] if records_type else []
     steps = [
-        _start("assess", []),
+        _start("read" if records_type else "assess", []),
+        *read,
         {"id": "assess", "type": "agent", "name": "Record the numbers", "next": ["write"],
          "config": {"service_key": service_key, "prompt": assess_prompt, "stat_assessment_keys": keys}},
         _agent("write", f"Write the {report_word}", service_key, write_prompt, "done", expects=["files"]),
@@ -1222,6 +1249,10 @@ def record_collection_flows(*, slug: str, item_type: str, item_word: str, fields
                stage=off_stage, allowed=stages, patch={"display": {"status": off_words}}, nxt="done"),
         _end(),
     ])
+    # A person opens each from the App: none is a routine a schedule runs, whatever its name says
+    # (bakery 2026-11-20: store_daily_records_add was asked for a daily schedule).
+    for flow in (add, edit, take_off):
+        flow["binding_config"] = {"started_by_person": f"from the App, to keep the {item_word} records"}
     return {"workflows": [add, edit, take_off], "stats": [], "automations": []}
 
 

@@ -88,9 +88,13 @@ def counter(resource: str):
 @counter("workspaces")
 async def _count_workspaces(db: AsyncSession, entity_id: str) -> int:
     from packages.core.models.workspace import Workspace
+    from packages.core.services.workspace_rehearsal_copy import not_a_rehearsal_copy
+
     q = select(func.count()).select_from(Workspace).where(
         Workspace.entity_id == entity_id,
         Workspace.status != "archived",
+        # A trial copy is the platform's, removed within minutes: it never uses up a person's plan.
+        not_a_rehearsal_copy(),
     )
     # Exclude legacy soft-deleted rows (deleted_at set but row still exists)
     if hasattr(Workspace, "deleted_at"):

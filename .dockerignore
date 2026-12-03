@@ -1,6 +1,7 @@
 # Node
 **/node_modules
 **/dist
+apps/web/dist-shot
 !apps/web/vendor/image-size/dist/
 !apps/web/vendor/image-size/dist/**
 

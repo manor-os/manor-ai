@@ -272,6 +272,20 @@ EVENT_CATALOG: list[EventDescriptor] = [
         "description": "An automation was paused after repeated failures.",
     },
     {
+        "kind": "workspace_created",
+        "category": "system",
+        "severity": "info",
+        "label": "Workspace is ready",
+        "description": "A Workspace whose plan you confirmed finished building.",
+    },
+    {
+        "kind": "workspace_build_needs_you",
+        "category": "system",
+        "severity": "warn",
+        "label": "Workspace build needs you",
+        "description": "A Workspace being built for you needs an answer, or its plan changed and needs your confirmation.",
+    },
+    {
         "kind": "workspace_update_available",
         "category": "system",
         "severity": "info",

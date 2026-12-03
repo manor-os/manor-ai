@@ -297,6 +297,56 @@ def test_a_report_records_assessed_stats_on_its_schedule():
     })
 
 
+def test_a_report_of_figures_a_person_enters_reads_their_latest_records_first():
+    """Bakery 2026-11-20: the report searched chats for what the owner pasted and recorded nothing."""
+    from packages.core.services.workspace_workflow_designer import _record_reading_issues
+
+    result = report_stat_flows(
+        slug="daily_report", name="经营日报", service_key="analyst", prompt="Report the day.", report_word="经营日报",
+        stats=[{"key": "sales_total", "name": "三店销售额", "rubric": "The day's sales of the three stores."}],
+        cron_expr="0 17 * * *", timezone="Asia/Shanghai", records_type="daily_figures",
+    )
+    [flow] = result["workflows"]
+    steps = {step["id"]: step for step in flow["steps"]}
+    assert steps["start"]["next"] == ["read"] and steps["read"]["next"] == ["assess"]
+    assert steps["read"]["config"] == {"operation": "list", "project_type": "daily_figures", "limit": 20,
+                                       "newest": True, "state_schema": {"type": "object"}, "schema_version": 1,
+                                       "output_var": "read"}
+    assert "{{read.projects}}" in steps["assess"]["config"]["prompt"]
+    # The Flow is one the platform saves and runs: a read step it could not run made the designer
+    # rewrite it by hand, with a limit the runner refuses (local 2026-11-20).
+    from packages.core.services.workflow_service import validate_workflow_steps
+
+    assert validate_workflow_steps(flow["steps"])["errors"] == []
+    too_many = [{**step, "config": {**step["config"], "limit": 1000}} if step["id"] == "read" else step
+                for step in flow["steps"]]
+    assert ["reads 1 to 100 projects a step" in error["message"]
+            for error in validate_workflow_steps(too_many)["errors"]] == [True]
+
+    # The designer holds a planned report to reading the records its plan says it reads.
+    entered = {"slug": "daily_figures_add", "binding_config": {"started_by_person": "贴今天的数据"},
+               "steps": [{"id": "save", "type": "workflow_project", "config": {
+                   "operation": "create", "project_type": "daily_figures"}}]}
+    planned = [{"slug": "daily_report", "reads": ["daily_figures"]}, {"slug": "daily_figures", "keeps_records": True}]
+    assert _record_reading_issues(planned, [entered, flow]) == []
+    # The entry says a person opens it: without that it is asked for a schedule and its records for a calendar.
+    [unmarked] = _record_reading_issues(planned, [{**entered, "binding_config": {}}, flow])
+    assert "daily_figures_add saves the records a person enters" in unmarked
+    blind = report_stat_flows(slug="daily_report", name="经营日报", service_key="analyst", prompt="Report the day.",
+                              stats=result["stats"] and [{"key": "sales_total", "rubric": "Sales."}],
+                              cron_expr="0 17 * * *", timezone="Asia/Shanghai")["workflows"][0]
+    [issue] = _record_reading_issues(planned, [entered, blind])
+    assert "records_type 'daily_figures'" in issue
+    assert "none of its Flows saves one" in _record_reading_issues(planned, [blind])[0]
+
+
+def test_a_report_with_no_stat_to_record_is_refused():
+    """Its first step exists to record the numbers: with none it would be an empty instruction."""
+    with pytest.raises(ValueError, match="at least one stat"):
+        report_stat_flows(slug="daily_report", name="Daily report", service_key="analyst", prompt="Report the day.",
+                          stats=[], cron_expr="0 17 * * *", timezone="UTC")
+
+
 def test_every_approval_a_pattern_asks_can_send_the_work_back():
     """A wait that offers revise reads as an approval, not as the person confirming what they did."""
     from packages.core.services.workflow_contracts import workflow_wait_is_confirmation

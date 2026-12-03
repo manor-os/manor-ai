@@ -440,6 +440,131 @@ async def test_a_designed_page_needs_a_picture_for_a_picture_layout_and_carries_
     assert errors == [] and context.look(config) == ([], [])
 
 
+def test_a_gallery_over_projects_whose_flows_save_no_picture_is_sent_back():
+    """Local customer success 2026-11-19: asked for replies "as cards", the designer made the list a
+    gallery, which showed "none yet" over two replies because a gallery makes one tile per picture."""
+    def gallery_errors(flow: dict, **block) -> list[str]:
+        context = AppDesignContext.from_draft_fields({"workflows": [flow]})
+        page = _inspection_page(summary_fields=[{"field": ["address"], "label": "Address"}])
+        page["components"][0]["blocks"].append({"key": "wall", "type": "gallery", "source": "jobs", **block})
+        config, errors, _ = context.check(page)
+        assert errors == []
+        return [error for error in context.look(config)[0] if "gallery" in error]
+
+    [error] = gallery_errors(INSPECTION_FLOW)
+    assert error.startswith("progress.wall is a gallery over inspection, whose Flows save no picture")
+    # An empty list written to display.media saves none either.
+    empty = copy.deepcopy(INSPECTION_FLOW)
+    empty["steps"][0]["config"]["state"]["display"] = {"title": "{{address}}", "media": []}
+    assert len(gallery_errors(empty)) == 1
+
+    # A Flow that puts files in display.media, or a block that names the field holding them, has pictures to show.
+    pictured = copy.deepcopy(INSPECTION_FLOW)
+    pictured["steps"][1]["config"]["patch"]["display"] = {"media": ["{{photos.cover_document_id}}"]}
+    assert gallery_errors(pictured) == []
+    whole = copy.deepcopy(INSPECTION_FLOW)
+    whole["steps"][1]["config"]["patch"] = "{{visit.state}}"
+    assert gallery_errors(whole) == []
+
+
+def test_records_a_person_only_keeps_are_a_log_not_work_for_a_calendar():
+    """Bakery 2026-11-20: a day's figures carry record_date, and the page was told to put them on a calendar."""
+    from packages.core.blueprints.workflow_patterns import RecordField, record_collection_flows
+
+    kept = record_collection_flows(
+        slug="store_records", item_type="store_record", item_word="record", title_field="title",
+        fields=[RecordField(key="title", label="名称", required=True),
+                RecordField(key="record_date", label="经营日期", kind="date", required=True)])["workflows"]
+
+    def projects(flows):
+        return AppDesignContext.from_draft_fields({"workflows": flows}).projects()
+
+    record = projects(kept)["store_record"]
+    assert record["date_fields"] == ["record_date"] and record["only_kept"] is True
+    # The same record with work done on it (an Agent prepares something for that date) is dated work.
+    worked = copy.deepcopy(kept)
+    worked[0]["steps"].insert(-1, {"id": "prepare", "type": "agent", "next": ["done"],
+                                   "config": {"service_key": "care", "prompt": "Prepare for {{record_date}}."}})
+    assert projects(worked)["store_record"]["only_kept"] is False
+    assert projects([INSPECTION_FLOW])["inspection"]["only_kept"] is False
+
+    # The designer is told so, and a calendar of such records is sent back: the skill's "a dated project
+    # belongs on a calendar" made a "store record calendar" nobody asked for.
+    def calendar_errors(flows):
+        context = AppDesignContext.from_draft_fields({"workflows": flows})
+        page = {"hero": "workflow:store_records_add", "icons": {
+                    f"workflow:store_records_{part}": "document" for part in ("add", "edit", "take_off")},
+                "theme": {"accent": "#c2410c"},
+                "data_sources": {"records": {
+                    "type": "workflow_projects", "project_type": "store_record",
+                    "producer_workflows": ["workflow_definition:store_records_add"],
+                    "fields": [["title"], ["record_date"]],
+                    "order": {"field": ["record_date"], "type": "datetime", "direction": "desc"}}},
+                "components": [{"key": "record_calendar", "type": "data_view", "context": {"kind": "workspace"},
+                                "blocks": [{"key": "dated", "type": "progress", "source": "records"}],
+                                "display": {"calendar": {"block": "dated", "date_field": ["record_date"],
+                                                         "attention_stages": [], "collection_title": "记录"}}}]}
+        config, errors, _ = context.check(page)
+        assert errors == [], errors
+        marked = [project.get("kept_only") for flow in context.summary()["workflows"] for project in flow["projects"]
+                  if project["project_type"] == "store_record"]
+        return marked, [error for error in context.look(config)[0] if "is on a calendar" in error]
+
+    marked, errors = calendar_errors(kept)
+    assert all(marked) and len(errors) == 1 and "its records are only kept" in errors[0]
+    marked, errors = calendar_errors(worked)
+    assert not any(marked) and errors == []
+
+
+def test_numbers_the_workspace_records_are_on_its_page():
+    """Bakery 2026-11-20: the daily report's figures lived only in its text; recorded as Stats,
+    a page that shows none of them would hide them again."""
+    context = AppDesignContext.from_draft_fields({"workflows": [INSPECTION_FLOW], "stats": [
+        {"key": "sales_total", "collector_type": "agent_review"},
+        {"key": "sales_nanshan", "collector_type": "agent_review"},
+        # A number kept by hand is the page author's to place.
+        {"key": "visitors", "collector_type": "manual"}]})
+    page = _inspection_page(summary_fields=[{"field": ["address"], "label": "Address"}])
+
+    def unseen(sections=None) -> list[str]:
+        config, errors, _ = context.check({**page, **({"sections": sections} if sections else {})})
+        assert errors == []
+        return [error for error in context.look(config)[0] if "does not show" in error]
+
+    [error] = unseen()
+    assert "['sales_total', 'sales_nanshan']" in error
+    one = [{"block": "actions"}, {"block": "metrics", "items": ["stat:sales_total"]}]
+    assert "['sales_nanshan']" in unseen(one)[0]
+    assert unseen([{"block": "actions"}, {"block": "metrics"}]) == []
+
+
+def test_a_field_filled_from_the_clock_dates_no_work():
+    """Local bakery 2026-11-19: confirmed_at, stamped when the owner approved, read as a date, and the
+    designer was told to put approved copy on a calendar nobody asked for."""
+    schema = {"type": "object", "properties": {
+        "title": {"type": "string"}, "confirmed_at": {"type": "string"}, "post_at": {"type": "string"}}}
+
+    def project_step(step_id: str, operation: str, **values) -> dict:
+        return {"id": step_id, "type": "workflow_project", "next": [], "config": {
+            "operation": operation, "project_type": "copy", "schema_version": 1, "state_schema": schema, **values}}
+
+    approve = {"slug": "approve_copy", "name": "Approve copy", "steps": [
+        project_step("save", "create", state={"title": "{{title}}", "post_at": "{{post_at}}", "confirmed_at": ""}),
+        {"id": "approved_time", "type": "datetime", "next": [], "config": {"operation": "now"}},
+        project_step("mark", "patch", project_id="{{save.project_id}}", patch={"confirmed_at": "{{approved_time}}"}),
+    ]}
+    [project] = workspace_app_designer._workflow_projects(approve)
+    assert (project["date_fields"], project["stamp_fields"]) == (["post_at"], ["confirmed_at"])
+
+    # A Flow that only declares the field leaves it a stamp; one that plans a date in it makes it a date.
+    other = {"slug": "retitle_copy", "name": "Retitle",
+             "steps": [project_step("retitle", "patch", project_id="{{copy_id}}", patch={"title": "{{title}}"})]}
+    assert AppDesignContext.from_draft_fields({"workflows": [approve, other]}).projects()["copy"]["date_fields"] == ["post_at"]
+    other["steps"][0]["config"]["patch"]["confirmed_at"] = "{{agreed_date}}"
+    planned = AppDesignContext.from_draft_fields({"workflows": [approve, other]}).projects()["copy"]
+    assert sorted(planned["date_fields"]) == ["confirmed_at", "post_at"]
+
+
 def test_dated_amounts_only_listed_are_offered_a_chart():
     """A sales pipeline's deals carry an amount and a close date: as rows alone nobody sees revenue by month."""
     from packages.core.services.workspace_app_view import app_module_catalog
@@ -574,6 +699,23 @@ def test_a_waiting_list_reads_its_own_stages_not_every_project():
     page["data_sources"]["visits_due"] = {**page["data_sources"]["jobs"], "stages": ["visiting"]}
     progress["blocks"][0]["source"] = "visits_due"
     assert context.check(page)[1] == []
+
+
+def test_a_progress_block_names_its_stages_in_the_workspaces_language():
+    """Local 2026-11-24: a Chinese bakery's waiting copy read "Pending Review", its stored stage name."""
+    page = _inspection_page(summary_fields=[{"field": ["address"], "label": "Address"}])
+    page["data_sources"]["visits_due"] = {**page["data_sources"]["jobs"], "stages": ["visiting"]}
+    page["components"][0]["blocks"].insert(0, {"key": "waiting", "type": "progress", "source": "visits_due",
+                                               "title": "等你确认"})
+    # In English a stored name reads as words already.
+    assert AppDesignContext.from_draft_fields({"workflows": [INSPECTION_FLOW], "language": "en"}).check(page)[1] == []
+    chinese = AppDesignContext.from_draft_fields({"workflows": [INSPECTION_FLOW], "language": "zh"})
+    assert [message for message in chinese.check(page)[1] if "stage_labels do not name visiting" in message], \
+        chinese.check(page)[1]
+    for block in page["components"][0]["blocks"]:
+        if block["type"] == "progress":
+            block["stage_labels"] = {"visiting": "上门检查中", "delivered": "已交付"}
+    assert chinese.check(page)[1] == []
 
 
 async def test_feedback_revises_the_waiting_candidate_with_the_brief_it_answered(monkeypatch):
@@ -1305,11 +1447,32 @@ async def test_a_design_from_chat_is_shown_as_a_review_card_and_a_revision_repla
     first = await design(brief="Redesign this page", audience="The inspector: visits due today first")
     assert first["__hitl__"] is True and first["hitl"]["prompt"] == "Apply these page changes?"
     assert first["hitl"]["operation"]["draft_id"] == first["draft_id"] and first["candidate"]["title"] == "Visits due today"
+    # The card shows the page before and after; the platform's own page gives way to a whole new one.
+    assert first["hitl"]["operation"]["page_changes"] == [{"what": "page", "key": "page", "change": "changed", "title": ""}]
     second = await design(brief="Redesign this page", feedback="Reports first", draft_id=first["draft_id"])
     assert second["__hitl__"] is True and second["candidate"]["title"] == "Reports to sign"
     async with db_module.async_session() as session:
         assert (await session.get(WorkspaceOperationDraft, first["draft_id"])).status == "discarded"
         assert (await session.get(WorkspaceOperationDraft, second["draft_id"])).status == "open"
+
+
+def test_a_page_change_card_names_each_part_that_changed():
+    from packages.core.ai.runtime.workspace_operation_actions import _app_page_changes
+
+    before = {"title": "Three bakeries", "sections": [{"id": "queue", "block": "queue", "title": "Waiting"},
+                                                     {"id": "sales", "block": "metrics", "title": "Sales"}]}
+    after = {"title": "Three bakeries", "sections": [{"id": "sales", "block": "metrics", "title": "Sales"},
+                                                    {"id": "queue", "block": "queue", "title": "Waiting"},
+                                                    {"id": "rank", "block": "metrics", "title": "Store ranking"}]}
+    diff = {"changes": {"operating_model": {"before": {"app_view": before}, "after": {"app_view": after}}}}
+    patch = [{"op": "app_view.update", "payload": {"app_view": after}}]
+    assert {(row["key"], row["change"]) for row in _app_page_changes(diff, patch)} == {
+        ("sales", "moved"), ("queue", "moved"), ("rank", "added")}
+    assert _app_page_changes(diff, [{"op": "rules.replace", "payload": {}}]) is None
+    # The page shows one heading (its title, or its eyebrow where it has none): both changed are one change.
+    worded = {"changes": {"operating_model": {"before": {"app_view": {**before, "eyebrow": "Daily"}},
+                                              "after": {"app_view": {**before, "title": "Sales", "eyebrow": "Today"}}}}}
+    assert [(row["key"], row["change"]) for row in _app_page_changes(worded, patch)] == [("title", "changed")]
 
 
 def _staged_on_live_page(current: dict, candidate: dict) -> dict:

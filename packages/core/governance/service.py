@@ -292,6 +292,32 @@ async def workflow_run_execution_block(
     )
 
 
+# Server-owned run context (``_workflow_runtime_context``): this run only tries the Workflow out.
+REHEARSAL_RUN_KEY = "rehearsal"
+
+
+def rehearsal_performs(*, impact: str | None, category: str | None, gate: str | None) -> bool:
+    """Whether a rehearsal run carries out an action of this declared effect.
+
+    A rehearsal tries a Workflow on sample values before anyone uses it, so
+    it does what stays inside Manor and can be undone, and reads. It does not
+    do what reaches a person or another system, what cannot be undone, what
+    asks someone or hands work to another run, or what has no declared
+    effect. This is what a rehearsal is, not a rule of the Workspace: no
+    approval setting is read or changed for it.
+    """
+    return gate != "leaf_only" and impact in {"read", "reversible"} and category != "browser"
+
+
+async def workflow_run_is_rehearsal(db: AsyncSession, workflow_run_id: str | None) -> bool:
+    """Whether the platform started this run only to try its Workflow out."""
+    from packages.core.models.workflow import WorkflowRun
+
+    run = await db.get(WorkflowRun, workflow_run_id) if workflow_run_id else None
+    context = (getattr(run, "trigger_data", None) or {}).get("_workflow_runtime_context")
+    return isinstance(context, dict) and context.get(REHEARSAL_RUN_KEY) is True
+
+
 async def workflow_run_is_executable(
     db: AsyncSession,
     *,

@@ -559,6 +559,59 @@ async def test_legacy_scheduled_workflow_input_cannot_replace_scheduler_prompt(d
     assert workflow_run.variables["payload_message"] == "Use the durable scheduler instruction."
 
 
+async def test_a_scheduled_workflow_is_held_while_its_services_wait_for_a_connection(db_session, monkeypatch):
+    """The App says the work waits for the connection; the schedule does not start a run to find that out again."""
+    from sqlalchemy import select
+
+    from packages.core.models.scheduler import ScheduledJob, ScheduledJobRun
+    from packages.core.models.workflow import WorkflowDefinition, WorkflowRun
+    from packages.core.models.workspace import Workspace
+    from packages.core.services import workspace_connection_status
+    from packages.core.tasks import scheduler_tasks
+
+    entity_id = generate_ulid()
+    workspace = Workspace(id=generate_ulid(), entity_id=entity_id, name="Customer success", status="active")
+    workflow = WorkflowDefinition(
+        id=generate_ulid(), entity_id=entity_id, workspace_id=workspace.id, name="Daily digest", is_active=True,
+        status="active", steps=[
+            {"id": "start", "type": "trigger", "config": {}, "next": ["done"]},
+            {"id": "done", "type": "end", "config": {}, "next": []},
+        ],
+    )
+
+    def job():
+        return ScheduledJob(
+            id=generate_ulid(), job_id=f"digest:{generate_ulid()}", entity_id=entity_id, workspace_id=workspace.id,
+            name="Daily digest", execution_type="workflow", execution_target={"workflow_id": workflow.id},
+            payload_message="Send the digest.", schedule_kind="cron", cron_expr="0 9 * * *", enabled=True,
+        )
+
+    held, started = job(), job()
+    db_session.add_all([workspace, workflow, held, started])
+    await db_session.commit()
+    waiting = ["Gmail"]
+
+    async def waits_for(_db, *, workspace, workflow_id):
+        assert workflow_id == workflow.id
+        return list(waiting)
+
+    async def allow_credits(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(workspace_connection_status, "scheduled_workflow_waits_for", waits_for)
+    monkeypatch.setattr(scheduler_tasks, "_preflight_scheduled_job_credits", allow_credits)
+
+    assert await scheduler_tasks._dispatch_job(db_session, held, datetime.now(timezone.utc)) is None
+    run = (await db_session.execute(select(ScheduledJobRun).where(ScheduledJobRun.job_id == held.job_id))).scalar_one()
+    assert (run.status, run.result["reason"]) == ("skipped", "waiting_for_connection")
+    assert (await db_session.execute(select(WorkflowRun).where(WorkflowRun.workflow_id == workflow.id))).first() is None
+
+    # Connected: the next fire runs.
+    waiting.clear()
+    prepared, _run_id = await scheduler_tasks._dispatch_job(db_session, started, datetime.now(timezone.utc))
+    assert await db_session.get(WorkflowRun, prepared["args"][0]) is not None
+
+
 @pytest.mark.asyncio
 async def test_create_scheduled_job(client: AsyncClient):
     headers = await _auth(client)

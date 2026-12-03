@@ -68,6 +68,7 @@ from packages.core.ai.runtime.prompt_guidance import runtime_plain_failure_guida
 from packages.core.ai.runtime.subagents import ARCHITECT_MAX_ROUNDS
 from packages.core.services.workflow_project_state_guidance import FOLLOWABLE_PROJECT_STATE
 from packages.core.services.workflow_run_input_guidance import RUN_INPUT_TYPES
+from packages.core.services.workspace_build_spec import PHASE_BUILD, PHASE_PLAN, plan_confirmed
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +136,9 @@ HARD RULES
    to review and create."
 8. Budget is always described to users in credits, not USD. If the user
    mentions budget, spend, cap, limits, or credits, call
-   ``ws_set_budget`` with ``monthly_budget_credits``. If they do not
+   ``ws_set_budget`` with ``monthly_budget_credits``, or with
+   ``monthly_budget_usd`` when they named an amount of money: the tool
+   converts it and tells you the credits to quote back. If they do not
    mention a budget, leave it uncapped; the draft UI lets them fill it.
 9. **Factory-owned MCP selection.** Never author ``mcp_bindings`` or MCP
    action ids in ``ws_request_custom_agent``. The semantic Factory behind
@@ -671,25 +674,78 @@ ARCHITECT_TEAM_STEP = """\
 """
 
 
-def architect_system_prompt(*, workflows_designer: bool = False) -> str:
-    """The Architect's instructions; with ``workflows_designer`` (the parts flag) it commands designers."""
+# The person confirms the plan (the build spec) before anything is built. Which
+# tools a turn has decides that; these notes only tell the Architect why.
+ARCHITECT_PLAN_PHASE_NOTE = """
+## This turn plans; the page is shown before anything else is built
+The person sees the plan beside this chat, and the App page they will get, and
+confirms both before the rest is built. In this turn save the basics, services,
+rules, budget and their Goal and runtime choices, ask what must be asked, then
+commit the plan with ``ws_commit_build_spec`` (STEP T) and fix its errors. Then
+call ``ws_draft_page``: it designs the plan's Workflows and its App page so the
+page shown is the real one. The tools that build Agents, Automations and
+Knowledge are not available until the person presses **Create Workspace**, so
+skip every step that needs them, including linting and marking ready.
+
+Reply with a short summary of the plan: what the Workspace will do, who does
+each part, what waits for a connection or cannot be done here, and each thing
+you assumed (a time, a time zone, who receives something). Say the plan and
+the page are in the panel beside the chat, that they can change either by
+telling you, and that **Create Workspace** builds the plan with this page. When
+they ask to change the page, call ``ws_draft_page`` with their words as
+feedback; when they change the plan, commit the spec again and call
+``ws_draft_page`` again.
+"""
+
+# What the Architect is told when the person presses Create: the turn that
+# builds the confirmed plan has no message of theirs.
+ARCHITECT_BUILD_TURN_MESSAGE = """The person pressed Create Workspace: they confirmed the plan in <current_draft>.
+Ask nothing. Build every part the plan describes (STEP T: yourself in solo mode,
+the part designers in team mode), then the remaining steps, lint, and
+ws_mark_ready. Reply with what was built and what still waits for a connection.
+They already said yes, so the Workspace is created as soon as this build passes:
+say it is being created, and do not ask them to press Create Workspace again
+(rule 7's closing line is for a draft nobody confirmed).
+If a promise of the plan cannot be built, commit the spec changed to what can
+be built with ``plan_change`` saying what changes and why, tell the person the
+same, and stop: they confirm the changed plan. Anything else you commit keeps
+every promise as confirmed."""
+
+
+def architect_system_prompt(*, workflows_designer: bool = False, phase: str = PHASE_BUILD) -> str:
+    """The Architect's instructions; with ``workflows_designer`` (the parts flag) it commands designers,
+    and until the person confirms the build spec (``phase`` plan) it only plans."""
     if not workflows_designer:
         return ARCHITECT_SYSTEM_PROMPT
     start = ARCHITECT_SYSTEM_PROMPT.index(_WORKFLOW_STEPS_START)
     end = ARCHITECT_SYSTEM_PROMPT.index(_WORKFLOW_STEPS_END)
     return (ARCHITECT_SYSTEM_PROMPT[:start] + ARCHITECT_TEAM_STEP + ARCHITECT_WORKFLOWS_DESIGNER_STEP
-            + ARCHITECT_SYSTEM_PROMPT[end:])
+            + ARCHITECT_SYSTEM_PROMPT[end:] + (ARCHITECT_PLAN_PHASE_NOTE if phase == PHASE_PLAN else ""))
 
 
 WORKFLOWS_DESIGNER_FLAG = "workspace_architect_parts"
 # Shown to the Architect only with that flag.
-WORKFLOWS_DESIGNER_TOOLS = frozenset({"ws_design_workflows", "ws_commit_build_spec", "ws_design_parts"})
+WORKFLOWS_DESIGNER_TOOLS = frozenset({"ws_design_workflows", "ws_commit_build_spec", "ws_design_parts", "ws_draft_page"})
 # Shown only to an Architect that builds alone; with the flag the Workflows designer has these patterns.
 SOLO_WORKFLOW_TOOLS = frozenset({"ws_propose_record_collection", "ws_propose_source_watch"})
 
 
-def architect_tool_schemas(*, workflows_designer: bool = False) -> list[dict]:
+# What builds the plan. With the parts flag these stay hidden until the person
+# confirms the plan, so a planning turn cannot build whatever its prompt says.
+PLAN_PHASE_HIDDEN_TOOLS = frozenset({
+    "ws_design_parts", "ws_accept_parts", "ws_design_workflows", "ws_design_app_view", "ws_accept_app_view",
+    "ws_propose_workflow", "ws_propose_stat", "ws_propose_automation", "ws_request_custom_agent",
+    "ws_propose_agent_mapping", "ws_search_capabilities", "ws_attach_knowledge", "ws_mark_ready",
+})
+
+
+def architect_tool_schemas(*, workflows_designer: bool = False, phase: str = PHASE_BUILD) -> list[dict]:
     hidden = SOLO_WORKFLOW_TOOLS if workflows_designer else WORKFLOWS_DESIGNER_TOOLS
+    if workflows_designer and phase == PHASE_PLAN:
+        hidden = hidden | PLAN_PHASE_HIDDEN_TOOLS
+    elif workflows_designer:
+        # Once the person confirmed, the page is built with the rest of the plan.
+        hidden = hidden | {"ws_draft_page"}
     return [schema for schema in runtime_workspace_architect_tool_schemas()
             if schema.get("function", {}).get("name") not in hidden]
 
@@ -867,6 +923,9 @@ async def architect_run_turn(
     # A binding-repair turn cannot schedule anything; it needs no clock.
     timezone_block = "" if repair_service_keys is not None else await _user_timezone_block(db, user_id)
     workflows_designer = repair_service_keys is None and await _workflows_designer_enabled(db, entity_id, user_id)
+    # A draft filled from a Blueprint, or built before plans were confirmed, has nothing left to plan.
+    phase = (PHASE_BUILD if plan_confirmed(dict(_draft.fields or {})) or _draft.ready
+             or _draft.applied_blueprint_id else PHASE_PLAN)
     schedule_cost_block = ""
     if workflows_designer:
         from packages.core.services.workspace_schedule_cost import look_price, schedule_cost_block as cost_block
@@ -900,8 +959,8 @@ async def architect_run_turn(
         message=user_message,
         legacy_path="services.workspace_architect",
     )
-    tool_schemas = architect_tool_schemas(workflows_designer=workflows_designer)
-    system_prompt = (architect_system_prompt(workflows_designer=workflows_designer)
+    tool_schemas = architect_tool_schemas(workflows_designer=workflows_designer, phase=phase)
+    system_prompt = (architect_system_prompt(workflows_designer=workflows_designer, phase=phase)
                      + (ARCHITECT_MCP_CLIENT_NOTE if mcp_client else ARCHITECT_PERSON_NOTE))
     if repair_service_keys is not None:
         from packages.core.ai.runtime.workspace_drafts import AGENT_BINDING_REPAIR_TOOLS
@@ -934,6 +993,7 @@ async def architect_run_turn(
             **({"repair_service_keys": repair_service_keys} if repair_service_keys is not None else {}),
             **({"turn": turn} if turn is not None else {}),
             **({"stream_handler": stream_handler} if stream_handler is not None else {}),
+            **({"plan_first": True} if workflows_designer else {}),
         ),
     )
     schemas_by_name = {

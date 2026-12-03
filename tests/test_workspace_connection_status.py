@@ -610,3 +610,39 @@ def test_no_builtin_blueprint_asks_for_a_browser_session():
         if (sessions := (json.loads(path.read_text()).get("contract") or {}).get("sessions"))
     }
     assert not offenders, offenders
+
+
+async def test_a_scheduled_workflow_waits_for_the_connection_its_services_need(db_session):
+    """Regression (local run 2026-11-18): with Gmail unconnected the App said the digest "waits for
+    Gmail", yet every scheduled fire started a run that spent a model call to stop at the same place."""
+    from packages.core.models.workflow import WorkflowDefinition
+    from packages.core.services.workspace_connection_status import scheduled_workflow_waits_for
+
+    db = db_session
+    server = await _server(db)
+    creator = generate_ulid()
+    workspace = await _workspace(db, settings={"created_by_user_id": creator, "flagged_integrations": [{
+        "provider": server.server_key, "required": True, "source": "agent_design",
+        "linked_service_keys": ["digest"],
+    }]})
+    agent = await _agent(db, workspace, service="digest")
+    db.add(AgentMCPBinding(agent_id=agent.id, mcp_server_id=server.id))
+
+    def flow(name, service):
+        return WorkflowDefinition(entity_id=workspace.entity_id, workspace_id=workspace.id, name=name, steps=[
+            {"id": "start", "type": "trigger", "next": ["work"]},
+            {"id": "work", "type": "agent", "config": {"service_key": service, "prompt": "Do it."}, "next": []}])
+
+    digest, other = flow("digest", "digest"), flow("notes", "notes")
+    db.add_all([digest, other])
+    await db.flush()
+
+    waiting = await scheduled_workflow_waits_for(db, workspace=workspace, workflow_id=digest.id)
+    assert waiting == [(await _status(db, workspace, creator))["requirements"][0]["label"]]
+    # Work that does not use that connection goes on.
+    assert await scheduled_workflow_waits_for(db, workspace=workspace, workflow_id=other.id) == []
+    # Removed from this Workspace: nothing waits for it any more.
+    workspace.operating_model = {"integration_scope": {"disabled_providers": [server.server_key]}}
+    await db.flush()
+    assert await scheduled_workflow_waits_for(db, workspace=workspace, workflow_id=digest.id) == []
+

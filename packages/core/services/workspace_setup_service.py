@@ -58,6 +58,8 @@ from packages.core.services.workspace_ledger_matching import (
 # along with the seed in finalize_setup. Add back if any task creation
 # moves into setup again.
 
+from packages.core.services.workspace_language import WORKSPACE_LANGUAGE_SETTING, chosen_language
+
 logger = logging.getLogger(__name__)
 
 _PUBLIC_TEMPLATE_AGENT_SOURCE = "template"
@@ -1222,6 +1224,8 @@ async def finalize_setup(
             {
                 **copy.deepcopy(fields.get("_blueprint_settings") or {}),
                 **({"created_by_user_id": session.user_id} if session.user_id else {}),
+                # Only a language the person chose: without one the Workspace follows each person's setting.
+                **({WORKSPACE_LANGUAGE_SETTING: chosen_language(fields)} if chosen_language(fields) else {}),
             },
             infer_if_absent=not bool(
                 fields.get("_blueprint_disable_business_ledger_matching")
@@ -2533,6 +2537,19 @@ async def dispatch_workspace_post_commit(
             warnings.append(f"starter_document:{group.id}: {exc}")
     if starter_documents_dispatched:
         _report("starter_documents_dispatched", count=starter_documents_dispatched)
+
+    # A Workspace with no picture of its own gets a cover made for its App page.
+    from packages.core.services.workspace_cover import wants_cover
+
+    if wants_cover(workspace):
+        try:
+            from packages.core.tasks.workspace_cover_tasks import generate_workspace_cover_task
+
+            generate_workspace_cover_task.delay(workspace.id)
+            _report("cover_dispatched")
+        except Exception as exc:  # noqa: BLE001 - the page keeps its colour band
+            logger.warning("Failed to dispatch the cover of workspace %s", workspace.id, exc_info=True)
+            warnings.append(f"cover: {exc}")
 
     if workspace.heartbeat_enabled:
         try:

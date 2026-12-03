@@ -452,6 +452,34 @@ _CONNECTION_WORDS = (
 )
 
 
+async def scheduled_workflow_waits_for(db: AsyncSession, *, workspace: Workspace, workflow_id: str) -> list[str]:
+    """The required connections a scheduled Workflow's services still wait for.
+
+    The App tells the person that this work waits for the connection, and a
+    run started without it only spends a model call to find the same thing
+    out. Reads the requirements the App's connections show; nobody is acting
+    on a schedule, so the Workspace creator's connections count.
+    """
+    from packages.core.models.workflow import WorkflowDefinition
+    from packages.core.services.workflow_service import workflow_service_keys
+
+    user_id = str((workspace.settings or {}).get("created_by_user_id") or "").strip()
+    definition = await db.get(WorkflowDefinition, workflow_id)
+    if not user_id or definition is None:
+        return []
+    services = workflow_service_keys(definition.steps)
+    if not services:
+        return []
+    status = await WorkspaceConnectionStatusFactory.create(db, workspace=workspace, user_id=user_id)
+    return sorted({
+        str(item.get("label") or item["provider"])
+        for item in status["requirements"]
+        if item["kind"] == BlueprintInstallRequirementKind.INTEGRATION.value
+        and item["required"] and not item["ready"]
+        and services & set(item.get("service_keys") or [])
+    })
+
+
 def workflow_step_result_evidence(result: object) -> str:
     """What a step's own result says went wrong."""
     if not isinstance(result, dict):

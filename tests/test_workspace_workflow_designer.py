@@ -191,6 +191,32 @@ def _templated_project_workflow():
     }
 
 
+def _required_lists() -> list[tuple[str, str]]:
+    return [(tool["function"]["name"], key)
+            for tool in workspace_workflow_designer.WORKFLOW_DESIGNER_TOOL_SCHEMAS
+            if tool["function"]["name"].startswith("wf_pattern_")
+            for key in tool["function"]["parameters"]["required"]
+            if tool["function"]["parameters"]["properties"][key].get("type") == "array"]
+
+
+def test_every_pattern_with_a_required_list_is_covered():
+    # A new pattern that requires a list joins the sweep below by declaring it.
+    assert {name for name, _ in _required_lists()} >= {
+        "wf_pattern_channel_publish", "wf_pattern_schedule_expansion", "wf_pattern_report_stat",
+        "wf_pattern_record_collection"}
+
+
+@pytest.mark.parametrize("pattern, required", _required_lists())
+def test_a_pattern_is_not_built_from_an_empty_list_it_requires(pattern, required):
+    """Local bakery 2026-11-19: a Stat report given no stats wrote "For each of , follow its rubric" into a Flow."""
+    context = WorkflowDesignContext.from_draft_fields({"services": SERVICES})
+    library: dict = {}
+    for given in ({required: []}, {}):
+        reply, result = workspace_workflow_designer.run_pattern(context, library, pattern, {"slug": "daily", **given})
+        assert result is None and reply["ok"] is False and library == {}
+        assert required in reply["errors"][0] and "at least one" in reply["errors"][0]
+
+
 @pytest.mark.parametrize("pattern", ["wf_pattern_channel_publish", "wf_pattern_schedule_expansion"])
 def test_a_runtime_schema_returns_a_pattern_error_instead_of_crashing(pattern):
     from packages.core.services.workflow_service import validate_workflow_steps
@@ -685,8 +711,32 @@ def test_an_approval_with_no_project_to_write_to_is_not_held_to_it():
 
 # ── Something has to start a Workflow ───────────────────────────────────────
 
+async def test_a_planned_record_collection_is_built_under_its_planned_slug():
+    """Bakery 2026-11-20: built as store_daily_records, planned as store_records; renaming it at the end
+    turned a confirmed plan into a changed one that had to be confirmed again."""
+    from packages.core.services.workspace_workflow_designer import _build_pattern
+
+    context = WorkflowDesignContext(spec={"workflows": [
+        {"slug": "store_records", "keeps_records": True}, {"slug": "daily_report", "stat_keys": ["sales"]}]})
+    collection = {"item_type": "store_record", "item_word": "record", "title_field": "date",
+                  "fields": [{"key": "date", "label": "日期", "kind": "text", "required": True}]}
+    reply, _ = _build_pattern(context, {}, "wf_pattern_record_collection", {**collection, "slug": "store_daily_records"})
+    assert reply["ok"] is False and "use its planned slug (store_records)" in reply["errors"][0]
+    reply, _ = _build_pattern(context, {}, "wf_pattern_record_collection", {**collection, "slug": "store_records"})
+    assert reply.get("ok") is not False, reply
+
+
+def test_a_flow_is_named_for_the_person_who_reads_its_results():
+    """Bakery 2026-11-20: the App titled the daily report's results "daily_operations_report"."""
+    context = WorkflowDesignContext.from_draft_fields({"services": CARE[:1]})
+    _, errors, _ = context.check({"workflows": [{**_event_flow(key="topic"), "name": "email_reply"}]})
+    assert any("name 'email_reply' is an identifier" in error for error in errors), errors
+    _, errors, _ = context.check({"workflows": [{**_event_flow(key="topic"), "name": "回复客户邮件"}]})
+    assert not any("is an identifier" in error for error in errors), errors
+
+
 def _event_flow(slug: str = "email_reply", key: str = "message_id", **extra) -> dict:
-    return {"slug": slug, "name": slug, "run_inputs": [{"key": key, "type": "string", "required": True}], **extra, "steps": [
+    return {"slug": slug, "name": slug.replace("_", " ").capitalize(), "run_inputs": [{"key": key, "type": "string", "required": True}], **extra, "steps": [
         {"id": "reply", "type": "agent", "next": [], "config": {"service_key": "care", "prompt": "Answer {{%s}}." % key}},
     ]}
 

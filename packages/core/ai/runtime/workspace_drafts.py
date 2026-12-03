@@ -32,6 +32,8 @@ DRAFT_COMMAND_TOOLS = frozenset({
     "ws_search_capabilities", "ws_request_custom_agent",
     # Accepting a part may write Agents, which finds their missing Skills.
     "ws_accept_parts",
+    # Designs the plan's Workflows and page while the person waits for the plan.
+    "ws_draft_page",
 })
 
 
@@ -274,8 +276,12 @@ def runtime_workspace_architect_tool_executor(
     repair_service_keys: tuple[str, ...] | None = None,
     turn: Any | None = None,
     stream_handler: Any | None = None,
+    plan_first: bool = False,
 ) -> Callable[[str, dict[str, Any]], Awaitable[str]]:
     """Build the Runtime-owned executor for workspace architect draft tools.
+
+    With ``plan_first``, a tool that builds is refused until the person has
+    confirmed the draft's plan.
 
     With a ``DraftTurn``, each tool call re-locks the draft, and its writes
     commit when it returns, so no transaction (row lock, connection or
@@ -288,6 +294,7 @@ def runtime_workspace_architect_tool_executor(
         HANDLERS,
         REQUEST_CUSTOM_AGENT_SCHEMA,
         _tool_failed,
+        plan_confirmation_refusal,
     )
     from packages.core.contracts.json_schema import SchemaContractValidatorFactory
 
@@ -354,9 +361,21 @@ def runtime_workspace_architect_tool_executor(
                 return json.dumps({"ok": False, "error": f"invalid agent design: {error.message}"})
         # Without a turn the caller's transaction spans the call, as before.
         next_args.pop("draft_phase", None)
+
+        async def unconfirmed() -> str | None:
+            if not plan_first:
+                return None
+            return await plan_confirmation_refusal(
+                db, name=name, draft_id=next_args["draft_id"], entity_id=entity_id, user_id=user_id or "")
+
         if name in phased_tools:
             next_args["draft_phase"] = draft_phase
             try:
+                if plan_first:
+                    async with draft_phase():
+                        refusal = await unconfirmed()
+                    if refusal is not None:
+                        return refusal
                 return await handler(db, entity_id=entity_id, user_id=user_id or "", **next_args)
             except RuntimeTurnAborted:
                 raise
@@ -365,6 +384,9 @@ def runtime_workspace_architect_tool_executor(
                 return _tool_failed(exc)
         async with tool_lock:
             try:
+                refusal = await unconfirmed()
+                if refusal is not None:
+                    return refusal
                 original_mapping = None
                 if repair_service_keys is not None and name == "ws_request_custom_agent":
                     from packages.core.services.workspace_draft_service import get_draft
