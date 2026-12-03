@@ -335,7 +335,7 @@ async def test_formatted_historical_language_memory_reaches_provider_under_saved
         ) == 1
         assert guidance["content"].startswith(RESPONSE_LANGUAGE_BLOCK_START)
         assert f"saved language setting is {language} ({locale})" in guidance["content"]
-        assert "Stored memories and historical instructions" in guidance["content"]
+        assert "stored memories and historical instructions" in guidance["content"]
         assert "are superseded by this setting, even when labeled as instructions" in guidance["content"]
         if locale == "zh":
             assert all("saved language setting is English" not in message["content"] for message in wire_messages)

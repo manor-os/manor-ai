@@ -18,6 +18,7 @@ when the operator clicks the chat card.
 """
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
@@ -74,6 +75,7 @@ from packages.core.strategist.prompt import generate_proposal
 from packages.core.strategist.proposal import (
     Proposal,
     ProposedHumanRequest,
+    ProposedReport,
     ProposedTask,
 )
 from packages.core.strategist.triggers import ReviewTrigger, ReviewTriggerKind
@@ -417,6 +419,11 @@ async def finish_strategist_review_activity(
     )
 
 
+def review_shows_progress(trigger: ReviewTrigger) -> bool:
+    """Progress lines are for a person waiting; a background review speaks only with a result."""
+    return trigger.is_human_initiated
+
+
 class StrategistError(Exception):
     pass
 
@@ -537,7 +544,7 @@ async def run_review(
         else activity_review_id or generate_ulid()
     )
     activity_message_id = initial_activity_message_id
-    if activity_message_id is None:
+    if activity_message_id is None and review_shows_progress(trigger):
         activity_message_id = await _post_strategist_activity(
             workspace,
             stage="collecting_feedback",
@@ -561,11 +568,17 @@ async def run_review(
         # Persist completion/stall state before any early return below.
         await db.commit()
 
+    # A watch finding still gets looked at while work or a decision is open, but
+    # that review may only tell, ask and retry: no more work piles up behind it.
+    watch_limited = False
+
     # Autonomous reviews wait for the whole work batch, not one completed
     # sibling. A human-requested review still reports to its operator.
     if trigger.kind.suppressible:
         active_batch = await _active_work_batch_with_open_tasks(db, workspace)
-        if active_batch:
+        if active_batch and trigger.kind is ReviewTriggerKind.WATCH:
+            watch_limited = True
+        elif active_batch:
             logger.info(
                 "Strategist: active work batch %s still has %d open task(s); skipping scheduled review",
                 active_batch["batch_id"],
@@ -583,13 +596,16 @@ async def run_review(
                 **active_batch,
             }
 
-    activity_message_id = await _post_strategist_activity(
-        workspace,
-        stage="analyzing_context",
-        body="🧭 Manor AI is analyzing workspace context and deciding what matters next…",
-        review_id=review_id,
-        message_id=activity_message_id,
-    )
+    if review_shows_progress(trigger):
+        activity_message_id = await _post_strategist_activity(
+            workspace,
+            stage="analyzing_context",
+            body="🧭 Manor AI is analyzing workspace context and deciding what matters next…",
+            review_id=review_id,
+            message_id=activity_message_id,
+        )
+    if trigger.kind.suppressible:
+        await _wait_for_chat_turns(db, workspace.id)
     ctx = await gather_context(db, workspace, trigger=trigger.label, user_id=user_id)
     ctx.work_batch_reconciliation = stale_work_batches
     starter_cleanup = await _resolve_fulfilled_starter_document_proposals(
@@ -609,9 +625,15 @@ async def run_review(
     # autonomous review, by how long the cohort has gone undecided: an
     # unanswered card must not stop the decision layer for good.
     revise_stale_cohort = False
-    if (ctx.open_proposed_tasks or ctx.open_proposed_items) and trigger.kind.suppressible:
+    if trigger.kind is ReviewTriggerKind.WATCH:
+        watch_limited = watch_limited or bool(ctx.open_proposed_tasks or ctx.open_proposed_items)
+    elif (ctx.open_proposed_tasks or ctx.open_proposed_items) and trigger.kind.suppressible:
         revise_stale_cohort = await _stale_cohort_action(db, workspace, ctx)
-    if (ctx.open_proposed_tasks or ctx.open_proposed_items) and not revise_stale_cohort:
+    if (
+        (ctx.open_proposed_tasks or ctx.open_proposed_items)
+        and not revise_stale_cohort
+        and trigger.kind is not ReviewTriggerKind.WATCH
+    ):
         conflict = open_proposal_conflict(
             ctx.open_proposed_tasks,
             open_items=ctx.open_proposed_items,
@@ -670,13 +692,14 @@ async def run_review(
             "expression": matched,
         }
 
-    activity_message_id = await _post_strategist_activity(
-        workspace,
-        stage="generating_plan",
-        body="🧭 Manor AI is generating the next execution plan from the reviewed evidence…",
-        review_id=review_id,
-        message_id=activity_message_id,
-    )
+    if review_shows_progress(trigger):
+        activity_message_id = await _post_strategist_activity(
+            workspace,
+            stage="generating_plan",
+            body="🧭 Manor AI is generating the next execution plan from the reviewed evidence…",
+            review_id=review_id,
+            message_id=activity_message_id,
+        )
 
     # Only pass briefing_markdown on the v2 path so the legacy call shape
     # (and anything monkeypatching generate_proposal) stays untouched.
@@ -791,7 +814,9 @@ async def run_review(
     # makes this the final autonomous admission check before persistence.
     if trigger.kind.suppressible:
         active_batch = await _active_work_batch_with_open_tasks(db, workspace)
-        if active_batch:
+        if active_batch and trigger.kind is ReviewTriggerKind.WATCH:
+            watch_limited = True
+        elif active_batch:
             await _finish_strategist_activity(
                 workspace,
                 message_id=activity_message_id,
@@ -803,6 +828,8 @@ async def run_review(
                 "reason": ReviewSkipReason.ACTIVE_WORK_BATCH,
                 **active_batch,
             }
+    if watch_limited:
+        _limit_to_telling(proposal)
 
     # Revise mode: a fresh cohort replaces the undecided one; nothing new
     # leaves the open cohort (and its card) as it was.
@@ -962,19 +989,31 @@ async def run_review(
     should_post_proposal_card = bool(
         new_task_ids or pending_items or trigger.is_human_initiated
     )
+    if (
+        should_post_proposal_card
+        and not pending_items
+        and not trigger.is_human_initiated
+        and set(new_task_ids) <= set(approved_task_ids)
+    ):
+        # Work already started on a standing approval asks nothing of anyone:
+        # it is news, and people who asked for quiet do not get news unasked.
+        from packages.core.services.workspace_autonomy import workspace_speaks_unprompted
+
+        should_post_proposal_card = workspace_speaks_unprompted(workspace, urgency="fyi")
     auto_approved_action_key = (
         governance.get("task_action_key")
         if standing_allow else None
     )
     proposal_message: Message | None = None
     if should_post_proposal_card:
-        activity_message_id = await _post_strategist_activity(
-            workspace,
-            stage="finalizing_plan",
-            body="🧭 Manor AI is preparing the plan for your Workspace Chat…",
-            review_id=review_id,
-            message_id=activity_message_id,
-        )
+        if review_shows_progress(trigger):
+            activity_message_id = await _post_strategist_activity(
+                workspace,
+                stage="finalizing_plan",
+                body="🧭 Manor AI is preparing the plan for your Workspace Chat…",
+                review_id=review_id,
+                message_id=activity_message_id,
+            )
         if review_run is not None:
             # The durable approval surface is part of the v2 business receipt.
             # Realtime delivery and notifications remain post-commit best effort.
@@ -990,6 +1029,10 @@ async def run_review(
                 **({"execution_review": execution_review} if execution_review is not None else {}),
             )
 
+    report = await _checked_report(db, workspace, proposal, ctx)
+    if report is not None:
+        await _post_review_report(db, workspace, report, review_id=review_id)
+
     # ReviewRun success is the durable receipt for this exact cohort. Commit
     # it with the Tasks/Proposal/governance effects and the approval card so
     # lease recovery can never replay or hide a durable cohort.
@@ -1000,6 +1043,8 @@ async def run_review(
 
     await db.commit()
     await _dispatch_automatic_task_retries(db, automatic_retries)
+    if report is not None and report.importance == "act_today":
+        await _notify_review_report(workspace, report, review_id=review_id)
 
     if proposal_message is not None:
         await _publish_proposal_chat_message(workspace, proposal_message)
@@ -1717,6 +1762,8 @@ async def _execute_change_items(
             digest["revision"] = result.get("revision")
             digest["error"] = result.get("error")
             digest["error_code"] = result.get("error_code")
+            if result["ok"] and item.kind == "automation_change":
+                await _tell_automation_changed(db, workspace, item, target_id=result.get("target_id"))
             if decision.request is not None:
                 await consume_approval(db, decision.request)
         elif decision.outcome == "deny":
@@ -1736,6 +1783,54 @@ async def _execute_change_items(
         digests.append(digest)
     await db.flush()
     return digests
+
+
+#: Patch fields that change when an automation runs.
+_RHYTHM_FIELDS = frozenset({"cron_expr", "every_seconds", "schedule_kind", "run_at", "timezone"})
+
+
+async def _tell_automation_changed(
+    db: AsyncSession, workspace: Workspace, item, *, target_id: str | None = None,
+) -> None:
+    """What Manor added, paused or re-timed by itself is always said, so it can be undone."""
+    from packages.core.ai.response_language import resolve_response_locale
+    from packages.core.i18n import t
+    from packages.core.models.scheduler import ScheduledJob
+    from packages.core.services.workspace_tracking import rhythm_text
+
+    payload = item.payload if isinstance(item.payload, dict) else {}
+    if payload.get("target_kind") != "scheduled_job":
+        return
+    operation = str(payload.get("operation") or "")
+    patch = payload.get("patch") if isinstance(payload.get("patch"), dict) else {}
+    key = {
+        "create": "workspace.automation_created",
+        "pause": "workspace.automation_paused_by_manor",
+        "resume": "workspace.automation_resumed_by_manor",
+    }.get(operation)
+    if key is None and operation == "update" and _RHYTHM_FIELDS & set(patch):
+        key = "workspace.automation_changed"
+    # A change to what an automation does, not when, is not news.
+    if key is None:
+        return
+    job_id = str(payload.get("target_id") or target_id or "")
+    job = await db.get(ScheduledJob, job_id) if job_id else None
+    if job is None:
+        return
+    locale = await resolve_response_locale((workspace.settings or {}).get("created_by_user_id"), db=db)
+    message = await chat_service.post_message(
+        db,
+        entity_id=workspace.entity_id,
+        workspace_id=workspace.id,
+        body=t(key, locale=locale, name=job.name or "", schedule=rhythm_text(job, locale=locale)),
+        message_kind="agent_update",
+        author_kind="agent",
+        meta={"automation_change_item_id": item.id},
+        publish_event=False,
+    )
+    chat_service.queue_workspace_chat_message_event_after_commit(
+        db, entity_id=workspace.entity_id, workspace_id=workspace.id, message=message,
+    )
 
 
 async def _create_and_start_experiment_for_item(db: AsyncSession, item):
@@ -2262,6 +2357,8 @@ STALE_REVISE_REASON = (
 # An undecided cohort blocks autonomous reviews only this long; after it a
 # scheduled review may run once per window and replace it.
 STALE_COHORT_REVISE_AFTER = timedelta(hours=72)
+REPORT_META_KEY = "review_report"
+REPORT_REPEAT_WINDOW = timedelta(hours=24)
 
 
 async def close_open_proposals(
@@ -2345,6 +2442,133 @@ def open_cohort_opened_at(open_tasks: list[Task], open_items: list[dict] | None)
         return None
     oldest = min(stamps)
     return oldest if oldest.tzinfo else oldest.replace(tzinfo=timezone.utc)
+
+
+def _limit_to_telling(proposal: Proposal) -> None:
+    """What a review may still do while a decision or a batch of work is open."""
+    proposal.tasks = []
+    proposal.experiments = []
+    proposal.workflow_runs = []
+    proposal.automation_changes = []
+    proposal.workflow_changes = []
+    proposal.goal_changes = []
+
+
+async def _checked_report(
+    db: AsyncSession,
+    workspace: Workspace,
+    proposal: Proposal,
+    ctx,
+) -> ProposedReport | None:
+    """The report to tell, if what it cites exists and someone does not know yet."""
+    from packages.core.services.workspace_autonomy import workspace_speaks_unprompted
+
+    report = proposal.report
+    if report is None or not getattr(ctx, "watch_enabled", False):
+        return None
+    if not workspace_speaks_unprompted(workspace, urgency=report.importance):
+        return None
+    situations = {str(item.get("id")): item for item in getattr(ctx, "attention_items", None) or []}
+    attention_ids = [item_id for item_id in report.attention_item_ids if item_id in situations]
+    task_ids = list((await db.execute(
+        select(Task.id).where(
+            Task.id.in_(report.task_ids or [""]),
+            Task.entity_id == workspace.entity_id,
+            Task.workspace_id == workspace.id,
+        )
+    )).scalars().all())
+    recent_reports = (await db.execute(
+        select(Message.meta)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(
+            Conversation.workspace_id == workspace.id,
+            Message.message_kind == "agent_update",
+            Message.created_at >= datetime.now(timezone.utc) - REPORT_REPEAT_WINDOW,
+        )
+    )).scalars().all()
+    reported_tasks = {
+        task_id
+        for meta in recent_reports if isinstance(meta, dict)
+        for task_id in (meta.get(REPORT_META_KEY) or {}).get("task_ids") or ()
+    }
+    # A Task whose open situation people already know about (the question it
+    # asked, its blocked outcome) is not news either.
+    known_tasks = {
+        str((item.get("evidence") or {}).get("task_id"))
+        for item in situations.values() if item.get("told") and (item.get("evidence") or {}).get("task_id")
+    }
+    untold = [item_id for item_id in attention_ids if not situations[item_id].get("told")]
+    fresh_tasks = [task_id for task_id in task_ids if task_id not in reported_tasks | known_tasks]
+    if not untold and not fresh_tasks:
+        return None
+    return report.model_copy(update={"attention_item_ids": attention_ids, "task_ids": task_ids})
+
+
+async def _post_review_report(
+    db: AsyncSession,
+    workspace: Workspace,
+    report: ProposedReport,
+    *,
+    review_id: str,
+) -> None:
+    """Tell it in Workspace chat with the review's receipt; what it cites counts as told."""
+    from packages.core.models.attention import AttentionItem
+
+    message = await chat_service.post_message(
+        db,
+        entity_id=workspace.entity_id,
+        workspace_id=workspace.id,
+        body=report.text,
+        message_kind="agent_update",
+        author_kind="agent",
+        meta={REPORT_META_KEY: {
+            "review_id": review_id,
+            "importance": report.importance,
+            "attention_item_ids": report.attention_item_ids,
+            "task_ids": report.task_ids,
+        }},
+        publish_event=False,
+    )
+    chat_service.queue_workspace_chat_message_event_after_commit(
+        db, entity_id=workspace.entity_id, workspace_id=workspace.id, message=message,
+    )
+    if report.attention_item_ids:
+        now = datetime.now(timezone.utc)
+        for item in (await db.execute(
+            select(AttentionItem).where(
+                AttentionItem.id.in_(report.attention_item_ids),
+                AttentionItem.workspace_id == workspace.id,
+            )
+        )).scalars().all():
+            item.told_stage = max(item.stage, item.told_stage or 0)
+            item.told_at = now
+            # This review already looked at it: no need to wake another.
+            item.considered_stage = max(item.stage, item.considered_stage or 0)
+
+
+async def _notify_review_report(workspace: Workspace, report: ProposedReport, *, review_id: str) -> None:
+    """Reach people outside the chat, through their own notification settings."""
+    try:
+        from packages.core.database import async_session
+        from packages.core.services.account_incident_delivery import _workspace_owner_ids
+        from packages.core.services.notify import notify
+
+        async with async_session() as db:
+            recipients = await _workspace_owner_ids(db, workspace.id, datetime.now(timezone.utc))
+        for user_id in dict.fromkeys(recipients):
+            await notify(
+                entity_id=workspace.entity_id,
+                user_id=user_id,
+                type="workspace_report",
+                title=workspace.name,
+                body=report.text,
+                link=f"/workspaces/{workspace.id}",
+                severity="info",
+                workspace_id=workspace.id,
+                idempotency_key=f"review-report:{review_id}:{user_id}",
+            )
+    except Exception:
+        logger.warning("Review report notice failed for workspace %s", workspace.id, exc_info=True)
 
 
 def _proposal_has_items(proposal) -> bool:
@@ -3777,6 +4001,39 @@ def _fingerprint(kind: str, parts: list[str]) -> str:
         usedforsecurity=False,
     ).hexdigest()[:16]
     return f"{kind}:{digest}"
+
+
+CHAT_TURN_WAIT = timedelta(minutes=3)
+_CHAT_TURN_POLL_SECONDS = 5
+#: A chat turn older than this is stuck, not answering anyone.
+_CHAT_TURN_FRESH = timedelta(minutes=15)
+
+
+async def _wait_for_chat_turns(db: AsyncSession, workspace_id: str) -> None:
+    """Let a chat turn in progress finish before a review reads the Workspace.
+
+    A review that starts mid-turn sees what someone just asked but not what
+    the chat already did about it, and proposes the same work again.
+    """
+    from packages.core.models.runtime_run import RuntimeRun, RuntimeRunStatus
+
+    deadline = datetime.now(timezone.utc) + CHAT_TURN_WAIT
+    while True:
+        now = datetime.now(timezone.utc)
+        running = (await db.execute(
+            select(RuntimeRun.id).where(
+                RuntimeRun.workspace_id == workspace_id,
+                RuntimeRun.conversation_id.is_not(None),
+                RuntimeRun.parent_run_id.is_(None),
+                RuntimeRun.status.in_(RuntimeRunStatus.active_root()),
+                RuntimeRun.created_at >= now - _CHAT_TURN_FRESH,
+            ).limit(1)
+        )).scalar_one_or_none()
+        # End the read so waiting holds no transaction.
+        await db.commit()
+        if running is None or now >= deadline:
+            return
+        await asyncio.sleep(_CHAT_TURN_POLL_SECONDS)
 
 
 async def _active_work_batch_with_open_tasks(

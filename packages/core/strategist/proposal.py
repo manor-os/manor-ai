@@ -567,6 +567,42 @@ class ExecutionReview(BaseModel):
     references: list[ExecutionReference] = Field(max_length=8)
 
 
+class ProposedReport(BaseModel):
+    """Something worth telling the people on this Workspace, with what shows it."""
+
+    body: str = Field(..., min_length=1, max_length=600)
+    #: What happens next: what Manor will do about it, or what the person can do.
+    next: str = Field(default="", max_length=300)
+    importance: Literal["fyi", "act_today"] = "fyi"
+    attention_item_ids: list[str] = Field(default_factory=list, max_length=10)
+    task_ids: list[str] = Field(default_factory=list, max_length=10)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fit_to_limits(cls, value):
+        # A report is advisory: an overlong one is trimmed, never a failed review.
+        if not isinstance(value, dict):
+            return value
+        fitted = dict(value)
+        if isinstance(fitted.get("body"), str):
+            fitted["body"] = fitted["body"].strip()[:600]
+        if isinstance(fitted.get("next"), str):
+            fitted["next"] = fitted["next"].strip()[:300]
+        elif "next" in fitted:
+            fitted.pop("next")
+        if fitted.get("importance") not in ("fyi", "act_today"):
+            fitted.pop("importance", None)
+        for key in ("attention_item_ids", "task_ids"):
+            if isinstance(fitted.get(key), list):
+                fitted[key] = [str(item) for item in fitted[key]][:10]
+        return fitted
+
+    @property
+    def text(self) -> str:
+        """What people read: what happened, then what comes next."""
+        return f"{self.body}\n\n{self.next}" if self.next else self.body
+
+
 class Proposal(BaseModel):
     """Full Strategist output for one review cycle."""
 
@@ -590,6 +626,9 @@ class Proposal(BaseModel):
     execution_review: ExecutionReview | None = None
     """Required during generation with a current snapshot. Optional when reading
     historical proposals created before execution evidence was recorded."""
+
+    report: ProposedReport | None = None
+    """Told in Workspace chat when its references check out; nothing is asked."""
 
     retry_task_ids: list[str] = Field(default_factory=list, max_length=5)
     """Blocked Tasks the Strategist wants retried. A retry is an action on the
