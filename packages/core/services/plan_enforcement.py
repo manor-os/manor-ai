@@ -36,24 +36,26 @@ async def credit_usage_totals(db: AsyncSession, entity_id: str) -> dict[str, int
     """Return entity-level credit usage without depending on Cloud grant ledgers."""
     from packages.core.models.billing import CreditReservation, CreditUsageLog
 
+    # Usage and the active reservations in one read.
     usage_row = (await db.execute(
         select(
             func.coalesce(func.sum(CreditUsageLog.total_credit), 0).label("credits_used"),
             func.coalesce(func.sum(CreditUsageLog.total_tokens), 0).label("tokens_used"),
             func.coalesce(func.sum(CreditUsageLog.cost_usd), 0).label("cost_usd"),
+            select(func.coalesce(func.sum(CreditReservation.amount_credits), 0))
+            .where(
+                CreditReservation.entity_id == entity_id,
+                CreditReservation.status == "active",
+            )
+            .scalar_subquery()
+            .label("credits_reserved"),
         ).where(CreditUsageLog.entity_id == entity_id)
     )).one()
-    reserved = (await db.execute(
-        select(func.coalesce(func.sum(CreditReservation.amount_credits), 0)).where(
-            CreditReservation.entity_id == entity_id,
-            CreditReservation.status == "active",
-        )
-    )).scalar_one() or 0
     return {
         "credits_used": int(usage_row.credits_used or 0),
         "tokens_used": int(usage_row.tokens_used or 0),
         "cost_usd": round(float(usage_row.cost_usd or 0), 6),
-        "credits_reserved": int(reserved or 0),
+        "credits_reserved": int(usage_row.credits_reserved or 0),
     }
 
 
