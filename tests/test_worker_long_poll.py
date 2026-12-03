@@ -71,14 +71,17 @@ def factory(db_session):
 
 
 
-async def test_without_wait_seconds_a_heartbeat_answers_at_once(db_session, factory) -> None:
+async def test_without_wait_seconds_a_heartbeat_answers_at_once(db_session, factory, monkeypatch) -> None:
+    async def unexpected_wait(*_args, **_kwargs):
+        pytest.fail("A heartbeat without wait_seconds must not wait for a wake")
+
+    monkeypatch.setattr(wake, "wait_for_wake", unexpected_wait)
     worker = await _account(
         db_session, entity_id="ent_lp_0", user_id="user_lp_0", worker_id="worker_lp_0", targeted_only=True,
     )
     async with factory() as db:
-        started = time.monotonic()
-        response = await _heartbeat_inner(_beat(0), await db.get(Worker, worker.id), db)
-    assert time.monotonic() - started < 1.5
+        request = HeartbeatRequest(capacity=HeartbeatCapacity(can_accept_leases=1))
+        response = await _heartbeat_inner(request, await db.get(Worker, worker.id), db)
     assert response.new_leases == [] and response.long_poll is True
 
 
