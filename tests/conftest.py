@@ -39,6 +39,10 @@ os.environ.setdefault("MANOR_STRICT_EFFECT_CONTRACT", "1")
 # A Task run journal write that collides with an existing seq is a journal
 # write without its own run-row bump: production logs it, tests fail on it.
 os.environ.setdefault("MANOR_TASK_RUN_JOURNAL_STRICT", "1")
+# A designer candidate is drawn in a sandbox only where a test asks for it.
+os.environ.setdefault("WORKSPACE_APP_PAGE_SHOT", "0")
+# A paused run's card is translated with a model call only where a test asks for it.
+os.environ.setdefault("WORKFLOW_CARD_TRANSLATION", "0")
 TEST_EMBEDDING_DIMENSIONS = int(os.getenv("EMBEDDING_DIMENSIONS", "1024") or 1024)
 
 import pytest  # noqa: E402

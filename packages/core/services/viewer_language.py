@@ -323,6 +323,54 @@ def localize_run_names(value: Any, names: dict[str, Any]) -> Any:
     return walk(value)
 
 
+# ── Card text ──
+# A card a run puts in front of a person (its prompt) is made at run time, so
+# it has no authored overlay. It is translated when it is made
+# (``workspace_translation.card_text_translations``) and its translations sit
+# beside it as ``<field>_i18n``: ``{"prompt": "...", "prompt_i18n": {"zh": "..."}}``.
+CARD_TEXT_FIELDS = ("prompt", "content", "output")
+
+
+def card_text_i18n_key(field: str) -> str:
+    return f"{field}_{I18N_KEY}"
+
+
+def card_text_for(text: Any, translations: Any, locale: str | None) -> Any:
+    """``text`` in the viewer's language, by the rule overlays follow (``_overlay_language``)."""
+    language = viewer_locale(locale)
+    if language is None or not isinstance(text, str) or not isinstance(translations, dict):
+        return text
+    code = _overlay_language(translations, language)
+    translated = translations.get(code) if code else None
+    return translated if isinstance(translated, str) and translated.strip() else text
+
+
+def localize_card_texts(value: Any, locale: str | None) -> Any:
+    """A copy of ``value`` whose card text reads in the viewer's language.
+
+    Every ``prompt``/``content``/``output`` with translations beside it is
+    replaced, and the translations are dropped. With no locale (model-facing
+    callers) the value comes back unchanged.
+    """
+    if viewer_locale(locale) is None:
+        return value
+
+    def walk(item: Any) -> Any:
+        if isinstance(item, list):
+            return [walk(child) for child in item]
+        if not isinstance(item, dict):
+            return item
+        translated_keys = {card_text_i18n_key(field) for field in CARD_TEXT_FIELDS}
+        result = {key: walk(child) for key, child in item.items() if key not in translated_keys}
+        for field in CARD_TEXT_FIELDS:
+            translations = item.get(card_text_i18n_key(field))
+            if translations is not None and field in result:
+                result[field] = card_text_for(result[field], translations, locale)
+        return result
+
+    return walk(value)
+
+
 def binding_text_translations(field: str, text: Any, config: Any) -> dict[str, str]:
     """A Flow binding's text kept beside its config, in other languages: ``config.i18n.<lang>.<field>``.
 

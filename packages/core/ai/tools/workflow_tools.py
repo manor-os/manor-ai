@@ -528,7 +528,15 @@ def _run_dict(run, *, detailed: bool = True) -> dict:
         if waiting := _run_waiting(run):
             payload["waiting"] = waiting
         payload["variables"] = dict(run.variables or {})
-        payload["step_results"] = dict(run.step_results or {})
+        from packages.core.services.viewer_language import card_text_i18n_key
+
+        # A card's translations are for people reading it; an agent reads the card as made.
+        translations_key = card_text_i18n_key("output")
+        payload["step_results"] = {
+            step_id: {key: value for key, value in result.items() if key != translations_key}
+            if isinstance(result, dict) else result
+            for step_id, result in (run.step_results or {}).items()
+        }
         payload["trigger_data"] = dict(run.trigger_data or {})
     return payload
 

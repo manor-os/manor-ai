@@ -1464,6 +1464,14 @@ async def _project_wait_action(
     from packages.core.services.conversation_messages import add_message
 
     message = str(result.get("output") or config.get("message") or workflow_step_label(step) or "Input required")
+    from packages.core.services.viewer_language import card_text_i18n_key
+
+    # The card text in each viewer's language, made with the run's paused step.
+    message_translations = (
+        result.get(card_text_i18n_key("output"))
+        if message == result.get("output") and isinstance(result.get(card_text_i18n_key("output")), dict)
+        else None
+    )
     response_variable = str(
         wait_config.get("response_variable")
         or config.get("response_variable")
@@ -1501,6 +1509,8 @@ async def _project_wait_action(
         "prompt": message,
         "options": [str(option) for option in options],
     }
+    if message_translations:
+        pending_action[card_text_i18n_key("prompt")] = message_translations
     step_recommendation = workflow_step_recommendation(
         result, wait_config, config, options=pending_action["options"],
     )
@@ -1569,6 +1579,7 @@ async def _project_wait_action(
             "workflow_run_id": run.id,
             "workflow_step_id": step_id,
             "workflow_step_status": "paused",
+            **({card_text_i18n_key("content"): message_translations} if message_translations else {}),
         },
     )
     # Personal Chat reads its interactive cards from message.meta.hitl_requests
@@ -1580,6 +1591,7 @@ async def _project_wait_action(
         "display_context": pending_action["display_context"],
         "type": "approval" if wait_type == "approval" else "human_input",
         "prompt": message,
+        **({card_text_i18n_key("prompt"): message_translations} if message_translations else {}),
         "action": str(config.get("approval_action_key") or "workflow.review"),
         "tool": "workflow",
         "options": [str(option) for option in options],
