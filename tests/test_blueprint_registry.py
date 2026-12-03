@@ -192,8 +192,12 @@ async def test_backfill_gives_each_source_its_current_release_once(db_session):
     first = await backfill_registry(db_session)
     second = await backfill_registry(db_session)
     # Other suites may leave committed rows; only this test's sources count.
+    # A leftover published listing with no recordable content (e.g. the pricing
+    # tests' {"manifest": {}}) never gets a release, so every run counts it as a
+    # package again: check the second run by what it records and through this
+    # test's own sources below, not by the database-wide package count.
     assert first["versions"] >= 3
-    assert (second["packages"], second["versions"]) == (0, 0)
+    assert second["versions"] == 0
 
     expected = {
         platform.id: ("@manor/retired-v1", ["1.0.4"]),
