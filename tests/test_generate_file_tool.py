@@ -27,6 +27,78 @@ def _test_pcm_wav(samples: list[int]) -> bytes:
     return buffer.getvalue()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model,role,purpose,endpoint", [
+    ("google/gemini-3.1-flash-tts-preview", "voice", "speech", "/v1/models/gemini-3.1-flash-tts-preview:generateContent"),
+    ("elevenlabs/eleven-v4", "voice", "speech", "/v1/audio/speech"),
+    ("openai/gpt-audio-mini", "sfx", "sound_effect", "/v1/chat/completions"),
+    ("elevenlabs/music-v2.5", "audio", "music", "/v4/ai/speech-model"),
+    ("google/lyria-3-clip-preview", "audio", "music", "/v1/interactions"),
+])
+async def test_platform_audio_relays_keep_protocol_model_and_credit_ownership(monkeypatch, model, role, purpose, endpoint):
+    from packages.core.services import dashboard_http, model_gateway
+    from packages.core.services.platform_model_relays import active_model_relay
+
+    route = model_gateway.ModelGatewayRoute("sk-or-opaque-relay", "https://relay.test/v1", model.split("/")[0], "official", "model_relay:test")
+    monkeypatch.setattr(model_gateway, "resolve_platform_model_relay", AsyncMock(return_value=route))
+    monkeypatch.setattr(extended_tools, "_resolve_user_audio_model", AsyncMock(return_value=(model, role)))
+    monkeypatch.setattr(extended_tools, "_resolve_user_media_credentials", AsyncMock(return_value=("", "", False)))
+    official = AsyncMock(side_effect=AssertionError("explicit model relay must not use another supplier"))
+    monkeypatch.setattr(extended_tools, "_resolve_official_model_route", official)
+    gate = AsyncMock()
+    monkeypatch.setattr(extended_tools, "runtime_assert_credit_available", gate)
+    saved = AsyncMock(return_value="/api/v1/fs/entity/audio/test.wav")
+    monkeypatch.setattr(extended_tools, "_save_generated_audio_bytes", saved)
+    monkeypatch.setattr(extended_tools, "_document_id_for_fs_path", AsyncMock(return_value="document"))
+    wav = _test_pcm_wav([0, 1200, -1200, 600, -600] * 100)
+    encoded = base64.b64encode(wav).decode("ascii")
+    requests = []
+    status = 200
+
+    def respond(request):
+        requests.append(request)
+        if status != 200:
+            return httpx.Response(status, json={"error": route.api_key})
+        if model.startswith("google/gemini"):
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [
+                {"inlineData": {"data": base64.b64encode(wav[44:]).decode("ascii")}}]}}]})
+        if model.startswith("google/lyria"):
+            return httpx.Response(200, json={"output_audio": {"data": encoded, "mime_type": "audio/wav"}})
+        if role == "sfx":
+            return httpx.Response(200, json={"choices": [{"message": {"audio": {"data": encoded}}}]})
+        if purpose == "music":
+            return httpx.Response(200, json={"audio": encoded})
+        return httpx.Response(200, content=wav, headers={"content-type": "audio/wav"})
+
+    monkeypatch.setattr(dashboard_http, "_resolve_public_host", AsyncMock(return_value=("93.184.216.34",)))
+    monkeypatch.setattr(dashboard_http, "create_public_https_transport", lambda _target: httpx.MockTransport(respond))
+    result = json.loads(await extended_tools._generate_live_audio(entity_id="entity", user_id="user", prompt="A brief audio clip", purpose=purpose))
+    assert result["status"] == "completed", result
+    assert len(requests) == 1
+    assert str(requests[0].url) == "https://relay.test" + endpoint
+    assert requests[0].headers.get("x-goog-api-key") or requests[0].headers["authorization"] == "Bearer " + route.api_key
+    body = json.loads(requests[0].content)
+    if model.startswith("elevenlabs/"):
+        assert requests[0].headers.get("ai-model-id", body.get("model")) == model
+    elif not model.startswith("google/gemini"):
+        assert body["model"] == model.split("/", 1)[-1]
+    assert saved.await_args.kwargs["is_byok"] is False
+    gate.assert_awaited_once()
+    assert active_model_relay.get() is None
+    status = 401
+    saved.reset_mock()
+    failed = json.loads(await extended_tools._generate_live_audio(entity_id="entity", user_id="user", prompt="A brief audio clip", purpose=purpose))
+    assert failed["status"] == "error" and route.api_key not in str(failed)
+    assert len(requests) == 2
+    saved.assert_not_awaited()
+    official.assert_not_awaited()
+    assert active_model_relay.get() is None
+    gate.side_effect = RuntimeError("credits exhausted")
+    with pytest.raises(RuntimeError, match="credits exhausted"):
+        await extended_tools._generate_live_audio(entity_id="entity", user_id="user", prompt="A brief audio clip", purpose=purpose)
+    assert len(requests) == 2
+
+
 def _mock_entity_fs_mount(tmp_path, monkeypatch):
     original_ismount = os.path.ismount
     monkeypatch.setattr(

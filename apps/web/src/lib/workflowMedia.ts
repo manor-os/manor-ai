@@ -12,6 +12,7 @@ export interface MediaRef {
   url: string;
   type: MediaType;
   name?: string;
+  documentId?: string;
 }
 
 const IMG_EXT = ["png", "jpg", "jpeg", "gif", "webp", "svg", "bmp", "avif"];
@@ -88,12 +89,12 @@ export function extractMediaRefs(output: unknown, limit = 6): MediaRef[] {
 
   const refs: MediaRef[] = [];
   const seen = new Set<string>();
-  const walk = (node: unknown, key?: string) => {
+  const walk = (node: unknown, key?: string, documentId?: string) => {
     if (node == null || refs.length >= limit) return;
     if (typeof node === "string") {
       if (isRenderableRef(node, key) && !seen.has(node)) {
         seen.add(node);
-        refs.push({ url: node, type: classify(node, key), name: fileName(node) });
+        refs.push({ url: node, type: classify(node, key), name: fileName(node), ...(documentId ? { documentId } : {}) });
       }
       return;
     }
@@ -102,7 +103,14 @@ export function extractMediaRefs(output: unknown, limit = 6): MediaRef[] {
       return;
     }
     if (typeof node === "object") {
-      for (const [k, v] of Object.entries(node as Record<string, unknown>)) walk(v, k);
+      const record = node as Record<string, unknown>;
+      const id = record.document_id || record.result_document_id;
+      for (const [k, v] of Object.entries(record)) {
+        // Only the output's own URL fields share its Document; nested inputs
+        // and reference pictures must keep their own identities.
+        const ownMedia = /^(image_url|video_url|audio_url|file_url|result_url|url|download_url)$/.test(k);
+        walk(v, k, ownMedia && typeof id === "string" ? id : undefined);
+      }
     }
   };
   walk(root);

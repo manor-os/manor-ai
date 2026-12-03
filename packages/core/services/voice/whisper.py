@@ -206,10 +206,25 @@ async def transcribe_blob(
                     model = model.split("/", 1)[1]
 
     cloud_model_routing = os.getenv("DEPLOYMENT_MODE", "oss").strip().lower() == "cloud"
+    platform_relay = None
+    if cloud_model_routing and not api_key:
+        from packages.core.constants.models import CATALOG
+        from packages.core.services.model_gateway import resolve_platform_model_relay
+
+        relay_model = model or "openai/whisper-1"
+        relay_model = next((item["id"] for item in CATALOG["stt"]
+                            if item["id"] == relay_model or item["id"].endswith("/" + relay_model)), relay_model)
+        platform_relay = await resolve_platform_model_relay("stt", relay_model)
+        if platform_relay:
+            api_key, base_url = platform_relay.api_key, platform_relay.base_url
+            reported_model = relay_model
+            model = relay_model.split("/", 1)[-1]
+            use_chat_api = relay_model in _CHAT_AUDIO_MODELS
 
 
     if (
         require_timestamps
+        and not platform_relay
         and str(reference_transcript or "").strip()
         and (
             api_key.startswith("sk-or-")
@@ -245,7 +260,10 @@ async def transcribe_blob(
             "reference-aligned segment timestamps."
         )
 
-    is_openrouter = (httpx.URL(base_url).host or "") == "openrouter.ai"
+    from packages.core.services.platform_model_relays import relay_http_options
+
+    http_options = await relay_http_options(base_url) if platform_relay else {}
+    is_openrouter = not platform_relay and (httpx.URL(base_url).host or "") == "openrouter.ai"
     if is_openrouter and not user_api_key and not require_timestamps and model == "openai/gpt-4o-audio-preview":
         # This legacy catalog default is no longer a valid OpenRouter model.
         # Preserve saved settings and native BYOK choices; only this managed
@@ -416,7 +434,7 @@ async def transcribe_blob(
             }
 
         try:
-            async with httpx.AsyncClient(timeout=120.0) as client:
+            async with httpx.AsyncClient(timeout=120.0, **http_options) as client:
                 begin_speech_provider_request()
                 resp = await client.post(
                     f"{base_url}/chat/completions",
@@ -431,6 +449,8 @@ async def transcribe_blob(
             raise WhisperError(f"Transcription provider unreachable: {exc}")
 
         if resp.status_code != 200:
+            if platform_relay:
+                raise WhisperError(f"Model relay transcription failed ({resp.status_code}). Check the relay configuration.")
             body = resp.text[:500]
             logger.warning("Audio chat API error %s: %s", resp.status_code, body)
             raise WhisperError(f"Audio transcription error {resp.status_code}: {body}")
@@ -478,7 +498,7 @@ async def transcribe_blob(
         data["language"] = language
 
     try:
-        async with httpx.AsyncClient(timeout=120.0) as client:
+        async with httpx.AsyncClient(timeout=120.0, **http_options) as client:
             begin_speech_provider_request()
             resp = await client.post(
                 f"{base_url}/audio/transcriptions",
@@ -486,6 +506,8 @@ async def transcribe_blob(
                 files=files,
                 data=data,
             )
+            if platform_relay and resp.status_code >= 300:
+                raise WhisperError(f"Model relay transcription failed ({resp.status_code}). Check the relay configuration.")
     except httpx.HTTPError as exc:
         logger.warning("Whisper request failed: %s", exc)
         raise WhisperError(f"Transcription provider unreachable: {exc}")

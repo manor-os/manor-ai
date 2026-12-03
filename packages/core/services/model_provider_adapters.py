@@ -100,10 +100,11 @@ def adapt_native_chat_completion_payload(
     model_id: str,
     base_url: str,
     purpose: ChatPayloadPurpose = "runtime",
+    provider: str | None = None,
 ) -> None:
     """Apply the native adapter for a direct provider endpoint, if one exists."""
 
-    adapter = native_chat_adapter_for_base_url(base_url)
+    adapter = native_chat_adapter_for_provider(provider) if provider else native_chat_adapter_for_base_url(base_url)
     if adapter:
         adapter.adapt_chat_completion_payload(
             payload,

@@ -10,7 +10,9 @@
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, resolveDisplayMediaUrl, type MediaJob, type MediaJobPhase } from "../../lib/api";
+import { api, type MediaJob, type MediaJobPhase } from "../../lib/api";
+import { useDocumentThumbnail } from "./useDocumentThumbnail";
+import { useMediaPlaybackUrl } from "./useMediaPlaybackUrl";
 import { getAuthToken, isSameAuthIdentity } from "../../lib/authToken";
 import { displayReadInterval } from "../../lib/readRefreshPolicy";
 import { usePageVisible } from "../../lib/usePageVisible";
@@ -77,36 +79,25 @@ export function remainingLabel(seconds: number): string {
   return t("component.video_card.eta_soon");
 }
 
-function ClipPlayer({ url }: { url: string }) {
-  const [src, setSrc] = useState<string | null>(null);
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    let cancelled = false;
-    let revoke = () => {};
-    setSrc(null);
-    setFailed(false);
-    resolveDisplayMediaUrl(url)
-      .then((resolved) => {
-        revoke = resolved.revoke;
-        if (!cancelled) setSrc(resolved.url);
-        else resolved.revoke();
-      })
-      .catch(() => { if (!cancelled) setFailed(true); });
-    return () => { cancelled = true; revoke(); };
-  }, [url]);
+function ClipPlayer({ url, documentId }: { url: string; documentId?: string | null }) {
+  const [requested, setRequested] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const src = useMediaPlaybackUrl(documentId, url, requested, attempt);
+  const thumbnail = useDocumentThumbnail(documentId, "clip.mp4");
   const frame: React.CSSProperties = {
     width: "100%", maxWidth: 360, aspectRatio: "16 / 9", borderRadius: 10,
     display: "flex", alignItems: "center", justifyContent: "center",
   };
   if (src) {
-    return <video src={src} controls playsInline preload="metadata" style={{ ...frame, aspectRatio: "auto", background: "#000", display: "block" }} />;
+    return <video src={src} controls autoPlay playsInline preload="metadata" style={{ ...frame, aspectRatio: "auto", background: "#000", display: "block" }} />;
   }
   return (
-    <div style={{ ...frame, background: "var(--surface-sunken)" }}>
-      <span style={{ fontSize: 11, color: "var(--text-muted)" }}>
-        {failed ? t("component.video_card.preview_load_failed") : t("component.video_card.loading_preview")}
+    <button type="button" onClick={() => { setRequested(true); setAttempt(value => value + 1); }} disabled={requested && src !== ""} style={{ ...frame, padding: 0, border: 0, background: "var(--surface-sunken)", position: "relative", overflow: "hidden" }} aria-label={t("component.workflow_review.play", { name: "" })}>
+      {thumbnail.src && <img src={thumbnail.src} alt="" onError={thumbnail.onError} style={{ width: "100%", height: "100%", objectFit: "cover" }} />}
+      <span style={{ position: "absolute", padding: "4px 8px", borderRadius: 4, fontSize: 11, color: "#fff", background: "#0009" }}>
+        {src === "" ? t("component.video_card.preview_load_failed") : requested ? t("component.video_card.loading_preview") : "▶"}
       </span>
-    </div>
+    </button>
   );
 }
 
@@ -381,7 +372,7 @@ export default function MediaJobCard({ resultJson }: { resultJson: string }) {
 
   return (
     <div style={{ padding: "6px 8px", maxWidth: 380 }}>
-      {url ? <ClipPlayer url={url} /> : failed ? (
+      {url ? <ClipPlayer key={job.id} url={url} documentId={job.document_id} /> : failed ? (
         <div style={{ padding: "8px 10px", borderRadius: 8, background: "var(--chip-danger-bg)", maxWidth: 360 }}>
           <div style={{ fontSize: 11, color: "var(--chip-danger-fg)", fontWeight: 600 }}>{t("component.video_card.generation_failed")}</div>
           <div style={{ fontSize: 11, color: "var(--text-default)", marginTop: 2 }}>{job.error || t("component.video_card.unknown_error")}</div>

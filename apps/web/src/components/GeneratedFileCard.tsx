@@ -8,6 +8,7 @@ import InlineDocumentText, { inlineDocumentTextKind } from "./InlineDocumentText
 import InlineFileReferenceCard from "./InlineFileReferenceCard";
 import AudioWaveform from "./ui/AudioWaveform";
 import { documentThumbnailKind, useDocumentThumbnail } from "./ui/useDocumentThumbnail";
+import { useMediaPlaybackUrl } from "./ui/useMediaPlaybackUrl";
 import { PageLoading } from "./ui/Skeleton";
 
 type ResultFileReference = ResultFileMetadata & { reference: string };
@@ -73,6 +74,23 @@ function PagedFilePreview({ documentId, name }: { documentId: string; name: stri
 }
 
 /** Inline media, written results and tables for the final files of a result. */
+function VisualFilePreview({ documentId, url, name, video }: { documentId?: string; url?: string; name: string; video: boolean }) {
+  const [requested, setRequested] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  const thumbnail = useDocumentThumbnail(documentId, /\.svg$/i.test(name) ? "preview.svg" : video ? "preview.mp4" : "preview.jpg");
+  const src = useMediaPlaybackUrl(documentId, url, video && requested, attempt);
+  if (src) return <video src={src} controls autoPlay playsInline preload="metadata" aria-label={name} />;
+  const poster = thumbnail.src ? <img src={thumbnail.src} alt={name} loading="lazy" onError={thumbnail.onError} /> : null;
+  if (!video) return <a href={documentId ? viewerPathForDocumentId(documentId)! : url} target="_blank" rel="noreferrer">{poster}</a>;
+  return <button type="button" disabled={requested && src !== ""} onClick={() => { setRequested(true); setAttempt(value => value + 1); }}
+    aria-label={t("component.workflow_review.play", { name })} style={{ border: 0, padding: 0, width: "100%", minHeight: 96, position: "relative", background: "#000", color: "#fff" }}>
+    {poster}
+    <span style={{ position: "absolute", inset: 0, display: "grid", placeItems: "center" }}>
+      {src === "" ? t("component.result_files.preview_failed") : requested ? t("component.result_files.loading_preview") : "▶"}
+    </span>
+  </button>;
+}
+
 export default function GeneratedFileCard({ file, returnTo, openLabel, seek }: {
   file: ResultFileMetadata & { reference: string };
   returnTo?: string;
@@ -84,14 +102,15 @@ export default function GeneratedFileCard({ file, returnTo, openLabel, seek }: {
   const { name, reference, fileType, mimeType } = file;
   const kind = fileReferenceKind(name, mimeType, fileType);
   const media = kind === "video" || kind === "image" || kind === "audio";
-  const target = media ? null : resultFilePreviewTarget(reference, window.location.origin);
+  const target = resultFilePreviewTarget(reference, window.location.origin);
   const documentId = target && "documentId" in target ? target.documentId : null;
+  const visual = kind === "video" || kind === "image" && !!documentId && documentThumbnailKind(name) === "image";
   const previewRef = useRef<HTMLDivElement>(null);
   const [preview, setPreview] = useState<{ reference: string; url: string; failed: boolean; data?: Blob } | null>(null);
   const current = preview?.reference === reference ? preview : null;
 
   useEffect(() => {
-    if (!media) return;
+    if (!media || visual) return;
     const abort = new AbortController();
     let alive = true;
     let started = false;
@@ -127,7 +146,13 @@ export default function GeneratedFileCard({ file, returnTo, openLabel, seek }: {
     if (observer && previewRef.current) observer.observe(previewRef.current);
     else void load();
     return () => { alive = false; abort.abort(); observer?.disconnect(); revoke(); };
-  }, [media, reference, kind]);
+  }, [media, visual, reference, kind]);
+
+  if (visual) return <ResultFile file={file} returnTo={returnTo} openLabel={openLabel}>
+    <div className="generated-file-card__preview" data-kind={kind}>
+      <VisualFilePreview key={reference} documentId={documentId || undefined} url={target && "url" in target ? target.url : undefined} name={name} video={kind === "video"} />
+    </div>
+  </ResultFile>;
 
   if (!media) {
     const textKind = inlineDocumentTextKind(name, fileType);
@@ -140,10 +165,7 @@ export default function GeneratedFileCard({ file, returnTo, openLabel, seek }: {
   return <ResultFile file={file} returnTo={returnTo} openLabel={openLabel}>
     <div ref={previewRef} className="generated-file-card__preview" data-kind={kind} aria-busy={!current}>
       {current?.failed ? <p role="alert">{t("component.result_files.preview_failed")}</p>
-        : current?.url ? kind === "video"
-          ? <video src={current.url} controls playsInline preload="metadata" aria-label={name}
-              onError={() => setPreview({ reference, url: "", failed: true })} />
-          : kind === "audio"
+        : current?.url ? kind === "audio"
           ? <AudioWaveform src={current.url} data={current.data} label={name} seek={seek}
               onError={() => setPreview({ reference, url: "", failed: true })} />
           : <img src={current.url} alt={name} loading="lazy"

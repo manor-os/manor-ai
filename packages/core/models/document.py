@@ -123,7 +123,7 @@ def _forget_content_sha256_on_new_bytes(_mapper, _connection, document: Document
 
 
 # What names a Document's bytes for its display variants (media_urls.content_version).
-_DISPLAY_SOURCE_KEYS = ("fs_path", "file_size", "content_sha256", "mime_type")
+_DISPLAY_SOURCE_KEYS = ("fs_path", "file_url", "file_size", "content_sha256", "mime_type")
 
 
 def _source_identity_changed(document: Document) -> bool:

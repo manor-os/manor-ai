@@ -1262,8 +1262,7 @@ async function loadKnowledgePreviewThumbnail(
   type: KnowledgePreviewType,
 ): Promise<string> {
   const version = documentThumbnailCacheVersion(doc);
-  if (type === "image") return api.documents.imageThumbnail(doc.id, { cache: true, version });
-  if (type === "video") return api.documents.videoThumbnail(doc.id, { cache: true, version });
+  if (type === "image" || type === "video") return api.documents.thumbnail(doc.id, { cache: true, version });
   if (type === "presentation") return api.documents.presentationThumbnail(doc.id, { cache: true, version });
   if (type === "page") return api.documents.documentThumbnail(doc.id, { cache: true, version });
   throw new Error("Preview thumbnail unavailable");

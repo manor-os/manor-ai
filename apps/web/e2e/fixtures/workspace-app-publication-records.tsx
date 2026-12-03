@@ -311,7 +311,7 @@ api.workspaces.appViewComponentData = async () => ({
 
 if (inspection) {
   const thumbnail = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='32' height='24'%3E%3Crect width='32' height='24' fill='%235c8d77'/%3E%3C/svg%3E";
-  api.documents.imageThumbnail = async () => thumbnail;
+  api.documents.mediaUrls = async (ids) => ({ items: ids.map(document_id => ({ document_id, url: thumbnail, expires_at: 9e9 })), unavailable: [] });
   api.documents.thumbnail = async () => thumbnail;
 }
 

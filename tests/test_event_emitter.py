@@ -439,23 +439,17 @@ async def test_interrupted_external_delivery_is_reclaimed_from_event_log(
     )).one()
     await db_session.rollback()
 
-    started = asyncio.Event()
+    async def interrupted_delivery(*_args, **_kwargs):
+        # Interrupt only after the durable claim reaches provider I/O. Claim
+        # startup latency is unrelated to the lease recovery being tested.
+        raise asyncio.CancelledError
 
-    async def blocked_delivery(*_args, **_kwargs):
-        started.set()
-        await asyncio.Event().wait()
-
-    monkeypatch.setattr(event_emitter, "deliver_webhook_event", blocked_delivery)
-    delivery = asyncio.create_task(
-        event_emitter.dispatch_due_external_events(
+    monkeypatch.setattr(event_emitter, "deliver_webhook_event", interrupted_delivery)
+    with pytest.raises(asyncio.CancelledError):
+        await event_emitter.dispatch_due_external_events(
             batch_size=1,
             event_ids=(event_id,),
         )
-    )
-    await asyncio.wait_for(started.wait(), timeout=2)
-    delivery.cancel()
-    with pytest.raises(asyncio.CancelledError):
-        await delivery
 
     db_session.expire_all()
     entry = (await db_session.scalars(

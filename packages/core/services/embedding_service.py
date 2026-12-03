@@ -168,7 +168,7 @@ async def _try_ollama(base_url: str) -> bool:
 # ---------------------------------------------------------------------------
 
 
-async def _resolve_embedding_config() -> dict | None:
+async def _resolve_embedding_config(model: str | None = None) -> dict | None:
     """Resolve a working embedding config, trying Ollama if no API key.
 
     Returns config dict or None if no embedding provider is available.
@@ -176,16 +176,21 @@ async def _resolve_embedding_config() -> dict | None:
     if _EMBEDDINGS_TEMPORARILY_PAUSED:
         return None
 
-    cfg = await _resolve_embedding_config_from_billing_context()
+    cfg = await _resolve_embedding_config_from_billing_context(model) if model else await _resolve_embedding_config_from_billing_context()
     if cfg:
         return cfg
 
     cfg = _get_embedding_config()
+    if model:
+        cfg = {**cfg, "model": model}
+    relay_cfg = await _embedding_relay_config(cfg["model"], cfg["dimensions"])
+    if relay_cfg:
+        return relay_cfg
 
     # Embeddings are local by default. The dev/OSS compose stack bundles
     # Ollama, so do not replace that route with a managed gateway merely
     # because the process is running with cloud features enabled.
-    if not cfg["api_key"]:
+    if not cfg["api_key"] and "/" not in cfg["model"]:
         ollama_url = cfg["base_url"] or "http://localhost:11434/v1"
         if await _try_ollama(ollama_url):
             logger.info("Using local Ollama for embeddings at %s", ollama_url)
@@ -201,7 +206,7 @@ async def _resolve_embedding_config() -> dict | None:
             from packages.core.services.model_gateway import resolve_official_model_route
 
             route = await resolve_official_model_route(
-                "openai/text-embedding-3-small",
+                model or "openai/text-embedding-3-small",
                 vercel_reason="embedding.vercel_gateway_key",
                 provider_chain=("vercel", "openai", "openrouter"),
             )
@@ -209,7 +214,7 @@ async def _resolve_embedding_config() -> dict | None:
                 return {
                     "api_key": route.api_key,
                     "base_url": route.base_url.rstrip("/"),
-                    "model": "openai/text-embedding-3-small",
+                    "model": model or "openai/text-embedding-3-small",
                     "dimensions": cfg["dimensions"],
                     "provider": route.provider,
                     "auth_method": (
@@ -228,7 +233,7 @@ async def _resolve_embedding_config() -> dict | None:
     return None
 
 
-async def _resolve_embedding_config_from_billing_context() -> dict | None:
+async def _resolve_embedding_config_from_billing_context(model_override: str | None = None) -> dict | None:
     try:
         from packages.core.ai.runtime import runtime_current_billing_context
         billing = runtime_current_billing_context()
@@ -258,7 +263,11 @@ async def _resolve_embedding_config_from_billing_context() -> dict | None:
                 db=db,
                 workspace_id=billing.workspace_id,
             )
+            model = model_override or model
             if not metadata:
+                relay_cfg = await _embedding_relay_config(model, _get_embedding_config()["dimensions"])
+                if relay_cfg:
+                    return relay_cfg
                 if (
                     model
                     and "/" in model
@@ -296,9 +305,37 @@ async def _resolve_embedding_config_from_billing_context() -> dict | None:
                 "dimensions": _get_embedding_config()["dimensions"],
                 "byok": True,
             }
+    except _EmbeddingRelayError:
+        raise
     except Exception:
         logger.debug("embedding BYOK config lookup failed", exc_info=True)
         return None
+
+
+class _EmbeddingRelayError(RuntimeError):
+    pass
+
+
+async def _embedding_relay_config(model: str, dimensions: int) -> dict | None:
+    from packages.core.constants.models import CATALOG
+    from packages.core.services.model_gateway import resolve_platform_model_relay
+
+    model = next((item["id"] for item in CATALOG["embedding"]
+                  if item["id"] == model or item["id"].endswith("/" + model)), model)
+    try:
+        relay = await resolve_platform_model_relay("embedding", model)
+        if relay:
+            # A bundled local model has no remote price. It may be configured,
+            # but cannot consume a paid platform credential until priced.
+            from packages.core.services.catalog_pricing import is_priceable
+
+            if not is_priceable(model, "embedding"):
+                raise ValueError("The configured embedding relay needs platform pricing before it can run.")
+            return {"api_key": relay.api_key, "base_url": relay.base_url, "model": model,
+                    "dimensions": dimensions, "provider": relay.provider, "platform_relay": True}
+    except Exception as exc:
+        raise _EmbeddingRelayError("The embedding model relay is unavailable. Check its configuration and platform pricing.") from exc
+    return None
 
 
 async def generate_embedding(text_input: str, *, model: str | None = None) -> list[float]:
@@ -310,7 +347,7 @@ async def generate_embedding(text_input: str, *, model: str | None = None) -> li
     if _EMBEDDINGS_TEMPORARILY_PAUSED:
         return []
 
-    cfg = await _resolve_embedding_config()
+    cfg = await _resolve_embedding_config(model) if model else await _resolve_embedding_config()
     if not cfg:
         raise RuntimeError("No embedding provider available (set OPENAI_API_KEY, EMBEDDING_API_KEY, or run Ollama)")
 
@@ -365,7 +402,7 @@ async def generate_embeddings_batch(
     if _EMBEDDINGS_TEMPORARILY_PAUSED:
         return []
 
-    cfg = await _resolve_embedding_config()
+    cfg = await _resolve_embedding_config(model) if model else await _resolve_embedding_config()
     if not cfg:
         raise RuntimeError("No embedding provider available")
 
@@ -509,10 +546,14 @@ async def _post_embeddings(
         "Authorization": f"Bearer {cfg['api_key']}",
         "Content-Type": "application/json",
     }
-    payload = {"input": values, "model": model}
+    wire_model = model.split("/", 1)[-1] if cfg.get("platform_relay") else model
+    payload = {"input": values, "model": wire_model}
     if cfg.get("api_key") != "ollama":
         payload["dimensions"] = expected_dimensions
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    from packages.core.services.platform_model_relays import relay_http_options
+
+    http_options = await relay_http_options(cfg["base_url"]) if cfg.get("platform_relay") else {}
+    async with httpx.AsyncClient(timeout=timeout, **http_options) as client:
         response = await client.post(url, json=payload, headers=headers)
         response.raise_for_status()
         data = response.json()

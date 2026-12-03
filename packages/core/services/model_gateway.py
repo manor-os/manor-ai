@@ -32,6 +32,7 @@ from packages.core.services.model_provider_adapters import (  # noqa: F401 — r
 )
 from packages.core.services import platform_model_provider_keys as provider_key_service
 from packages.core.services.platform_model_provider_keys import OfficialProviderCredential
+from packages.core.services.platform_model_relays import resolve_model_relay as resolve_platform_model_relay  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,10 @@ class ModelGatewayRoute:
     @property
     def is_byok(self) -> bool:
         return self.source == "byok"
+
+    @property
+    def is_model_relay(self) -> bool:
+        return self.source_detail.startswith("model_relay:")
 
     @property
     def pricing_source(self) -> str:

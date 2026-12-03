@@ -145,9 +145,16 @@ def content_version(document: Any) -> str | None:
     variants is itself an update.
     """
     sha = str(getattr(document, "content_sha256", None) or "")
+    fs_path = getattr(document, "fs_path", None)
+    file_url = getattr(document, "file_url", None)
+    if not fs_path and file_url:
+        # Remote Documents can have a locally rendered thumbnail without a
+        # local original. Bind that cache to the source URL too, so replacing
+        # an external source can never reuse the previous thumbnail's grant.
+        seed = "\n".join((str(document.id), str(file_url), sha, str(getattr(document, "file_size", None))))
+        return "f" + hashlib.sha256(seed.encode()).hexdigest()[:32]
     if _SHA256.match(sha):
         return "s" + sha[:32]
-    fs_path = getattr(document, "fs_path", None)
     file_size = getattr(document, "file_size", None)
     mtime_ns = _source_mtime_ns(document)
     if not fs_path or file_size is None or mtime_ns is None:
@@ -208,8 +215,8 @@ def variant_version(document: Any, variant: str) -> str | None:
         return None
     if str(getattr(document, "classification", None) or "").lower() == Classification.RESTRICTED:
         return None
-    # Only files on the shared filesystem; a remote file_url has no local variant.
-    if not getattr(document, "fs_path", None):
+    # A remote original is eligible only after its local thumbnail is recorded.
+    if not getattr(document, "fs_path", None) and not getattr(document, "file_url", None):
         return None
     if not _ID.match(str(getattr(document, "id", "") or "")) or not _ID.match(str(getattr(document, "entity_id", "") or "")):
         return None

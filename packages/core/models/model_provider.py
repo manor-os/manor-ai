@@ -12,7 +12,7 @@ from .base import Base, TimestampMixin, generate_ulid
 
 
 class PlatformModelProviderKey(Base, TimestampMixin):
-    """Official API token for one model catalog provider.
+    """Platform token for a provider default or an exact role/model relay.
 
     These rows are global platform credentials, not tenant/user BYOK keys.
     Plaintext is stored directly in ``credential_ref`` and masked in API

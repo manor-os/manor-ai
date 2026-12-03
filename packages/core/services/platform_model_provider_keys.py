@@ -109,6 +109,8 @@ async def _get_row(db: AsyncSession, provider: str) -> PlatformModelProviderKey 
     return (await db.execute(
         select(PlatformModelProviderKey).where(
             PlatformModelProviderKey.provider == provider,
+            PlatformModelProviderKey.scope_role == "",
+            PlatformModelProviderKey.scope_model == "",
         )
     )).scalar_one_or_none()
 
@@ -116,7 +118,10 @@ async def _get_row(db: AsyncSession, provider: str) -> PlatformModelProviderKey 
 async def list_official_provider_key_statuses(db: AsyncSession) -> list[dict[str, Any]]:
     rows = {
         row.provider: row
-        for row in (await db.execute(select(PlatformModelProviderKey))).scalars().all()
+        for row in (await db.execute(select(PlatformModelProviderKey).where(
+            PlatformModelProviderKey.scope_role == "",
+            PlatformModelProviderKey.scope_model == "",
+        ))).scalars().all()
     }
     items: list[dict[str, Any]] = []
     for item in provider_catalog():

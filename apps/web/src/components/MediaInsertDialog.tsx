@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
+import { useDocumentThumbnail } from "./ui/useDocumentThumbnail";
 import { t } from "../lib/i18n";
 import type { Document } from "../lib/types";
 import {
@@ -60,30 +61,10 @@ function documentMatchesKind(document: Document, kind: InsertableMediaKind) {
 }
 
 function MediaDocumentPreview({ document, kind }: { document: Document; kind: InsertableMediaKind }) {
-  const [previewUrl, setPreviewUrl] = useState("");
-
-  useEffect(() => {
-    let active = true;
-    let localUrl = "";
-    const load = async () => {
-      try {
-        localUrl = kind === "image"
-          ? await api.documents.imageThumbnail(document.id)
-          : await api.documents.videoThumbnail(document.id);
-        if (active) setPreviewUrl(localUrl);
-      } catch {
-        if (active) setPreviewUrl("");
-      }
-    };
-    void load();
-    return () => {
-      active = false;
-      if (localUrl.startsWith("blob:")) URL.revokeObjectURL(localUrl);
-    };
-  }, [document.id, kind]);
-
-  if (previewUrl) {
-    return <img src={previewUrl} alt="" draggable={false} />;
+  const thumbnail = useDocumentThumbnail(document.id, document.mime_type === "image/svg+xml" || /\.svg$/i.test(document.name)
+    ? "preview.svg" : kind === "video" ? "preview.mp4" : "preview.jpg", { version: document.updated_at });
+  if (thumbnail.src) {
+    return <img src={thumbnail.src} alt="" draggable={false} loading="lazy" onError={thumbnail.onError} />;
   }
   return kind === "image" ? <IconImage size={24} /> : <IconPlay size={24} />;
 }

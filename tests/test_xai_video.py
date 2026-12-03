@@ -4,7 +4,6 @@ import json
 from types import SimpleNamespace
 
 import pytest
-import httpx
 
 import packages.core.tasks.media_tasks as media_tasks
 from packages.core.tasks import video_adapters
@@ -46,7 +45,8 @@ def _job(**params):
 
 
 @pytest.mark.asyncio
-async def test_relay_submit_polls_and_downloads_from_the_content_endpoint(monkeypatch):
+@pytest.mark.parametrize("ownership", ["byok", "platform"])
+async def test_relay_submit_polls_and_downloads_from_the_content_endpoint(monkeypatch, ownership):
     """The relay answers with a relative video URL; the MP4 must come from
     {base}/videos/{id}/content with the same key, on the relay host."""
     captured: dict = {}
@@ -78,7 +78,8 @@ async def test_relay_submit_polls_and_downloads_from_the_content_endpoint(monkey
     monkeypatch.setattr(media_tasks, "_download_and_save", fake_download)
 
     result = await video_adapters.XaiVideoAdapter().submit(
-        _job(first_frame_url="/api/v1/fs/entity/presenter.png"),
+        _job(first_frame_url="/api/v1/fs/entity/presenter.png", credential_source=ownership,
+             **({"platform_model_relay": {"credential_id": "bound-platform-key"}} if ownership == "platform" else {})),
         "relay-key",
         RELAY + "/",
         media_tasks._video_adapter_runtime(),
@@ -291,6 +292,36 @@ def test_managed_grok_runs_on_the_vercel_gateway_under_its_spacexai_ids():
     # A managed route reaches the gateway adapter; a saved Grok key keeps the xAI one.
     assert select_video_generation_adapter(model="xai/grok-imagine-video-1.5", provider="vercel", api_key="vck").adapter_name == "vercel_gateway"
     assert select_video_generation_adapter(model="xai/grok-imagine-video-1.5", provider="xai", api_key="k").adapter_name == "xai"
+
+
+@pytest.mark.asyncio
+async def test_managed_grok_worker_does_not_require_a_byok_binding(monkeypatch):
+    from unittest.mock import AsyncMock
+    import packages.core.database as database
+    import packages.core.ai.runtime as runtime
+    from packages.core.ai.runtime.media import RuntimeMediaCredentials
+
+    job = _job(video_adapter="vercel_gateway", credential_source="platform")
+    job.params.pop(transport.XAI_BINDING_KEY)
+
+    class Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def execute(self, *_args):
+            return SimpleNamespace(scalar_one_or_none=lambda: job)
+
+    monkeypatch.setattr(database, "async_session", Session)
+    monkeypatch.setattr(runtime, "runtime_resolve_video_generation_credentials", AsyncMock(return_value=RuntimeMediaCredentials(
+        api_key="platform-vercel-key", provider="vercel", catalog_provider="xai", base_url_override="https://gateway.test/v1",
+    )))
+    submit = AsyncMock(return_value={"error": "stopped at gateway"})
+    monkeypatch.setattr(video_adapters.VercelGatewayVideoAdapter, "submit", submit)
+    assert await media_tasks._call_video_api(job.id) == {"error": "stopped at gateway"}
+    assert submit.call_args.args[1:3] == ("platform-vercel-key", "https://gateway.test/v1")
 
 
 @pytest.mark.asyncio

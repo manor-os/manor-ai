@@ -62,7 +62,7 @@ PROVIDER_HANDLERS: dict[str, ModelProviderHandler] = {
         base_url="https://generativelanguage.googleapis.com/v1beta/openai",
         env_vars=("GOOGLE_API_KEY", "GEMINI_API_KEY"),
         key_prefixes=("AIza",),
-        roles=("primary", "worker", "image", "voice", "audio", "embedding"),
+        roles=("primary", "worker", "image", "voice", "audio", "video", "embedding"),
     ),
     "deepseek": ModelProviderHandler(
         provider="deepseek",
@@ -258,6 +258,7 @@ CATALOG_PROVIDER_CAPABILITIES: dict[
     ("video", "kwaivgi"): CatalogProviderCapability("task_list", "kling_video_tasks"),
     ("video", "atlascloud"): CatalogProviderCapability("model_list", "atlascloud_video_tasks"),
     ("video", "xai"): CatalogProviderCapability("model_list", "xai_video_tasks"),
+    ("video", "google"): CatalogProviderCapability("model_lookup", "google_interactions_video"),
     ("image", "xai"): CatalogProviderCapability("model_list", "xai_images"),
 }
 

@@ -4,7 +4,7 @@
  * Collapsed by default after a run ends. First expand shows grouped human
  * steps; raw results stay behind a second click on a single step.
  */
-import { useEffect, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   formatPublicToolResult,
   type SubAgentEvent,
@@ -14,7 +14,7 @@ import { groupConsecutiveByKey } from "../../lib/assistantProcessFlow";
 import { isWebsiteAccessDenied, websiteAccessDeniedSource } from "../../lib/websiteAccessDenied";
 import { summarizeToolActivity } from "../../lib/toolActivitySummary";
 import { formatProcessDuration, useLiveProcessClock } from "../../lib/assistantProcessPresentation";
-import { resolveDisplayMediaUrl } from "../../lib/api";
+import WorkflowMediaPreview from "../workflows/MediaPreview";
 import {
   AudioGenerationStatus,
   parseAudioGenerationResult,
@@ -56,35 +56,7 @@ const CHROME_TOOL_LABELS: Record<string, string> = {
   mcp__chrome__screenshot: "capture Chrome screenshot",
 };
 
-function ProtectedImage({ src, alt }: { src: string; alt: string }) {
-  const [displayUrl, setDisplayUrl] = useState<string | null>(null);
 
-  useEffect(() => {
-    let cancelled = false;
-    let revoke = () => {};
-    resolveDisplayMediaUrl(src)
-      .then((resolved) => {
-        revoke = resolved.revoke;
-        if (!cancelled) setDisplayUrl(resolved.url);
-      })
-      .catch(() => {
-        if (!cancelled) setDisplayUrl(null);
-      });
-    return () => {
-      cancelled = true;
-      revoke();
-    };
-  }, [src]);
-
-  if (!displayUrl) return null;
-  return (
-    <img
-      src={displayUrl}
-      alt={alt}
-      style={{ width: "100%", borderRadius: 6, maxWidth: 260 }}
-    />
-  );
-}
 
 interface ToolCallListProps {
   tools: ToolCall[];
@@ -595,10 +567,8 @@ function MediaPreview({ tc }: { tc: ToolCall }) {
     if (r?.image_url)
       return (
         <div style={{ display: "block", padding: "4px 8px 6px" }}>
-          <ProtectedImage
-            src={r.image_url}
-            alt={r.prompt || t("component.tool_call_list.generated_image")}
-          />
+          <WorkflowMediaPreview refItem={{ url: r.image_url, documentId: r.document_id || r.result_document_id,
+            name: r.prompt || t("component.tool_call_list.generated_image"), type: "image" }} />
         </div>
       );
   }
@@ -613,7 +583,8 @@ function MediaPreview({ tc }: { tc: ToolCall }) {
     if (audioUrl) {
       return (
         <div style={{ display: "block", padding: "4px 8px 6px" }}>
-          <audio controls src={audioUrl} style={{ width: "100%" }} />
+          <WorkflowMediaPreview refItem={{ url: audioUrl, documentId: parsed?.document_id || parsed?.result_document_id,
+            type: "audio", name: parsed?.name }} />
         </div>
       );
     }

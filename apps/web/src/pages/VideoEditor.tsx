@@ -10,6 +10,7 @@ import "@fontsource-variable/space-grotesk";
 import { Link, useLocation, useNavigate, useParams } from "react-router-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
+import { useDocumentThumbnail } from "../components/ui/useDocumentThumbnail";
 import type { FreeMusicTrack } from "../lib/api";
 import { invalidateKnowledgeQueries } from "../lib/knowledgeInvalidation";
 import { t } from "../lib/i18n";
@@ -581,12 +582,6 @@ const TIMELINE_LABEL_COLUMN_WIDTH = 144;
 const TIMELINE_PLAYHEAD_HITBOX_WIDTH = 28;
 const MIN_TIMELINE_LANE_WIDTH = 560;
 const MIN_USABLE_MEDIA_ASSET_BYTES = 8 * 1024;
-const mediaThumbnailUrlCache = new Map<string, string>();
-const mediaThumbnailFailureCache = new Set<string>();
-const mediaThumbnailInflight = new Map<string, Promise<string>>();
-const mediaVideoFrameUrlCache = new Map<string, string>();
-const mediaVideoFrameFailureCache = new Set<string>();
-const mediaVideoFrameInflight = new Map<string, Promise<string>>();
 const mediaVideoPreviewUrlCache = new Map<string, string>();
 const mediaVideoPreviewFailureCache = new Set<string>();
 const mediaVideoPreviewInflight = new Map<string, Promise<string>>();
@@ -1293,28 +1288,7 @@ function countMediaKinds(docs: Document[]): Record<MediaKindFilter, number> {
   }, { all: 0, video: 0, audio: 0, project: 0 });
 }
 
-function loadMediaThumbnailUrl(assetId: string): Promise<string> {
-  const cachedUrl = mediaThumbnailUrlCache.get(assetId);
-  if (cachedUrl) return Promise.resolve(cachedUrl);
-  if (mediaThumbnailFailureCache.has(assetId)) return Promise.reject(new Error("Thumbnail unavailable"));
-  const inflight = mediaThumbnailInflight.get(assetId);
-  if (inflight) return inflight;
 
-  const request = api.documents.videoThumbnail(assetId, { cache: true })
-    .then((url) => {
-      mediaThumbnailUrlCache.set(assetId, url);
-      return url;
-    })
-    .catch((error) => {
-      mediaThumbnailFailureCache.add(assetId);
-      throw error;
-    })
-    .finally(() => {
-      mediaThumbnailInflight.delete(assetId);
-    });
-  mediaThumbnailInflight.set(assetId, request);
-  return request;
-}
 
 function waitForMediaElement(
   element: HTMLMediaElement,
@@ -1449,90 +1423,9 @@ function createGeneratedAudioPreviewUrl(type: AudioCueType): string {
   return url;
 }
 
-async function captureVideoFrame(videoUrl: string): Promise<string> {
-  const video = document.createElement("video");
-  video.muted = true;
-  video.playsInline = true;
-  video.preload = "auto";
-  video.src = videoUrl;
-  video.load();
 
-  if (video.readyState < HTMLMediaElement.HAVE_METADATA) {
-    await waitForMediaElement(video, ["loadedmetadata", "loadeddata"]);
-  }
 
-  const duration = Number.isFinite(video.duration) ? video.duration : 0;
-  const targetTime = duration > 0.2 ? Math.min(0.8, Math.max(0.08, duration * 0.12)) : 0;
-  if (targetTime > 0) {
-    await new Promise<void>((resolve) => {
-      let timer: number | null = null;
-      const cleanup = () => {
-        if (timer !== null) window.clearTimeout(timer);
-        video.removeEventListener("seeked", finish);
-        video.removeEventListener("error", finish);
-      };
-      const finish = () => {
-        cleanup();
-        resolve();
-      };
-      video.addEventListener("seeked", finish, { once: true });
-      video.addEventListener("error", finish, { once: true });
-      timer = window.setTimeout(finish, 2500);
-      try {
-        video.currentTime = targetTime;
-      } catch {
-        finish();
-      }
-    });
-  }
 
-  if (video.readyState < HTMLMediaElement.HAVE_CURRENT_DATA || !video.videoWidth || !video.videoHeight) {
-    await waitForMediaElement(video, ["loadeddata", "canplay"], 5000);
-  }
-
-  const width = video.videoWidth || 640;
-  const height = video.videoHeight || 360;
-  const maxWidth = 640;
-  const scale = Math.min(1, maxWidth / width);
-  const canvas = document.createElement("canvas");
-  canvas.width = Math.max(2, Math.round(width * scale));
-  canvas.height = Math.max(2, Math.round(height * scale));
-  const context = canvas.getContext("2d");
-  if (!context) throw new Error("Canvas is not available");
-  context.drawImage(video, 0, 0, canvas.width, canvas.height);
-
-  video.removeAttribute("src");
-  video.load();
-  return canvas.toDataURL("image/jpeg", 0.82);
-}
-
-function loadMediaVideoFrameUrl(assetId: string): Promise<string> {
-  const cachedUrl = mediaVideoFrameUrlCache.get(assetId);
-  if (cachedUrl) return Promise.resolve(cachedUrl);
-  if (mediaVideoFrameFailureCache.has(assetId)) return Promise.reject(new Error("Video preview unavailable"));
-  const inflight = mediaVideoFrameInflight.get(assetId);
-  if (inflight) return inflight;
-
-  const request = api.documents.download(assetId, { cache: true })
-    .then(async (url) => {
-      try {
-        const frameUrl = await captureVideoFrame(url);
-        mediaVideoFrameUrlCache.set(assetId, frameUrl);
-        return frameUrl;
-      } finally {
-        revokeObjectUrlSoon(url);
-      }
-    })
-    .catch((error) => {
-      mediaVideoFrameFailureCache.add(assetId);
-      throw error;
-    })
-    .finally(() => {
-      mediaVideoFrameInflight.delete(assetId);
-    });
-  mediaVideoFrameInflight.set(assetId, request);
-  return request;
-}
 
 function loadMediaVideoPreviewUrl(assetId: string): Promise<string> {
   const cachedUrl = mediaVideoPreviewUrlCache.get(assetId);
@@ -1926,174 +1819,25 @@ function TimelineAudioWaveform({ cue, barCount }: { cue: AudioCue; barCount: num
 function MediaAssetThumbnail({ asset, kind, label }: { asset: Document; kind: "video" | "audio" | "project"; label: string }) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [isVisible, setIsVisible] = useState(false);
-  const [thumbnailUrl, setThumbnailUrl] = useState<string | null>(null);
-  const [thumbnailFailed, setThumbnailFailed] = useState(false);
-  const [videoFrameUrl, setVideoFrameUrl] = useState<string | null>(null);
-  const [videoFrameFailed, setVideoFrameFailed] = useState(false);
-  const [videoPreviewUrl, setVideoPreviewUrl] = useState<string | null>(null);
-  const [videoPreviewFailed, setVideoPreviewFailed] = useState(false);
-  const shouldLoadThumbnail = kind === "video";
-
   useEffect(() => {
     const node = containerRef.current;
-    if (!node || !shouldLoadThumbnail) return undefined;
-    if (typeof IntersectionObserver === "undefined") {
-      setIsVisible(true);
-      return undefined;
-    }
-    const observer = new IntersectionObserver(
-      ([entry]) => {
-        if (entry.isIntersecting) {
-          setIsVisible(true);
-          observer.disconnect();
-        }
-      },
-      { rootMargin: "180px 0px" },
-    );
+    if (!node || kind !== "video") return;
+    if (typeof IntersectionObserver === "undefined") { setIsVisible(true); return; }
+    const observer = new IntersectionObserver(([entry]) => {
+      if (entry.isIntersecting) { setIsVisible(true); observer.disconnect(); }
+    }, { rootMargin: "180px 0px" });
     observer.observe(node);
     return () => observer.disconnect();
-  }, [shouldLoadThumbnail]);
-
-  useEffect(() => {
-    const cachedUrl = mediaThumbnailUrlCache.get(asset.id) ?? null;
-    const cachedFailure = mediaThumbnailFailureCache.has(asset.id);
-    setThumbnailUrl(cachedUrl);
-    setThumbnailFailed(cachedFailure);
-    setVideoFrameUrl(mediaVideoFrameUrlCache.get(asset.id) ?? null);
-    setVideoFrameFailed(mediaVideoFrameFailureCache.has(asset.id));
-    setVideoPreviewUrl(mediaVideoPreviewUrlCache.get(asset.id) ?? null);
-    setVideoPreviewFailed(mediaVideoPreviewFailureCache.has(asset.id));
-    if (!shouldLoadThumbnail || !isVisible) return undefined;
-    if (cachedUrl || cachedFailure) return undefined;
-
-    let cancelled = false;
-    loadMediaThumbnailUrl(asset.id)
-      .then((url) => {
-        if (!cancelled) setThumbnailUrl(url);
-      })
-      .catch(() => {
-        if (!cancelled) setThumbnailFailed(true);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [asset.id, isVisible, shouldLoadThumbnail]);
-
-  useEffect(() => {
-    const cachedUrl = mediaVideoFrameUrlCache.get(asset.id) ?? null;
-    const cachedFailure = mediaVideoFrameFailureCache.has(asset.id);
-    setVideoFrameUrl(cachedUrl);
-    setVideoFrameFailed(cachedFailure);
-    if (!shouldLoadThumbnail || !isVisible || thumbnailUrl || cachedUrl || cachedFailure) return undefined;
-
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      loadMediaVideoFrameUrl(asset.id)
-      .then((url) => {
-        if (!cancelled) setVideoFrameUrl(url);
-      })
-      .catch(() => {
-        if (!cancelled) setVideoFrameFailed(true);
-      });
-    }, thumbnailFailed ? 0 : 700);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [asset.id, isVisible, shouldLoadThumbnail, thumbnailFailed, thumbnailUrl]);
-
-  useEffect(() => {
-    const cachedUrl = mediaVideoPreviewUrlCache.get(asset.id) ?? null;
-    const cachedFailure = mediaVideoPreviewFailureCache.has(asset.id);
-    setVideoPreviewUrl(cachedUrl);
-    setVideoPreviewFailed(cachedFailure);
-    if (!shouldLoadThumbnail || !isVisible || thumbnailUrl || videoFrameUrl || cachedUrl || cachedFailure) return undefined;
-
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      loadMediaVideoPreviewUrl(asset.id)
-        .then((url) => {
-          if (!cancelled) setVideoPreviewUrl(url);
-        })
-        .catch(() => {
-          if (!cancelled) setVideoPreviewFailed(true);
-        });
-    }, thumbnailFailed && videoFrameFailed ? 0 : 1100);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [asset.id, isVisible, shouldLoadThumbnail, thumbnailFailed, thumbnailUrl, videoFrameFailed, videoFrameUrl]);
-
-  const handleImageError = () => {
-    if (thumbnailUrl) {
-      mediaThumbnailUrlCache.delete(asset.id);
-      mediaThumbnailFailureCache.add(asset.id);
-    }
-    setThumbnailUrl(null);
-    setThumbnailFailed(true);
-  };
-
-  const handleVideoPreviewError = () => {
-    mediaVideoPreviewFailureCache.add(asset.id);
-    setVideoPreviewUrl(null);
-    setVideoPreviewFailed(true);
-  };
-
-  const hasVisualPreview = Boolean(thumbnailUrl || videoFrameUrl || videoPreviewUrl);
-  const hasExhaustedVideoPreview = shouldLoadThumbnail && thumbnailFailed && videoFrameFailed && videoPreviewFailed;
-  const isLoadingVideoPreview = shouldLoadThumbnail && isVisible && !hasVisualPreview && !hasExhaustedVideoPreview;
-
-  return (
-    <div
-      ref={containerRef}
-      className={[
-        "ve-media-thumb",
-        hasVisualPreview ? "has-thumbnail" : "",
-        isLoadingVideoPreview ? "is-loading" : "",
-      ].filter(Boolean).join(" ")}
-    >
-      {thumbnailUrl && <img src={thumbnailUrl} alt="" loading="lazy" onError={handleImageError} />}
-      {!thumbnailUrl && videoFrameUrl && <img src={videoFrameUrl} alt="" loading="lazy" />}
-      {!thumbnailUrl && !videoFrameUrl && videoPreviewUrl && (
-        <video
-          src={`${videoPreviewUrl}#t=0.35`}
-          muted
-          preload="auto"
-          playsInline
-          onLoadedMetadata={(event) => {
-            const video = event.currentTarget;
-            const targetTime = Number.isFinite(video.duration) && video.duration > 0.2
-              ? Math.min(0.8, Math.max(0.08, video.duration * 0.12))
-              : 0;
-            if (targetTime > 0 && Math.abs(video.currentTime - targetTime) > 0.05) {
-              try {
-                video.currentTime = targetTime;
-              } catch {
-                // Browser preview still shows the first available frame.
-              }
-            }
-          }}
-          onError={handleVideoPreviewError}
-        />
-      )}
-      <span className="ve-media-type-badge">{label}</span>
-      {kind === "audio" ? (
-        <div className="ve-audio-wave" aria-hidden="true">
-          <i /><i /><i /><i /><i />
-        </div>
-      ) : kind === "project" ? (
-        <IconFolder size={30} />
-      ) : !hasVisualPreview ? (
-        <div className="ve-video-glyph" aria-hidden="true">
-          <span /><span /><span />
-        </div>
-      ) : null}
-    </div>
-  );
+  }, [kind]);
+  const thumbnail = useDocumentThumbnail(asset.id, "preview.mp4", { enabled: kind === "video" && isVisible, version: asset.updated_at });
+  return <div ref={containerRef} className={["ve-media-thumb", thumbnail.src ? "has-thumbnail" : "",
+    thumbnail.loading && isVisible && kind === "video" ? "is-loading" : ""].filter(Boolean).join(" ")}>
+    {thumbnail.src && <img src={thumbnail.src} alt="" loading="lazy" onError={thumbnail.onError} />}
+    <span className="ve-media-type-badge">{label}</span>
+    {kind === "audio" ? <div className="ve-audio-wave" aria-hidden="true"><i /><i /><i /><i /><i /></div>
+      : kind === "project" ? <IconFolder size={30} />
+        : !thumbnail.src ? <div className="ve-video-glyph" aria-hidden="true"><span /><span /><span /></div> : null}
+  </div>;
 }
 
 function fileMediaKind(file: File): "video" | "audio" | null {

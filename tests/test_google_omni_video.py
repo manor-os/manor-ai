@@ -60,7 +60,8 @@ def _runtime(captured: dict, response: _FakeResponse):
 
 
 @pytest.mark.asyncio
-async def test_omni_sends_frames_inline_and_saves_the_inline_video(monkeypatch):
+@pytest.mark.parametrize("model", [MODEL, "google/gemini-omni-1.2-flash"])
+async def test_omni_sends_frames_inline_and_saves_the_inline_video(monkeypatch, model):
     """Frames go inline with the user's key; the clip comes back as base64 and is saved
     from a data URL, so the key never reaches a URL taken from the response."""
     captured: dict = {}
@@ -79,8 +80,10 @@ async def test_omni_sends_frames_inline_and_saves_the_inline_video(monkeypatch):
         {"type": "model_output", "content": [{"type": "video", "mime_type": "video/mp4", "data": "VIDEO"}]},
     ]})
 
+    job = _job(first_frame_url="/fs/first.png", last_frame_url="/fs/last.png")
+    job.model = model
     result = await video_adapters.GoogleInteractionsVideoAdapter().submit(
-        _job(first_frame_url="/fs/first.png", last_frame_url="/fs/last.png"),
+        job,
         "AIza-user-key",
         "https://generativelanguage.googleapis.com/v1beta/",
         _runtime(captured, response),
@@ -90,7 +93,7 @@ async def test_omni_sends_frames_inline_and_saves_the_inline_video(monkeypatch):
     assert captured["url"] == "https://generativelanguage.googleapis.com/v1beta/interactions"
     assert captured["headers"]["x-goog-api-key"] == "AIza-user-key"
     payload = captured["payload"]
-    assert payload["model"] == "gemini-omni-1.1-flash"
+    assert payload["model"] == model.split("/", 1)[1]
     assert payload["response_format"] == {"type": "video", "resolution": "720p", "aspect_ratio": "9:16"}
     assert payload["input"][:2] == [
         {"type": "image", "data": "FRAME", "mime_type": "image/png"},

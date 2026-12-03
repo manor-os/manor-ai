@@ -23,6 +23,61 @@ def _exercise_enabled_embedding_implementation(monkeypatch):
     )
 
 
+@pytest.mark.asyncio
+async def test_embedding_relay_uses_requested_model_and_never_falls_back(monkeypatch):
+    import httpx
+    import json
+
+    from packages.core.services import dashboard_http, embedding_service, model_gateway
+
+    model = "openai/text-embedding-3-small"
+    route = model_gateway.ModelGatewayRoute("opaque-relay", "https://relay.test/v1", "openai", "official", "model_relay:test")
+    resolver = AsyncMock(return_value=route)
+    billing_resolver = AsyncMock(return_value=None)
+    official = AsyncMock(side_effect=AssertionError("relay must not fall back"))
+    monkeypatch.setattr(model_gateway, "resolve_platform_model_relay", resolver)
+    monkeypatch.setattr(model_gateway, "resolve_official_model_route", official)
+    monkeypatch.setattr(embedding_service, "_resolve_embedding_config_from_billing_context", billing_resolver)
+    monkeypatch.setattr(embedding_service, "_get_embedding_config", lambda: {
+        "model": "mxbai-embed-large", "api_key": "", "base_url": "http://ollama:11434/v1", "dimensions": 3})
+    billed = AsyncMock()
+    monkeypatch.setattr(embedding_service, "_bill_embedding", billed)
+    monkeypatch.setattr(embedding_service, "EMBEDDING_CACHE_TTL_SECONDS", 0)
+    requests = []
+
+    def respond(request):
+        requests.append(request)
+        body = json.loads(request.content)
+        assert body["model"] == "text-embedding-3-small"
+        return httpx.Response(200, json={"data": [
+            {"index": index, "embedding": [1., 0., 0.]} for index, _ in enumerate(body["input"])],
+            "usage": {"total_tokens": 3}})
+
+    monkeypatch.setattr(dashboard_http, "_resolve_public_host", AsyncMock(return_value=("93.184.216.34",)))
+    monkeypatch.setattr(dashboard_http, "create_public_https_transport", lambda _target: httpx.MockTransport(respond))
+    assert await embedding_service.generate_embedding("Hello", model=model) == [1., 0., 0.]
+    assert await embedding_service.generate_embeddings_batch(["one", "two"], model=model) == [[1., 0., 0.]] * 2
+    assert all(str(request.url) == route.base_url + "/embeddings" for request in requests)
+    assert all(request.headers["authorization"] == "Bearer " + route.api_key for request in requests)
+    assert all(call.args == ("embedding", model) for call in resolver.await_args_list)
+    assert all(call.kwargs["cfg"]["platform_relay"] and not call.kwargs["cfg"].get("byok") for call in billed.await_args_list)
+    official.assert_not_awaited()
+    assert (await embedding_service._embedding_relay_config("text-embedding-3-small", 3))["model"] == model
+    assert resolver.await_args.args == ("embedding", model)
+
+    resolver.reset_mock()
+    billing_resolver.return_value = {"api_key": "own-key", "base_url": "https://own.test/v1", "model": model,
+                                     "dimensions": 3, "byok": True}
+    assert (await embedding_service._resolve_embedding_config(model))["byok"] is True
+    resolver.assert_not_awaited()
+    billing_resolver.return_value = None
+    resolver.side_effect = ValueError("relay unavailable")
+    with pytest.raises(RuntimeError, match="relay is unavailable"):
+        await embedding_service.generate_embedding("Hello", model=model)
+    official.assert_not_awaited()
+    assert len(requests) == 2
+
+
 def test_embedding_tasks_remain_routed_while_periodic_sweep_is_paused():
     from packages.core.celery_app import celery_app
     from packages.core.queues import CeleryQueue, TASK_QUEUES

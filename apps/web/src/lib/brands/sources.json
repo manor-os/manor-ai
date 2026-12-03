@@ -404,6 +404,18 @@
     "format": "Original provider SVG",
     "file": "assets/youtube.svg"
   },
+  "siMedium": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/16.23.0/icons/medium.svg",
+    "upstream": "Simple Icons 16.23.0"
+  },
+  "siReddit": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/16.23.0/icons/reddit.svg",
+    "upstream": "Simple Icons 16.23.0"
+  },
+  "siYcombinator": {
+    "source": "https://github.com/simple-icons/simple-icons/blob/16.23.0/icons/ycombinator.svg",
+    "upstream": "Simple Icons 16.23.0"
+  },
   "siTiktok": {
     "source": "https://tiktok.com",
     "upstream": "Existing vendored Simple Icons mark"

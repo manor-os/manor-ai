@@ -142,6 +142,7 @@ function artifactMediaRef(ref: WorkflowArtifactRef, index: number): MediaRef | n
   const type = mediaTypeFor(ref, reference);
   return type === "file" ? null : {
     url: reference,
+    documentId: ref.document_id || undefined,
     type,
     name: workflowArtifactLabel(
       ref,

@@ -2032,6 +2032,67 @@ async def test_openrouter_stt_uses_documented_json_endpoint_and_reports_cost(mon
         resolver.assert_not_awaited()
 
 
+@pytest.mark.parametrize("model,endpoint", [
+    ("groq/whisper-large-v3", "/audio/transcriptions"),
+    ("openai/gpt-audio-mini", "/chat/completions"),
+])
+async def test_stt_model_relay_keeps_exact_endpoint_and_user_key_priority(monkeypatch, model, endpoint):
+    from packages.core.services import dashboard_http, model_gateway
+
+    monkeypatch.setenv("DEPLOYMENT_MODE", "cloud")
+    route = model_gateway.ModelGatewayRoute("sk-or-opaque-relay", "https://relay.test/v1", model.split("/")[0], "official", "model_relay:test")
+    resolver = AsyncMock(return_value=route)
+    monkeypatch.setattr(model_gateway, "resolve_platform_model_relay", resolver)
+    official = AsyncMock(side_effect=AssertionError("configured relay must not fall back"))
+    monkeypatch.setattr(model_gateway, "resolve_official_model_route", official)
+    requests = []
+    status = 200
+
+    def respond(request):
+        requests.append(request)
+        if status != 200:
+            return httpx.Response(status, json={"error": route.api_key})
+        return httpx.Response(200, json={"text": "Hello", "duration": 1,
+            "segments": [{"start": 0, "end": 1, "text": "Hello"}],
+            "choices": [{"message": {"content": "Hello"}}]})
+
+    original = httpx.AsyncClient
+
+    def client(**kwargs):
+        kwargs.setdefault("transport", httpx.MockTransport(respond))
+        return original(**kwargs)
+
+    monkeypatch.setattr(whisper.httpx, "AsyncClient", client)
+    monkeypatch.setattr(dashboard_http, "_resolve_public_host", AsyncMock(return_value=("93.184.216.34",)))
+    monkeypatch.setattr(dashboard_http, "create_public_https_transport", lambda _target: httpx.MockTransport(respond))
+    kwargs = {"mime": "audio/wav", "filename": "voice.wav", "resolved_model": model,
+              "require_timestamps": endpoint == "/audio/transcriptions", "reference_transcript": "Hello"}
+    result = await whisper.transcribe_blob(pcm_wav(pcm()), **kwargs)
+    assert result.text == "Hello" and result.model == model
+    assert str(requests[0].url) == route.base_url + endpoint
+    assert requests[0].headers["authorization"] == "Bearer " + route.api_key
+    native_model = model.split("/", 1)[1]
+    if endpoint == "/chat/completions":
+        assert json.loads(requests[0].content)["model"] == native_model
+    else:
+        assert native_model.encode() in requests[0].content
+        assert b"timestamp_granularities[]" in requests[0].content
+    status = 401
+    with pytest.raises(whisper.WhisperError, match="relay") as failure:
+        await whisper.transcribe_blob(pcm_wav(pcm()), **kwargs)
+    assert route.api_key not in str(failure.value)
+    official.assert_not_awaited()
+    status = 200
+    monkeypatch.setenv("WHISPER_MODEL", native_model)
+    implicit = await whisper.transcribe_blob(pcm_wav(pcm()), **{**kwargs, "resolved_model": None})
+    assert implicit.model == model and str(requests[-1].url) == route.base_url + endpoint
+    resolver.reset_mock()
+    await whisper.transcribe_blob(pcm_wav(pcm()), user_api_key="gsk_user_key" if model.startswith("groq/") else "sk-user-key",
+                                 user_base_url="https://own.test/v1", **kwargs)
+    resolver.assert_not_awaited()
+    assert str(requests[-1].url) == "https://own.test/v1" + endpoint
+
+
 async def test_oss_gateway_preflight_explains_missing_role_with_byok_only(monkeypatch):
     from packages.core.services import model_resolver
 

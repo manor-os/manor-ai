@@ -109,7 +109,7 @@ def variant_path(entity_root: str, document_id: str, version: str, variant: str 
 
 def needs_display_variants(document: Any) -> bool:
     """Whether the current version of this Document has no recorded ``thumb`` yet."""
-    if not media_signing_enabled() or not getattr(document, "fs_path", None):
+    if not media_signing_enabled() or not (getattr(document, "fs_path", None) or getattr(document, "file_url", None)):
         return False
     if thumbnail_source_kind(document) is None:
         return False
@@ -235,7 +235,7 @@ async def backfill_display_variants(limit: int = BACKFILL_BATCH_SIZE) -> int:
             select(Document.id)
             .where(
                 Document.is_trashed.is_(False),
-                Document.fs_path.isnot(None),
+                (Document.fs_path.isnot(None) | Document.file_url.isnot(None)),
                 Document.quarantine_status == "clean",
                 func.lower(Document.file_type).in_(_IMAGE_EXTENSIONS | _VIDEO_EXTENSIONS),
                 ~Document.metadata_.has_key(DISPLAY_VARIANTS_KEY),
@@ -260,16 +260,19 @@ async def generate_display_variants(document_id: str) -> str:
         return "disabled"
     async with create_worker_session()() as db:
         doc = (await db.execute(select(Document).where(Document.id == document_id))).scalar_one_or_none()
-        if doc is None or doc.is_trashed or not doc.fs_path or doc.quarantine_status != "clean":
+        if doc is None or doc.is_trashed or not (doc.fs_path or doc.file_url) or doc.quarantine_status != "clean":
             return "skipped"
         kind = thumbnail_source_kind(doc)
         if kind is None:
             return "skipped"
         snapshot = SimpleNamespace(
             id=doc.id, entity_id=doc.entity_id, fs_path=doc.fs_path, file_size=doc.file_size,
+            file_url=doc.file_url, updated_at=doc.updated_at,
             content_sha256=doc.content_sha256, metadata_=dict(doc.metadata_ or {}),
         )
     # No transaction is held while the file is read or rendered.
+    if not snapshot.fs_path:
+        return await _publish_remote_thumbnail(snapshot)
     source_path = resolve_path(snapshot.entity_id, snapshot.fs_path)
     if not source_path or not os.path.isfile(source_path):
         # Ends the backfill's interest; a file that comes back is repaired by /thumbnail.
@@ -308,6 +311,32 @@ async def generate_display_variants(document_id: str) -> str:
     return "ready"
 
 
+async def _publish_remote_thumbnail(snapshot: Any) -> str:
+    """Publish an existing authorized preview, without fetching external URLs.
+
+    Older external Documents have thumbnails in the API's disk cache. A cache
+    miss waits for the ordinary authorized preview path to render and dispatch
+    again; the background sweep never introduces new external network reads.
+    """
+    from packages.core.services.entity_fs import canonical_entity_root
+
+    version = content_version(snapshot)
+    entity_root = canonical_entity_root(snapshot.entity_id)
+    target = variant_path(entity_root, snapshot.id, version)
+    if not (os.path.isfile(target) and os.path.getsize(target) > 0):
+        cached = os.path.join(entity_root, ".manor-cache", "document-thumbnails", f"{snapshot.id}.jpg")
+        stamp = snapshot.updated_at.timestamp() if snapshot.updated_at else 0
+        if not (os.path.isfile(cached) and os.path.getsize(cached) > 0 and os.path.getmtime(cached) >= stamp):
+            await _record(snapshot.id, snapshot, version, None, variants=[], failed=True)
+            return "missing"
+        await asyncio.to_thread(publish_variant_file, cached, target)
+    if not await _record(snapshot.id, snapshot, version, None, variants=["thumb"]):
+        return "superseded"
+    previous, _ = recorded_variants(snapshot)
+    await asyncio.to_thread(_prune_versions, entity_root, snapshot.id, {version} | ({previous} if previous else set()))
+    return "ready"
+
+
 async def _record(
     document_id: str, snapshot: Any, version: str, computed_sha: str | None, *, variants: list[str], failed: bool = False,
 ) -> bool:
@@ -324,7 +353,8 @@ async def _record(
         )).scalar_one_or_none()
         # A newer write schedules its own run.
         if (
-            doc is None or doc.is_trashed or doc.fs_path != snapshot.fs_path
+            doc is None or doc.is_trashed or doc.quarantine_status != "clean" or doc.fs_path != snapshot.fs_path
+            or doc.file_url != snapshot.file_url
             or doc.file_size != snapshot.file_size
             or (doc.content_sha256 or None) != (snapshot.content_sha256 or None)
         ):
