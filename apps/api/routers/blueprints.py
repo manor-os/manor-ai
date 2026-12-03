@@ -32,7 +32,7 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field, JsonValue, field_validator, model_validator
-from sqlalchemy import case, delete, func, select, update
+from sqlalchemy import case, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from apps.api.deps import get_current_user, require_workspace_readable, require_workspace_writable
@@ -91,13 +91,17 @@ from packages.core.models.client_delivery import DELIVERY_BLUEPRINT_ID_PREFIX
 from packages.core.services.blueprint_cover_service import (
     build_blueprint_cover_template,
 )
-from packages.core.services.file_refs import parse_file_reference
+from packages.core.services.blueprint_cleanup import (
+    blueprint_has_purchase,
+    delete_blueprint_row,
+    remove_showcase_file,
+    showcase_entity_rel_path,
+)
 from packages.core.services.generated_file_refs import entity_fs_open_url
 from packages.core.services.entity_fs import (
     EntityFilesystemError,
     assert_entity_filesystem_ready,
     copy_entity_file_atomic,
-    resolve_path,
 )
 from packages.core.services.entity_service import get_workspace
 from packages.core.services.workspace_access import (
@@ -1333,26 +1337,8 @@ async def _persist_showcase_upload(
             pass
 
 
-def _showcase_entity_rel_path(row: WorkspaceBlueprint, url: Any) -> str | None:
-    """Entity path of a showcase file this Blueprint uploaded, else ``None``."""
-    file_ref = parse_file_reference(url)
-    if file_ref is None or not row.entity_id or file_ref.entity_id != row.entity_id:
-        return None
-    if not file_ref.fs_path.startswith(f"marketplace/blueprints/{row.id}/"):
-        return None
-    return file_ref.fs_path
-
-
-def _remove_showcase_file(row: WorkspaceBlueprint, asset: dict[str, Any]) -> None:
-    rel_path = _showcase_entity_rel_path(row, asset.get("url"))
-    if rel_path is None:
-        return
-    full_path = resolve_path(row.entity_id, rel_path)
-    if full_path and os.path.isfile(full_path):
-        try:
-            os.remove(full_path)
-        except OSError:
-            logger.warning("could not remove Blueprint showcase file %s", full_path)
+_showcase_entity_rel_path = showcase_entity_rel_path
+_remove_showcase_file = remove_showcase_file
 
 
 async def _require_published_blueprint(
@@ -2665,34 +2651,12 @@ async def delete_blueprint(
     if row is None:
         raise HTTPException(404, "blueprint not found")
     _require_blueprint_content_editable(row)
-    purchase_id = None
-    if purchase_id is not None:
+    if await blueprint_has_purchase(db, row.id):
         raise HTTPException(
             409,
             "Blueprints with purchase history cannot be deleted; archive it instead.",
         )
-    for asset in row.showcase_assets or []:
-        if isinstance(asset, dict):
-            _remove_showcase_file(row, asset)
-    await db.execute(
-        delete(BlueprintFavorite).where(BlueprintFavorite.blueprint_id == row.id)
-    )
-    from packages.core.models.marketplace_resource_link import MarketplaceResourceLink
-    from packages.core.services.marketplace_resource_links import (
-        RELATIONSHIP_PUBLISHED_AS,
-        RESOURCE_WORKSPACE_BLUEPRINT,
-    )
-
-    await db.execute(
-        delete(MarketplaceResourceLink).where(
-            MarketplaceResourceLink.entity_id == user.entity_id,
-            MarketplaceResourceLink.marketplace_resource_type
-            == RESOURCE_WORKSPACE_BLUEPRINT,
-            MarketplaceResourceLink.marketplace_resource_id == row.id,
-            MarketplaceResourceLink.relationship == RELATIONSHIP_PUBLISHED_AS,
-        )
-    )
-    await db.delete(row)
+    await delete_blueprint_row(db, row)
     await db.commit()
 
 
