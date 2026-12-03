@@ -166,8 +166,26 @@ def service(monkeypatch):
     return main
 
 
+# The build and server routes do not go through the sandbox runner: their own
+# refusals (sandbox/builder.py BuildError, sandbox/servers.py ServerError) are
+# covered in tests/test_sandbox_builder.py and tests/test_sandbox_servers.py.
+_BUILD_ROUTES = {
+    ("PUT", "/api/v1/builds/{build_id}/source"),
+    ("POST", "/api/v1/builds/{build_id}"),
+    ("GET", "/api/v1/builds/{build_id}"),
+    ("POST", "/api/v1/servers/{server_id}"),
+    ("POST", "/api/v1/servers/runs/{run_id}"),
+    ("GET", "/api/v1/servers/{server_id}"),
+    ("DELETE", "/api/v1/servers/{server_id}"),
+    ("GET", "/api/v1/servers/{server_id}/logs"),
+    ("POST", "/api/v1/servers/usage/collect"),
+    *{(method, "/api/v1/servers/{server_id}/http/{path:path}")
+      for method in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")},
+}
+
+
 def test_route_body_table_covers_every_api_route(service):
-    assert _api_routes(service.app) == set(_ROUTE_BODIES), describe_app_routes(service.app)
+    assert _api_routes(service.app) - _BUILD_ROUTES == set(_ROUTE_BODIES), describe_app_routes(service.app)
 
 
 @pytest.mark.parametrize(

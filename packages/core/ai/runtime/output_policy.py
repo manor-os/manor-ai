@@ -71,6 +71,19 @@ PUBLIC_TOOL_FAILURE_MESSAGE = (
     "This operation is temporarily unavailable. Please try again."
 )
 PUBLIC_REQUEST_FAILURE_MESSAGE = "Sorry, the request failed. Please try again."
+#: A company rule stopped the call (packages.core.services.company_rules): a reason, not a failure,
+#: so it is shown as written. Only a sentence starting with this prefix, built by llm_client, passes.
+COMPANY_MODEL_NOT_ALLOWED_PREFIX = "Your company does not allow the model "
+PUBLIC_COMPANY_MODEL_NOT_ALLOWED_MESSAGE = (
+    "Your company does not allow the model this work asked for. Choose one of the models your company "
+    "allows, or ask a company admin to allow it under Settings › Company rules."
+)
+# A failed turn that still delivered files: the files are attached to the
+# reply, so it must not read as if nothing happened.
+PUBLIC_PARTIAL_RESULT_MESSAGE = (
+    "Part of this request finished, and the files it produced are attached. "
+    "The rest could not finish. Please try again for the remaining part."
+)
 PUBLIC_WEBSITE_ACCESS_DENIED_MESSAGE = "The target website denied access (HTTP 403)."
 PUBLIC_FILE_EDIT_DENIED_MESSAGE = (
     "You don't have permission to edit this file. Ask the file owner for edit access."
@@ -391,6 +404,10 @@ def _runtime_typed_public_error_message(value: Any) -> str | None:
     if not text:
         return None
     if text in _PUBLIC_TYPED_ERROR_SENTENCES:
+        return text
+    if text == "company_model_not_allowed":
+        return PUBLIC_COMPANY_MODEL_NOT_ALLOWED_MESSAGE
+    if text.startswith(COMPANY_MODEL_NOT_ALLOWED_PREFIX) and len(text) <= 400 and "\n" not in text:
         return text
     mapped = _PUBLIC_TYPED_ERROR_MESSAGES.get(text)
     if mapped is not None:
@@ -1261,7 +1278,14 @@ def runtime_public_assistant_message_content(
         if str(content or "").strip() in _PUBLIC_FILE_PERMISSION_MESSAGES:
             return str(content).strip()
         # The BYOK sentence is the curated public body; keep its structured
-        # detail instead of collapsing the row to its bare error code.
+        # detail instead of collapsing the row to its bare error code. The typed
+        # failure kept with the reply says which one (a temporary outage at the
+        # provider, or a setting to check) even when the reply holds only the code.
+        failure = message_meta.get("limit_detail")
+        if isinstance(failure, dict) and failure.get("code") == BYOK_PROVIDER_ERROR_CODE:
+            typed = _runtime_byok_failure_projection(str(failure.get("message") or "").strip())
+            if typed is not None:
+                return typed
         byok_message = _runtime_byok_failure_projection(str(content or "").strip())
         if byok_message is not None:
             return byok_message
@@ -1364,10 +1388,12 @@ def runtime_assistant_stream_error_content(error_message: str) -> str:
 def runtime_assistant_stream_interrupted_content(
     partial_content: str | None = None,
 ) -> str:
+    # What happened, what is kept and what to do, in the reader's terms. The
+    # web client shows it in the viewer's language (lib/replyNotices.ts
+    # matches this sentence whole: change both together).
     note = (
-        "The response was interrupted before the assistant could finish. "
-        "Some tool-created files or media jobs may already exist, but this "
-        "run did not complete its final reply."
+        "This reply stopped before it finished. Anything it had already made, such as files, is saved. "
+        "Send your request again to pick it up."
     )
     partial = (partial_content or "").strip()
     if partial:

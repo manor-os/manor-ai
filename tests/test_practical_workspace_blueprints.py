@@ -141,6 +141,11 @@ async def test_export_omits_default_account_following_governance(monkeypatch):
         kind="creative", operating_model={}, settings={}, heartbeat_enabled=False)
     db = SimpleNamespace(execute=AsyncMock(return_value=SimpleNamespace(
         scalar_one_or_none=lambda: workspace)))
+    # This stand-in answers every query with the Workspace; the Workspace has no server, database or service.
+    from packages.core.services import workspace_server_runner, workspace_service_runner
+    monkeypatch.setattr(workspace_server_runner, "current_recipe", AsyncMock(return_value=None))
+    monkeypatch.setattr(workspace_service_runner, "current_spec", AsyncMock(return_value=None))
+    monkeypatch.setattr(exporter, "_export_database_migrations", AsyncMock(return_value=[]))
     payload = await export_workspace(db, workspace.id, title="Source", context=ExportContext(
         include_subscriptions=False, include_goals=False, include_stats=False,
         include_scheduled_jobs=False, include_workflows=False, include_custom_fields=False,

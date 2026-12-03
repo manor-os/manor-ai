@@ -1,0 +1,39 @@
+# Deploy this repository as a Manor Workspace's independent server.
+#
+# Copy to .github/workflows/manor-server.yml, manor_deploy.py to manor/, and
+# put the release settings in manor/manor-server.json, for example
+#   {"port": 3000, "health_path": "/health", "migrate_command": "npm run migrate",
+#    "outbound": ["api.stripe.com"], "scenarios": [{"name": "up", "path": "/health", "expect_status": 200}]}
+# Set, under Settings -> Secrets and variables -> Actions:
+#   variables MANOR_URL and MANOR_WORKSPACE_ID,
+#   secret    MANOR_ACCESS_KEY: an access key limited to that one Workspace,
+#             made by someone whose GitHub connection in Manor can read this repository.
+# Every push to main builds that commit in Manor and releases it, rehearsed on a
+# copy of the Workspace's data first; a failed build or rehearsal leaves the
+# version in use serving and fails the job.
+name: Manor server deploy
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manor-server-deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and release the server
+        env:
+          MANOR_URL: ${{ vars.MANOR_URL }}
+          MANOR_WORKSPACE_ID: ${{ vars.MANOR_WORKSPACE_ID }}
+          MANOR_ACCESS_KEY: ${{ secrets.MANOR_ACCESS_KEY }}
+        # GITHUB_REPOSITORY and GITHUB_SHA name the commit; Manor fetches it itself.
+        run: python3 manor/manor_deploy.py --server manor/manor-server.json

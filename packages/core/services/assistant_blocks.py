@@ -873,6 +873,18 @@ def _tool_display_metadata(
             "display_key": f"{ASSISTANT_PROCESS_TOOL_KEY_PREFIX}.workspace.search",
             "display_params": {"target": _tool_target(args, fallback=target or "workspace")},
         }
+    if lower_name in {"workspace_service_read", "workspace_service_write", "workspace_service_external"}:
+        return {
+            "display_key": f"{ASSISTANT_PROCESS_TOOL_KEY_PREFIX}.workspace.{lower_name.removeprefix('workspace_')}",
+            # The endpoint's name says what was done; its query or body would not.
+            "display_params": {"target": str(args.get("endpoint") or "").strip() or "endpoints"},
+        }
+    if lower_name in {"workspace_data_read", "workspace_data_write"}:
+        # The Workspace's own database is its data, not its configuration.
+        return {
+            "display_key": f"{ASSISTANT_PROCESS_TOOL_KEY_PREFIX}.workspace.{lower_name.removeprefix('workspace_')}",
+            "display_params": {},
+        }
     if lower_name.startswith("workspace_"):
         workspace_action = (
             str(args.get("action") or "").strip().lower()

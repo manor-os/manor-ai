@@ -1482,10 +1482,12 @@ def test_generate_file_schema_stays_compact_but_keeps_video_refs():
     assert "expected_sha256" in props
 
 
-def test_search_tools_deferred_hint_stays_short():
+def test_search_tools_tool_index_stays_bounded():
+    # The index names hidden tools so the model can call them; an area past
+    # its limit is counted, so the text rides on every request at a fixed cost.
     pool = ToolPool()
     pool._register_search_tools()
-    for index in range(30):
+    for index in range(50):
         name = f"tool_{index:02d}"
         pool.register(name, _minimal_schema(name), handler=lambda: "ok")
 
@@ -1494,10 +1496,10 @@ def test_search_tools_deferred_hint_stays_short():
         schema["function"]["description"] for schema in schemas if schema["function"]["name"] == "search_tools"
     )
 
-    assert len(search_description) < 520
-    assert "tool_11" in search_description
-    assert "tool_12" not in search_description
-    assert "(+18 more)" in search_description
+    assert len(search_description) < 900
+    assert "tool_39" in search_description
+    assert "tool_40" not in search_description
+    assert "(+10 more)" in search_description
 
 
 def test_sandbox_save_result_schema_stays_compact():
@@ -1577,12 +1579,19 @@ def test_master_always_loaded_tool_schema_budget():
     # input/review and native Office contracts; keep the total cap below unchanged.
     # +1,100 for remember (about 1,070): memory is saved when it is said, so the
     # tool is eager rather than found through search_tools.
-    assert baseline_size < 27_100
+    # +800 for review_file (about 700): a verdict on a file is recorded when it
+    # is said, like remember.
+    # +3,600 for the tool index in search_tools (about 3,500): hidden tools are
+    # listed by area so the model knows what exists and calls them by name
+    # instead of spending a search round per tool.
+    # +200 for the Workspace database and service tools named in that index (about 90).
+    assert baseline_size < 31_700
     # JSON pointers, Office structure/format selectors and PDF rotation now
     # share this one native schema rather than separate eager tools.
     # Includes operation-specific cell/row validation to avoid repeated failed writes.
     assert patch_file_size < 4_900
-    assert schema_size - call_tool_size < 32_000
+    # +800 for review_file and +3,600 for the tool index, as above.
+    assert schema_size - call_tool_size < 36_400
     assert "generate_file" in names
     assert "patch_file" in names
     assert "rag" not in names

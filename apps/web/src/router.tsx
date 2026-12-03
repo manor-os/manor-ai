@@ -211,6 +211,15 @@ const routes: RouteObject[] = [
     element: <ProtectedRoute />,
     children: [
       {
+        // A members-only site sends its visitors here for a one-time pass.
+        path: "/site-access",
+        element: (
+          <S>
+            <SiteAccess />
+          </S>
+        ),
+      },
+      {
         element: (
           <Suspense fallback={<PageLoader />}>
             <AppLayout />

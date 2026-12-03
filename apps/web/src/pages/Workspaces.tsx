@@ -39,6 +39,7 @@ import {
   IconUpload,
 } from "../components/icons";
 import { t } from "../lib/i18n";
+import { installRehearsalText } from "../lib/rehearsalError";
 import { formatDate } from "../lib/format";
 import {
   formatBlueprintVariableValue,
@@ -374,8 +375,9 @@ function ImportWorkspaceDialog({
       onImported(result.workspace_id);
       onClose();
     } catch (err: any) {
-      setError(err?.message || t("page.workspaces.import_failed"));
-      toast.error(t("page.workspaces.import_failed"), err?.message);
+      const message = installRehearsalText(err) || err?.message;
+      setError(message || t("page.workspaces.import_failed"));
+      toast.error(t("page.workspaces.import_failed"), message);
     } finally {
       setImporting(false);
     }

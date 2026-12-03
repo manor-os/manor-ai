@@ -342,6 +342,15 @@ label = "requests, httpx, beautifulsoup4, lxml, html5lib, PyYAML, chardet"
 pip = ["requests>=2.32,<3", "httpx>=0.27,<1", "beautifulsoup4>=4.12,<5", "lxml>=5.0,<7", "html5lib>=1.1,<2", "PyYAML>=6.0,<7", "chardet>=5.2,<8"]
 import = ["requests", "httpx", "bs4", "lxml.etree", "html5lib", "yaml", "chardet"]
 
+[[tool]]
+id = "py-postgres"
+category = "data"
+label = "psycopg2 (PostgreSQL client)"
+# A Workspace's own service talks to its database through this; baked in so a
+# service wakes without installing anything (workspace_service_runner.py).
+pip = ["psycopg2-binary>=2.9.10,<3"]
+import = ["psycopg2"]
+
 # ── Archives ────────────────────────────────────────────────────────────
 
 [[tool]]

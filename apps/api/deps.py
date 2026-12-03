@@ -122,6 +122,10 @@ async def _collaborator_live_grants(request: Request, db: AsyncSession, actor) -
     return cache[key]
 
 
+WORKSPACE_KEY_ENDED = "This access key's Workspace is gone or no longer yours to change"
+WORKSPACE_KEY_NOT_AVAILABLE = "This access key only reaches its own Workspace"
+
+
 async def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(security),
@@ -137,11 +141,15 @@ async def get_current_user(
     return await authenticate_token_claims(request, claims, db)
 
 
-async def authenticate_token_claims(request: Request, claims: dict, db: AsyncSession) -> User:
+async def authenticate_token_claims(
+    request: Request, claims: dict, db: AsyncSession, *, route_boundary: bool = True,
+) -> User:
     """Admit decoded access-token claims: revocation, account, membership, suspension.
 
     Shared by the REST bearer dependency and resource endpoints (e.g. ``/mcp``)
-    that decode their own audience-bound token first.
+    that decode their own audience-bound token first. ``route_boundary`` False
+    is for such an endpoint: it is not a REST route, and every REST call it
+    makes for the token is admitted here again with the boundary.
     """
     request.state.auth_claims = claims
     # The OAuth client (or ``pat:<id>`` access token) acting for the user; None for first-party sessions.
@@ -231,6 +239,26 @@ async def authenticate_token_claims(request: Request, claims: dict, db: AsyncSes
         # Tasks this request writes are steered by the collaborator, and the
         # integrations it binds carry the collaborator's provenance.
         collaborator_request_acting(db, actor.entity_id, actor.user_id)
+    workspace_key = claims.get("ws")
+    if workspace_key:
+        # An access token made for one Workspace: only while its person can still
+        # change that Workspace, and only that Workspace's routes, by the same
+        # default-deny classification scoped collaborator sessions use.
+        if collaborator:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
+        from packages.core.services.workspace_access import user_can_write_workspace_id
+
+        if not await user_can_write_workspace_id(
+            db, workspace_id=str(workspace_key), entity_id=actor.entity_id,
+            user_id=actor.user_id, role=actor.display_role,
+        ):
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, WORKSPACE_KEY_ENDED)
+        allowed = frozenset({str(workspace_key)})
+        user._collaborator_workspace_ids = allowed
+        if route_boundary:
+            await enforce_collaborator_route(
+                request, allowed, db, actor.entity_id, actor.user_id, refusal=WORKSPACE_KEY_NOT_AVAILABLE,
+            )
 
     # Check entity-level suspension (set by platform admin), read with the actor.
     from packages.core.constants.plans import is_cloud

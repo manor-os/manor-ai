@@ -286,6 +286,108 @@ class CredentialService:
             requester=requester, reason=reason,
         )
 
+    # ── A Workspace server's environment (WorkspaceServer: names listed, values here) ──
+
+    @staticmethod
+    def _server_env_context(row) -> dict[str, str]:
+        return {"kind": "workspace_server_env_v1", "id": row.id, "workspace_id": row.workspace_id}
+
+    def store_server_env(self, row, plaintext: dict) -> None:
+        row.credential_ref = self._kp.encrypt(json.dumps(plaintext).encode("utf-8"), self._server_env_context(row))
+        row.credential_scheme = self._kp.backend
+
+    def lease_server_env(self, row, *, requester: Requester, reason: str) -> dict:
+        if not row.credential_ref:
+            return {}
+        return self._lease(scheme=row.credential_scheme, ref=row.credential_ref, legacy_plaintext=None,
+                           context=self._server_env_context(row), requester=requester, reason=reason)
+
+    # ── Sealed objects in object storage (the data key of one stored object) ──
+
+    @staticmethod
+    def _object_key_context(entity_id: str, purpose: str) -> dict[str, str]:
+        return {"kind": "object_key_v1", "entity_id": entity_id, "purpose": purpose}
+
+    def wrap_object_key(self, *, entity_id: str, purpose: str, key: bytes) -> tuple[str, str]:
+        """``(ref, scheme)`` of one stored object's data key, bound to its entity and purpose."""
+        import base64
+
+        payload = json.dumps({"key": base64.b64encode(key).decode("ascii")}).encode("utf-8")
+        return self._kp.encrypt(payload, self._object_key_context(entity_id, purpose)), self._kp.backend
+
+    def unwrap_object_key(
+        self, *, entity_id: str, purpose: str, ref: str, scheme: str, requester: Requester, reason: str,
+    ) -> bytes:
+        plaintext = self._lease(
+            scheme=scheme, ref=ref, legacy_plaintext=None,
+            context=self._object_key_context(entity_id, purpose), requester=requester, reason=reason,
+        )
+        import base64
+
+        return base64.b64decode(plaintext["key"])
+
+
+    # ── User TOTP secret (second sign-in factor) ──
+    #
+    # ``User.totp_secret`` keeps its column: an encrypted value is
+    # ``enc:v1:<scheme>:<ref>``. A value without that prefix is a plaintext
+    # secret written before encryption; it is read as-is until the backfill
+    # (scripts/migrate_totp_secrets.py) or the user's next successful code
+    # replaces it. The ciphertext is bound to the user id, so a value copied
+    # onto another user's row does not decrypt.
+
+    TOTP_SECRET_PREFIX = "enc:v1:"
+    _TOTP_SECRET_MAX_LENGTH = 255  # User.totp_secret is String(255)
+
+    @staticmethod
+    def _user_totp_secret_context(user_id: str) -> dict[str, str]:
+        return {"kind": "user_totp_secret_v1", "user_id": str(user_id or "")}
+
+    @classmethod
+    def totp_secret_is_encrypted(cls, value: Optional[str]) -> bool:
+        return bool(value) and str(value).startswith(cls.TOTP_SECRET_PREFIX)
+
+    def seal_user_totp_secret(self, user_id: str, secret: str) -> str:
+        """Return the stored form of ``secret`` for ``user_id``. Never plaintext."""
+        if not user_id or not secret:
+            raise ValueError("user id and TOTP secret are required")
+        ref = self._kp.encrypt(
+            json.dumps({"secret": secret}).encode("utf-8"),
+            self._user_totp_secret_context(user_id),
+        )
+        value = f"{self.TOTP_SECRET_PREFIX}{self._kp.backend}:{ref}"
+        if len(value) > self._TOTP_SECRET_MAX_LENGTH:
+            raise CredentialError("encrypted TOTP secret does not fit its column")
+        return value
+
+    def open_user_totp_secret(
+        self,
+        user_id: str,
+        stored: Optional[str],
+        *,
+        requester: Requester,
+        reason: str,
+    ) -> Optional[str]:
+        """Return the plaintext TOTP secret, reading legacy plaintext as-is."""
+        if not stored:
+            return None
+        if not self.totp_secret_is_encrypted(stored):
+            return stored
+        scheme, separator, ref = stored[len(self.TOTP_SECRET_PREFIX):].partition(":")
+        if not separator or not scheme or not ref:
+            raise CredentialDecryptError("malformed encrypted TOTP secret")
+        plaintext = self._lease(
+            scheme=scheme.lower(),
+            ref=ref,
+            legacy_plaintext=None,
+            context=self._user_totp_secret_context(user_id),
+            requester=requester,
+            reason=reason,
+        )
+        secret = plaintext.get("secret")
+        if not isinstance(secret, str) or not secret:
+            raise CredentialDecryptError("encrypted TOTP secret has no value")
+        return secret
 
     # ── IntegrationSession (browser cookies / storage_state) ──
 

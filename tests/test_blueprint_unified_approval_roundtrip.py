@@ -31,6 +31,7 @@ from packages.core.governance.policy import WorkspacePolicy
 from packages.core.governance.policy_cache import GovernancePolicyCacheFactory, GovernancePolicyMutationFence
 from packages.core.governance.service import update_policy
 from tests.approval_settings_test_utils import POLICY_WRITE_SIDE_EFFECT_MODELS
+from packages.core.models.agent_initiative import AgentInitiative
 from packages.core.models.billing import CreditUsageLog
 from packages.core.models.blueprint_upgrade import WorkspaceBlueprintUpgradeState
 from packages.core.models.document import DocumentFolder
@@ -40,10 +41,17 @@ from packages.core.models.governance import GovernancePolicy, GovernanceRevision
 from packages.core.models.marketplace_resource_link import MarketplaceResourceLink
 from packages.core.models.runtime_learning import RuntimeEvidence
 from packages.core.models.scheduler import ScheduledJob
-from packages.core.models.skill import Skill
+from packages.core.models.skill import AgentSkillBinding, Skill
 from packages.core.models.user import Entity
-from packages.core.models.workflow import WorkflowTemplateInstallation
-from packages.core.models.workspace import Agent, ToolDefinition, Workspace
+from packages.core.models.workflow import WorkflowBinding, WorkflowDefinition, WorkflowTemplateInstallation
+from packages.core.models.workspace import Agent, AgentSubscription, ToolDefinition, Workspace
+from packages.core.models.workspace_runtime import (
+    WorkspaceRuntime,
+    WorkspaceRuntimeMigration,
+    WorkspaceServer,
+    WorkspaceServerBuild,
+    WorkspaceServerRelease,
+)
 from packages.core.services.entity_service import create_workspace
 
 pytestmark = pytest.mark.unit
@@ -104,6 +112,10 @@ async def test_real_export_install_upgrade_revert_and_promote(monkeypatch):
               WorkspaceBlueprintUpgradeState, MarketplaceResourceLink, Agent, Skill,
               WorkflowTemplateInstallation, ScheduledJob, Goal, GoalMeasurement,
               ExecutionStep, RuntimeEvidence, ToolDefinition, CreditUsageLog,
+              WorkspaceRuntime, WorkspaceRuntimeMigration,  # export reads the Workspace's database structure
+              WorkspaceServer, WorkspaceServerRelease, WorkspaceServerBuild,  # and its independent server
+              # Read by the release fence an install leaves.
+              WorkflowDefinition, WorkflowBinding, AgentInitiative, AgentSubscription, AgentSkillBinding,
               *POLICY_WRITE_SIDE_EFFECT_MODELS]
     try:
         async with engine.begin() as connection:

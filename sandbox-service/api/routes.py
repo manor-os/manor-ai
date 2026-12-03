@@ -144,6 +144,7 @@ async def create_sandbox_from_files(req: CreateFromFilesRequest):
         config_overrides=req.config_overrides,
         auto_install=req.auto_install,
         idempotency_key=req.idempotency_key,
+        channels=req.channels,
     )
     logger.info(
         "sandbox/create-from-files: ok sandbox_id=%s container=%s status=%s skill=%s elapsed=%.2fs",

@@ -40,6 +40,11 @@ def register_isolation_resolver(prefix: str, resolver: IsolationResolver) -> Non
 
 
 def _load_resolvers() -> None:
+    # Workspace services reach only their database and declared domains. Registered
+    # on every call, not as an import side effect, so it is there whatever ran first.
+    from packages.core.workspace_service.channels import register as register_workspace_channels
+
+    register_workspace_channels()
     return None
 
 

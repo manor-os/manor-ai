@@ -250,6 +250,17 @@ class BlueprintUpgradeIncompleteError(ValueError):
     """The Workspace is missing a Blueprint component apply cannot restore."""
 
 
+class BlueprintUpgradeRehearsalFailedError(BlueprintUpgradeIncompleteError):
+    """The version's database structure or service failed on a copy of the Workspace's data.
+
+    ``rehearsal`` is the report (id, with_data, steps); the Workspace is unchanged.
+    """
+
+    def __init__(self, message: str, rehearsal: dict):
+        super().__init__(message)
+        self.rehearsal = rehearsal
+
+
 class BlueprintUpgradeAccessDeniedError(PermissionError):
     """The actor cannot edit a component selected by the upgrade."""
 

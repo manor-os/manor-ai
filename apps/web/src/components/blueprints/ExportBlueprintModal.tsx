@@ -198,6 +198,16 @@ export default function ExportBlueprintModal({ open, onClose, workspaceId, works
   const [knowledgeOffset, setKnowledgeOffset] = useState(0);
   const [knowledgeSelectionInitialized, setKnowledgeSelectionInitialized] = useState(false);
   const [existingBlueprintInitialized, setExistingBlueprintInitialized] = useState(false);
+  const [serverMode, setServerMode] = useState<ServerMode>("per_install");
+  // Only a Workspace with its own released server chooses how installs get it.
+  const serverQuery = useQuery({
+    queryKey: ["workspace-server", workspaceId],
+    queryFn: () => api.workspaces.observability.server(workspaceId),
+    enabled: open,
+    staleTime: 30_000,
+    retry: false,
+  });
+  const hasServer = serverQuery.data?.version != null && !serverQuery.data?.hosted_by_author;
 
   const existingBlueprintQuery = useQuery({
     queryKey: ["blueprint-export-existing", workspaceId],
@@ -243,6 +253,7 @@ export default function ExportBlueprintModal({ open, onClose, workspaceId, works
       setKnowledgeOffset(0);
       setKnowledgeSelectionInitialized(false);
       setExistingBlueprintInitialized(false);
+      setServerMode("per_install");
     }
   }, [open, workspaceName, workspaceId]);
 
@@ -255,6 +266,7 @@ export default function ExportBlueprintModal({ open, onClose, workspaceId, works
       setSummary(existing.summary ?? "");
       setDescription(existing.description ?? "");
       setUsageGuide(String((existing.payload.manifest as Record<string, unknown> | undefined)?.usage_guide ?? ""));
+      setServerMode(serverModeOf(existing.payload));
       setTagsInput(existing.tags.join(", "));
       setAuthorHandle(existing.author_handle ?? "");
       setPersonalizationFields(personalizationFieldsFromBlueprint(existing));
@@ -285,6 +297,7 @@ export default function ExportBlueprintModal({ open, onClose, workspaceId, works
     );
     return {
       ...includes,
+      ...(hasServer ? { server_mode: serverMode } : {}),
       title,
       summary: summary || undefined,
       description: description || undefined,
@@ -443,6 +456,8 @@ export default function ExportBlueprintModal({ open, onClose, workspaceId, works
         />
 
         <Textarea label={t("component.export_blueprint_modal.summary_one_line")} value={summary} onChange={(e) => setSummary(e.target.value)} rows={2} />
+
+        {hasServer && <ServerModePicker value={serverMode} onChange={setServerMode} />}
 
 
         <PublishAdvanced collapsed={publishing}>
@@ -762,5 +777,63 @@ export default function ExportBlueprintModal({ open, onClose, workspaceId, works
         </PublishAdvanced>
       </div>
     </Modal>
+  );
+}
+
+type ServerMode = "per_install" | "author_hosted";
+
+function serverModeOf(payload: Record<string, unknown> | undefined): ServerMode {
+  const recipe = (payload?.recipe ?? {}) as Record<string, unknown>;
+  const server = (recipe.server ?? {}) as Record<string, unknown>;
+  return server.mode === "author_hosted" ? "author_hosted" : "per_install";
+}
+
+/** How installs get this Workspace's server: each company its own, or everyone on the author's. */
+function ServerModePicker({ value, onChange }: { value: ServerMode; onChange: (mode: ServerMode) => void }) {
+  const options: { mode: ServerMode; title: string; lines: string[] }[] = [
+    {
+      mode: "per_install",
+      title: t("market.publish.server_per_install"),
+      lines: [t("market.publish.server_per_install_own"), t("market.publish.server_per_install_pays")],
+    },
+    {
+      mode: "author_hosted",
+      title: t("market.publish.server_author_hosted"),
+      lines: [t("market.publish.server_author_hosted_shared"), t("market.publish.server_author_hosted_pays")],
+    },
+  ];
+  return (
+    <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+      <div style={{ fontSize: 13, color: "var(--text-muted)" }}>{t("market.publish.server_mode")}</div>
+      <div
+        role="radiogroup"
+        aria-label={t("market.publish.server_mode")}
+        className="export-server-mode"
+      >
+        {options.map((option) => (
+          <button
+            key={option.mode}
+            type="button"
+            role="radio"
+            aria-checked={value === option.mode}
+            className="export-server-mode-option"
+            onClick={() => onChange(option.mode)}
+          >
+            <span className="export-server-mode-dot" aria-hidden="true" />
+            <span style={{ display: "flex", flexDirection: "column", gap: 4, textAlign: "left" }}>
+              <span style={{ fontSize: 14, fontWeight: 600 }}>{option.title}</span>
+              {option.lines.map((line) => (
+                <span key={line} style={{ fontSize: 13, color: "var(--text-muted)" }}>{line}</span>
+              ))}
+            </span>
+          </button>
+        ))}
+      </div>
+      {value === "author_hosted" && (
+        <div style={{ fontSize: 13, color: "var(--text-muted)", lineHeight: 1.5 }}>
+          {t("market.publish.server_author_hosted_note")}
+        </div>
+      )}
+    </div>
   );
 }

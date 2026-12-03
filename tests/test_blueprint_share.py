@@ -7,11 +7,12 @@ from tests.marketplace_helpers import _force_fallback_verification, _register
 pytestmark = pytest.mark.asyncio
 
 
-async def _make_blueprint(db_session, entity_id, slug, status="draft"):
+async def _make_blueprint(db_session, entity_id, slug, status="draft", source_workspace_id=None):
     from packages.core.models.blueprint import WorkspaceBlueprint
     bp = WorkspaceBlueprint(
         entity_id=entity_id, slug=slug, title="Share BP",
         payload={"manifest": {}}, payload_version="1.1", status=status,
+        source_workspace_id=source_workspace_id,
     )
     db_session.add(bp)
     await db_session.commit()
@@ -175,7 +176,8 @@ async def test_has_share_token_masked_for_non_owner(
     _force_fallback_verification(monkeypatch)
     headers, entity_id = await _register(client, "mask_owner")
     other_headers, _ = await _register(client, "mask_viewer")
-    bp_id = await _make_blueprint(db_session, entity_id, "mask-bp", status="published")
+    bp_id = await _make_blueprint(db_session, entity_id, "mask-bp", status="published",
+                                  source_workspace_id="01SOURCEWORKSPACE000000000")
 
     r = await client.post(
         f"/api/v1/blueprints/{bp_id}/share-token", headers=headers,
@@ -187,12 +189,15 @@ async def test_has_share_token_masked_for_non_owner(
     r = await client.get(f"/api/v1/blueprints/{bp_id}", headers=headers)
     assert r.json()["has_share_token"] is True
     assert r.json()["share_allowed_emails"] == ["tester@example.com"]
+    # The author's own Workspace is the author's to open.
+    assert r.json()["source_workspace_id"] == "01SOURCEWORKSPACE000000000"
 
     # Non-owner detail: masked.
     r = await client.get(f"/api/v1/blueprints/{bp_id}", headers=other_headers)
     assert r.status_code == 200
     assert r.json()["has_share_token"] is False
     assert r.json()["share_allowed_emails"] == []
+    assert r.json()["source_workspace_id"] is None
 
     # Non-owner list: masked there too.
     r = await client.get("/api/v1/blueprints", params={"status": "published"},
@@ -200,6 +205,7 @@ async def test_has_share_token_masked_for_non_owner(
     assert r.status_code == 200
     entry = next(b for b in r.json() if b["id"] == bp_id)
     assert entry["has_share_token"] is False
+    assert entry["source_workspace_id"] is None
 
 
 async def test_shared_resolve_requires_auth(client: AsyncClient, db_session, monkeypatch):

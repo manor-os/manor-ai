@@ -404,6 +404,9 @@ function processVerb(step: AssistantProcessStep) {
   if (name === "search_tasks") {
     return t("component.assistant_process.tool.workspace.search", { target: genericTarget || "workspace" });
   }
+  if (name === "workspace_data_read" || name === "workspace_data_write") {
+    return t(name === "workspace_data_read" ? "component.assistant_process.tool.workspace.data_read" : "component.assistant_process.tool.workspace.data_write");
+  }
   if (name.startsWith("workspace_")) {
     if (name === "workspace_search" || name === "workspace_list_knowledge" || name === "rag") {
       return t("component.assistant_process.tool.workspace.search", { target: genericTarget || "workspace" });

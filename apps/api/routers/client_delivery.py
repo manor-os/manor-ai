@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from apps.api.deps import get_current_user
 from packages.core.blueprints.exporter import ExportError
-from packages.core.blueprints.installer import InstallError
+from packages.core.blueprints.installer import InstallError, InstallRefusedError, InstallRehearsalFailedError
 from packages.core.blueprints.payload import RELEASE_NOTES_MAX_CHARS
 from packages.core.constants.blueprints import BLUEPRINT_KNOWLEDGE_MAX_DOCUMENTS
 from packages.core.database import get_db
@@ -242,6 +242,10 @@ async def accept(
 ):
     try:
         row = await service.accept_delivery(db, token=token, user=user, **req.model_dump())
+    except InstallRefusedError as exc:
+        raise HTTPException(402 if exc.code == "plan_required" else 403, {"code": exc.code, "message": str(exc)}) from exc
+    except InstallRehearsalFailedError as exc:
+        raise HTTPException(422, {"code": "rehearsal_failed", "message": str(exc), "rehearsal": exc.rehearsal}) from exc
     except (InstallError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
     return receipt(row)

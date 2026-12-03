@@ -79,6 +79,14 @@ function _isActiveWorkspaceStaff(row: WorkspaceStaff): boolean {
   return new Date(row.expires_at).getTime() > Date.now();
 }
 
+/** Whether the signed-in person holds ``permission``: their effective permissions when the server sent them
+ *  (a staff role can grant more than the membership role says), else what their role grants. */
+export function userHasPermission(user: Pick<User, "role" | "permissions"> | null | undefined, permission: string): boolean {
+  if (!user) return false;
+  if (user.permissions) return user.permissions.includes(permission);
+  return hasPermission(user.role, permission);
+}
+
 export function isEntityAdmin(user: Pick<User, "role"> | null | undefined): boolean {
   return _isEntityAdminRole(user?.role);
 }

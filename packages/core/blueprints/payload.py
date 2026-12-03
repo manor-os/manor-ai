@@ -494,6 +494,75 @@ _LIST_PATHS = (
 )
 
 
+DATABASE_MIGRATIONS_KEY = "database_migrations"
+
+
+SERVICE_KEY = "service"
+
+
+def service_from_recipe(recipe: Any) -> Any:
+    """The Workspace's own service the Blueprint carries, checked; None when it has none.
+
+    ``recipe.service`` is present only for a Workspace with its own service:
+    its files, pinned requirements and declared endpoints. A service runs on
+    the Workspace's own database, which the install makes if the recipe has
+    no structure changes of its own.
+    """
+    from packages.core.workspace_service.spec import ServiceSpecError, parse_service_spec
+
+    raw = recipe.get(SERVICE_KEY) if isinstance(recipe, dict) else None
+    try:
+        return parse_service_spec(raw)
+    except ServiceSpecError as exc:
+        raise PayloadError(f"payload.recipe.{SERVICE_KEY}: {exc}") from exc
+
+
+def server_from_recipe(recipe: Any) -> dict[str, Any] | None:
+    """The Workspace's independent server the Blueprint carries, checked; None when it has none.
+
+    ``recipe.server`` is present only for a Workspace with a released server:
+    its image (pinned), where the code came from, how it runs (port, health
+    path, migration, outbound domains, scenarios, memory, CPU, model channel),
+    the names of the environment variables it expects (never their values) and
+    who may open its address.
+    """
+    from packages.core.services.workspace_server_runner import RECIPE_KEY, ServerError, recipe_from
+
+    raw = recipe.get(RECIPE_KEY) if isinstance(recipe, dict) else None
+    try:
+        return recipe_from(raw)
+    except ServerError as exc:
+        raise PayloadError(f"payload.recipe.{exc.message}") from exc
+
+
+def database_migrations_from_recipe(recipe: Any) -> list[Any]:
+    """The structure changes of the Workspace's own database, checked.
+
+    ``recipe.database_migrations`` is present only for a Workspace that has its
+    own database. It carries structure, never rows: each entry is a numbered
+    change with the statements that undo it.
+    """
+    from packages.core.services.workspace_database import Migration, WorkspaceDatabaseError, check_migrations
+
+    raw = recipe.get(DATABASE_MIGRATIONS_KEY) if isinstance(recipe, dict) else None
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise PayloadError(f"payload.recipe.{DATABASE_MIGRATIONS_KEY} must be a list")
+    migrations = []
+    for index, item in enumerate(raw):
+        if not isinstance(item, dict) or isinstance(item.get("version"), bool) or not isinstance(item.get("version"), int):
+            raise PayloadError(f"payload.recipe.{DATABASE_MIGRATIONS_KEY}[{index}] needs a whole-number version")
+        migrations.append(Migration(
+            item["version"], str(item.get("name") or ""), str(item.get("up_sql") or ""), str(item.get("down_sql") or ""),
+        ))
+    try:
+        check_migrations(migrations)
+    except WorkspaceDatabaseError as exc:
+        raise PayloadError(f"payload.recipe.{DATABASE_MIGRATIONS_KEY}: {exc.message}") from exc
+    return migrations
+
+
 def _validate_task_policy_sections(recipe: dict[str, Any]) -> None:
     """Reject entity-shared task policy and validate descriptive rules.
 
@@ -824,6 +893,13 @@ def _validate_record_sections(p: dict[str, Any]) -> None:
                     )
 
     for index, stat in enumerate(p["recipe"].get("stats") or []):
+        if stat.get("value_limit") is not None:
+            from packages.core.stats.service import StatError, parse_value_limit
+
+            try:
+                parse_value_limit(stat["value_limit"])
+            except StatError as exc:
+                raise PayloadError(f"payload.recipe.stats[{index}].value_limit: {exc}") from exc
         if stat.get("library_key"):
             continue
         if not str(stat.get("key") or "").strip() or not str(
@@ -1200,6 +1276,9 @@ def _validate_v11(p: dict[str, Any]) -> None:
     _validate_goals(recipe)
     _validate_task_policy_sections(recipe)
     _validate_workflows(recipe)
+    database_migrations_from_recipe(recipe)
+    service_from_recipe(recipe)
+    server_from_recipe(recipe)
     from packages.core.blueprints.app_view import validate_portable_app_view
 
     try:

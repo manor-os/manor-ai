@@ -66,6 +66,18 @@ from packages.core.models.automation_revision import AutomationRevision
 from packages.core.models.experiment import Experiment
 from packages.core.models.goal import Goal, GoalMeasurement, GoalTaskLink
 from packages.core.models.workspace_stat import WorkspaceStat, WorkspaceStatObservation
+from packages.core.models.workspace_runtime import (
+    WorkspaceRuntime,
+    WorkspaceRuntimeMigration,
+    WorkspaceRehearsal,
+    WorkspaceServiceLog,
+    WorkspaceServiceRelease,
+    WorkspaceServerBuild,
+    WorkspaceServer,
+    WorkspaceServerRelease,
+    WorkspaceRepository,
+    WorkspaceRepositoryDeploy,
+)
 from packages.core.models.agent_initiative import (
     AgentInitiative,
     AgentInitiativeDelivery,
@@ -207,6 +219,7 @@ __all__ = [
     "Experiment",
     "ParticipantProfile", "HumanCommitment", "HumanContribution",
     "Goal", "GoalMeasurement", "GoalTaskLink", "WorkspaceStat", "WorkspaceStatObservation",
+    "WorkspaceRuntime", "WorkspaceRuntimeMigration", "WorkspaceServiceRelease", "WorkspaceServiceLog", "WorkspaceRehearsal", "WorkspaceServerBuild", "WorkspaceServer", "WorkspaceServerRelease", "WorkspaceRepository", "WorkspaceRepositoryDeploy",
     "AgentInitiative", "AgentInitiativeState", "AgentInitiativeRun",
     "AgentInitiativeDelivery",
     "ScheduledJob", "ScheduledJobRun", "AgentExecution", "ProductGrowthEvent",

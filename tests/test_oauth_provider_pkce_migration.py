@@ -90,11 +90,15 @@ def test_public_oauth_pkce_and_email_proof_migrations_preserve_legacy_rows_and_c
                 "packages.core.migrations.versions.20261020_10_oauth_public_clients")
             metadata = importlib.import_module(
                 "packages.core.migrations.versions.20261024_10_oauth_metadata_documents_and_access_tokens")
+            access_keys = importlib.import_module(
+                "packages.core.migrations.versions.20261125_01_workspace_access_keys")
             with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
                 public_clients.upgrade()
                 public_clients.upgrade()
                 metadata.upgrade()
                 metadata.upgrade()
+                access_keys.upgrade()  # a token's optional Workspace limit
+                access_keys.upgrade()
 
             with engine.begin() as conn:
                 assert conn.execute(sa.text("SELECT require_pkce FROM oauth_client_apps WHERE id='legacy'")).scalar_one() is None

@@ -247,6 +247,31 @@ async def test_user_preferences_crud(client: AsyncClient):
     assert prefs["color"] == "blue"  # added
 
 
+@pytest.mark.asyncio
+async def test_developer_view_turns_on_once_and_respects_a_person_who_switched_it_off(
+    client: AsyncClient, db_session,
+):
+    from packages.core.services.developer_view import turn_on_developer_view_once
+
+    headers = await _auth(client, "devviewuser")
+    user_id = (await client.get("/api/v1/auth/me", headers=headers)).json()["id"]
+    before = (await client.get("/api/v1/admin/preferences", headers=headers)).json()["preferences"]
+    assert "developer_view" not in before
+
+    assert await turn_on_developer_view_once(db_session, user_id) is True
+    await db_session.commit()
+    prefs = (await client.get("/api/v1/admin/preferences", headers=headers)).json()["preferences"]
+    assert prefs["developer_view"] is True
+    assert prefs["approval_policy"] == before["approval_policy"]  # nothing else is touched
+
+    # The person switches it off; connecting another tool must not switch it back on.
+    await client.put("/api/v1/admin/preferences", headers=headers, json={"developer_view": False})
+    assert await turn_on_developer_view_once(db_session, user_id) is False
+    await db_session.commit()
+    prefs = (await client.get("/api/v1/admin/preferences", headers=headers)).json()["preferences"]
+    assert prefs["developer_view"] is False
+
+
 # ── Isolation ──
 
 

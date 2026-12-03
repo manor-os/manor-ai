@@ -28,6 +28,61 @@ class Config:
         for server in os.getenv("SANDBOX_DNS_SERVERS", "").split(",")
         if server.strip()
     ]
+    # --- Channels (sandbox/channels.py): no-network sandboxes ---
+    # Where per-sandbox channel directories live; keep it short (socket paths).
+    CHANNEL_ROOT: str = os.getenv("SANDBOX_CHANNEL_ROOT", "/run/msb")
+    # Set when this runner itself runs in a container: the named volume mounted
+    # at CHANNEL_ROOT, from which each sandbox gets its own subdirectory.
+    CHANNEL_VOLUME: str = os.getenv("SANDBOX_CHANNEL_VOLUME", "")
+    # The Workspace data database a sandbox's database channel reaches (host:port);
+    # empty = this runner refuses database channels (channels_not_configured).
+    CHANNEL_DATABASE: str = os.getenv("SANDBOX_CHANNEL_DATABASE", "")
+    # Manor's model gateway (its base URL, e.g. http://manor-api:8000/api/v1/external-agent-gateway):
+    # the only place a server's model channel goes. Unset = no model channel on this runner.
+    CHANNEL_MODELS: str = os.getenv("SANDBOX_CHANNEL_MODELS", "")
+    # Let through only while a channel sandbox installs its dependencies.
+    CHANNEL_PACKAGE_HOSTS: list[str] = [
+        host.strip()
+        for host in os.getenv(
+            "SANDBOX_CHANNEL_PACKAGE_HOSTS", "pypi.org,files.pythonhosted.org,registry.npmjs.org",
+        ).split(",")
+        if host.strip()
+    ]
+
+    # --- Servers (sandbox/servers.py): a Workspace's independent code server ---
+    # The image manor-shim is taken from (docker/Dockerfile.sandbox-builder holds it).
+    SHIM_IMAGE: str = os.getenv("SANDBOX_SHIM_IMAGE", "manor-sandbox-builder:latest")
+    SERVER_IDLE_SECONDS: int = int(os.getenv("SANDBOX_SERVER_IDLE_SECONDS", "900"))
+    SERVER_START_TIMEOUT_SECONDS: int = int(os.getenv("SANDBOX_SERVER_START_TIMEOUT_SECONDS", "60"))
+    SERVER_IMAGE_KEEP: int = int(os.getenv("SANDBOX_SERVER_IMAGE_KEEP", "20"))
+    SERVER_MEMORY_MAX: str = os.getenv("SANDBOX_SERVER_MEMORY_MAX", "2g")
+    SERVER_CPUS_MAX: float = float(os.getenv("SANDBOX_SERVER_CPUS_MAX", "2"))
+
+    # --- Builds (sandbox/builder.py): only on machines configured as builders ---
+    BUILDER_ENABLED: bool = os.getenv("SANDBOX_BUILDER_ENABLED", "false").lower() == "true"
+    BUILDER_IMAGE: str = os.getenv("SANDBOX_BUILDER_IMAGE", "manor-sandbox-builder:latest")
+    # What a build may reach: image registries and package hosts (their CDNs too).
+    BUILD_ALLOW: list[str] = [
+        host.strip()
+        for host in os.getenv(
+            "SANDBOX_BUILD_ALLOW",
+            "registry-1.docker.io,auth.docker.io,production.cloudflare.docker.com,production.cloudfront.docker.com,"
+            "ghcr.io,pkg-containers.githubusercontent.com,registry.npmjs.org,pypi.org,files.pythonhosted.org,"
+            "dl-cdn.alpinelinux.org,deb.debian.org,security.debian.org,proxy.golang.org,sum.golang.org",
+        ).split(",")
+        if host.strip()
+    ]
+    # Push each built image from the host (its own registry login); off = keep it local.
+    BUILD_PUSH: bool = os.getenv("SANDBOX_BUILD_PUSH", "false").lower() == "true"
+    BUILD_SOURCE_MAX_MB: int = int(os.getenv("SANDBOX_BUILD_SOURCE_MAX_MB", "200"))
+    # Once unpacked (a guard against archives that expand without bound).
+    BUILD_UNPACKED_MAX_MB: int = int(os.getenv("SANDBOX_BUILD_UNPACKED_MAX_MB", "1024"))
+    BUILD_IMAGE_MAX_MB: int = int(os.getenv("SANDBOX_BUILD_IMAGE_MAX_MB", "2048"))
+    BUILD_TIMEOUT_SECONDS: int = int(os.getenv("SANDBOX_BUILD_TIMEOUT_SECONDS", "900"))
+    BUILD_MAX_CONCURRENT: int = int(os.getenv("SANDBOX_BUILD_MAX_CONCURRENT", "2"))
+    BUILD_MEMORY: str = os.getenv("SANDBOX_BUILD_MEMORY", "4g")
+    BUILD_CPUS: str = os.getenv("SANDBOX_BUILD_CPUS", "2")
+
     # One general sandbox serves all of a user's work, up to 4 commands at
     # once (256 MiB and 32 pids each, see DockerSandbox.max_concurrent_executions):
     # 1 GiB / 512 pids. On a 4 GB / 2 vCPU runner that is ~7 users at the

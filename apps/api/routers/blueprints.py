@@ -42,6 +42,7 @@ from packages.core.constants.blueprints import (
     BLUEPRINT_KNOWLEDGE_MAX_DOCUMENT_BYTES,
     BLUEPRINT_KNOWLEDGE_LIST_PAGE_SIZE,
     BLUEPRINT_KNOWLEDGE_LIST_MAX_PAGE_SIZE,
+    BlueprintInstallRequirementKind,
     BlueprintStatus,
 )
 from packages.core.blueprints import (
@@ -62,7 +63,12 @@ from packages.core.blueprints.exporter import (
     ExportContext,
     list_exportable_knowledge_documents,
 )
-from packages.core.blueprints.installer import author_hard_blocks, resolve_install_variables
+from packages.core.blueprints.installer import (
+    InstallRefusedError,
+    InstallRehearsalFailedError,
+    author_hard_blocks,
+    resolve_install_variables,
+)
 from packages.core.blueprints.payload import PayloadError, migrate_payload
 from packages.core.blueprints.setup_preflight import (
     BlueprintSetupPreflight,
@@ -199,6 +205,9 @@ class ExportBlueprintPayloadRequest(BaseModel):
     include_embedded_skills: bool = True
     include_knowledge_packs: bool = True
     knowledge_pack_mode: Optional[Literal["skeleton", "inline_text"]] = None
+    # When the Workspace has its own server: each installing company gets its own (per_install, the
+    # default), or everyone uses this Workspace's server, run and paid for by its author (author_hosted).
+    server_mode: Optional[Literal["per_install", "author_hosted"]] = None
     include_starter_memory: bool = False
     # Deprecated alias retained for existing clients. True maps to
     # knowledge_pack_mode=inline_text when the explicit mode is omitted.
@@ -944,7 +953,8 @@ def _summary(
         install_count=b.install_count,
         payload_version=b.payload_version,
         content_version=b.content_version,
-        source_workspace_id=b.source_workspace_id,
+        # The author's own Workspace: theirs to open, nobody else's to know.
+        source_workspace_id=b.source_workspace_id if is_owner else None,
         cover_image_url=b.cover_image_url,
         showcase_assets=_showcase_assets(b.showcase_assets),
         cover_template=_cover_template(
@@ -1758,6 +1768,7 @@ async def _export_workspace_payload(
         include_embedded_skills=req.include_embedded_skills,
         include_knowledge_packs=req.include_knowledge_packs,
         knowledge_pack_mode=req.knowledge_pack_mode,
+        server_mode=req.server_mode,
         knowledge_document_ids=(
             frozenset(req.knowledge_document_ids)
             if req.knowledge_document_ids is not None
@@ -2738,6 +2749,12 @@ async def _require_install_preflight(
         logger.warning("Blueprint setup preflight rejected a payload", exc_info=True)
         raise HTTPException(400, _BLUEPRINT_PREFLIGHT_INVALID_DETAIL) from exc
     if not result.ready_for_mode(mode):
+        refused = next((item for item in result.blocking_requirements_for_mode(mode)
+                        if item.kind == BlueprintInstallRequirementKind.RUNTIME), None)
+        if refused is not None:
+            # The plan or the company's rules: the same answer the install itself gives.
+            raise HTTPException(402 if refused.provider == "plan_required" else 403,
+                                {"code": refused.provider, "message": refused.reason})
         response = _install_preflight_response(result, mode=mode)
         raise HTTPException(
             status_code=409,
@@ -2892,6 +2909,15 @@ async def install(
                 if requirement.requirement_key and requirement.resource_id
             } | req.channel_config_ids,
         )
+    except InstallRefusedError as exc:
+        # The plan or the company's rules: say so, as any plan limit or rule does.
+        raise HTTPException(402 if exc.code == "plan_required" else 403,
+                            {"code": exc.code, "message": str(exc)}) from exc
+    except InstallRehearsalFailedError as exc:
+        # Its service failed on an empty database: say which step, like a refused upgrade.
+        raise HTTPException(422, {
+            "code": "rehearsal_failed", "message": str(exc), "rehearsal": exc.rehearsal,
+        }) from exc
     except InstallError as exc:
         logger.warning("Blueprint install rejected invalid configuration", exc_info=True)
         raise HTTPException(400, _BLUEPRINT_CONFIGURATION_INVALID_DETAIL) from exc
@@ -3025,6 +3051,15 @@ async def install_from_payload(
                 if requirement.requirement_key and requirement.resource_id
             } | channel_config_ids,
         )
+    except InstallRefusedError as exc:
+        # The plan or the company's rules: say so, as any plan limit or rule does.
+        raise HTTPException(402 if exc.code == "plan_required" else 403,
+                            {"code": exc.code, "message": str(exc)}) from exc
+    except InstallRehearsalFailedError as exc:
+        # Its service failed on an empty database: say which step, like a refused upgrade.
+        raise HTTPException(422, {
+            "code": "rehearsal_failed", "message": str(exc), "rehearsal": exc.rehearsal,
+        }) from exc
     except InstallError as exc:
         logger.warning("Blueprint payload install rejected invalid configuration", exc_info=True)
         raise HTTPException(400, _BLUEPRINT_CONFIGURATION_INVALID_DETAIL) from exc

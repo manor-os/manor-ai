@@ -65,6 +65,8 @@ class ManorApi:
             actor=f"mcp:{claims.get('azp') or 'client'}",
             # The REST routes see which client is acting (request.state.auth_client).
             authorized_party=claims.get("azp"),
+            # An access token made for one Workspace stays inside it on every route.
+            workspace_id=claims.get("ws"),
         )
 
     def _matched(self, method: str, path: str) -> Any:

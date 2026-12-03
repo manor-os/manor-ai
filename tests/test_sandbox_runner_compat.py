@@ -258,7 +258,8 @@ async def test_the_current_runner_reports_every_capability(monkeypatch) -> None:
     finally:
         await client.close()
     assert {name: health.get(name) for name in caps.capability_flags} == caps.capability_flags
-    assert caps.capabilities_from_health(health).names == set(caps.CAPABILITIES)
+    # A role capability (building images) is a machine's configuration, not its version.
+    assert caps.capabilities_from_health(health).names == set(caps.CAPABILITIES) - caps.ROLE_CAPABILITIES
 
 
 # ── the sandbox tool on an old runner ──────────────────────────────────────

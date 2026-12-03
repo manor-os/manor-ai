@@ -164,6 +164,8 @@ class PersonalAccessToken(Base, TimestampMixin):
     id: Mapped[str] = mapped_column(String(26), primary_key=True, default=generate_ulid)
     user_id: Mapped[str] = mapped_column(String(26), nullable=False)
     entity_id: Mapped[str] = mapped_column(String(26), nullable=False)
+    # Set: the token reaches only this Workspace (a deploy key). None: every Workspace its user can.
+    workspace_id: Mapped[Optional[str]] = mapped_column(String(26))
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     audience: Mapped[str] = mapped_column(String(64), nullable=False)
     scope: Mapped[str] = mapped_column(String(64), nullable=False)

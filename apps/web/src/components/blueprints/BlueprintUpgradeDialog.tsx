@@ -8,10 +8,18 @@ import Input from "../ui/Input";
 import LoadingSpinner from "../ui/LoadingSpinner";
 import Select from "../ui/Select";
 import StatusPill from "../ui/StatusPill";
-import { api } from "../../lib/api";
+import { api, ApiError } from "../../lib/api";
 import { formatBlueprintVariableValue, parseBlueprintVariableValue } from "../../lib/blueprintVariables.mjs";
 import { t } from "../../lib/i18n";
+import { failedRehearsalStep } from "../../lib/rehearsalError";
 import { getPreferredTimeZone } from "../../lib/format";
+
+/** Why applying failed; a failed rehearsal names the step that failed on the copy of the data. */
+function applyErrorText(error: unknown): string {
+  const failed = failedRehearsalStep(error);
+  if (failed) return t("page.blueprints.upgrade_rehearsal_failed", failed);
+  return error instanceof Error && error.message ? error.message : t("page.blueprints.upgrade_apply_failed");
+}
 
 type ConflictChoice = "keep_yours" | "use_blueprint";
 type UpgradePlan = Awaited<ReturnType<typeof api.workspaces.blueprintUpgradePlan>>;
@@ -101,6 +109,8 @@ export default function BlueprintUpgradeDialog({ open, onClose, workspaceId, wor
     updated: number; kept: number; canRevert: boolean; customized: boolean;
     /** Set when the review moved to a release other than the latest. */
     version?: { to: string; latest: string };
+    /** The update changed the database structure, so undoing it loses rows. */
+    database: boolean;
   } | null>(null);
   const [conflictChoices, setConflictChoices] = useState<Record<string, ConflictChoice>>({});
   const [variableValues, setVariableValues] = useState<Record<string, string>>({});
@@ -221,6 +231,7 @@ export default function BlueprintUpgradeDialog({ open, onClose, workspaceId, wor
         updated: result.updated.length, kept: result.kept_yours.length,
         canRevert: result.can_revert, customized: result.synchronization_status === "customized",
         version: result.version,
+        database: result.updated.some((item) => item.kind === "database"),
       });
       await invalidate();
     },
@@ -302,6 +313,9 @@ export default function BlueprintUpgradeDialog({ open, onClose, workspaceId, wor
               .replace("{version}", applied.version.to).replace("{latest}", applied.version.latest)
             : t(applied.customized
               ? "page.blueprints.upgrade_customized_done" : "page.blueprints.upgrade_synchronized_done")}</p>
+          {applied.canRevert && applied.database && (
+            <p className="text-xs text-stone-500">{t("page.blueprints.upgrade_restore_point_database")}</p>
+          )}
           {revertError}
         </div>
       ) : (
@@ -313,6 +327,7 @@ export default function BlueprintUpgradeDialog({ open, onClose, workspaceId, wor
             {t("page.blueprints.upgrade_restore_point")
               .replace("{date}", new Date(plan.restore_point.applied_at).toLocaleString(undefined, { timeZone: getPreferredTimeZone() }))
               .replace("{version}", plan.restore_point.blueprint_version || "—")}
+            {plan.restore_point.database && <> {t("page.blueprints.upgrade_restore_point_database")}</>}
           </p>}
           {plan?.variables_ready && plan.baseline_known === false && <p className="rounded-xl bg-stone-100 p-3 text-xs leading-relaxed text-stone-700">
             {t("page.blueprints.upgrade_baseline_review")}
@@ -443,8 +458,7 @@ export default function BlueprintUpgradeDialog({ open, onClose, workspaceId, wor
             </div>
           </section>}
           {applyMutation.isError && <p role="alert" className="text-xs text-red-700">
-            {applyMutation.error instanceof Error && applyMutation.error.message
-              ? applyMutation.error.message : t("page.blueprints.upgrade_apply_failed")}
+            {applyErrorText(applyMutation.error)}
           </p>}
           {revertError}
         </div>

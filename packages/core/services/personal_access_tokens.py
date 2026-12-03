@@ -8,6 +8,12 @@ A token acts as its user in the team it was created in, never beyond the scope
 it was given, and is admitted through the same checks as an OAuth access token
 (account, membership, suspension). It stops working when revoked, when it
 expires, or when the user signs out everywhere (``token_version`` changes).
+
+A token may be limited to one Workspace (``workspace_id``): its claims carry
+``ws`` and every REST call it makes reaches only that Workspace's routes, through
+the same default-deny boundary scoped collaborator sessions use
+(apps/api/collaborator_boundary), and only while its user can still change that
+Workspace. This is the key a CI job deploys one Workspace with.
 """
 from __future__ import annotations
 
@@ -59,6 +65,7 @@ async def create_personal_access_token(
     name: str,
     scope: str,
     expires_in_days: Optional[int],
+    workspace_id: Optional[str] = None,
 ) -> tuple[PersonalAccessToken, str]:
     """Create a token for the user's current team; the plaintext is returned only here.
 
@@ -77,6 +84,7 @@ async def create_personal_access_token(
     row = PersonalAccessToken(
         user_id=user.id,
         entity_id=user.entity_id,
+        workspace_id=workspace_id or None,
         name=name,
         audience=MCP_TOKEN_AUDIENCE,
         scope=scope,
@@ -129,6 +137,7 @@ async def token_claims(db: AsyncSession, token: str, *, audience: str) -> Option
         "aud": pat.audience,
         "azp": AUTHORIZED_PARTY_PREFIX + pat.id,
         "amr": [],
+        **({"ws": pat.workspace_id} if pat.workspace_id else {}),
     }
 
 
@@ -161,6 +170,7 @@ async def list_personal_access_tokens(db: AsyncSession, user: User) -> list[dict
             "id": row.id,
             "name": row.name,
             "entity_id": row.entity_id,
+            "workspace_id": row.workspace_id,
             "scope": row.scope,
             "token_prefix": TOKEN_PREFIX + row.token_prefix,
             "created_at": row.created_at,

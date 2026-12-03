@@ -115,6 +115,7 @@ def create_access_token(
     actor: str | None = None,
     authorized_party: str | None = None,
     scope: str | None = None,
+    workspace_id: str | None = None,
 ) -> str:
     """Create a server-revocable API access token, valid for at most 24 hours.
 
@@ -127,7 +128,8 @@ def create_access_token(
     token fails ``decode_token`` and therefore every REST route. ``scope`` (space
     separated) is what that resource may let the token do. ``authorized_party``
     (the ``azp`` claim) names the OAuth client or access token acting for the
-    user; first-party web tokens carry none.
+    user; first-party web tokens carry none. ``workspace_id`` (``ws``) limits
+    the token to that one Workspace's routes (an access token made for one Workspace).
 
     ``remember`` is retained for client compatibility, but no longer creates a
     seven-day bearer token. Persistent browser login uses a separate rotating refresh
@@ -157,6 +159,8 @@ def create_access_token(
         payload["azp"] = str(authorized_party)
     if scope is not None:
         payload["scope"] = scope
+    if workspace_id:
+        payload["ws"] = str(workspace_id)
     return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
 

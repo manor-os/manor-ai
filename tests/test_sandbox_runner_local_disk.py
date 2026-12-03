@@ -104,9 +104,16 @@ def test_every_container_removal_in_the_backend_also_removes_its_volumes() -> No
     for node in removals:
         flags = [elt.value for elt in node.elts if isinstance(elt, ast.Constant)]
         assert "-v" in flags, f"docker rm without -v at line {node.lineno} leaks the local-disk volume"
-    # No other module of the runner removes containers behind the backend's back.
+    # No other module of the runner removes containers behind the backend's back,
+    # except the builder, which removes only the build containers it made itself
+    # (label sandbox.role=builder), and with their volumes too.
+    builder = ROOT / "sandbox-service" / "sandbox" / "builder.py"
+    servers = ROOT / "sandbox-service" / "sandbox" / "servers.py"  # likewise its own server containers
+    for module in (builder, servers):
+        for node in _docker_rm_calls(ast.parse(module.read_text())):
+            assert "-v" in [elt.value for elt in node.elts if isinstance(elt, ast.Constant)], (module, node.lineno)
     for module in (ROOT / "sandbox-service").rglob("*.py"):
-        if module == DOCKER_BACKEND:
+        if module in (DOCKER_BACKEND, builder, servers):
             continue
         assert not _docker_rm_calls(ast.parse(module.read_text())), module
 

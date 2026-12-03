@@ -1493,8 +1493,12 @@ class DockerSandbox:
         self,
         sandbox_id: str,
         config: ContainerConfig,
+        *,
+        channels: SandboxChannels | None = None,
     ):
         self._skill_env: dict[str, str] = {}
+        # No network; only these runner-served channels (sandbox/channels.py).
+        self.channels: SandboxChannels | None = channels
         self.sandbox_id = sandbox_id
         self.config = config
         self.container_name: str = ""
@@ -2225,7 +2229,14 @@ class DockerSandbox:
 
         if auto_install and (skill.requirements_txt or skill.package_json):
             self.status = SandboxStatus.INSTALLING
-            result = await self._install_dependencies(skill, env=self._skill_env, slot=slot)
+            # A channel sandbox reaches the package hosts only while it installs.
+            if self.channels is not None:
+                self.channels.installing = True
+            try:
+                result = await self._install_dependencies(skill, env=self._skill_env, slot=slot)
+            finally:
+                if self.channels is not None:
+                    self.channels.installing = False
             if result.exit_code != 0:
                 self.status = SandboxStatus.ERROR
                 raise DependencyInstallFailed(
@@ -3020,6 +3031,8 @@ for index in range(0, len(paths), 3):
             self.status = SandboxStatus.ERROR
             self._busy_deadline = None
             raise
+        if self.channels is not None:
+            await self.channels.close()
         self._active_command = None
         self._executions.clear()
         self._exec_started_at = None
@@ -3047,6 +3060,8 @@ for index in range(0, len(paths), 3):
         state = await asyncio.to_thread(_container_state, self.container_name)
 
         reusable = state["exists"] and state["running"]
+        # Nor a channel sandbox: its channels belong to this create.
+        reusable = reusable and self.channels is None
         if reusable:
             logger.info("Reusing running container %s", self.container_name)
             return
@@ -3061,11 +3076,15 @@ for index in range(0, len(paths), 3):
         if not await asyncio.to_thread(_image_exists_locally, self.config.image):
             raise DockerUnavailable(_missing_image_message(self.config.image), code="image_unavailable")
 
+        if self.channels is not None:
+            await self.channels.open()
         create_args = self._build_create_args(env)
         await asyncio.to_thread(_run_docker, create_args)
         await asyncio.to_thread(
             _run_docker, ["docker", "start", self.container_name],
         )
+        if self.channels is not None:
+            await self._start_channel_shim()
         logger.info("Created and started container %s", self.container_name)
         await self.start_watchdog()
 
@@ -3120,6 +3139,11 @@ for index in range(0, len(paths), 3):
 
         network_args: list[str] | None = None
         cap_drop = list(cfg.cap_drop)
+        if network_args is None and self.channels is not None:
+            # No interface but loopback: everything goes through the channels.
+            network_args = ["--network", "none", *self.channels.mount_args()]
+            for key, val in channel_env().items():
+                args.extend(["--env", f"{key}={val}"])
         if network_args is None:
             network_args = ["--network", cfg.network]
             if cfg.network != "none":
@@ -3156,6 +3180,24 @@ for index in range(0, len(paths), 3):
         args.extend(["--workdir", runner_workdir or SKILLS_ROOT])
         args.extend([cfg.image, "sleep", "infinity"])
         return args
+
+    async def _start_channel_shim(self) -> None:
+        """Start the in-container forwarder of a channel sandbox and wait until its proxy port answers."""
+        await self._docker(
+            ["docker", "exec", "-d", self.container_name, "python3", f"{CHANNEL_DIR}/{CHANNEL_SHIM}"], timeout=30,
+        )
+        probe = (
+            "import socket,time\n"
+            "for _ in range(100):\n"
+            f"    try: socket.create_connection(('127.0.0.1', {LOCAL_PROXY_PORT}), 0.2).close(); break\n"
+            "    except OSError: time.sleep(0.05)\n"
+            "else: raise SystemExit(1)\n"
+        )
+        result = await self._docker(["docker", "exec", self.container_name, "python3", "-c", probe], timeout=30)
+        if result.returncode != 0:
+            raise DockerUnavailable(
+                "The sandbox's channels did not start inside its container", code="channels_unavailable",
+            )
 
 
     async def _inject_files(

@@ -374,6 +374,26 @@ def _portable_workspace_settings(settings: Any) -> dict[str, Any]:
     return _without_nonportable_references(selected)
 
 
+def _require_server_accounts(requires: dict[str, Any], server: dict[str, Any]) -> None:
+    """Add the accounts a server reads its keys from (``settings.env_from``) to ``requires.mcp_servers``.
+
+    Required, never install-blocking: the Workspace installs, and its server
+    goes live once the account is connected.
+    """
+    sources = (server.get("settings") or {}).get("env_from") or {}
+    listed = {canonical_provider_key(item.get("slug")): item for item in requires.get("mcp_servers") or []}
+    for name, source in sorted(sources.items()):
+        provider = source["integration"]
+        existing = listed.get(provider)
+        if existing is None:
+            listed[provider] = existing = {"slug": provider, "purpose": "", "config_fields_to_set": [],
+                                           "required": True, "install_blocking": False}
+            requires.setdefault("mcp_servers", []).append(existing)
+        uses = f"The Workspace's server reads {name} from it"
+        existing["purpose"] = f"{existing['purpose']}; {uses}" if existing.get("purpose") else uses
+        existing["required"] = True
+
+
 def _assert_no_blueprint_credentials(payload: dict[str, Any]) -> None:
     """Fail closed when any portable field still contains credential material."""
     if (
@@ -424,6 +444,9 @@ class ExportContext:
     include_embedded_agents: bool = True
     include_embedded_skills: bool = True
     include_knowledge_packs: bool = True
+    # How installs get the Workspace's server, when it has one: per_install (each company its own) or
+    # author_hosted (everyone uses this Workspace's server). None is per_install.
+    server_mode: Optional[str] = None
     # Knowledge_pack body inclusion is opt-in even when the section is
     # exported — default ``skeleton`` mode emits folder structure only.
     knowledge_pack_mode: Optional[str] = None  # 'skeleton' | 'inline_text'
@@ -885,6 +908,31 @@ async def export_workspace(
     if isinstance(usage_guide, str) and usage_guide.strip():
         payload["manifest"]["usage_guide"] = usage_guide
 
+    from packages.core.services import workspace_server_runner
+
+    server = await workspace_server_runner.current_recipe(db, workspace_id)
+    hosted = server is not None and ctx.server_mode == "author_hosted"
+    database_migrations = [] if hosted else await _export_database_migrations(db, workspace_id)
+    if database_migrations:
+        # Present only for a Workspace with its own database, so every other
+        # Blueprint stays exactly as it was. Structure only; rows never travel.
+        payload["recipe"]["database_migrations"] = database_migrations
+    from packages.core.services import workspace_service_runner
+
+    service = await workspace_service_runner.current_spec(db, workspace_id)
+    if service is not None:
+        # The release in use: code and declared endpoints, never its data or logs.
+        payload["recipe"]["service"] = service.as_dict()
+    if hosted:
+        # Its author runs it for everyone: installs get their own address to it, and none of its
+        # image, settings, accounts or database structure travels (the data stays with the author).
+        payload["recipe"]["server"] = workspace_server_runner.hosted_recipe(server)
+    elif server is not None:
+        # The server in use: its image and how it runs, the names of what it needs; never data or secrets.
+        payload["recipe"]["server"] = server
+        # The accounts its keys come from are connections the installer makes, shown like any other.
+        _require_server_accounts(payload["contract"]["requires"], server)
+
     payload["recipe"]["simulation_experience"] = generate_simulation_experience(payload)
 
     if ctx.file_embedder is not None:
@@ -1035,6 +1083,20 @@ async def _export_goals(
         for g in rows
     ]
 
+async def _export_database_migrations(db: AsyncSession, workspace_id: str) -> list[dict[str, Any]]:
+    from packages.core.models.workspace_runtime import WorkspaceRuntimeMigration
+
+    rows = (await db.execute(
+        select(WorkspaceRuntimeMigration)
+        .where(WorkspaceRuntimeMigration.workspace_id == workspace_id)
+        .order_by(WorkspaceRuntimeMigration.version)
+    )).scalars().all()
+    return [
+        {"version": row.version, "name": row.name, "up_sql": row.up_sql, "down_sql": row.down_sql}
+        for row in rows
+    ]
+
+
 async def _export_stats(
     db: AsyncSession, entity_id: str, workspace_id: str,
 ) -> list[dict[str, Any]]:
@@ -1066,6 +1128,8 @@ async def _export_stats(
             "collection_cadence": stat.collection_cadence,
             "freshness_limit_seconds": stat.freshness_limit_seconds,
             "goal_eligible": stat.goal_eligible,
+            # Only a Stat that has one carries it, so other Blueprints export exactly as before.
+            **({"value_limit": stat.value_limit} if stat.value_limit else {}),
         }
         for stat in portable_rows
     ]

@@ -99,7 +99,7 @@ async def _admit(request: Request, db: AsyncSession) -> tuple[dict | None, Respo
     if not claims:
         return None, _challenge(request, "invalid_token")
     try:
-        user = await authenticate_token_claims(request, claims, db)
+        user = await authenticate_token_claims(request, claims, db, route_boundary=False)
     except HTTPException as e:
         if e.status_code == status.HTTP_401_UNAUTHORIZED:
             return None, _challenge(request, "invalid_token")

@@ -472,6 +472,14 @@ export default function WorkspaceStatsPanel({ workspaceId, canManage, context = 
               <Chip variant="slate" size="sm">{selectedStat.collector_type.replace(/_/g, " ")}</Chip>
               {selectedStat.collection_cadence && <Chip variant="teal" size="sm">{selectedStat.collection_cadence}</Chip>}
               {selectedStat.goal_eligible && <Chip variant="teal" size="sm">{t("page.workspace_stats.goal_eligible")}</Chip>}
+              {selectedStat.value_limit && (
+                <Chip variant={selectedStat.value_limit_state === "broken" ? "red" : "slate"} size="sm">
+                  {t("page.workspace_stats.value_limit")
+                    .replace("{op}", selectedStat.value_limit.at_least !== undefined ? "≥" : "≤")
+                    .replace("{value}", String(selectedStat.value_limit.at_least ?? selectedStat.value_limit.at_most))
+                    .replace("{state}", t(`page.workspace_develop.limit_${selectedStat.value_limit_state ?? "unknown"}`))}
+                </Chip>
+              )}
             </div>
 
             {selectedStat.last_collection_error && (

@@ -195,6 +195,13 @@ COLLABORATOR_RUNTIME_SUBJECTS: tuple[CollaboratorSubjectGroup, ...] = (
         ),
     ),
     CollaboratorSubjectGroup(
+        "A Workspace's own database: the reader is keyed on the trusted run Workspace and cannot change anything.",
+        subjects=_pairs(
+            ("tool.workspace_data_read.read", None),
+            ("tool.workspace_service_read.read", None),
+        ),
+    ),
+    CollaboratorSubjectGroup(
         "Workflow authoring for Workspace-owned Workflows: the named Workflow must be the run "
         "Workspace's (writes: owned by it and published nowhere else); a created Workflow is "
         "owned by the run Workspace.",

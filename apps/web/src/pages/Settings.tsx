@@ -27,6 +27,10 @@ import ConfirmDialog from "../components/ui/ConfirmDialog";
 import PageHeader, { PageHeaderBoundary } from "../components/ui/PageHeader";
 import { ListRowsSkeleton, PanelLoading } from "../components/ui/Skeleton";
 import DeveloperTab from "../components/settings/DeveloperTab";
+import DeveloperViewSettings from "../components/settings/DeveloperViewSettings";
+import {
+  AuditLogSettings, CompanyRulesSettings, CompanyRunOverviewSettings,
+} from "../components/settings/CompanyAdminSettings";
 import {
   IconArrowLeft,
   IconBell,
@@ -43,6 +47,10 @@ import {
   IconSearch,
   IconShield,
   IconCheckCircle,
+  IconKey,
+  IconList,
+  IconScale,
+  IconTrendingUp,
   type IconProps, IconCloud } from "../components/icons";
 import {
   AppearanceSection,
@@ -625,12 +633,20 @@ function CreateAccessKeyModal({ open, onClose }: { open: boolean; onClose: () =>
   const [name, setName] = useState("");
   const [expiry, setExpiry] = useState("90");
   const [readOnly, setReadOnly] = useState(false);
+  const [workspaceId, setWorkspaceId] = useState("");
   const [created, setCreated] = useState<PersonalAccessTokenCreated | null>(null);
+  const workspaces = useQuery({
+    queryKey: ["workspaces", "summary"],
+    queryFn: () => api.workspaces.list(),
+    enabled: open,
+    staleTime: 60_000,
+  });
   const create = useMutation({
     mutationFn: () => api.oauthConnections.createAccessKey({
       name: name.trim(),
       scope: readOnly ? "mcp:read" : "mcp",
       expires_in_days: expiry === "never" ? null : Number(expiry),
+      workspace_id: workspaceId || null,
     }),
     onSuccess: (key) => {
       setCreated(key);
@@ -642,6 +658,7 @@ function CreateAccessKeyModal({ open, onClose }: { open: boolean; onClose: () =>
     setName("");
     setExpiry("90");
     setReadOnly(false);
+    setWorkspaceId("");
     setCreated(null);
     onClose();
   };
@@ -698,6 +715,21 @@ function CreateAccessKeyModal({ open, onClose }: { open: boolean; onClose: () =>
             <label className="manor-label">{t("page.settings.access_key_expiry")}</label>
             <Select value={expiry} onChange={setExpiry} options={accessKeyExpiryOptions()} ariaLabel={t("page.settings.access_key_expiry")} />
           </div>
+          <div>
+            <label className="manor-label">{t("page.settings.access_key_reach")}</label>
+            <Select
+              value={workspaceId}
+              onChange={setWorkspaceId}
+              ariaLabel={t("page.settings.access_key_reach")}
+              options={[
+                { value: "", label: t("page.settings.access_key_reach_all") },
+                ...(workspaces.data ?? []).map((workspace) => ({ value: workspace.id, label: workspace.name })),
+              ]}
+            />
+            <p style={{ margin: "6px 0 0", fontSize: 12, color: "var(--text-muted)", lineHeight: 1.55 }}>
+              {t(workspaceId ? "page.settings.access_key_reach_one_note" : "page.settings.access_key_reach_all_note")}
+            </p>
+          </div>
           <Checkbox
             checked={readOnly}
             onChange={setReadOnly}
@@ -719,6 +751,15 @@ function ConnectedAgentsSection() {
     queryKey: ["oauth-connections"],
     queryFn: () => api.oauthConnections.list(),
   });
+  const limited = (connections ?? []).some((c) => c.workspace_id);
+  const workspaces = useQuery({
+    queryKey: ["workspaces", "summary"],
+    queryFn: () => api.workspaces.list(),
+    enabled: limited,
+    staleTime: 60_000,
+  });
+  const workspaceName = (id: string) =>
+    workspaces.data?.find((workspace) => workspace.id === id)?.name ?? t("page.settings.access_key_reach_gone");
   const revoke = useMutation({
     mutationFn: (id: string) => api.oauthConnections.revoke(id),
     onSuccess: () => {
@@ -759,6 +800,11 @@ function ConnectedAgentsSection() {
                   <span style={{ fontWeight: 600, color: "var(--text-strong)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{c.name}</span>
                   {c.kind === "personal_token" && <Chip size="sm" variant="slate">{t("page.settings.access_key")}</Chip>}
                   {c.scope === "mcp:read" && <Chip size="sm" variant="slate">{t("page.settings.access_key_read_only_chip")}</Chip>}
+                  {c.workspace_id && (
+                    <Chip size="sm" variant="slate">
+                      {t("page.settings.access_key_reach_chip", { name: workspaceName(c.workspace_id) })}
+                    </Chip>
+                  )}
                   {!c.verified && <Chip size="sm" variant="slate">{t("page.settings.connected_agent_unverified")}</Chip>}
                 </div>
                 <div className="mono" style={{ fontSize: 12, color: "var(--text-muted)", marginTop: 2 }}>
@@ -811,6 +857,10 @@ type SettingsTabKey =
   | "files"
   | "notifications"
   | "security"
+  | "developer_view"
+  | "company_overview"
+  | "company_audit"
+  | "company_rules"
   | "developer";
 
 type SettingsNavItem = {
@@ -852,6 +902,12 @@ const PERSONAL_SETTINGS: SettingsNavItem[] = [
     label: t("page.account.security"),
     description: "Manage password settings and two-factor authentication.",
     icon: IconShield,
+  },
+  {
+    key: "developer_view",
+    label: t("page.developer_view.title"),
+    description: "Show developer surfaces and connect a coding tool.",
+    icon: IconCode,
   },
 ];
 
@@ -916,6 +972,19 @@ const AI_SETTINGS: SettingsNavItem[] = [
 ];
 
 
+// For the company's owners and admins; the server checks each page's permission.
+const COMPANY_ADMIN_SETTINGS: SettingsNavItem[] = [
+  { key: "company_overview", label: t("page.company_admin.overview_title"), description: "How every Workspace is running.", icon: IconTrendingUp },
+  { key: "company_audit", label: t("page.company_admin.audit_title"), description: "Who did what, and CSV export.", icon: IconList },
+  { key: "company_rules", label: t("page.company_admin.rules_title"), description: "Allowed models and how far Workspaces may run on their own.", icon: IconScale },
+];
+
+const COMPANY_ADMIN_PERMISSION: Partial<Record<SettingsTabKey, string>> = {
+  company_overview: "admin.audit",
+  company_audit: "admin.audit",
+  company_rules: "admin.settings",
+};
+
 const DEVELOPER_SETTINGS: SettingsNavItem = {
   key: "developer",
   label: t("page.settings.developer"),
@@ -939,11 +1008,16 @@ function useSettingsGroups() {
   const isAdmin = user?.role === "admin" || user?.role === "owner";
   let showBilling = false;
   const flowsAccess = usePreviewFeatureAccess("flows");
+  // Each company admin page shows to whoever holds the permission its server route checks.
+  const companyAdminItems = COMPANY_ADMIN_SETTINGS.filter((item) => {
+    return userHasPermission(user, COMPANY_ADMIN_PERMISSION[item.key] ?? "admin.settings");
+  });
   const aiItems = (...keys: SettingsTabKey[]) => AI_SETTINGS.filter((item) => keys.includes(item.key));
   let runtimeItems = aiItems("ai", "files");
   const groups: SettingsNavGroup[] = [
     { label: t("page.settings.group_personal"), items: PERSONAL_SETTINGS },
     { label: t("page.settings.group_company"), items: COMPANY_SETTINGS },
+    ...(companyAdminItems.length ? [{ label: t("page.company_admin.group"), items: companyAdminItems }] : []),
     // Who does the work, how it runs, and where and under what limits.
     { label: t("page.settings.group_ai"), items: aiItems("agents", "skills", "memories", "history") },
     { label: t("page.settings.group_process"), items: flowsAccess.enabled ? aiItems("flows", "automations") : aiItems("automations") },
@@ -1143,6 +1217,10 @@ export default function Settings() {
         </div>
       );
     }
+    if (tab === "developer_view") return <div className="settings-sheet"><DeveloperViewSettings /></div>;
+    if (tab === "company_overview" && userHasPermission(user, COMPANY_ADMIN_PERMISSION.company_overview!)) return <div className="settings-sheet"><CompanyRunOverviewSettings /></div>;
+    if (tab === "company_audit" && userHasPermission(user, COMPANY_ADMIN_PERMISSION.company_audit!)) return <div className="settings-sheet"><AuditLogSettings /></div>;
+    if (tab === "company_rules" && userHasPermission(user, COMPANY_ADMIN_PERMISSION.company_rules!)) return <div className="settings-sheet"><CompanyRulesSettings /></div>;
     if (tab === "developer" && isAdmin && SHOW_DEVELOPER_TAB) return <div className="settings-sheet"><DeveloperTab /></div>;
     return null;
   })();

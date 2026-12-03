@@ -14,10 +14,13 @@ from pathlib import Path
 from typing import Any
 
 from apps.api.mcp import transfers
-from apps.api.mcp.registry import Tool, ToolContext, ToolError, boolean, obj, require, string
-from apps.api.mcp.tools_workspace import _shell_quote
+from apps.api.mcp.manor_api import ManorApiError
+from apps.api.mcp.registry import (
+    Tool, ToolContext, ToolError, boolean, obj, require, route, string, workspace_argument,
+)
+from apps.api.mcp.tools_workspace import _devops_enabled, _shell_quote
 
-_WS = "/api/v1/workspaces"
+_WS = route("/api/v1/workspaces")
 _SCRIPTS = Path(__file__).resolve().parents[3] / ".agents" / "skills" / "manor-workspace-blueprint" / "scripts"
 
 
@@ -55,7 +58,10 @@ def _package_payload(data: bytes) -> tuple[dict, list]:
 
 
 async def _uploaded_payload(ctx: ToolContext, upload_id: str) -> dict:
-    data = await _uploaded_bytes(ctx, upload_id)
+    return _payload_of(await _uploaded_bytes(ctx, upload_id))
+
+
+def _payload_of(data: bytes) -> dict:
     from packages.core.blueprints.package import is_package
 
     if is_package(data):
@@ -69,8 +75,8 @@ async def _uploaded_payload(ctx: ToolContext, upload_id: str) -> dict:
     return payload
 
 
-async def _export(ctx: ToolContext, workspace_id: str, options: dict | None) -> dict:
-    return await ctx.api.post(f"{_WS}/{workspace_id}/export-blueprint-payload", options or {})
+async def _export(ctx: ToolContext, args: dict, options: dict | None) -> dict:
+    return await ctx.api.post(route(_WS + "/{workspace_id}/export-blueprint-payload", args), options or {})
 
 
 def _summary(payload: dict) -> dict:
@@ -92,11 +98,11 @@ def _summary(payload: dict) -> dict:
 
 
 async def export_blueprint(ctx: ToolContext, args: dict) -> Any:
-    ws_id = require(args, "workspace_id")
     source = args.get("format") == "source"
     if args.get("format") == "package" or source:
         data, _content_type = await ctx.api.download(
-            f"{_WS}/{ws_id}/export-blueprint-package", method="POST", json_body=args.get("export_options") or {},
+            route(_WS + "/{workspace_id}/export-blueprint-package", args),
+            method="POST", json_body=args.get("export_options") or {},
             layout="source" if source else "package",
         )
         if len(data) > transfers.MAX_TRANSFER_BYTES:
@@ -105,7 +111,7 @@ async def export_blueprint(ctx: ToolContext, args: dict) -> Any:
         filename = args.get("filename") or ("blueprint" if source else "blueprint.manor")
         content_type = "application/gzip"
     else:
-        payload, assets = await _export(ctx, ws_id, args.get("export_options")), []
+        payload, assets = await _export(ctx, args, args.get("export_options")), []
         data = _canonical(payload)
         filename = args.get("filename") or "blueprint.json"
         content_type = "application/json"
@@ -143,12 +149,10 @@ async def export_blueprint(ctx: ToolContext, args: dict) -> Any:
 
 
 async def configure_knowledge_starter(ctx: ToolContext, args: dict) -> Any:
-    workspace_id = require(args, "workspace_id")
-    document_id = require(args, "document_id")
     if "body_md" not in args:
         raise ToolError("'body_md' is required; use null to remove the initial template")
     return await ctx.api.put(
-        f"{_WS}/{workspace_id}/blueprint-export/knowledge-documents/{document_id}/initial-template",
+        route(_WS + "/{workspace_id}/blueprint-export/knowledge-documents/{document_id}/initial-template", args),
         {"body_md": args["body_md"]},
     )
 
@@ -165,7 +169,7 @@ async def validate_blueprint(ctx: ToolContext, args: dict) -> Any:
     invariants = _script("check_blueprint").check(payload)
     preflight = None
     if not errors:
-        preflight = await ctx.api.post("/api/v1/blueprints/install-payload-preflight", {
+        preflight = await ctx.api.post(route("/api/v1/blueprints/install-payload-preflight"), {
             "payload": payload,
             "mode": args.get("mode") or "simulate",
             "variable_values": args.get("variable_values") or {},
@@ -198,7 +202,7 @@ async def install_blueprint(ctx: ToolContext, args: dict) -> Any:
             # The server writes the package's files into this team first.
             options = {key: value for key, value in body.items() if value is not None}
             return await ctx.api.request(
-                "POST", "/api/v1/blueprints/install-package",
+                "POST", route("/api/v1/blueprints/install-package"),
                 files={"file": ("blueprint.manor", data, "application/gzip"),
                        "options": (None, json.dumps(options), "application/json")},
             )
@@ -207,13 +211,15 @@ async def install_blueprint(ctx: ToolContext, args: dict) -> Any:
         # Same-account round trip: the server re-exports the source under its
         # locks and refuses a stale payload, so no paid raw-import is needed.
         options = args.get("export_options") or {}
-        body["payload"] = await _export(ctx, source_id, options)
+        body["payload"] = await ctx.api.post(
+            route(_WS + "/{source_workspace_id}/export-blueprint-payload", args), options,
+        )
         body["workspace_source"] = {"workspace_id": source_id, "export_options": options}
     if args.get("preflight_only"):
-        return await ctx.api.post("/api/v1/blueprints/install-payload-preflight", {
+        return await ctx.api.post(route("/api/v1/blueprints/install-payload-preflight"), {
             "payload": body["payload"], "mode": body["mode"], "variable_values": body["variable_values"],
         })
-    return await ctx.api.post("/api/v1/blueprints/install-payload", body)
+    return await ctx.api.post(route("/api/v1/blueprints/install-payload"), body)
 
 
 async def _side(ctx: ToolContext, side: Any, name: str) -> dict:
@@ -221,7 +227,7 @@ async def _side(ctx: ToolContext, side: Any, name: str) -> dict:
         raise ToolError(f"'{name}' needs exactly one of upload_id or workspace_id")
     if side.get("upload_id"):
         return await _uploaded_payload(ctx, side["upload_id"])
-    return await _export(ctx, side["workspace_id"], side.get("export_options"))
+    return await _export(ctx, side, side.get("export_options"))
 
 
 async def compare_blueprints(ctx: ToolContext, args: dict) -> Any:
@@ -232,11 +238,10 @@ async def compare_blueprints(ctx: ToolContext, args: dict) -> Any:
 
 
 async def promote_workspace(ctx: ToolContext, args: dict) -> Any:
-    ws_id = require(args, "workspace_id")
-    unmet = await ctx.api.get(f"{_WS}/{ws_id}/promote/preflight")
+    unmet = await ctx.api.get(route(_WS + "/{workspace_id}/promote/preflight", args))
     if args.get("preflight_only"):
         return {"unmet": unmet}
-    return await ctx.api.post(f"{_WS}/{ws_id}/promote", {"force": bool(args.get("force", False))})
+    return await ctx.api.post(route(_WS + "/{workspace_id}/promote", args), {"force": bool(args.get("force", False))})
 
 
 _UPGRADE_ITEM_FIELDS = ("key", "kind", "slug", "name", "action", "changes", "baseline_known", "compatibility_issues")
@@ -251,46 +256,104 @@ def _upgrade_summary(preview: dict, include_content: bool) -> dict:
 
 
 async def preview_workspace_upgrade(ctx: ToolContext, args: dict) -> Any:
-    ws_id = require(args, "workspace_id")
     body = {key: args[key] for key in ("target_version", "variable_values", "channel_config_ids") if args.get(key)}
-    preview = await ctx.api.post(f"{_WS}/{ws_id}/blueprint/upgrade/v3/preview", body)
+    preview = await ctx.api.post(route(_WS + "/{workspace_id}/blueprint/upgrade/v3/preview", args), body)
     return _upgrade_summary(preview if isinstance(preview, dict) else {}, bool(args.get("include_content")))
 
 
 async def apply_workspace_upgrade(ctx: ToolContext, args: dict) -> Any:
-    ws_id = require(args, "workspace_id")
     if args.get("recommended"):
         body = {key: args[key] for key in ("target_version",) if args.get(key)}
-        return await ctx.api.post(f"{_WS}/{ws_id}/blueprint/upgrade/v3/recommended", body)
+        return await ctx.api.post(route(_WS + "/{workspace_id}/blueprint/upgrade/v3/recommended", args), body)
     body = {
         "expected_blueprint_fingerprint": require(args, "expected_blueprint_fingerprint"),
         "expected_plan_fingerprint": require(args, "expected_plan_fingerprint"),
         "configuration_resolutions": list(args.get("configuration_resolutions") or []),
         **{key: args[key] for key in ("target_version", "variable_values", "channel_config_ids") if args.get(key)},
     }
-    return await ctx.api.post(f"{_WS}/{ws_id}/blueprint/upgrade/v3", body)
+    return await ctx.api.post(route(_WS + "/{workspace_id}/blueprint/upgrade/v3", args), body)
 
 
 async def revert_workspace_upgrade(ctx: ToolContext, args: dict) -> Any:
-    return await ctx.api.post(f"{_WS}/{require(args, 'workspace_id')}/blueprint/revert", {})
+    return await ctx.api.post(route(_WS + "/{workspace_id}/blueprint/revert", args), {})
+
+
+async def list_workspace_releases(ctx: ToolContext, args: dict) -> Any:
+    return await ctx.api.get(route(_WS + "/{workspace_id}/blueprint/releases", args))
 
 
 async def publish_workspace_release(ctx: ToolContext, args: dict) -> Any:
-    ws_id = require(args, "workspace_id")
     data = await _uploaded_bytes(ctx, require(args, "upload_id"))
     form = {key: (None, "true" if args.get(key) else "false") for key in ("dry_run", "adopt")}
     if args.get("release_notes"):
         form["release_notes"] = (None, args["release_notes"])
     return await ctx.api.request(
-        "POST", f"{_WS}/{ws_id}/blueprint/releases",
+        "POST", route(_WS + "/{workspace_id}/blueprint/releases", args),
         files={"file": ("blueprint", data, "application/octet-stream"), **form},
     )
+
+
+def _refused(stage: str, error: ManorApiError, **done: Any) -> ToolError:
+    """A deploy that stopped: which stage, the route's own answer, and what had already happened."""
+    return ToolError(json.dumps({"deployed": False, "stage": stage, "status": error.status_code,
+                                 "error": error.detail, **done}, default=str, ensure_ascii=False))
+
+
+async def deploy_workspace(ctx: ToolContext, args: dict) -> Any:
+    """Publish a Blueprint file as the Workspace's next release and update the Workspace to it, in one call.
+
+    The same two steps as publish_workspace_release then apply_workspace_upgrade
+    (recommended): the release is checked when it is published, and the update
+    rehearses any structure change or service release on a copy of the data
+    before it writes anything. check_only publishes nothing and changes
+    nothing: it reports the release it would be and rehearses its runtime part.
+    """
+    data = await _uploaded_bytes(ctx, require(args, "upload_id"))
+    check_only = bool(args.get("check_only"))
+    form = {"dry_run": (None, "true" if check_only else "false"), "adopt": (None, "true" if args.get("adopt") else "false")}
+    if args.get("release_notes"):
+        form["release_notes"] = (None, args["release_notes"])
+    try:
+        release = await ctx.api.request(
+            "POST", route(_WS + "/{workspace_id}/blueprint/releases", args),
+            files={"file": ("blueprint", data, "application/octet-stream"), **form},
+        )
+    except ManorApiError as e:
+        raise _refused("release", e) from None
+
+    if check_only:
+        recipe = _payload_of(data).get("recipe") or {}
+        change = {key: value for key, value in (("migrations", recipe.get("database_migrations")),
+                                                ("service", recipe.get("service"))) if value}
+        rehearsal: Any = None
+        if change:
+            try:
+                rehearsal = await ctx.api.post(route(_WS + "/{workspace_id}/rehearsals", args), change)
+            except ManorApiError as e:
+                if not (isinstance(e.detail, dict) and e.detail.get("code") == "no_database"):
+                    raise _refused("rehearsal", e, release=release) from None
+                rehearsal = {"passed": True, "summary": "The Workspace has no database of its own yet: nothing to rehearse on."}
+            if not rehearsal.get("passed"):
+                raise ToolError(json.dumps({"deployed": False, "check_only": True, "stage": "rehearsal",
+                                            "release": release, "rehearsal": rehearsal}, default=str, ensure_ascii=False))
+        return {"deployed": False, "check_only": True, "release": release, "rehearsal": rehearsal}
+
+    try:
+        applied = await ctx.api.post(route(_WS + "/{workspace_id}/blueprint/upgrade/v3/recommended", args),
+                                     {"target_version": release["version"]})
+    except ManorApiError as e:
+        # The release stays on record: the Workspace shows it as an update and is otherwise unchanged.
+        raise _refused("apply", e, release=release) from None
+    return {"deployed": True, "release": release, "applied": applied}
 
 
 _EXPORT_OPTIONS = obj(
     "ExportBlueprintPayloadRequest options: title, summary, description, usage_guide, tags, "
     "install_variables, include_* toggles (all default true), knowledge_pack_mode "
-    "(skeleton | inline_text), knowledge_document_ids, align_to_installed_release (default true: "
+    "(skeleton | inline_text), knowledge_document_ids, server_mode for a Workspace with its own server "
+    "(per_install, the default: each installing company gets its own server and database; author_hosted: "
+    "everyone uses this Workspace's server, which the author runs and pays for, and each company's address "
+    "reaches it with X-Manor-Company / X-Manor-Workspace headers), align_to_installed_release (default true: "
     "a Workspace installed from a release exports in that release's order, keeps its listing copy "
     "and channel requirements it never connected, and takes its title unless one is given, so a "
     "file in git changes only where the Workspace did).",
@@ -336,7 +399,11 @@ _UPGRADE_TOOLS = [
          "upgrade_needs_review names what needs a person (active_runs, setup, variables). It also "
          "closes the update card the Workspace chat shows. One step can be undone with "
          "revert_workspace_upgrade. A reviewed update also refreshes the installed usage "
-         "guide; undo restores the prior guide and refuses to overwrite later guide edits.",
+         "guide; undo restores the prior guide and refuses to overwrite later guide edits. A client who "
+         "follows this Workspace never gets a release older than the one they have: going back to an older "
+         "target_version, or any version still below what a client has, changes only this Workspace and is "
+         "held from that client (deliveries_held, notices); going back also pauses updates from a provider "
+         "this Workspace follows.",
          apply_workspace_upgrade,
          properties={"workspace_id": string("Installed Workspace."), "target_version": _TARGET_VERSION,
                      "expected_blueprint_fingerprint": string("blueprint_fingerprint from the preview."),
@@ -358,6 +425,34 @@ _UPGRADE_TOOLS = [
          revert_workspace_upgrade,
          properties={"workspace_id": string("Installed Workspace.")},
          required=("workspace_id",), destructive=True),
+    Tool("deploy_workspace", "Deploy Workspace",
+         "One step from a Blueprint file to a running Workspace, for CI: publish the file (a .manor package "
+         "or payload, sent with create_upload) as the next release of this Workspace's own package, then "
+         "update the Workspace to it with the default choices (author changes taken, the Workspace's own "
+         "edits kept), exactly as publish_workspace_release + apply_workspace_upgrade recommended=true. "
+         "Structure changes and a new service release are rehearsed on a copy of the data first; nothing is "
+         "written unless the rehearsal passes. On any refusal the result is an error naming the stage "
+         "(release, rehearsal, apply), the reason (e.g. rehearsal_failed with its steps, upgrade_needs_review) "
+         "and the release if it was published. check_only=true writes nothing: it reports the release the "
+         "file would be and rehearses its structure changes and service. Works with an access key limited "
+         "to this Workspace.",
+         deploy_workspace,
+         properties={"workspace_id": string("Workspace to deploy to."), "upload_id": _UPLOAD_ID,
+                     "release_notes": string("What changed, shown with the release."),
+                     "check_only": boolean("Report and rehearse only; publish and change nothing.", False),
+                     "adopt": boolean("Give a Workspace with no package this one (first deploy).", False)},
+         required=("workspace_id", "upload_id"), destructive=True),
+    Tool("list_workspace_releases", "List Workspace releases",
+         "The releases of an installed Workspace's Blueprint (newest first, with their changelog and which "
+         "one is installed), its tags, its upgrade history (from and to version, who applied it, when, and "
+         "whether it was undone) and can_revert: whether there is an upgrade to undo with "
+         "revert_workspace_upgrade (it may still refuse one edited since). A Blueprint this Workspace cannot "
+         "update from lists no releases. To move to an older release, preview it with preview_workspace_upgrade "
+         "target_version and apply it with apply_workspace_upgrade. Needs management access to the Workspace.",
+         list_workspace_releases,
+         properties={"workspace_id": string("Installed Workspace.")},
+         required=("workspace_id",), read_only=True, idempotent=True,
+         available=_devops_enabled, workspace_refs=workspace_argument),
     Tool("publish_workspace_release", "Publish Workspace release",
          "Make a Blueprint file built in any environment (a .manor package or payload exported from "
          "local, staging or git) the next release of this Workspace's own package. Nothing in the "
@@ -425,6 +520,9 @@ TOOLS = [
          "source_workspace_id (a verified same-account round trip). mode=simulate (default) "
          "builds a sandboxed simulation Workspace; live creates a working one and may start "
          "configured automations that modify data, send messages, or call external services. Missing integrations stay declared and the Workspace asks its installer to connect them before that work runs. "
+         "A Blueprint with its own service is rehearsed first, in both modes: the service starts on an empty "
+         "database with the Blueprint's structure and its scenarios marked on_install run; a failure installs nothing and "
+         "returns code rehearsal_failed with the failed step. "
          "preflight_only=true reports setup requirements without installing.",
          install_blueprint,
          properties={"upload_id": _UPLOAD_ID,
