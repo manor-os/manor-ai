@@ -173,6 +173,8 @@ async def quote_collection(*, entity_id: str, user_id: str, workspace_id: str | 
         return _view(row)
 
 
+
+
 async def _reserve(db, row: ApifyCollection) -> None:
     if row.credential_scope != "platform":
         return

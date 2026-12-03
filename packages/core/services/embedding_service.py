@@ -1936,37 +1936,30 @@ async def _bill_embedding(
         billing = runtime_current_billing_context()
     except Exception:
         billing = None
-    if billing is None or billing.suppress:
+    if billing is None or billing.suppress or not billing.entity_id:
         return
 
     total_tokens = int(usage.get("total_tokens") or usage.get("prompt_tokens") or 0)
     if total_tokens <= 0:
         return
 
-    from packages.core.services.model_pricing_gateway import embedding_cost_usd
-
-    cost_usd = embedding_cost_usd(model_used, total_tokens)
-    if cost_usd <= 0:
-        return
-
     try:
         from packages.core.database import async_session
-        from packages.core.services.usage_service import record_media_usage
+        from packages.core.services.metering import UsageEvent, UsageScope, meter_usage
+
         async with async_session() as db:
-            await record_media_usage(
+            await meter_usage(
                 db,
-                entity_id=billing.entity_id,
-                kind="embedding",
-                model=model_used,
-                cost_usd=cost_usd,
-                units=total_tokens,
-                workspace_id=billing.workspace_id,
-                user_id=billing.user_id,
-                agent_id=billing.agent_id,
-                conversation_id=billing.conversation_id,
-                source=billing.source or "embedding",
-                byok=billing.byok or bool(cfg.get("byok")),
-                prompt_tokens=total_tokens,
+                UsageEvent(
+                    kind="embedding", model=model_used, source=billing.source or "embedding",
+                    byok=billing.byok or bool(cfg.get("byok")), prompt_tokens=total_tokens, units=total_tokens,
+                ),
+                scope=UsageScope(
+                    entity_id=billing.entity_id, payer_entity_id=billing.payer_entity_id,
+                    workspace_id=billing.workspace_id, user_id=billing.user_id, agent_id=billing.agent_id,
+                    conversation_id=billing.conversation_id, operation_id=billing.operation_id,
+                    task_id=billing.task_id,
+                ),
             )
             await db.commit()
     except Exception:

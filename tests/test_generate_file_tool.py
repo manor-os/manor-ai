@@ -1426,11 +1426,11 @@ async def test_generated_image_save_reuses_existing_knowledge_document(
 
     billing_context: dict = {}
 
-    async def fake_bill_media(**kwargs):
+    async def fake_bill_media(_event, **kwargs):
         billing_context.update(kwargs)
         return None
 
-    monkeypatch.setattr(extended_tools, "_bill_media", fake_bill_media)
+    monkeypatch.setattr(extended_tools, "_meter_media", fake_bill_media)
 
     try:
         entity_id = generate_ulid()
@@ -1547,11 +1547,11 @@ async def test_generated_audio_save_records_actual_task_narrator_profile(
 
     billing_context: dict = {}
 
-    async def fake_bill_media(**kwargs):
+    async def fake_bill_media(_event, **kwargs):
         billing_context.update(kwargs)
         return None
 
-    monkeypatch.setattr(extended_tools, "_bill_media", fake_bill_media)
+    monkeypatch.setattr(extended_tools, "_meter_media", fake_bill_media)
 
     try:
         entity_id = generate_ulid()
@@ -4461,36 +4461,39 @@ async def test_generated_audio_label_follows_its_bytes_when_no_format_was_reques
 
 
 def test_generated_audio_cost_bills_the_official_unit_not_the_gateway_cost():
+    from packages.core.services.metering import UsageEvent, price_usage
+
+    def audio_price(model, *, prompt, provider_cost_usd=None, audio_bytes=b"", audio_format="", byok=False):
+        price = price_usage(UsageEvent(
+            kind="audio", model=model, byok=byok, characters=len(prompt or ""),
+            seconds=extended_tools._audio_bytes_duration_seconds(audio_bytes, audio_format),
+            provider_cost_usd=provider_cost_usd,
+        ))
+        return price.cost_usd, price.basis
+
     # The gateway's 0.05 is not billed while Lyria's official per-song price exists.
-    assert extended_tools._generated_audio_cost_usd(
-        "google/lyria-3-clip-preview", purpose="music", prompt="x", provider_cost_usd=0.05,
+    assert audio_price(
+        "google/lyria-3-clip-preview", prompt="x", provider_cost_usd=0.05,
     ) == (0.04, "official_asset")
-    assert extended_tools._generated_audio_cost_usd(
-        "google/lyria-3-pro-preview", purpose="music", prompt="x",
-    ) == (0.08, "official_asset")
+    assert audio_price("google/lyria-3-pro-preview", prompt="x") == (0.08, "official_asset")
     # ElevenLabs v4 is $0.00008 per character; Flash v2.5 half that.
-    cost, basis = extended_tools._generated_audio_cost_usd(
-        "elevenlabs/eleven-v4", purpose="narration", prompt="a" * 1000,
-    )
+    cost, basis = audio_price("elevenlabs/eleven-v4", prompt="a" * 1000)
     assert (cost, basis) == (pytest.approx(0.08), "official_characters")
     # OpenAI tts-1-hd is $30 per 1M characters, not a flat cent.
-    cost, _basis = extended_tools._generated_audio_cost_usd(
-        "openai/tts-1-hd", purpose="speech", prompt="a" * 4000,
-    )
+    cost, _basis = audio_price("openai/tts-1-hd", prompt="a" * 4000)
     assert cost == pytest.approx(0.12)
     # Gemini speech: 24 kHz 16-bit PCM, 10 s = 250 audio tokens at $20/M.
-    cost, basis = extended_tools._generated_audio_cost_usd(
-        "google/gemini-3.1-flash-tts-preview", purpose="speech", prompt="",
+    cost, basis = audio_price(
+        "google/gemini-3.1-flash-tts-preview", prompt="",
         audio_bytes=b"\0" * 480_000, audio_format="pcm",
     )
     assert (cost, basis) == (pytest.approx(250 * 20 / 1_000_000), "official_rate_measured_seconds")
     # Unpriced: the gateway cost is a flagged fallback, and nothing at all is unpriced.
-    assert extended_tools._generated_audio_cost_usd(
-        "acme/voice", purpose="speech", prompt="x", provider_cost_usd=0.02,
-    ) == (0.02, "gateway_cost_fallback")
-    assert extended_tools._generated_audio_cost_usd(
-        "acme/voice", purpose="speech", prompt="x",
-    ) == (None, "unpriced")
+    assert audio_price("acme/voice", prompt="x", provider_cost_usd=0.02) == (0.02, "gateway_cost_fallback")
+    assert audio_price("acme/voice", prompt="x") == (None, "unpriced")
+    # An own-key call is never charged: the same price is kept as an estimate only.
+    byok = price_usage(UsageEvent(kind="audio", model="openai/tts-1-hd", byok=True, characters=4000))
+    assert (byok.cost_usd, byok.estimate_usd) == (None, pytest.approx(0.12))
 
 
 @pytest.mark.asyncio

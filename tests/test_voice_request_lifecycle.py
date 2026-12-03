@@ -45,7 +45,7 @@ async def test_hangup_cancels_preparation_but_commits_submitted_speech(monkeypat
     monkeypatch.setattr(
         httpx, "AsyncClient", lambda **kw: original_client(transport=httpx.MockTransport(provider), **kw)
     )
-    monkeypatch.setattr(chat_audio, "record_media_usage", usage)
+    monkeypatch.setattr("packages.core.services.metering.meter_usage", usage)
     if stage == "stt":
         monkeypatch.setattr(chat_audio, "inspect_upload_content", AsyncMock())
         monkeypatch.setattr(chat_audio, "resolve_model_for_user", model)
@@ -120,7 +120,7 @@ async def test_hangup_prevents_speech_retry_or_endpoint_fallback(monkeypatch, ro
         ),
     )
     usage = AsyncMock()
-    monkeypatch.setattr(chat_audio, "record_media_usage", usage)
+    monkeypatch.setattr("packages.core.services.metering.meter_usage", usage)
 
     async def speak(text, _voice):
         return (

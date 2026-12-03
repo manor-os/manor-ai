@@ -3589,9 +3589,8 @@ async def test_platform_funded_measured_transcription_checks_credit_and_records_
         events.append(("transcribe", None))
         return expected
 
-    async def fake_record_media_usage(_db, **kwargs):
-        events.append(("usage", kwargs))
-        return True
+    async def fake_meter_usage(_db, event, *, scope=None, **_kwargs):
+        events.append(("usage", (event, scope)))
 
     class FakeSession:
         async def __aenter__(self):
@@ -3619,10 +3618,7 @@ async def test_platform_funded_measured_transcription_checks_credit_and_records_
         "packages.core.services.voice.whisper.transcribe_blob",
         fake_transcribe,
     )
-    monkeypatch.setattr(
-        "packages.core.services.usage_service.record_media_usage",
-        fake_record_media_usage,
-    )
+    monkeypatch.setattr("packages.core.services.metering.meter_usage", fake_meter_usage)
     monkeypatch.setattr(
         "packages.core.database.async_session",
         lambda: FakeSession(),
@@ -3640,19 +3636,12 @@ async def test_platform_funded_measured_transcription_checks_credit_and_records_
     assert result is expected
     assert [event[0] for event in events] == ["credit", "transcribe", "usage", "commit"]
     assert events[0][1] == {"entity_id": "entity-1", "source": "audio_transcribe"}
-    assert events[2][1] == {
-        "entity_id": "entity-1",
-        "kind": "whisper",
-        "model": "openai/whisper-1",
-        "cost_usd": pytest.approx(0.003),
-        "units": 30,
-        "workspace_id": "workspace-1",
-        "user_id": "user-1",
-        "agent_id": "agent-1",
-        "conversation_id": "conversation-1",
-        "source": "audio_transcribe",
-        "byok": False,
-    }
+    event, scope = events[2][1]
+    assert (event.kind, event.model, event.seconds, event.units) == ("whisper", "openai/whisper-1", 30.0, 30)
+    assert (event.source, event.byok) == ("audio_transcribe", False)
+    assert (scope.entity_id, scope.workspace_id, scope.user_id, scope.agent_id, scope.conversation_id) == (
+        "entity-1", "workspace-1", "user-1", "agent-1", "conversation-1",
+    )
 
 
 @pytest.mark.asyncio
@@ -8201,7 +8190,7 @@ async def test_transcribe_audio_bills_a_platform_call_and_only_logs_a_byok_call(
     from packages.core import database
     from packages.core.ai import runtime
     from packages.core.ai.tools import extended_tools
-    from packages.core.services import model_resolver, usage_service, voice
+    from packages.core.services import metering, model_resolver
     from packages.core.services.voice import whisper
 
     async def load(_path, _entity_id):
@@ -8229,8 +8218,8 @@ async def test_transcribe_audio_bills_a_platform_call_and_only_logs_a_byok_call(
     async def credit_gate(*_args, **kwargs):
         gate.append(kwargs["source"])
 
-    async def record(_db, *_args, **kwargs):
-        records.append(kwargs)
+    async def record(_db, event, *, scope=None, **_kwargs):
+        records.append((event, scope))
 
     monkeypatch.setattr(extended_tools, "_load_audio_reference_bytes", load)
     monkeypatch.setattr(database, "async_session", session)
@@ -8238,18 +8227,19 @@ async def test_transcribe_audio_bills_a_platform_call_and_only_logs_a_byok_call(
     monkeypatch.setattr(model_resolver, "resolve_llm_metadata_for_user", metadata)
     monkeypatch.setattr(whisper, "transcribe_blob", transcribe)
     monkeypatch.setattr(runtime, "runtime_assert_credit_available", credit_gate)
-    monkeypatch.setattr(usage_service, "record_media_usage", record)
+    monkeypatch.setattr(metering, "meter_usage", record)
 
     result = json.loads(await extended_tools._transcribe_audio_handler(
         entity_id="entity-1", user_id="user-1", audio_path="Music/song.mp3",
     ))
 
     assert result["text"] == "We light the night"
-    [record_call] = records
-    assert record_call["kind"] == "whisper" and record_call["units"] == 30
-    assert record_call["byok"] is (own_key is not None)
+    [(event, scope)] = records
+    assert event.kind == "whisper" and event.units == 30 and event.seconds == 30.0
+    assert event.byok is (own_key is not None)
+    assert (scope.entity_id, scope.user_id) == ("entity-1", "user-1")
     if own_key is None:
-        assert gate == [record_call["source"]] and record_call["cost_usd"] > 0
+        assert gate == [event.source]
     else:
         assert gate == []
 

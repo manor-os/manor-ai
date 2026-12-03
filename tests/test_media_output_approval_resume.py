@@ -117,7 +117,7 @@ async def test_persisted_media_approval_resume_and_knowledge_projection(
     monkeypatch.setattr(database, "async_session", sessions)
     monkeypatch.setattr(database, "create_worker_session", lambda: sessions)
     monkeypatch.setattr(knowledge_sync, "async_session", sessions)
-    monkeypatch.setattr(extended_tools, "_bill_media", AsyncMock())
+    monkeypatch.setattr(extended_tools, "_meter_media", AsyncMock())
     settings = get_settings()
     monkeypatch.setattr(settings, "MANOR_FS_ENABLED", True)
     monkeypatch.setattr(settings, "MANOR_FS_ROOT", str(tmp_path))

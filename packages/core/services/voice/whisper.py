@@ -674,8 +674,8 @@ def _blob_duration_seconds(blob: bytes) -> float:
 
 
 def whisper_cost_usd(duration_seconds: float, model: str = "", usage: dict | None = None) -> float:
-    """Convert audio duration to provider USD cost. Caller multiplies
-    through the standard margin via ``record_media_usage``.
+    """Convert audio duration to provider USD cost. Metering applies
+    the standard margin when it charges the call.
 
     The model's official per-minute rate (curated, else the gateway catalog).
     Only a model nothing prices, which the platform never offers, falls back

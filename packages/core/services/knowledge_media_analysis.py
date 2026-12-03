@@ -240,7 +240,7 @@ def _model_callers(facts: dict[str, Any], billed: dict[str, Any]):
 
     async def transcribe(audio: bytes, duration: float) -> tuple[str, dict[str, Any]]:
         from packages.core.services.model_resolver import resolve_llm_metadata_for_user, resolve_model_for_user
-        from packages.core.services.voice.whisper import transcribe_blob, whisper_cost_usd
+        from packages.core.services.voice.whisper import transcribe_blob
 
         metadata = await resolve_llm_metadata_for_user("stt", user_id=None, entity_id=entity_id, workspace_id=workspace_id)
         user_key = (metadata or {}).get("llm_api_key")
@@ -256,19 +256,28 @@ def _model_callers(facts: dict[str, Any], billed: dict[str, Any]):
             kwargs["resolved_model"] = PLATFORM_STT_MODEL
         result = await transcribe_blob(audio, **kwargs)
         seconds = float(result.duration_seconds or duration or 0.0)
-        cost = whisper_cost_usd(seconds, result.model, getattr(result, "usage", None))
         billed["stt_model"] = result.model
         # BYOK transcription is logged too (token row, no credit row).
-        from packages.core.ai.runtime import RUNTIME_KNOWLEDGE_MEDIA_ANALYSIS_SOURCE as source
-        from packages.core.database import create_worker_session
-        from packages.core.services.usage_service import record_media_usage
+        cost = None
+        try:
+            from packages.core.ai.runtime import RUNTIME_KNOWLEDGE_MEDIA_ANALYSIS_SOURCE as source
+            from packages.core.database import create_worker_session
+            from packages.core.services.metering import UsageEvent, UsageScope, meter_usage, whisper_token_counts
 
-        async with create_worker_session()() as db:
-            await record_media_usage(
-                db, entity_id, kind="whisper", model=result.model, cost_usd=cost, units=int(seconds),
-                workspace_id=workspace_id, source=source, byok=bool(user_key),
-            )
-            await db.commit()
+            async with create_worker_session()() as db:
+                metered = await meter_usage(
+                    db,
+                    UsageEvent(
+                        kind="whisper", model=result.model, source=source, byok=bool(user_key),
+                        seconds=seconds, units=int(seconds), **whisper_token_counts(getattr(result, "usage", None)),
+                        provider_usage=getattr(result, "usage", None),
+                    ),
+                    scope=UsageScope(entity_id=entity_id, workspace_id=workspace_id),
+                )
+                await db.commit()
+            cost = metered.price.cost_usd if metered.price.cost_usd is not None else metered.price.estimate_usd
+        except Exception:
+            logger.warning("knowledge media transcription billing failed (best-effort)", exc_info=True)
         return result.text or "", {"cost_usd": cost}
 
     return complete, transcribe

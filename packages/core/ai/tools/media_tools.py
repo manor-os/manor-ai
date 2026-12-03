@@ -9085,7 +9085,6 @@ async def _transcribe_narration_audio(
         WHISPER_MAX_UPLOAD_BYTES,
         WhisperUploadTooLargeError,
         transcribe_blob,
-        whisper_cost_usd,
     )
 
     stt_model = await resolve_model_for_user(
@@ -9139,22 +9138,22 @@ async def _transcribe_narration_audio(
     )
     try:
         from packages.core.database import async_session
-        from packages.core.services.usage_service import record_media_usage
+        from packages.core.services.metering import UsageEvent, meter_usage, tool_usage_scope, whisper_token_counts
 
+        scope = tool_usage_scope(
+            entity_id=entity_id, workspace_id=workspace_id, user_id=user_id,
+            agent_id=agent_id, conversation_id=conversation_id, kind="whisper",
+        )
         async with async_session() as db:
-            await record_media_usage(
+            await meter_usage(
                 db,
-                entity_id=entity_id,
-                kind="whisper",
-                model=result.model,
-                cost_usd=whisper_cost_usd(result.duration_seconds, result.model, getattr(result, "usage", None)),
-                units=int(result.duration_seconds),
-                workspace_id=workspace_id,
-                user_id=user_id or None,
-                agent_id=agent_id,
-                conversation_id=conversation_id,
-                source=RUNTIME_AUDIO_TRANSCRIBE_SOURCE,
-                byok=bool(user_key),
+                UsageEvent(
+                    kind="whisper", model=result.model, source=RUNTIME_AUDIO_TRANSCRIBE_SOURCE,
+                    byok=bool(user_key), seconds=float(result.duration_seconds),
+                    units=int(result.duration_seconds), **whisper_token_counts(getattr(result, "usage", None)),
+                    provider_usage=getattr(result, "usage", None),
+                ),
+                scope=scope,
             )
             await db.commit()
     except Exception:

@@ -209,7 +209,7 @@ async def test_save_keeps_the_real_conversation_and_reports_the_delivery(monkeyp
         )
         return {"path": sandbox_path, "delivered": False, "error": "runner unreachable"}
 
-    async def fake_bill(**_kwargs):
+    async def fake_bill(_event, **_kwargs):
         return None
 
     def fake_write(_entity_id, rel_path, _data, **_kwargs):
@@ -217,7 +217,7 @@ async def test_save_keeps_the_real_conversation_and_reports_the_delivery(monkeyp
         return "/tmp/" + rel_path
 
     monkeypatch.setattr(extended_tools, "_deliver_image_to_sandbox", fake_deliver)
-    monkeypatch.setattr(extended_tools, "_bill_media", fake_bill)
+    monkeypatch.setattr(extended_tools, "_meter_media", fake_bill)
     monkeypatch.setattr(
         "packages.core.ai.runtime.file_actions.runtime_write_entity_file_atomic",
         fake_write,

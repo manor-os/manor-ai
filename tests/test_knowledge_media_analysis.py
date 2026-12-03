@@ -247,3 +247,61 @@ async def test_account_opt_out_skips_the_model(client: AsyncClient, db_session, 
     assert await kma.analyze_document_media(doc["id"]) == "disabled"
     assert (await _record(db_session, doc["id"]))["status"] == "disabled"
     assert fake_models["completions"] == 0 and fake_models["credit_checks"] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key", [None, "sk-own"], ids=["platform", "byok"])
+async def test_transcription_reports_usage_and_the_report_cost_comes_from_the_ledger_price(monkeypatch, key):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from packages.core import database
+    from packages.core.services import metering, model_resolver
+    from packages.core.services.voice import whisper
+
+    recorded = []
+
+    async def meter(_db, event, *, scope=None, **_kwargs):
+        recorded.append((event, scope))
+        return metering.MeterResult(
+            price=metering.Price(None if key else 0.0123, "official_seconds", estimate_usd=0.0123 if key else None),
+            credits=1, recorded=True, charged=not key,
+        )
+
+    async def transcribe_blob(_audio, **_kwargs):
+        return SimpleNamespace(text="hello", duration_seconds=30.0, model="openai/whisper-1", usage=None)
+
+    async def metadata(*_args, **_kwargs):
+        return {"llm_api_key": key} if key else None
+
+    async def model(*_args, **_kwargs):
+        return "openai/whisper-1"
+
+    class Session:
+        async def commit(self):
+            return None
+
+    @asynccontextmanager
+    async def session():
+        yield Session()
+
+    monkeypatch.setattr(metering, "meter_usage", meter)
+    monkeypatch.setattr(whisper, "transcribe_blob", transcribe_blob)
+    monkeypatch.setattr(model_resolver, "resolve_llm_metadata_for_user", metadata)
+    monkeypatch.setattr(model_resolver, "resolve_model_for_user", model)
+    monkeypatch.setattr(database, "create_worker_session", lambda: session)
+
+    _complete, transcribe = kma._model_callers({"entity_id": "e", "workspace_id": "w"}, {})
+    text, report = await transcribe(b"audio", 30.0)
+
+    [(event, scope)] = recorded
+    assert text == "hello" and report == {"cost_usd": 0.0123}
+    assert scope == metering.UsageScope("e", workspace_id="w")
+    assert event.seconds == 30.0 and event.byok is bool(key)
+
+    async def failing(*_args, **_kwargs):
+        raise RuntimeError("ledger down")
+
+    monkeypatch.setattr(metering, "meter_usage", failing)
+    text, report = await transcribe(b"audio", 30.0)
+    assert text == "hello" and report == {"cost_usd": None}

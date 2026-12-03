@@ -15,7 +15,7 @@ from apps.api import chat_audio
 from apps.api.routers import chat, public_chat
 from packages.core.ai.tools import extended_tools
 from packages.core.database import get_db
-from packages.core.services import agent_subscription_service
+from packages.core.services import agent_subscription_service, metering
 
 
 def upload(data=b"audio", mime="audio/webm", name="voice.webm"):
@@ -24,8 +24,9 @@ def upload(data=b"audio", mime="audio/webm", name="voice.webm"):
 
 @pytest.fixture
 def speech_services(monkeypatch):
-    for name in ("inspect_upload_content", "record_media_usage"):
-        monkeypatch.setattr(chat_audio, name, AsyncMock())
+    monkeypatch.setattr(chat_audio, "inspect_upload_content", AsyncMock())
+    # chat_audio imports meter_usage inside the speech functions.
+    monkeypatch.setattr("packages.core.services.metering.meter_usage", AsyncMock())
     monkeypatch.setattr(chat_audio, "resolve_model_for_user", AsyncMock(return_value="openai/whisper-1"))
     monkeypatch.setattr(chat_audio, "resolve_llm_metadata_for_user", AsyncMock(return_value={}))
     monkeypatch.setattr(chat_audio, "runtime_assert_credit_available", AsyncMock())
@@ -58,9 +59,27 @@ async def test_transcription_uses_scoped_credentials_and_credit_gate(speech_serv
     call = chat_audio.transcribe_blob.await_args.kwargs
     assert call["language"] == "zh"
     assert call["user_base_url"] == ("https://relay.example/v1" if byok else None)
-    usage = chat_audio.record_media_usage.await_args.kwargs
-    assert {key: usage[key] for key in vars(case.scope)} == vars(case.scope)
-    assert usage["byok"] is byok
+    meter = metering.meter_usage.await_args
+    event, scope = meter.args[1], meter.kwargs["scope"]
+    assert "price" not in meter.kwargs and "strict" not in meter.kwargs
+    assert {key: getattr(scope, key) for key in vars(case.scope)} == vars(case.scope)
+    assert event.kind == "whisper" and event.byok is byok
+    assert event.source == chat_audio.RUNTIME_AUDIO_TRANSCRIBE_SOURCE
+    assert event.seconds == 2 and event.units == 2
+    assert (event.prompt_tokens, event.completion_tokens) == (0, 0)
+    case.db.commit.assert_awaited()
+
+
+async def test_transcription_bills_the_providers_token_counts(speech_services):
+    case = speech_services
+    chat_audio.transcribe_blob.return_value = SimpleNamespace(
+        text="Hello", duration_seconds=2, model="openai/gpt-4o-mini-transcribe",
+        usage={"prompt_tokens": 40, "completion_tokens": 7},
+    )
+    await chat_audio.transcribe_chat_upload(case.db, case.scope, upload())
+    event = metering.meter_usage.await_args.args[1]
+    assert (event.prompt_tokens, event.completion_tokens) == (40, 7)
+    assert event.provider_usage == {"prompt_tokens": 40, "completion_tokens": 7}
 
 
 async def test_credit_exhaustion_stops_transcription_before_provider(speech_services):
@@ -95,7 +114,7 @@ async def test_speech_network_failure_is_actionable_without_exposing_provider_de
     assert failure.value.status_code == 503
     assert "server network" in failure.value.detail
     assert "private" not in failure.value.detail
-    chat_audio.record_media_usage.assert_not_awaited()
+    metering.meter_usage.assert_not_awaited()
 
 
 @pytest.mark.parametrize(
@@ -135,7 +154,13 @@ async def test_playback_reuses_provider_gate_and_billing_without_artifact(monkey
     assert extended_tools._openai_compatible_speech_bytes.await_args.kwargs["prompt"] == "Hello world"
     assert extended_tools._openai_compatible_speech_bytes.await_args.kwargs["voice"] == "onyx"
     extended_tools._save_generated_audio_bytes.assert_not_awaited()
-    assert chat_audio.record_media_usage.await_args.kwargs["conversation_id"] == "conversation"
+    meter = metering.meter_usage.await_args
+    event, scope = meter.args[1], meter.kwargs["scope"]
+    assert metering.meter_usage.await_count == 1
+    assert "price" not in meter.kwargs and "strict" not in meter.kwargs
+    assert scope.conversation_id == "conversation" and scope.user_id == "owner"
+    assert (event.kind, event.byok, event.characters, event.units) == ("tts", byok, len("Hello world"), 11)
+    assert event.source == chat_audio.RUNTIME_FLOATING_CHAT_VOICE_SOURCE
     if not byok:
         extended_tools.runtime_assert_credit_available.side_effect = HTTPException(402, "No credits")
         extended_tools._openai_compatible_speech_bytes.reset_mock()
@@ -180,6 +205,36 @@ async def test_call_delivery_options_are_forwarded_without_changing_spoken_text(
     assert captured["params"]["_call_voice_profile"] == "deep"
     assert captured["params"]["voice_instructions"] == "Warm and natural."
     assert captured["params"]["language"] == "zh-CN"
+
+
+@pytest.mark.parametrize("is_byok,provider_cost", [(False, 0.002), (True, None), (False, None)])
+async def test_playback_bills_one_tts_event_for_platform_byok_and_unpriced(
+    monkeypatch, speech_services, is_byok, provider_cost
+):
+    case = speech_services
+
+    async def generate(**kwargs):
+        await kwargs["params"]["_deliver_audio"](
+            audio_bytes=b"audio", audio_format="mp3", model="vendor/unlisted-tts", is_byok=is_byok,
+            provider_cost_usd=provider_cost,
+        )
+        return '{"status":"completed"}'
+
+    monkeypatch.setattr(chat_audio, "runtime_generate_audio_media", generate)
+    response = await chat_audio.chat_speech_response(case.db, case.scope, "Hello there")
+    assert response.body == b"audio"
+    assert metering.meter_usage.await_count == 1
+    meter = metering.meter_usage.await_args
+    event, scope = meter.args[1], meter.kwargs["scope"]
+    assert "price" not in meter.kwargs and "strict" not in meter.kwargs
+    assert (event.kind, event.model, event.byok) == ("tts", "vendor/unlisted-tts", is_byok)
+    assert (event.characters, event.units) == (len("Hello there"), len("Hello there"))
+    assert event.provider_cost_usd == provider_cost
+    assert event.source == chat_audio.RUNTIME_FLOATING_CHAT_VOICE_SOURCE
+    assert (scope.entity_id, scope.user_id, scope.workspace_id, scope.conversation_id, scope.agent_id) == (
+        "business", "owner", "workspace", "conversation", "agent",
+    )
+    case.db.commit.assert_awaited()
 
 
 async def test_authenticated_speech_forwards_the_user_language(monkeypatch, speech_services):

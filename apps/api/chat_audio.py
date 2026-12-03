@@ -7,6 +7,7 @@ import json
 import logging
 import re
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import httpx
 from fastapi import HTTPException, Request, UploadFile
@@ -23,10 +24,12 @@ from packages.core.ai.runtime import (
 )
 from packages.core.services.model_resolver import resolve_llm_metadata_for_user, resolve_model_for_user
 from packages.core.services.upload_security import UploadSecurityError, inspect_upload_content
-from packages.core.services.usage_service import record_media_usage
 from packages.core.services.voice.profiles import VoiceProfile
-from packages.core.services.voice.whisper import WhisperError, transcribe_blob, whisper_cost_usd
+from packages.core.services.voice.whisper import WhisperError, transcribe_blob
 from packages.core.services.workspace_audio_defaults import normalize_workspace_audio_language
+
+if TYPE_CHECKING:
+    from packages.core.services.metering import UsageScope
 
 logger = logging.getLogger(__name__)
 MAX_AUDIO_BYTES = 10 * 1024 * 1024
@@ -103,6 +106,17 @@ class ChatAudioScope:
     def usage_fields(self) -> dict:
         return vars(self)
 
+    def usage_scope(self) -> "UsageScope":
+        from packages.core.services.metering import UsageScope
+
+        return UsageScope(
+            entity_id=self.entity_id,
+            user_id=self.user_id,
+            workspace_id=self.workspace_id,
+            conversation_id=self.conversation_id,
+            agent_id=self.agent_id,
+        )
+
 
 class SpeechRequest(BaseModel):
     text: str = Field(min_length=1, max_length=SPEECH_CHUNK_LENGTH)
@@ -141,6 +155,8 @@ async def transcribe_chat_upload(
     file: UploadFile,
     language: str | None = None,
 ) -> dict:
+    from packages.core.services.metering import UsageEvent, meter_usage, whisper_token_counts
+
     mime = (file.content_type or "").split(";", 1)[0].lower()
     if not (mime.startswith("audio/") or mime == "video/webm"):
         raise HTTPException(400, "Unsupported audio type")
@@ -189,18 +205,18 @@ async def transcribe_chat_upload(
                 503, "Cannot reach the speech provider. Check the server network and try again."
             ) from exc
         raise HTTPException(502, "Transcription failed. Check the speech-to-text provider settings and retry.") from exc
-    # Billed on the provider's seconds at the official per-minute rate; a
-    # gateway's own reported cost is kept on the result for reconciliation only.
-    await record_media_usage(
+    # Priced by metering on the provider's tokens or seconds at the published
+    # rate (a model with no published rate is charged at the whisper-1 rate and
+    # labelled estimated); a gateway's own reported cost is not billed.
+    await meter_usage(
         db,
-        **scope.usage_fields(),
-        kind="whisper",
-        model=result.model,
-        cost_usd=whisper_cost_usd(result.duration_seconds, result.model, getattr(result, "usage", None)),
-        units=int(result.duration_seconds),
-        source=RUNTIME_AUDIO_TRANSCRIBE_SOURCE,
-        byok=bool(key),
-        pricing_source="official_seconds",
+        UsageEvent(
+            kind="whisper", model=result.model, source=RUNTIME_AUDIO_TRANSCRIBE_SOURCE, byok=bool(key),
+            seconds=float(result.duration_seconds), units=int(result.duration_seconds),
+            provider_usage=getattr(result, "usage", None),
+            **whisper_token_counts(getattr(result, "usage", None)),
+        ),
+        scope=scope.usage_scope(),
     )
     await db.commit()
     return {"text": result.text, "duration_seconds": round(result.duration_seconds, 3), "model": result.model}
@@ -236,8 +252,8 @@ async def chat_speech_response(
     voice_instructions: str | None = None,
     language: str | None = None,
 ) -> Response:
-    from packages.core.ai.tools.extended_tools import _generated_audio_cost_usd
-    from packages.core.services.usage_service import record_media_call_unknown_cost
+    from packages.core.ai.tools.extended_tools import _audio_bytes_duration_seconds
+    from packages.core.services.metering import UsageEvent, meter_usage
 
     text = speech_text(text)
     language = normalize_workspace_audio_language(language) if str(language or "").strip() else None
@@ -255,37 +271,16 @@ async def chat_speech_response(
             result["audio_format"]
         ]
         # Preserve media pricing and BYOK, without a filesystem/Knowledge row.
-        # Priced like any generated audio: the provider's own billing unit.
-        cost, basis = _generated_audio_cost_usd(
-            result["model"],
-            purpose="speech",
-            prompt=text,
-            provider_cost_usd=result.get("provider_cost_usd"),
-            audio_bytes=audio,
-            audio_format=result["audio_format"],
+        await meter_usage(
+            db,
+            UsageEvent(
+                kind="tts", model=result["model"], source=RUNTIME_FLOATING_CHAT_VOICE_SOURCE,
+                byok=result["is_byok"], characters=len(text), units=len(text),
+                seconds=_audio_bytes_duration_seconds(audio, result["audio_format"]),
+                provider_cost_usd=result.get("provider_cost_usd"),
+            ),
+            scope=scope.usage_scope(),
         )
-        if cost is None and not result["is_byok"]:
-            await record_media_call_unknown_cost(
-                db,
-                scope.entity_id,
-                kind="tts",
-                model=result["model"],
-                workspace_id=scope.workspace_id,
-                units=len(text),
-                pricing_source=basis,
-            )
-        else:
-            await record_media_usage(
-                db,
-                **scope.usage_fields(),
-                kind="tts",
-                model=result["model"],
-                cost_usd=cost or 0.0,
-                units=len(text),
-                source=RUNTIME_FLOATING_CHAT_VOICE_SOURCE,
-                byok=result["is_byok"],
-                pricing_source=basis,
-            )
         await db.commit()
         return ""
 
