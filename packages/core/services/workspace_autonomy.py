@@ -39,6 +39,31 @@ def workspace_allows_manual_work(workspace: WorkspaceAutonomyFields | None) -> b
     return workspace_allows_configured_work(workspace)
 
 
+PROACTIVITY_LEVELS = ("off", "low", "default", "high")
+
+
+def workspace_proactivity(workspace: object) -> str:
+    """How much a Workspace may say on its own; the user sets it, in Chat."""
+    settings = getattr(workspace, "settings", None)
+    strategist = settings.get("strategist") if isinstance(settings, dict) else None
+    level = strategist.get("proactivity") if isinstance(strategist, dict) else None
+    return level if level in PROACTIVITY_LEVELS else "default"
+
+
+def workspace_speaks_unprompted(workspace: object, *, urgency: str | None, repeat: bool = False) -> bool:
+    """Whether Manor may message people, unasked, about something this urgent.
+
+    ``low`` keeps to what only a person can do today, told once; ``off`` to
+    what cannot wait. ``repeat`` is a reminder of something already told.
+    """
+    level = workspace_proactivity(workspace)
+    if level == "off":
+        return urgency == "act_now"
+    if level == "low":
+        return urgency == "act_now" or (urgency == "act_today" and not repeat)
+    return True
+
+
 def scheduled_job_is_independent(execution_type: str | None) -> bool:
     """Deployed Workflows and collectors own their enabled state.
 

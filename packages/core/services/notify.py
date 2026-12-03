@@ -337,19 +337,26 @@ async def stage_routed_notification(
     link: str | None = None,
     meta: dict | None = None,
     idempotency_key: str | None = None,
+    channels: Sequence[str] | None = None,
+    workspace_id: str | None = None,
 ):
     """Write a notification inside the caller's transaction, routed like ``notify``.
 
     The in-app row lands with the caller's commit, together with its fan-out
     intent: after the commit it goes to the channels the user chose for this
     kind (email, Telegram, ...), straight away, or by the per-minute outbox
-    sweep if that first attempt cannot run.
+    sweep if that first attempt cannot run. ``channels`` names them instead,
+    as it does for ``notify``; the caller checks the recipient may see
+    ``workspace_id``.
     """
-    meta = _compose_meta(meta, severity=None, workspace_id=None, actions=None, callback_kind=None)
+    meta = _compose_meta(
+        meta, severity=None, workspace_id=workspace_id, actions=None, callback_kind=None,
+    )
     notification, created = await _stage(
         db, entity_id=entity_id, user_id=user_id, type=type, title=title, body=body, link=link,
-        meta=meta, severity=None, workspace_id=None, actions=None, callback_kind=None,
-        callback_payload=None, expires_in_seconds=None, deliver_at=None, channels=None,
+        meta=meta, severity=None, workspace_id=workspace_id, actions=None, callback_kind=None,
+        callback_payload=None, expires_in_seconds=None, deliver_at=None,
+        channels=list(channels) if channels is not None else None,
         idempotency_key=idempotency_key,
     )
     if created:
@@ -358,6 +365,25 @@ async def stage_routed_notification(
 
 
 _AFTER_COMMIT_DELIVERIES: set = set()
+_AFTER_COMMIT_DRAIN_TIMEOUT_SECONDS = 30.0
+
+
+async def drain_after_commit_deliveries(
+    timeout_seconds: float = _AFTER_COMMIT_DRAIN_TIMEOUT_SECONDS,
+) -> None:
+    """Let deliveries started on this loop finish before a worker tears it down.
+
+    One that runs out of time stays in the outbox, and the sweep sends it.
+    """
+    import asyncio
+
+    loop = asyncio.get_running_loop()
+    pending = [
+        task for task in _AFTER_COMMIT_DELIVERIES
+        if not task.done() and task.get_loop() is loop
+    ]
+    if pending:
+        await asyncio.wait(pending, timeout=timeout_seconds)
 
 
 def _deliver_after_commit(db: AsyncSession, notification_id: str) -> None:

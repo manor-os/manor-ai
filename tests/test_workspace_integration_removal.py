@@ -183,6 +183,7 @@ async def test_strategist_fallback_cannot_reintroduce_a_disabled_connected_accou
         "_declined_human_requests", "_open_tasks",
     ):
         monkeypatch.setattr(context, name, AsyncMock(return_value=[]))
+    monkeypatch.setattr(context, "_watch_context", AsyncMock(return_value={}))
     monkeypatch.setattr(context, "_active_provider_keys", AsyncMock(return_value={"elevenlabs", "slack"}))
     monkeypatch.setattr(
         "packages.core.strategist.execution_snapshot.gather_execution_snapshot",

@@ -41,7 +41,7 @@ OTHER_PAYLOAD_WRITES = {
     "packages/core/services/runtime_learning.py::_upsert_learning_candidate":
         "AgentLearningCandidate.payload",
     "packages/core/services/task_chat_hitl.py::ensure_task_recovery_hitl": "HitlRequest.payload",
-    "apps/api/routers/workspace_chat.py::resolve_chat_action": "a pending-action request body",
+    "apps/api/routers/workspace_chat.py::_answer_chat_action": "a pending-action request body",
 }
 
 GUARDED_MODELS = {"WorkspaceBlueprint", "ClientWorkspaceDelivery"}

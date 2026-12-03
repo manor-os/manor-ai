@@ -533,6 +533,9 @@ def describe_runtime_approval_action(tool_name: str, arguments: dict[str, Any]) 
     if manor_action in ("toggle_scheduled_job",):
         job = _payload_str("job_id", "id") or "(automation)"
         return f"Toggle automation: {job}"
+    if manor_action in ("update_scheduled_job",):
+        job = _payload_str("job_id", "id") or "(automation)"
+        return f"Change automation: {job}"
     if manor_action in ("run_scheduled_job_now",):
         job = _payload_str("job_id", "id") or "(automation)"
         return f"Run automation now: {job}"
@@ -840,6 +843,12 @@ def runtime_approval_rejected_message(item: dict[str, Any]) -> str:
     )
 
 
+# What a person reviews, anywhere in the call (a generation's prompt sits in
+# its params); a bare identifier only when the call carries no content at all.
+_PUBLIC_CONTENT_KEYS = ("text", "message", "content", "body", "caption", "prompt", "subject", "title")
+_PUBLIC_IDENTIFIER_KEYS = ("name", "job_id", "path", "id")
+
+
 def approval_public_content(payload: Any) -> str:
     if isinstance(payload, dict):
         intent = payload.get("operation_intent")
@@ -849,17 +858,22 @@ def approval_public_content(payload: Any) -> str:
             # expect.state.text is an assertion, never a publication receipt.
             text = publication.get("text")
             return text.strip()[:1800] if isinstance(text, str) else ""
-        for key in ("text", "message", "content", "body", "caption", "subject", "title", "name", "job_id", "path", "id"):
+    return _public_value(payload, _PUBLIC_CONTENT_KEYS) or _public_value(payload, _PUBLIC_IDENTIFIER_KEYS)
+
+
+def _public_value(payload: Any, keys: tuple[str, ...]) -> str:
+    if isinstance(payload, dict):
+        for key in keys:
             val = payload.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()[:1800]
-        for val in payload.values():
-            nested = approval_public_content(val)
-            if nested:
-                return nested
-    if isinstance(payload, list):
-        for val in payload:
-            nested = approval_public_content(val)
-            if nested:
-                return nested
+        values = payload.values()
+    elif isinstance(payload, list):
+        values = payload
+    else:
+        return ""
+    for val in values:
+        nested = _public_value(val, keys)
+        if nested:
+            return nested
     return ""

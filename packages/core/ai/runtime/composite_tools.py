@@ -92,6 +92,7 @@ class WorkspaceToolAction(StrEnum):
     ANSWER_TASK_BLOCKER = "answer_task_blocker"
     VISUALIZE_LEDGERS = "visualize_ledgers"
     LIST_ATTENTION = "list_attention"
+    LIST_TRACKING = "list_tracking"
 
     @classmethod
     def values(cls) -> tuple[str, ...]:

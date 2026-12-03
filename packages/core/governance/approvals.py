@@ -1215,6 +1215,10 @@ async def deny_approval(
     request.resolved_reason = "rejected"
     if reason:
         request.reason = reason
+    from packages.core.services.approval_staged_outputs import settle_staged_outputs
+
+    # What the run made for this approval is deleted with the refusal.
+    await settle_staged_outputs(db, request)
 
     from packages.core.ledger import adapters as ledger_adapters
     from packages.core.ledger import event_types as ledger_et

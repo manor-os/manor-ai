@@ -135,6 +135,8 @@ class ScheduledResultProjectionKind(str, Enum):
     """User-visible projections produced from terminal scheduled results."""
 
     WORKSPACE_CHAT = "workspace_chat"
+    CONVERSATION = "conversation"
+    NOTIFICATION = "notification"
 
 
 class ScheduledResultProjectionState(str, Enum):

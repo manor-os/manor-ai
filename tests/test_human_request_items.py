@@ -1329,6 +1329,53 @@ async def test_chat_resolve_skip_declines_human_input_and_dispatches_review(
     )
 
 
+async def test_chat_answer_to_a_closed_commitment_closes_the_card(client: AsyncClient):
+    owner = await _register(client, "hr_chat_dead_card")
+    ws_resp = await client.post(
+        "/api/v1/workspaces", headers=owner["headers"], json={"name": "Dead Question WS"},
+    )
+    assert ws_resp.status_code in (200, 201), ws_resp.text
+    workspace_id = ws_resp.json()["id"]
+
+    import packages.core.database as db_module
+    async with db_module.async_session() as db:
+        commitment = await open_commitment(
+            db,
+            entity_id=owner["entity_id"],
+            workspace_id=workspace_id,
+            request_kind="input",
+            source_kind="chat",
+            source_id="m_chat_dead_card",
+            expected_input="Upload Tonight source files",
+        )
+        message_id = await _seed_need_input_card(
+            db,
+            entity_id=owner["entity_id"],
+            workspace_id=workspace_id,
+            commitment_id=commitment.id,
+            prompt="Upload Tonight source files",
+        )
+        # The question closed somewhere that left its card open.
+        commitment.status = "cancelled"
+        await db.commit()
+
+    answered = await client.post(
+        f"/api/v1/workspaces/{workspace_id}/chat/messages/{message_id}/resolve",
+        headers=owner["headers"],
+        json={"choice": "respond", "payload": {"response": "Here they are"}},
+    )
+    assert answered.status_code == 200, answered.text
+    body = answered.json()
+    assert body["resolved_at"] is not None
+    assert body["resolution"]["choice"] == "expired"
+    assert body["resolved_by_user_id"] is None
+
+    async with db_module.async_session() as db:
+        stored = await db.get(Message, message_id)
+        assert stored.resolved_at is not None
+        assert stored.resolution["choice"] == "expired"
+
+
 async def test_human_queue_decline_dispatches_review_when_queue_clears(
     client: AsyncClient, monkeypatch,
 ):

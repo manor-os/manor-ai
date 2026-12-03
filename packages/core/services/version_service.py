@@ -13,6 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from packages.core.models.base import generate_ulid
 from packages.core.models.document import Document
 from packages.core.models.document_version import DocumentVersion
+from packages.core.services.approval_staged_outputs import not_pending_approval_clause, pending_approval_id
 from packages.core.services.document_service import get_document, get_document_for_update
 from packages.core.services.comment_service import delete_resource_comments
 
@@ -295,7 +296,8 @@ async def restore_document(
         entity_id,
         include_trashed=True,
     )
-    if not doc:
+    if not doc or pending_approval_id(doc) is not None:
+        # A file waiting on its approval is kept or discarded by that approval.
         return False
     restore_blocked_reason = dict(doc.metadata_ or {}).get("restore_blocked_reason")
     if restore_blocked_reason:
@@ -327,6 +329,7 @@ async def list_trash(db: AsyncSession, entity_id: str) -> list[Document]:
         select(Document).where(
             Document.entity_id == entity_id,
             Document.is_trashed == True,  # noqa: E712
+            not_pending_approval_clause(Document),
         ).order_by(Document.trashed_at.desc())
     )
     return list(result.scalars().all())
@@ -338,6 +341,7 @@ async def empty_trash(db: AsyncSession, entity_id: str) -> int:
         select(Document.id).where(
             Document.entity_id == entity_id,
             Document.is_trashed.is_(True),
+            not_pending_approval_clause(Document),
         ).order_by(Document.id)
     )).scalars())
     document_ids = []

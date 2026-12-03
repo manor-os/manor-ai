@@ -83,7 +83,7 @@ def test_effective_window_is_the_model_window_within_cost_caps(gateway_caches, m
 
 
 @pytest.mark.parametrize("cap", [None, "500000"])
-@pytest.mark.parametrize("bare", ["gpt-5.6-terra", "claude-sonnet-4.6", "gemini-2.5-pro"])
+@pytest.mark.parametrize("bare", ["gpt-5.6-terra", "claude-sonnet-5.5", "gemini-4-argon"])
 def test_native_byok_bare_ids_are_sized_like_their_catalog_ids(gateway_caches, monkeypatch, bare, cap):
     """A native BYOK route calls the provider's bare id; it is the same model."""
     if cap:

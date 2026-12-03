@@ -1347,7 +1347,7 @@ async def test_v2_collecting_activity_starts_before_consolidators(monkeypatch) -
     await orchestrator.run_strategist_review_cycle(
         _Db(),
         "ws_test",
-        ReviewTriggerKind.SCHEDULED,
+        ReviewTriggerKind.HUMAN_REQUESTED,
     )
 
     assert events.index("activity:collecting_feedback:rv_test") < events.index(

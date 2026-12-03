@@ -582,6 +582,8 @@ async def test_create_scheduled_job(client: AsyncClient):
     assert data["enabled"] is True
     assert data["timezone"] == "America/New_York"
     assert data["agent_id"] == "agent-abc"
+    # Without its kind a Job has no clock and would never run.
+    assert data["schedule_kind"] == "cron"
 
 
 @pytest.mark.asyncio
@@ -1637,7 +1639,7 @@ async def test_legacy_runless_auto_pause_uses_job_mutation_factory(
     await _finalize_scheduled_run(
         run_id=None,
         job_id_str=job.job_id,
-        error="legacy dispatcher failure",
+        error="PERMISSION_DENIED",
     )
 
     await db_session.refresh(job)
@@ -1781,7 +1783,7 @@ async def test_overlapping_scheduler_failures_auto_pause_independent_of_finish_o
         await _finalize_scheduled_run(
             run_id=run.id,
             job_id_str=job.job_id,
-            error="provider unavailable",
+            error="PERMISSION_DENIED",
         )
 
     await db_session.refresh(job)
@@ -3998,8 +4000,8 @@ async def test_failed_scheduled_agent_run_auto_pauses_and_finalizes_once(
 
     result = {
         "status": "failed",
-        "error_type": "ProviderTimeout",
-        "error": "provider timed out",
+        "error_type": "PermissionDenied",
+        "error": "PERMISSION_DENIED from the connected app",
     }
     await _update_job_run_status_async(session_context, task.id, result)
     await _update_job_run_status_async(session_context, task.id, result)
@@ -4017,7 +4019,7 @@ async def test_failed_scheduled_agent_run_auto_pauses_and_finalizes_once(
     )
 
     assert run.status == "error"
-    assert run.error == "provider timed out"
+    assert run.error == "PERMISSION_DENIED from the connected app"
     assert job.last_status == "error"
     assert job.consecutive_errors == 3
     assert job.enabled is False
@@ -5159,7 +5161,10 @@ async def test_delete_scheduled_job_rejects_in_progress_agent_child(
     )
 
     assert response.status_code == 409
-    assert "cannot be deleted" in response.json()["detail"]
+    assert response.json()["detail"] == (
+        'Task "In-flight scheduled Agent" is still running. Wait for it to '
+        "finish, or stop it, then delete again."
+    )
     db_session.expire_all()
     assert await db_session.get(ScheduledJob, scheduled_job_id) is not None
     assert await db_session.get(ScheduledJobRun, scheduled_run_id) is not None

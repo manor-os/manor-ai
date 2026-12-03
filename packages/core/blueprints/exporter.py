@@ -43,6 +43,7 @@ from typing import Any, Optional
 from sqlalchemy import and_, case, func, or_, select, true
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from packages.core.services.workspace_autonomy import workspace_proactivity
 from packages.core.blueprints.knowledge_templates import (
     INITIAL_BODY_KEY,
     initial_file_body,
@@ -735,6 +736,8 @@ async def export_workspace(
     om["heartbeat_enabled"] = bool(workspace.heartbeat_enabled)
     if workspace.heartbeat_cadence:
         om["heartbeat_cadence"] = workspace.heartbeat_cadence
+    if workspace_proactivity(workspace) != "default":
+        om["heartbeat_proactivity"] = workspace_proactivity(workspace)
     ws_settings = _portable_workspace_settings(workspace.settings)
     if not ctx.include_blocking_setup:
         ws_settings.pop("blocking_setup", None)

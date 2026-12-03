@@ -21,6 +21,8 @@ class AttentionKind(str, Enum):
     GOAL_OFF_PACE = "goal_off_pace"
     WORK_BLOCKED = "work_blocked"
     WORK_OVERDUE = "work_overdue"
+    #: Something a Task (often an automation's check) saw and could not handle itself.
+    FINDING = "finding"
 
     __str__ = str.__str__
     __format__ = str.__format__

@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from packages.core.attention.delivery import deliver_attention
 from packages.core.attention.reconcile import reconcile_watcher
 from packages.core.attention.registry import registered_watchers
+from packages.core.attention.wake import wake_reviews
 
 logger = logging.getLogger(__name__)
 
@@ -32,4 +33,8 @@ async def run_attention_sweep(*, now: datetime | None = None) -> dict[str, dict[
         results["delivery"] = await deliver_attention(now=now)
     except Exception:
         logger.exception("attention sweep: delivery failed")
+    try:
+        results["wake"] = await wake_reviews(now=now)
+    except Exception:
+        logger.exception("attention sweep: wake failed")
     return results

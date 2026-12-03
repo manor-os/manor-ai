@@ -20,6 +20,7 @@
   "workspace_operations": {
     "workspace_actions": [
       "list_attention",
+      "list_tracking",
       "get_goal_status",
       "update_goal_value",
       "get_stat_status",

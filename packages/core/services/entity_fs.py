@@ -1536,7 +1536,8 @@ def write_entity_file_atomic(
         raise EntityFileWriteError(f"Path traversal not allowed: {rel_path!r}")
 
     expected = len(data) if expected_size is None else int(expected_size)
-    return _persist_entity_file_atomic(
+    created = not os.path.lexists(full_path)
+    persisted = _persist_entity_file_atomic(
         entity_id,
         safe_rel,
         full_path,
@@ -1547,6 +1548,9 @@ def write_entity_file_atomic(
         lock_mode=lock_mode,
         installed_receipt=installed_receipt,
     )
+    if created:
+        _report_created_file(entity_id, safe_rel)
+    return persisted
 
 
 def copy_entity_file_atomic(
@@ -1593,7 +1597,8 @@ def copy_entity_file_atomic(
             with os.fdopen(os.dup(opened_fd), "rb") as source:
                 shutil.copyfileobj(source, temporary)
 
-        return _persist_entity_file_atomic(
+        created = not os.path.lexists(full_path)
+        persisted = _persist_entity_file_atomic(
             entity_id,
             safe_rel,
             full_path,
@@ -1604,8 +1609,18 @@ def copy_entity_file_atomic(
             lock_mode=lock_mode,
             installed_receipt=installed_receipt,
         )
+        if created:
+            _report_created_file(entity_id, safe_rel)
+        return persisted
     finally:
         os.close(opened_fd)
+
+
+def _report_created_file(entity_id: str, safe_rel: str) -> None:
+    # A run waiting on approval to keep its files deletes these if it is refused.
+    from packages.core.services.approval_staged_outputs import record_staged_write
+
+    record_staged_write(entity_id, safe_rel)
 
 
 def delete_entity_path(

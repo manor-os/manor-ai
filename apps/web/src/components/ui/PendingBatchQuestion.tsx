@@ -1,5 +1,6 @@
 import { t } from "../../lib/i18n";
 import RecommendedOptions from "./RecommendedOptions";
+import { isTikTokPublishApproval } from "../workflows/TikTokPublishReview";
 
 /** One open authorization that shares its `batch_key` with others. */
 export interface BatchItem {
@@ -50,8 +51,10 @@ export function collectPendingBatches(messages: BatchSourceMessage[]): BatchGrou
     }
     for (const request of message.hitl_requests || []) {
       // A run parked on its approval is decided against that run, one card
-      // at a time; it is never folded into a batch.
+      // at a time; it is never folded into a batch. Nor is a TikTok post,
+      // which is approved only from its own review form.
       if (!request || request.resolved || !request.id || request.runtime_run_id) continue;
+      if (isTikTokPublishApproval(request as { tool?: string; review?: unknown })) continue;
       add(request.batch_key, {
         id: String(request.id), kind: "hitl", msgId: message.id,
         summary: firstLine(request.prompt, request.action),

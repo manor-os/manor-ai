@@ -258,6 +258,13 @@ EVENT_CATALOG: list[EventDescriptor] = [
         "description": "A teammate shared one of their connected accounts so your agents can use it.",
     },
     {
+        "kind": "workspace_report",
+        "category": "system",
+        "severity": "info",
+        "label": "Something your Workspace noticed",
+        "description": "Your Workspace found something you would want to know today.",
+    },
+    {
         "kind": "automation_paused",
         "category": "system",
         "severity": "warn",

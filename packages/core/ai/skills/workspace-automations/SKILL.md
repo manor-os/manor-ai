@@ -14,6 +14,11 @@ job IDs and current revisions. Avoid creating a duplicate when a matching job ex
 create_scheduled_job creates scheduled work with its real executor/Skill and
 schedule. Include the user's timezone, frequency and required input. If a
 schedule choice is genuinely missing, resolve it before creating the job.
+Set deliver_to to the destination the user named for each run's result: here
+(this conversation), workspace_chat, or a channel such as email or telegram.
+A channel they have not connected is refused; say so. With no deliver_to the
+result stays in the run history and nobody is messaged. Tell the user where
+results arrive using the returned delivery statement, and nothing beyond it.
 Use the current tool schema for supported update/replacement behavior; do not
 invent update_scheduled_job. A Workspace operating-model process or automation
 description is metadata and does not create or update a live ScheduledJob.

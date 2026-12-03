@@ -62,6 +62,9 @@ class AttentionItem(Base, TimestampMixin):
     # The highest stage people were told about (attention.delivery); None = never told.
     told_stage: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     told_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    # The highest stage a review was woken for (attention.wake); None = never.
+    considered_stage: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    considered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 __all__ = ["AttentionItem"]

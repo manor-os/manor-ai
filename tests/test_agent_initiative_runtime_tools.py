@@ -903,6 +903,9 @@ def test_proactive_chat_requests_are_routed_away_from_generic_scheduled_jobs() -
 
     manor_description = MANOR_SCHEMA["function"]["description"]
     assert "create_agent_initiative is only for private" in manor_description
+    # Live run 2026-11-11: without this, "post it here" in a private chat went
+    # to create_scheduled_job with guessed parameters and nothing was created.
+    assert "never ScheduledJobs" in manor_description
     assert "Workspace recurrence uses create_scheduled_job" in manor_description
 
 

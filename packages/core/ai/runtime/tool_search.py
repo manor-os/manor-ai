@@ -43,6 +43,7 @@ from packages.core.ai.runtime.manor_capability_catalog import (
     MANOR_PLATFORM_MCP_PROVIDERS,
 )
 from packages.core.ai.runtime.tool_discovery import (
+    PROVIDER_TOOL_NAMES_CAP,
     SEARCH_TOOLS_MAX_QUERIES,
     runtime_mcp_provider_from_tool_name,
     runtime_prepare_search_tools_request,
@@ -1318,6 +1319,7 @@ async def runtime_execute_search_tools_handler(
     live_schema_by_name: dict[str, dict[str, Any]] = {}
     live_account_ids_by_name: dict[str, tuple[str, ...]] = {}
     live_tool_by_name: dict[str, Any] = {}
+    authoritative_providers: set[str] = set()
     if live_mcp_schema_loader is not None and "mcp_tool" in requested_kinds:
         from packages.core.services.official_remote_mcp import (
             OfficialRemoteMCPProvider,
@@ -1602,6 +1604,7 @@ async def runtime_execute_search_tools_handler(
     # Group only actual final callable tool results. Companion tools are
     # intentionally appended outside the search-result slot budget.
     servers_summary: list[dict] | None = None
+    provider_listing_cut = False
     if visible_matches:
         server_lookup = server_idx or {}
         grouped: dict[str, dict] = {}
@@ -1624,6 +1627,25 @@ async def runtime_execute_search_tools_handler(
             grouped[provider]["matched_tools"] += 1
             if len(grouped[provider]["top_tools"]) < 3:
                 grouped[provider]["top_tools"].append(name)
+        if search_request.mode == "provider":
+            # Live discovery replaces static schemas for providers that answered.
+            catalog_names = [
+                name for name, _schema in scoped_tool_schemas
+                if runtime_mcp_provider_from_tool_name(name) not in authoritative_providers
+            ]
+            catalog_names.extend(live_schema_by_name)
+            for key, entry in grouped.items():
+                action_names = sorted({
+                    tool_name.split("__", 2)[2]
+                    for tool_name in catalog_names
+                    if runtime_mcp_provider_from_tool_name(tool_name) == key
+                    and (bound_tools is None or tool_name in bound_tools or tool_name in live_schema_by_name)
+                })
+                entry["available_tools"] = len(action_names)
+                if len(action_names) > entry["matched_tools"]:
+                    provider_listing_cut = True
+                    entry["tool_names"] = action_names[:PROVIDER_TOOL_NAMES_CAP]
+                    entry["load_more"] = f"mode=exact with exact_names prefixed by mcp__{key}__"
         servers_summary = [grouped[key] for key in order] or None
 
     not_in_scope: list[dict] = []
@@ -1793,7 +1815,10 @@ async def runtime_execute_search_tools_handler(
     payload["discovery"] = {
         "assessment_status": selection.status if search_request.mode == "semantic" else "not_requested",
         "examined_candidates": selection.examined, "next_cursor": selection.next_cursor,
-        "catalog_complete": cursor == 0 and selection.next_cursor is None and not skill_discovery_error and len(searchable_skills) < 200,
+        "catalog_complete": (
+            cursor == 0 and selection.next_cursor is None and not skill_discovery_error
+            and len(searchable_skills) < 200 and not provider_listing_cut
+        ),
         "assessment_failure": selection.failure,
         "capability_availability": "not_established", "action_executed": False,
         "instruction": "Discovery is not a business execution. Try suitable callable tools. No match, a matcher failure, or one disconnected provider does not prove the task impossible. Continue paging when next_cursor is present.",

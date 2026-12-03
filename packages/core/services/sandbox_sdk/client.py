@@ -35,6 +35,7 @@ from .exceptions import (
     SandboxSecurityError,
     SandboxTimeoutError,
 )
+from .tls import runner_ssl_context
 from .models import (
     RUNNER_OWNED_CONTAINER_FIELDS,
     CancelExecutionResult,
@@ -196,6 +197,9 @@ class SandboxClient:
             timeout=timeout,
             headers=headers,
             transport=transport,
+            # A public runner (https) is trusted only through the runner CA,
+            # and is shown this side's client certificate (sandbox_sdk.tls).
+            verify=runner_ssl_context() if self._base_url.startswith("https://") else True,
         )
         # What the runner can do (``sandbox_sdk.capabilities``): set directly,
         # or read on the first gated request through ``capability_loader``

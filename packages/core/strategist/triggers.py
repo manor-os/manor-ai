@@ -43,13 +43,19 @@ class ReviewTriggerKind(str, Enum):
       request evaporates with no review, no proposal and no reply. When
       such a review cannot run, it must say so and name what blocks it.
 
-    ``is_human_initiated`` is the only property behavior may branch on;
+    * ``WATCH`` — the Workspace watch found a situation. Nobody is waiting, but
+      it may be worth telling someone now, so an undecided proposal or a running
+      batch limits this review to telling, asking and retrying instead of
+      stopping it.
+
+    ``is_human_initiated`` is the property behavior branches on;
     call sites must never compare a trigger against a string literal.
     """
 
     SCHEDULED = "scheduled"
     EVENT = "event"
     HUMAN_REQUESTED = "human_requested"
+    WATCH = "watch"
 
     @property
     def is_human_initiated(self) -> bool:

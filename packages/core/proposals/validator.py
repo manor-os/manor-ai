@@ -113,6 +113,60 @@ def _reject(item: ProposalItemRecord, reason_code: str, comment: str) -> None:
     }
 
 
+#: The tightest schedule Manor may choose by itself. A person can ask for more.
+MIN_SELF_CHOSEN_SECONDS = 3600
+
+
+def _runs_more_than_hourly(patch: dict) -> bool:
+    every_seconds = patch.get("every_seconds")
+    if every_seconds is not None:
+        try:
+            return float(every_seconds) < MIN_SELF_CHOSEN_SECONDS
+        except (TypeError, ValueError):
+            return True
+    cron_expr = str(patch.get("cron_expr") or "").strip()
+    if not cron_expr:
+        return False
+    return not cron_expr.split()[0].isdigit()
+
+
+def _runs_per_week(every_seconds: Any, cron_expr: Any, timezone_name: str) -> float | None:
+    from packages.core.schedule_clock import next_cron_occurrence
+
+    if every_seconds:
+        return 7 * 86400 / float(every_seconds)
+    if not cron_expr:
+        return None
+    start = datetime(2026, 1, 5, tzinfo=timezone.utc)
+    count, at = 0, start
+    while count <= 7 * 24 * 60:
+        at = next_cron_occurrence(str(cron_expr), timezone_name=timezone_name, after=at)
+        if at is None or (at - start).days >= 7:
+            break
+        count += 1
+    return float(count)
+
+
+def _runs_more_often(job: Any, patch: dict) -> bool:
+    """A change that makes an existing automation run more often than it does now."""
+    if not patch.get("every_seconds") and not patch.get("cron_expr"):
+        return False
+    timezone_name = str(getattr(job, "timezone", None) or "UTC")
+    interval = getattr(job, "schedule_kind", None) in ("every", "interval")
+    try:
+        before = _runs_per_week(
+            getattr(job, "every_seconds", None) if interval else None,
+            None if interval else getattr(job, "cron_expr", None), timezone_name,
+        )
+        after = _runs_per_week(
+            patch.get("every_seconds"), None if patch.get("every_seconds") else patch.get("cron_expr"),
+            str(patch.get("timezone") or timezone_name),
+        )
+    except (TypeError, ValueError, ZeroDivisionError):
+        return True
+    return before is not None and after is not None and after > before
+
+
 async def _validate_change_item(
     db, item: ProposalItemRecord,
 ) -> Optional[str]:
@@ -122,6 +176,12 @@ async def _validate_change_item(
     target_kind = str(payload.get("target_kind") or "")
     operation = str(payload.get("operation") or "")
     target_id = payload.get("target_id")
+
+    patch = payload.get("patch") if isinstance(payload.get("patch"), dict) else {}
+    if target_kind == "scheduled_job" and _runs_more_than_hourly(patch):
+        note = f"item {item.item_key}: Manor may not choose a schedule tighter than hourly by itself"
+        _reject(item, "INSUFFICIENT_DATA", note)
+        return note
 
     model = _model_for(target_kind)
     if model is None:
@@ -166,6 +226,13 @@ async def _validate_change_item(
             note = (
                 f"item {item.item_key}: scheduled_job {target_id} is managed by "
                 "an Agent Initiative and cannot be changed as a generic automation"
+            )
+            _reject(item, "POLICY_BLOCKED", note)
+            return note
+        if _runs_more_often(row, patch):
+            note = (
+                f"item {item.item_key}: Manor may not make scheduled_job {target_id} run more "
+                "often by itself; ask the owner through human_requests instead"
             )
             _reject(item, "POLICY_BLOCKED", note)
             return note

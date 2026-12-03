@@ -27,7 +27,7 @@ from packages.core.database_runtime import (
     DatabaseSession,
     configure_database_runtime,
 )
-from packages.core.database_values import dumps_storable_json, install_storable_text
+from packages.core.database_values import dumps_storable_json, install_storable_text, loads_database_json
 from packages.core.services.collaborator_steering import install as _install_collaborator_steering
 from packages.core.services.integration_availability_cache import install as _install_integration_availability_invalidation
 from packages.core.services.workspace_change_events import install as _install_workspace_change_events
@@ -113,7 +113,8 @@ def create_database_engine(settings, *, kind: DatabaseEngineKind, is_test_databa
         else _build_engine_kwargs(settings, is_test_database=is_test_database)
     )
     engine = create_async_engine(
-        settings.DATABASE_URL, json_serializer=dumps_storable_json, **kwargs,
+        settings.DATABASE_URL, json_serializer=dumps_storable_json,
+        json_deserializer=loads_database_json, **kwargs,
     )
     install_storable_text(engine.sync_engine)
     configure_database_runtime(engine, settings, kind)

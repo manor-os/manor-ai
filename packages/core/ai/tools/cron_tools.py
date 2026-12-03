@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from packages.core.ai.runtime.scheduling import (
     SCHEDULED_JOB_CREATE_KINDS,
+    SCHEDULED_JOB_DELIVER_TO_CHOICES,
     SCHEDULED_JOB_QUERY_KINDS,
     SCHEDULED_FILE_OUTPUT_KINDS,
     runtime_cancel_scheduled_job_action,
@@ -11,6 +12,7 @@ from packages.core.ai.runtime.scheduling import (
     runtime_query_scheduled_jobs_action,
     runtime_run_scheduled_job_now_action,
     runtime_toggle_scheduled_job_action,
+    runtime_update_scheduled_job_action,
 )
 from packages.core.ai.runtime.tool_context import (
     runtime_agent_subscription_id_from_context,
@@ -46,7 +48,8 @@ async def _create_job_handler(
         workspace_id=trusted_workspace_id,
         conversation_id=runtime_context.conversation_id,
         user_id=runtime_context.user_id,
-        default_delivery_mode=kwargs.get("default_delivery_mode"),
+        deliver_to=kwargs.get("deliver_to"),
+        origin_conversation_id=runtime_context.conversation_id,
         execution_target=kwargs.get("execution_target"),
         output_kind=str(kwargs.get("output_kind") or ""),
         file_kind=str(kwargs.get("file_kind") or ""),
@@ -130,6 +133,19 @@ async def _toggle_job_handler(entity_id: str = "", job_id: str = "", enabled: bo
     )
 
 
+async def _update_job_handler(entity_id: str = "", job_id: str = "", **kwargs):
+    """Change a scheduled job's frequency or instructions."""
+    runtime_context = runtime_tool_call_context_from_kwargs(kwargs)
+    return await runtime_update_scheduled_job_action(
+        entity_id=entity_id,
+        job_id=job_id,
+        changes=kwargs,
+        actor_id=runtime_context.agent_id,
+        user_id=runtime_context.user_id,
+        workspace_id=runtime_trusted_workspace_id_from_context(runtime_context),
+    )
+
+
 async def _run_job_now_handler(entity_id: str = "", job_id: str = "", **kwargs):
     """Force-run a scheduled job immediately."""
     runtime_context = runtime_tool_call_context_from_kwargs(kwargs)
@@ -151,10 +167,13 @@ def get_tools():
                 "function": {
                     "name": "create_scheduled_job",
                     "description": (
-                        "Background-only scheduled automation. In Workspace Chat, "
-                        "use this tool for recurring Workspace work. For a scheduled "
-                        "or conditional update delivered to private Agent or Manor Chat, "
-                        "use create_agent_initiative; do not use this tool. This tool "
+                        "Scheduled automation. In Workspace Chat, use this tool "
+                        "for recurring Workspace work. For a scheduled or "
+                        "conditional update delivered to private Agent or Manor Chat, "
+                        "use create_agent_initiative; do not use this tool. Each "
+                        "run's result goes where deliver_to says and nowhere else; "
+                        "the returned delivery.statement is the only delivery you "
+                        "may tell the person about. This tool "
                         "supports cron expressions, fixed intervals, or one-time "
                         "execution. Omit agent_id to use the calling Agent (Manor AI "
                         "becomes manor-master). To select another Agent, first call "
@@ -183,6 +202,20 @@ def get_tools():
                                 ),
                             },
                             "timezone": {"type": "string", "description": "Timezone for the schedule. Default: UTC"},
+                            "deliver_to": {
+                                "type": "string",
+                                "enum": list(SCHEDULED_JOB_DELIVER_TO_CHOICES),
+                                "description": (
+                                    "Where the person said each run's result should go: "
+                                    "'here' is the conversation this request came from, "
+                                    "'workspace_chat' is the Workspace's chat, and a "
+                                    "channel name (email, telegram, ...) reaches the "
+                                    "person who asked. A channel they have not connected "
+                                    "is refused. Omit it when they named no destination: "
+                                    "results then stay in the run history and nobody is "
+                                    "messaged, so ask where they want a report they expect."
+                                ),
+                            },
                             "output_kind": {
                                 "type": "string",
                                 "enum": list(SCHEDULED_FILE_OUTPUT_KINDS),
@@ -389,6 +422,32 @@ def get_tools():
                 },
             },
             _toggle_job_handler,
+        ),
+        (
+            {
+                "type": "function",
+                "function": {
+                    "name": "update_scheduled_job",
+                    "description": (
+                        "Change how often a background scheduled job runs, or what it does, keeping "
+                        "its history. Use it when someone asks to check something more or less often; "
+                        "do not cancel and recreate the job."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "job_id": {"type": "string", "description": "The job_id to change"},
+                            "every_seconds": {"type": "number", "description": "Run every this many seconds"},
+                            "cron_expr": {"type": "string", "description": "Run on this cron expression"},
+                            "name": {"type": "string"},
+                            "payload_message": {"type": "string", "description": "What the job does"},
+                            "timezone": {"type": "string"},
+                        },
+                        "required": ["job_id"],
+                    },
+                },
+            },
+            _update_job_handler,
         ),
         (
             {

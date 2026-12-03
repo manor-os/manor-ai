@@ -28,6 +28,7 @@ from packages.core.ai.runtime.capability_bindings import (
     validate_runtime_capability_binding,
 )
 from packages.core.constants.goals import GoalStatus
+from packages.core.services.workspace_autonomy import PROACTIVITY_LEVELS, workspace_proactivity
 from packages.core.constants.agents import is_master_agent
 from packages.core.models.base import generate_ulid
 from packages.core.constants.pending_actions import PendingActionKind
@@ -411,6 +412,7 @@ async def _snapshot_workspace_state(
         "heartbeat_policy": {
             "enabled": bool(workspace.heartbeat_enabled),
             "cadence": workspace.heartbeat_cadence or "daily",
+            "proactivity": workspace_proactivity(workspace),
         },
         "immediate_tasks": [],
         "workflow_attachments": [],
@@ -1176,7 +1178,14 @@ def _op_budget_policy_update(state, payload, raw_patch):
     return _sync_operating_model_from_state(state)
 
 
-@_patch_op("heartbeat_policy.update", "heartbeat.update", summary="merge heartbeat policy (enabled, cadence)")
+@_patch_op(
+    "heartbeat_policy.update",
+    "heartbeat.update",
+    summary=(
+        "merge heartbeat policy (enabled, cadence, proactivity: how much Manor tells people unasked, "
+        "off/low/default/high; a person's own 'contact me less/more' goes here, not in a rule)"
+    ),
+)
 def _op_heartbeat_policy_update(state, payload, raw_patch):
     heartbeat = _as_dict(state.get("heartbeat_policy"))
     heartbeat.update(payload)
@@ -2882,6 +2891,11 @@ async def _collect_operation_draft_issues(
             "path": "heartbeat_policy.cadence",
             "message": "cadence must be hourly/daily/weekly/biweekly or a cron expression",
         })
+    if heartbeat.get("proactivity", "default") not in PROACTIVITY_LEVELS:
+        errors.append({
+            "path": "heartbeat_policy.proactivity",
+            "message": "proactivity must be off, low, default or high",
+        })
 
     from packages.core.services.workspace_setup_service import (
         ENFORCING_RULE_TYPES as _ENFORCING_RULE_TYPES,
@@ -4133,6 +4147,10 @@ async def apply_operation_draft(
         workspace.heartbeat_cadence = cadence
     elif workspace.heartbeat_enabled and not workspace.heartbeat_cadence:
         workspace.heartbeat_cadence = "daily"
+    if heartbeat.get("proactivity") in PROACTIVITY_LEVELS:
+        settings = dict(workspace.settings or {})
+        settings["strategist"] = {**(settings.get("strategist") or {}), "proactivity": heartbeat["proactivity"]}
+        workspace.settings = settings
     if heartbeat_disabled_by_operation:
         from packages.core.workspaces import is_sandbox_workspace
 

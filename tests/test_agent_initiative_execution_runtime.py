@@ -933,7 +933,10 @@ async def test_a_workspace_runtime_schedule_backs_off_instead_of_pausing(
     """Staging 2026-11-03: one budget-check outage paused review jobs, and three Workspaces went unwatched for a month."""
     from packages.core.services import scheduler_service
 
-    runs = [SimpleNamespace(id=f"run-{index}", status="error", trigger_type="cron") for index in range(3)]
+    runs = [
+        SimpleNamespace(id=f"run-{index}", status="error", trigger_type="cron", result=None, error="PERMISSION_DENIED")
+        for index in range(3)
+    ]
     job = SimpleNamespace(
         job_id=job_id, execution_type=execution_type, execution_target={}, agent_initiative_id=None,
         delete_after_run=False, enabled=True, consecutive_errors=2, last_status="running",

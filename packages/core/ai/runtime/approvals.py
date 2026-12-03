@@ -57,6 +57,7 @@ _ACTION_KEY_CAPABILITY_ALIASES: dict[str, str] = {
     "query_scheduled_jobs": "automation.manage",
     "cancel_scheduled_job": "automation.manage",
     "toggle_scheduled_job": "automation.manage",
+    "update_scheduled_job": "automation.manage",
     "run_scheduled_job_now": "automation.manage",
     "bash": "cli.execute",
     "code.run": "cli.execute",

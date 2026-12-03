@@ -1449,6 +1449,9 @@ async def copy_file_projection(
             pii_detected=pii_detected,
             quarantine_status=quarantine_status,
         )
+        from packages.core.services.approval_staged_outputs import hold_new_document
+
+        hold_new_document(new_doc)
         db.add(new_doc)
         await db.flush()
         for group_id in source_group_ids:

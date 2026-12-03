@@ -29,6 +29,10 @@ first: it is the Workspace's current list of open approvals and inputs, undecide
 proposals, accounts to reconnect, unfinished setup, paused automations, budget,
 goals off pace and blocked or overdue work, most urgent first, kept in step every few
 minutes. Report from it; a search does not replace it.
+
+For "what do you keep an eye on / how often do you check", call list_tracking: every
+automation and its schedule, the review cadence, how much the Workspace says on its own,
+Goal measurement and what is always watched. Answer in everyday words, not cron.
 Inspect Pending Human Requests and Open Task Blockers in the current context.
 When a reply answers human_input/needs_input, call resolve_hitl for its actual
 message_id/hitl_id with inner action="respond" and response (or structured

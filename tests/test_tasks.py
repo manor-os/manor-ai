@@ -1704,6 +1704,64 @@ async def test_task_recovery_hitl_is_visible_and_cancel_closes_task(
 
 
 @pytest.mark.asyncio
+async def test_retry_on_a_cancelled_task_closes_the_recovery_card(
+    client: AsyncClient,
+    db_session,
+):
+    from sqlalchemy import select as sa_select
+
+    from packages.core.models.task import Task
+    from packages.core.services.task_chat_hitl import ensure_task_recovery_hitl
+    from packages.core.workspace_chat.pending_actions import pending_actions_by_workspace
+
+    headers = await _auth(client, "taskrecovery_dead_card")
+    workspace_id = (await client.post(
+        "/api/v1/workspaces", headers=headers, json={"name": "Dead Card Workspace"},
+    )).json()["id"]
+    task_id = (await client.post(
+        "/api/v1/tasks",
+        headers=headers,
+        json={"title": "Render the missing MP4", "workspace_id": workspace_id},
+    )).json()["id"]
+    task = (await db_session.execute(sa_select(Task).where(Task.id == task_id))).scalar_one()
+    task.status = "waiting_on_customer"
+    card = await ensure_task_recovery_hitl(
+        db_session,
+        task,
+        plan_id=None,
+        prompt="The render completed without a saved MP4.",
+        issue="No saved file path was recorded.",
+    )
+    # The Task was cancelled somewhere else and its card stayed behind.
+    task.status = "cancelled"
+    await db_session.commit()
+    resolve_url = f"/api/v1/workspaces/{workspace_id}/chat/messages/{card.id}/resolve"
+
+    # A refusal the person can fix leaves the card open for a second try.
+    invalid = await client.post(resolve_url, headers=headers, json={"choice": "later"})
+    assert invalid.status_code == 400
+    await db_session.refresh(card)
+    assert card.resolved_at is None
+
+    # Retry can never work on a cancelled Task: the card closes as expired
+    # and credits nobody with a choice.
+    retried = await client.post(resolve_url, headers=headers, json={"choice": "retry"})
+    assert retried.status_code == 200, retried.text
+    body = retried.json()
+    assert body["resolved_at"] is not None
+    assert body["resolution"]["choice"] == "expired"
+    assert body["resolved_by_user_id"] is None
+    task_response = await client.get(f"/api/v1/tasks/{task_id}", headers=headers)
+    assert task_response.json()["status"] == "cancelled"
+    await db_session.refresh(card)
+    assert card.resolved_at is not None
+    counted = await pending_actions_by_workspace(
+        db_session, entity_id=task.entity_id, workspace_ids=[workspace_id],
+    )
+    assert counted[workspace_id] == {}
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("task_status", ["pending", "in_progress", "waiting_on_customer"])
 async def test_workspace_task_comment_schedules_agent_without_blocking(
     client: AsyncClient,

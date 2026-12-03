@@ -955,6 +955,9 @@ class TestAnthropicSamplingParamsGate:
         assert _anthropic_accepts_sampling_params("claude-mythos-5") is False
         # Future point releases stay covered by the prefix match.
         assert _anthropic_accepts_sampling_params("claude-fable-5.1") is False
+        assert _anthropic_accepts_sampling_params("claude-fable-5-2") is False
+        assert _anthropic_accepts_sampling_params("claude-sonnet-5-5") is False
+        assert _anthropic_accepts_sampling_params("claude-haiku-5-5") is False
 
     def test_older_claude_models_keep_sampling(self):
         from packages.core.ai.llm_client import _anthropic_accepts_sampling_params

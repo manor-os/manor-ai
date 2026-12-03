@@ -110,8 +110,11 @@ async def mark_hitl_request_resolved(
     conversation_id: str,
     hitl_id: str,
     choice: str,
+    only_open: bool = False,
 ) -> int:
-    """Mark persisted HITL cards as resolved in conversation message metadata."""
+    """Mark persisted HITL cards as resolved in conversation message metadata.
+
+    ``only_open`` leaves a card that already says how it ended untouched."""
 
     if not hitl_id:
         return 0
@@ -144,7 +147,11 @@ async def mark_hitl_request_resolved(
         changed = False
         next_requests: list[dict] = []
         for req in requests:
-            if isinstance(req, dict) and str(req.get("id") or "") == str(hitl_id):
+            if (
+                isinstance(req, dict)
+                and str(req.get("id") or "") == str(hitl_id)
+                and not (only_open and req.get("resolved"))
+            ):
                 req = {**req, "resolved": True, "resolution": choice}
                 changed = True
             next_requests.append(req)
@@ -154,3 +161,40 @@ async def mark_hitl_request_resolved(
             flag_modified(msg, "meta")
             updated += 1
     return updated
+
+
+async def close_cards_of_settled_request(
+    db: AsyncSession,
+    *,
+    conversation_id: str,
+    entity_id: str,
+    hitl_id: str,
+) -> int:
+    """A request that can take no more answers stops asking.
+
+    Whatever settled it (another surface, its Task ending, a sweep), any card
+    still open for it closes saying how it ended."""
+
+    from packages.core.constants.approvals import ApprovalStatus
+    from packages.core.models.hitl_request import HitlRequest
+
+    if not hitl_id or not conversation_id:
+        return 0
+    row = (await db.execute(
+        select(HitlRequest.status, HitlRequest.context).where(
+            HitlRequest.id == str(hitl_id), HitlRequest.entity_id == entity_id,
+        )
+    )).one_or_none()
+    if row is None or row.status == ApprovalStatus.PENDING.value:
+        return 0
+    if row.status == ApprovalStatus.GRANTED.value and (row.context or {}).get("kind") == "provider":
+        # A granted provider action is still carried out from its card.
+        return 0
+    choice = {
+        ApprovalStatus.GRANTED.value: "approve",
+        ApprovalStatus.CONSUMED.value: "approve",
+        ApprovalStatus.DENIED.value: "reject",
+    }.get(row.status, "expired")
+    return await mark_hitl_request_resolved(
+        db, conversation_id=conversation_id, hitl_id=hitl_id, choice=choice, only_open=True,
+    )

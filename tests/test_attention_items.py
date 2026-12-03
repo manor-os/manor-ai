@@ -217,7 +217,7 @@ async def test_workspace_state_watchers_follow_their_source_fields(db_session):
         await reconcile_watcher(db_session, watcher, now=NOW, entity_id=entity_id)
     items = {item.kind: item for watcher in watchers for item in await _items(db_session, watcher.key, entity_id)}
     assert items["setup_incomplete"].title == "Setup still needs: Gmail"
-    assert items["automation_paused"].title == "Automation paused after 3 failed runs: Weekly report"
+    assert items["automation_paused"].title == "An automation needs you: Weekly report"
     assert (items["budget_threshold"].urgency, items["budget_threshold"].stage) == ("fyi", 0)
     assert (items["goal_off_pace"].urgency, items["goal_off_pace"].title) == ("fyi", "Goal behind: Grow followers")
 
@@ -359,3 +359,66 @@ async def test_a_workflow_paused_at_a_person_wait_is_one_item_until_it_moves_on(
     await reconcile_watcher(db_session, watcher, now=NOW, entity_id=entity_id)
     await db_session.refresh(run_item)
     assert (run_item.state, run_item.resolved_at) == ("resolved", NOW)
+
+
+@pytest.mark.asyncio
+async def test_a_finding_lasts_until_the_next_check_or_a_day(db_session):
+    """A newsletter inbox check, not a restaurant: what it could not handle reaches the watch."""
+    from packages.core.attention.watchers.finding import FindingWatcher
+
+    entity_id, workspace_id = generate_ulid(), generate_ulid()
+    db_session.add(Workspace(id=workspace_id, entity_id=entity_id, name="Newsletter", status="active"))
+
+    def check(*, completed_at: datetime, follow_up: list, job: str = "inbox-check") -> Task:
+        return Task(id=generate_ulid(), entity_id=entity_id, workspace_id=workspace_id, title="[Auto] Inbox check",
+                    status="completed", completed_at=completed_at, details={"scheduled_job_id": job},
+                    actual_output={"summary": "Checked", "follow_up": follow_up})
+
+    earlier = check(completed_at=NOW - 3 * H, follow_up=[{"what": "Bounce rate doubled", "urgent": False}])
+    latest = check(completed_at=NOW - H, follow_up=[
+        {"what": "Three subscribers asked to cancel after the price email; propose a reply.", "urgent": True},
+    ])
+    stale = check(completed_at=NOW - 30 * H, job="weekly-stats",
+                  follow_up=[{"what": "Open rate fell", "urgent": False}])
+    db_session.add_all([earlier, latest, stale])
+    await db_session.flush()
+
+    watcher = FindingWatcher()
+    await reconcile_watcher(db_session, watcher, now=NOW, entity_id=entity_id)
+    [item] = await _items(db_session, watcher.key, entity_id)
+    assert (item.subject_id, item.urgency) == (f"{latest.id}:0", "act_today")
+    assert item.title.startswith("Three subscribers asked to cancel")
+
+    # The next check looked again and handed nothing on: the finding is settled.
+    quiet = check(completed_at=NOW, follow_up=[])
+    quiet.actual_output = {"summary": "Checked"}
+    db_session.add(quiet)
+    await db_session.flush()
+    assert (await reconcile_watcher(db_session, watcher, now=NOW, entity_id=entity_id))["resolved"] == 1
+
+    # A one-off Task's finding is kept for a day.
+    one_off = Task(id=generate_ulid(), entity_id=entity_id, workspace_id=workspace_id, title="Draft the price email",
+                   status="completed", completed_at=NOW - 2 * H, details={},
+                   actual_output={"follow_up": [{"what": "Legal must approve the refund wording", "urgent": False}]})
+    db_session.add(one_off)
+    await db_session.flush()
+    await reconcile_watcher(db_session, watcher, now=NOW, entity_id=entity_id)
+    assert [item.urgency for item in await _items(db_session, watcher.key, entity_id) if item.state == "open"] == ["fyi"]
+    assert (await reconcile_watcher(db_session, watcher, now=NOW + 23 * H, entity_id=entity_id))["resolved"] == 1
+
+    # A condition named by its record and seen by every check is one finding, not one per check.
+    first = check(completed_at=NOW + 24 * H, follow_up=[
+        {"what": "Domain verification still failing", "urgent": True, "about": "dns-1"},
+    ])
+    db_session.add(first)
+    await db_session.flush()
+    await reconcile_watcher(db_session, watcher, now=NOW + 24 * H, entity_id=entity_id)
+    second = check(completed_at=NOW + 48 * H, follow_up=[
+        {"what": "Domain verification has failed for two days", "urgent": True, "about": "dns-1"},
+    ])
+    db_session.add(second)
+    await db_session.flush()
+    await reconcile_watcher(db_session, watcher, now=NOW + 48 * H, entity_id=entity_id)
+    [repeated] = [item for item in await _items(db_session, watcher.key, entity_id) if item.state == "open"]
+    assert repeated.subject_id == "about:dns-1"
+    assert repeated.title.startswith("Domain verification has failed for two days")

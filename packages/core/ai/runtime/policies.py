@@ -44,6 +44,7 @@ _ALWAYS_DENIED_FOR_EXTERNAL = {
     "create_scheduled_job",
     "cancel_scheduled_job",
     "toggle_scheduled_job",
+    "update_scheduled_job",
     "run_scheduled_job_now",
     "sandbox_create",
     "sandbox",

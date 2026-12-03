@@ -32,7 +32,7 @@ from packages.core.ai.runtime.output_policy import (
 )
 
 GATEWAY = "https://apitokengate.com/v1"
-MODEL = "gpt-6.1-sol"
+MODEL = "openai/gpt-6.1-sol"
 
 
 def _request() -> httpx.Request:
