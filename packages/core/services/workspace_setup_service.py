@@ -1190,6 +1190,16 @@ async def finalize_setup(
     if "app_view" in fields:
         from packages.core.services.workspace_app_view import normalize_app_view_config
         operating_model["app_view"] = normalize_app_view_config(fields["app_view"])
+    from packages.core.strategist.planning_policy import normalize_planning_policy
+
+    planning_policy = normalize_planning_policy(fields.get("strategist"))
+    if planning_policy:
+        # The Draft's planning policy wins over a Blueprint's; keys only a
+        # Blueprint sets (cadence, contracts) stay.
+        operating_model["strategist"] = {
+            **dict(operating_model.get("strategist") or {}),
+            **planning_policy,
+        }
 
     # Create Workspace record
     from packages.core.services.plan_gate import enforce_workspace_capacity

@@ -25,6 +25,7 @@ Schema that the model-provider enforces:
   * ``ws_propose_rule``            policy / escalation
   * ``ws_propose_automation``      schedules
   * ``ws_set_evaluation``          scorecard
+  * ``ws_set_planning_policy``     what the Workspace's own reviews plan from
   * ``ws_set_budget``              optional monthly credit cap
   * ``ws_search_entity_agents``    (read) get real agent ids to bind
   * ``ws_search_blueprints``       (read) marketplace lookup, most relevant first
@@ -502,6 +503,23 @@ replying to the user:
            detail; one sentence on what the App offers is enough. On a later
            turn where the user asks to change the App page, do the same with
            their request as the brief.
+  STEP J0. PLANNING POLICY -- a Workspace that runs itself reviews what
+           happened and decides what to do next; it plans from what you
+           write here and otherwise knows only its name and one line of
+           context. Call ``ws_set_planning_policy`` once the services are
+           set, from the user's words and the Workspace's purpose:
+           - business_model: what the business sells and to whom, the
+             outcome that matters most (primary_signal), and outcomes that
+             only look like progress (anti_signals).
+           - priors: the situations worth reacting to that the user named or
+             that follow from the purpose (a competitor's promotion, a
+             supplier's price rise, a drop in a busy period) and the limits
+             any response keeps (a discount floor, what needs the owner).
+           - do_not_propose: what the user does not want proposed or decides
+             alone.
+           Use only figures the user gave; leave out what you would have to
+           guess. Required before ws_mark_ready when the Workspace runs
+           itself; ``ws_lint_draft`` reports a missing policy.
   STEP J. If at least one goal exists → ``ws_set_evaluation`` with a
           scorecard mapping each goal to its metric.
   STEP K. If the user gave a monthly credit budget or asked to control

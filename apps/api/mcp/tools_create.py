@@ -222,7 +222,10 @@ TOOLS = [
     Tool("update_workspace_draft_fields", "Update Workspace draft fields",
          "Set top-level fields of a draft directly (e.g. name, heartbeat_enabled, "
          "knowledge_attachments approvals) as the setup screen does; only the keys you pass change. "
-         "Returns the updated fields and readiness.",
+         "`strategist` is the planning policy the Workspace's own reviews plan from: business_model "
+         "(model_type, primary_signal, anti_signals), priors (situations to react to and the limits a "
+         "response keeps), do_not_propose, proposal_shape, voice; it replaces the draft's previous "
+         "policy. Returns the updated fields and readiness.",
          update_workspace_draft_fields,
          properties={"draft_id": _DRAFT_ID,
                      "fields": obj("Field values by name, as returned in get_workspace_draft fields.")},

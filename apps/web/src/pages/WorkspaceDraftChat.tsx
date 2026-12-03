@@ -299,6 +299,7 @@ const DRAFT_STEP_KEYS: Record<string, string> = {
   ws_set_autonomy: "operating",
   ws_set_budget: "operating",
   ws_set_evaluation: "operating",
+  ws_set_planning_policy: "operating",
 };
 
 function _draftStepKey(name: string): string {

@@ -700,7 +700,11 @@ def runtime_strategist_template_block(ctx: Any) -> str:
     lines: list[str] = []
 
     business_model = tpl.get("business_model")
-    if isinstance(business_model, dict) and business_model:
+    if isinstance(business_model, str) and business_model.strip():
+        # Blueprints and the Architect may state it as one sentence.
+        lines.append("# Business model for this workspace")
+        lines.append(f"- {business_model.strip()}")
+    elif isinstance(business_model, dict) and business_model:
         lines.append("# Business model for this workspace")
         if business_model.get("model_type"):
             lines.append(f"- Type: {business_model['model_type']}")
@@ -761,6 +765,8 @@ def runtime_strategist_template_block(ctx: Any) -> str:
             lines.append(f"- {item}")
 
     voice = tpl.get("voice")
+    if isinstance(voice, str) and voice.strip():
+        voice = {"style": voice.strip()}
     if isinstance(voice, dict) and voice:
         if lines:
             lines.append("")

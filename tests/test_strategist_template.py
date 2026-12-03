@@ -467,6 +467,17 @@ def test_format_template_business_model_block():
     assert "weekly" in out
 
 
+def test_format_template_renders_a_business_model_and_voice_written_as_one_sentence():
+    # Most built-in Blueprints state the business model as a sentence; it was dropped.
+    ctx = _StubCtx(strategist_template={
+        "business_model": "On-demand creative production with retained sources and versions.",
+        "voice": "Plain words, one line per task.",
+    })
+    out = _format_strategist_template(ctx)
+    assert "On-demand creative production with retained sources and versions." in out
+    assert "Plain words, one line per task." in out
+
+
 def test_format_template_business_model_accepts_blueprint_metric_aliases():
     ctx = _StubCtx(
         strategist_template={

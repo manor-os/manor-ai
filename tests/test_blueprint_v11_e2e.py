@@ -1666,7 +1666,9 @@ async def test_v11_strategist_template_installs(
                     },
                 },
                 "proposal_shape": {"max_tasks_per_cycle": 3},
+                "priors": ["Prefer useful posts over an activity count"],
                 "do_not_propose": ["No mass DMs"],
+                "voice": {"style": "Plain words", "examples": ["Here is what changed."]},
                 "use_goals": False,
                 "evaluation_rubric": {
                     "weights": {"goal_impact": 0.5, "cost_efficiency": 0.5},
@@ -1708,7 +1710,9 @@ async def test_v11_strategist_template_installs(
     assert strat["trigger_conditions"]["skip_if_any"] == ["budget_remaining_pct < 10"]
     assert strat["business_model"]["model_type"] == "social_growth"
     assert strat["proposal_shape"]["max_tasks_per_cycle"] == 3
+    assert strat["priors"] == payload["recipe"]["strategist"]["priors"]
     assert strat["do_not_propose"] == ["No mass DMs"]
+    assert strat["voice"] == payload["recipe"]["strategist"]["voice"]
     assert strat["use_goals"] is False
 
     exported = await export_workspace(

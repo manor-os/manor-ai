@@ -925,6 +925,10 @@ def apply_public_field_updates(
     previous_fields = dict(draft.fields or {})
     fields = dict(previous_fields)
     fields.update(updates)
+    if "strategist" in updates:
+        from packages.core.strategist.planning_policy import normalize_planning_policy
+
+        fields["strategist"] = normalize_planning_policy(updates["strategist"])
     if (
         WORKSPACE_DRAFT_SCHEMA_VERSION_FIELD in fields
         or CREATION_PREFERENCES_FIELD in fields
