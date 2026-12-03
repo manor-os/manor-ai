@@ -373,7 +373,8 @@ def test_what_a_person_reads_names_no_codes_or_record_ids():
     """Staging 2026-11-04: "Review finished Word 01M6G400…; separate briefing 01M6G44T…"."""
     from types import SimpleNamespace
 
-    from packages.core.attention.watchers.needs_input import _one_line, _workflow_label
+    from packages.core.attention.watchers.needs_input import _one_line
+    from packages.core.services.workflow_run_control import workflow_label as _workflow_label
     from packages.core.services.hitl_reminders import summary
 
     doc, other = "01M6G400TE4HC7SYSQ3N8DH2SM", "01M6G44TYT11C1WB2NTKHQAB50"

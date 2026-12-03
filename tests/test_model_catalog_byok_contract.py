@@ -31,11 +31,10 @@ def test_byok_support_does_not_replace_product_catalog_model_ids():
 
     assert {
         "moonshotai/kimi-k3",
-        "moonshotai/kimi-k2.6",
-        "qwen/qwen3.8-max",
+        "qwen/qwen4-max",
         "qwen/qwen3.7-flash",
     }.issubset(primary_ids)
-    assert {"qwen/qwen3.7-flash", "openai/gpt-4.1-mini"}.issubset(worker_ids)
+    assert {"qwen/qwen3.7-flash", "openai/gpt-6-luna"}.issubset(worker_ids)
     assert not any(model.startswith("alibaba/") for model in primary_ids | worker_ids)
 
 

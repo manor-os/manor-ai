@@ -145,11 +145,13 @@ async def test_main_chat_child_write_passes_the_identity_gate_and_is_logged(
 
 
 @pytest.mark.asyncio
-async def test_main_chat_child_approval_holds_the_write_until_granted_and_once(
+async def test_main_chat_child_approval_holds_the_output_until_granted_and_once(
     client: AsyncClient, db_session, monkeypatch, tmp_path,
 ) -> None:
     from packages.core.governance.approvals import grant_approval
+    from packages.core.models.document import Document
     from packages.core.models.hitl_request import HitlRequest
+    from packages.core.services.document_service import get_document
 
     async def ask_before_file_writes(headers, workspace):
         draft = await client.post(
@@ -172,20 +174,33 @@ async def test_main_chat_child_approval_holds_the_write_until_granted_and_once(
 
     paused = await child.delegate(prompt="Do the write.")
     assert paused["error"] == "approval_required", paused
-    assert not list(tmp_path.rglob("child.md")), paused
     token = paused["approval_token"]
-
     request = await db_session.get(HitlRequest, token)
+    # The child creates its review material once, held outside ordinary
+    # Knowledge reads until the person approves those exact files.
+    [review_file] = paused["hitl"]["review"]["files"]
+    held = await db_session.get(Document, review_file["document_id"])
+    assert held.is_trashed and held.trashed_by == f"approval:{token}"
+    assert await get_document(db_session, held.id, request.entity_id) is None
+    [path] = tmp_path.rglob("child.md")
+    original_inode = path.stat().st_ino
+    assert path.read_text() == "From the child"
+
     await grant_approval(db_session, request, by_user_id=child.user_id, via="chat")
     await db_session.commit()
 
     resumed = await child.delegate(approval_token=token)
     assert resumed["status"] == "completed", resumed
     assert [path.read_text() for path in tmp_path.rglob("child.md")] == ["From the child"]
+    await db_session.refresh(held)
+    assert not held.is_trashed and held.trashed_by is None
+    assert (await get_document(db_session, held.id, request.entity_id)).id == held.id
+    assert path.stat().st_ino == original_inode
 
     replayed = await child.delegate(approval_token=token)
     assert replayed["error"] == "delegated_approval_resume_rejected", replayed
     assert len(list(tmp_path.rglob("child.md"))) == 1
+    assert path.stat().st_ino == original_inode
 
 
 @pytest.mark.asyncio

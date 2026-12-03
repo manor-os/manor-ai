@@ -61,10 +61,30 @@ def test_operating_rules_reach_the_chat_summary_as_bounded_instructions() -> Non
     ])
 
     assert block.startswith("Operating rules (4)")
-    assert "- English only: Write every deliverable in English." in block
+    assert "- English only (guidance): Write every deliverable in English." in block
     assert "x" * 2000 + " ..." in block and "x" * 2001 not in block
     assert "Dropped" not in block and "search rules with manor(action='workspace')" in block
-    assert len(block) < 5200
+    assert len(block) < 5600
+
+
+def test_a_notice_rule_is_guidance_and_never_a_reason_to_refuse_work() -> None:
+    # Live 2026-11-20: Manor AI took over a read-only LinkedIn review, then read
+    # the Workspace's archive-only notice as a boundary and refused it.
+    block = _operating_rules_block([
+        {"rule_key": "internal_manual_records_only", "rule_type": "notice", "severity": "warn",
+         "description": "Internal Manor records archive only."},
+        {"rule_key": "no_publishing", "rule_type": "deny", "description": "Never publish externally."},
+        {"rule_key": "ask_before_email", "rule_type": "approval_required", "description": "Ask before sending email."},
+    ])
+
+    assert "- internal_manual_records_only (guidance): Internal Manor records archive only." in block
+    assert "never refuse or stop work a person asked for because of one" in block
+    # Enforced rules read as rules: the runtime gates them before tools run.
+    assert "- no_publishing: Never publish externally." in block
+    assert "- ask_before_email: Ask before sending email." in block
+    # Only enforced rules: no guidance note.
+    assert "(guidance)" not in _operating_rules_block([block_rule := {"rule_type": "deny", "description": "No."}])
+    assert block_rule["rule_type"] == "deny"
 
 
 @pytest.mark.asyncio
@@ -79,7 +99,7 @@ async def test_rules_text_reads_the_live_rules_uncached(db_session) -> None:
     )
     db_session.add(workspace)
     await db_session.flush()
-    assert "- English only: Write in English." in await rules_text(db_session, workspace.id, entity_id)
+    assert "- English only (guidance): Write in English." in await rules_text(db_session, workspace.id, entity_id)
 
     workspace.operating_model = {"rules": []}
     await db_session.flush()
@@ -284,3 +304,39 @@ async def test_human_queue_answers_are_visible_in_summary_and_search(db_session)
         query="playlist pitching",
     )
     assert "Alex Chen" not in miss
+
+
+@pytest.mark.asyncio
+async def test_work_outside_the_chat_sees_what_people_last_asked_for(db_session) -> None:
+    """A check running beside the chat paused a campaign the owner had just ordered."""
+    from packages.core.ai.runtime.context_blocks import _owner_latest_words_block
+    from packages.core.ai.runtime.requests import AIRuntimeRequest
+    from packages.core.ai.runtime.surfaces import ChatSurface
+    from packages.core.models.task import Conversation, Message
+
+    entity_id = generate_ulid()
+    workspace_id = generate_ulid()
+    chat = Conversation(entity_id=entity_id, workspace_id=workspace_id, channel="workspace", scope="workspace_main")
+    delegation = Conversation(entity_id=entity_id, workspace_id=workspace_id)
+    db_session.add_all([chat, delegation])
+    await db_session.flush()
+    db_session.add_all([
+        Message(conversation_id=chat.id, role="user", author_kind="user", content="Launch the 10% offer, just send it."),
+        Message(conversation_id=chat.id, role="assistant", author_kind="agent", content="Scheduled."),
+        Message(conversation_id=delegation.id, role="user", author_kind="user", content="Check marketing."),
+    ])
+    await db_session.flush()
+
+    def request(surface, conversation_id):
+        return AIRuntimeRequest(
+            surface=surface, entity_id=entity_id, workspace_id=workspace_id, conversation_id=conversation_id,
+        )
+
+    block = await _owner_latest_words_block(db_session, request(ChatSurface.WORKSPACE_CHAT, delegation.id))
+    assert block is not None
+    assert "Launch the 10% offer, just send it." in block.content
+    assert "Scheduled." not in block.content and "Check marketing." not in block.content
+    assert "Do not pause, cancel or undo" in block.content
+    # The chat already holds them; a customer never sees them.
+    assert await _owner_latest_words_block(db_session, request(ChatSurface.WORKSPACE_CHAT, chat.id)) is None
+    assert await _owner_latest_words_block(db_session, request(ChatSurface.PUBLIC_CUSTOMER_CHAT, None)) is None

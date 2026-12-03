@@ -84,6 +84,13 @@ def test_publication_receipt_does_not_promote_unverified_provider_success():
             payload={"text": "hello"},
             observed_at=NOW,
         )
+    accepted = normalize_publication_receipt(
+        _verified_receipt(verification_status="unverified", published_at=None),
+        payload={"text": "hello"}, require_verified=False, observed_at=NOW,
+    )
+    assert accepted["external_id"] == "urn:li:share:123"
+    assert accepted["published_at"] is None
+    assert accepted["verified_at"] is None
 
 
 def test_verified_publication_requires_external_identity():

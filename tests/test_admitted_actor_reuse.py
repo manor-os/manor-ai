@@ -135,6 +135,69 @@ async def test_staff_assignment_is_read_once_until_a_write(client, db_session, m
 
 
 @pytest.mark.asyncio
+async def test_workspace_checks_share_one_live_read_until_a_write_or_lock(client, db_session, monkeypatch):
+    from sqlalchemy import event
+
+    from packages.core.models.workspace import Workspace
+    from packages.core.services import workspace_access
+
+    credential, workspace_id = await _admitted_reader(client, db_session, "actorworkspace")
+    statements: list[str] = []
+
+    def count(conn, cursor, statement, parameters, context, executemany):
+        if "FROM workspaces" in statement:
+            statements.append(statement)
+
+    engine = db_session.bind.sync_engine
+    event.listen(engine, "before_cursor_execute", count)
+    try:
+        checks = lambda: (  # noqa: E731
+            workspace_access.user_can_read_workspace_id(
+                db_session, workspace_id=workspace_id, entity_id=credential.entity_id,
+                user_id=credential.user_id, role="owner",
+            ),
+            workspace_access.user_can_write_workspace_artifacts(
+                db_session, workspace_id=workspace_id, user_id=credential.user_id, entity_role="owner",
+            ),
+            workspace_access.user_can_manage_workspace(
+                db_session, workspace_id=workspace_id, user_id=credential.user_id, entity_role="owner",
+            ),
+        )
+        assert [await check for check in checks()] == [True, True, True]
+        assert len(statements) == 1
+
+        # A locking read freezes the row to decide again: the next check reads it.
+        await db_session.execute(select(Workspace.id).where(Workspace.id == workspace_id).with_for_update())
+        statements.clear()
+        assert await checks()[0]
+        assert len(statements) == 1
+
+        # A write drops the remembered answer: a deleted Workspace is no longer readable.
+        await db_session.execute(
+            update(Workspace).where(Workspace.id == workspace_id).values(deleted_at=datetime.now(timezone.utc)),
+        )
+        assert [await check for check in checks()] == [False, False, False]
+    finally:
+        event.remove(engine, "before_cursor_execute", count)
+
+
+@pytest.mark.asyncio
+async def test_workspace_read_gate_takes_tenant_wide_access_from_the_admitted_actor(
+    client, db_session, monkeypatch,
+):
+    from packages.core import permissions
+
+    credential, workspace_id = await _admitted_reader(client, db_session, "actorreadall")
+    staff_reads = AsyncMock(side_effect=AssertionError("Staff role read again"))
+    monkeypatch.setattr(permissions, "_read_staff_role_assignment", staff_reads)
+
+    assert await ResourcePermissionGate.authorize_workspace_read(
+        db_session, credential=credential, workspace_id=workspace_id,
+    ) is not None
+    staff_reads.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_staff_assignment_outside_an_admitted_request_is_always_read(client, db_session, monkeypatch):
     from packages.core import permissions
 
