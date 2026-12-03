@@ -39,6 +39,26 @@ It is the same package laid out for git: changes to different components, or
 to different paragraphs of one prompt, merge cleanly. Pack it for any tool
 that takes an upload with `tar -czf blueprint.manor -C blueprint .`.
 
+## Deploying every push
+
+A GitHub repository holding the Blueprint (any of the layouts above; a
+private one is read with the linking person's GitHub connection)
+can deploy itself: `link_workspace_repository` with the repository's address
+(or a branch or folder address) deploys the newest commit and adds the push
+webhook on GitHub with the linking person's GitHub connection
+(`repository.hook.managed`); from then on each push to that branch deploys as
+soon as GitHub signals it. When `repository.hook.problem` is set instead
+(`github_not_connected`, `not_admin`, `address_not_public`; `repository_archived`
+means the repository is read-only on GitHub: link a live one), have the user
+connect a GitHub account that administers the repository and call
+`set_workspace_repository_auto` with `auto: true`, or have the owner add
+`repository.hook`'s url and secret once on GitHub (Settings → Webhooks,
+application/json, push events). Nothing polls GitHub, and no key or workflow
+file goes in the repository. When the same folder also has a Dockerfile (or a plain Node or
+Python app), each commit builds and releases the server first, and the
+Blueprint deployed with it carries that server. `get_workspace_repository`
+shows each deploy's steps and why one stopped.
+
 ## Moving files
 
 Payloads are large (up to megabytes), so they travel through short-lived
