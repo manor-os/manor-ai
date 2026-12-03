@@ -92,6 +92,8 @@ CELERY_BUILTIN_TASK_QUEUES: dict[str, CeleryQueue] = {
 # heavy workers, so a tick queued under the old route is still run there.
 
 TASK_QUEUES: dict[str, CeleryQueue] = {
+    "delivery.sync_sweep": CeleryQueue.CONTROL,
+    "delivery.apply_update": CeleryQueue.HEAVY,
     # ── control plane: short, bounded, must run on schedule ──────────
     "packages.core.tasks.ai_tasks.cleanup_expired_leases": CeleryQueue.CONTROL,
     "packages.core.tasks.ai_tasks.budget_monthly_reset": CeleryQueue.CONTROL,
@@ -149,6 +151,8 @@ TASK_QUEUES: dict[str, CeleryQueue] = {
     "workspace_draft.recover_turns": CeleryQueue.CONTROL,
     # A recovered Architect turn: user-facing, minutes long, like a Chat turn.
     "workspace_draft.resume_turn": CeleryQueue.INTERACTIVE,
+    # A built draft's Workflows tried before its Workspace is created: its creator is waiting.
+    "workspace_draft.try_workflows": CeleryQueue.INTERACTIVE,
 
     # ── heavy: unbounded duration, user-visible execution ────────────
     "packages.core.tasks.ai_tasks.run_agent_task": CeleryQueue.HEAVY,
@@ -166,16 +170,28 @@ TASK_QUEUES: dict[str, CeleryQueue] = {
     "memory.entity_chat_extraction_sweep": CeleryQueue.HEAVY,
     # Model calls consolidating each entity's earlier memory, once.
     "memory.migrate_layers": CeleryQueue.HEAVY,
+    # Batched reads of each entity's past review decisions, once.
+    "documents.backfill_reviews": CeleryQueue.HEAVY,
+    # One model call merging a memory file that outgrew its prompt limit.
+    "memory.tidy_layer": CeleryQueue.HEAVY,
     "learning.apply_candidate": CeleryQueue.HEAVY,
     "embeddings.batch_index": CeleryQueue.HEAVY,
     # One model call (+ ffmpeg for video/audio) per uploaded media file.
     "knowledge.analyze_media": CeleryQueue.HEAVY,
     # A few model calls translating a Workspace's labels after an edit.
     "workspace.translate_text": CeleryQueue.HEAVY,
+    # One image on the account's image model when a Workspace with no picture is created.
+    "workspace.generate_cover": CeleryQueue.HEAVY,
+    "workspace.server_build": CeleryQueue.HEAVY,
+    # A rehearsal and a start on a server machine: minutes, like a build.
+    "workspace.server_release": CeleryQueue.HEAVY,
+    "workspace.repository_deploy": CeleryQueue.HEAVY,
     # Two searches and one small model call per person, at most daily.
     "workspace.refresh_recommendations": CeleryQueue.HEAVY,
     "embeddings.sweep_pending": CeleryQueue.HEAVY,
     "media.cleanup_media_references": CeleryQueue.HEAVY,
+    # Deletes the object-storage records of full-record runs past their 7 days.
+    "workflow.purge_expired_captures": CeleryQueue.HEAVY,
     # PIL or ffmpeg once per new media file version (signed display URLs).
     "media.generate_display_variants": CeleryQueue.HEAVY,
     "media.backfill_display_variants": CeleryQueue.HEAVY,
@@ -198,9 +214,15 @@ TASK_QUEUES: dict[str, CeleryQueue] = {
     "integrations.deliver_incident_notices": CeleryQueue.HEAVY,
     "workspace.digest_sweep": CeleryQueue.HEAVY,
     "workspace.attention_sweep": CeleryQueue.HEAVY,
+    "automation.platform_recovery": CeleryQueue.HEAVY,
+    "automation.stale_work_sweep": CeleryQueue.HEAVY,
     "calendar.reconcile_booking_metadata": CeleryQueue.HEAVY,
     "maintenance.cleanup_ai_edit_sessions": CeleryQueue.HEAVY,
     "maintenance.cleanup_chat_uploads": CeleryQueue.HEAVY,
+    "maintenance.cleanup_knowledge_temp": CeleryQueue.HEAVY,
+    "maintenance.cleanup_work_artifacts": CeleryQueue.HEAVY,
+    "maintenance.settle_staged_approval_outputs": CeleryQueue.HEAVY,
+    "maintenance.sweep_approval_blobs": CeleryQueue.HEAVY,
     "maintenance.cleanup_document_upload_recovery": CeleryQueue.HEAVY,
     "maintenance.recover_runtime_file_commits": CeleryQueue.HEAVY,
     "maintenance.repair_missing_document_files": CeleryQueue.HEAVY,

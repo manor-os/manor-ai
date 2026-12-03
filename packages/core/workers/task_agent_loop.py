@@ -21,6 +21,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
@@ -28,6 +29,7 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
 
+from packages.core.ai.chat_logger import TASK_TOOL_CALL_SOURCE
 from packages.core.ai.context import build_agent_context
 from packages.core.ai.runtime.billing import runtime_durable_loop_billing
 from packages.core.ai.runtime.envelope import RuntimeEnvelope
@@ -55,6 +57,7 @@ from packages.core.ai.runtime.workspace_delegation_actions import (
 from packages.core.constants.task import TaskLogType, TaskStatus
 from packages.core.constants.task_actors import TaskActor
 from packages.core.database import create_worker_session
+from packages.core.execution_scope import use_scope
 from packages.core.models.base import generate_ulid
 from packages.core.models.task import Task
 from packages.core.models.task_coordinator import (
@@ -97,6 +100,7 @@ from packages.core.services.task_agent_loop_state import (
     INSPECTION_KEY,
     NON_SUBMIT_RETRIES_KEY,
     POSTED_WORK_KEY,
+    ROLE_HANDOFF_KEY,
     TASK_COMPLETION_KEY,
     TASK_LOOP_EPHEMERAL_STATE_KEYS,
     TASK_PLAN_KEY,
@@ -107,9 +111,12 @@ from packages.core.services.task_agent_loop_state import (
 )
 from packages.core.services.task_platform_block import (
     BLOCKED_BY_AGENT,
+    BLOCKED_BY_PERSON,
     BLOCKED_BY_PLATFORM,
-    TASK_PLATFORM_BLOCK_MESSAGE,
+    BLOCKED_BY_SYSTEM,
+    TASK_BLOCK_CLASSES,
     report_task_platform_block,
+    task_block_message,
 )
 from packages.core.services.task_run_journal import append_run_journal, terminal_payload
 from packages.core.services.task_service import add_task_log
@@ -119,12 +126,15 @@ from packages.core.workers import task_run_host
 from packages.core.workers import task_agent_loop_waits as waits
 from packages.core.workers.task_loop_host import DurableRunWrites, TaskLoopHost
 from packages.core.workers.task_agent_loop_completion import (
+    OUT_OF_ROLE_DO_IT_YOURSELF,
+    OUT_OF_ROLE_NOT_DELEGATED,
     acceptance_exceptions,
     acceptance_problems,
     delivered_files,
     delivery_problems,
     describe_unconfirmed,
     describe_unconfirmed_effect,
+    durable_delegation_started,
     has_verified_delivery,
     effect_label,
     inspection_problems,
@@ -181,6 +191,9 @@ _LABEL = "Task agent loop"
 
 UPDATE_TASK_PLAN_TOOL_NAME = "update_task_plan"
 COMPLETE_TASK_TOOL_NAME = "complete_task"
+#: What a blocked report says stops the Task (complete_task ``blocked_on``).
+BLOCKED_ON_OTHER_ROLE = "other_role"
+BLOCKED_ON_VALUES = ("person", "system", "capability", BLOCKED_ON_OTHER_ROLE)
 _TASK_SUBMITTED_STOP_REASON = "task_submitted"
 # A parked RuntimeAgentCheckpoint: the next wake resumes at its pending call.
 RUNTIME_CHECKPOINT_KEY = "runtime_checkpoint"
@@ -197,6 +210,9 @@ _DELIVERABLE_MAX_CHARS = 500
 _MAX_ACCEPTANCE = 50
 _CRITERION_MAX_CHARS = 500
 _EVIDENCE_MAX_CHARS = 1000
+_MAX_FOLLOW_UP = 5
+_FOLLOW_UP_MAX_CHARS = 300
+_FOLLOW_UP_ABOUT_MAX_CHARS = 80
 # A declared structured result (``details["result_schema"]``), serialized.
 _RESULT_MAX_CHARS = 64_000
 RESULT_SCHEMA_KEY = "result_schema"
@@ -269,6 +285,10 @@ COMPLETE_TASK_TOOL = {
             "outcome=blocked means no usable deliverable could "
             "be produced, or the Task cannot go on without input, material, permission or "
             "a decision from someone; blocked_reason names what is needed and from whom. "
+            "blocked_on says who can unblock it: person when only someone can supply what "
+            "is needed, system when a tool, service or the environment failed (an error, a "
+            "timeout, no space, an outage) and trying again later can succeed; a system "
+            "block is retried automatically and nobody is asked. "
             "This is the only way to end the Task."
         ),
         "parameters": {
@@ -277,7 +297,11 @@ COMPLETE_TASK_TOOL = {
                 "outcome": {"type": "string", "enum": ["completed", "blocked"]},
                 "summary": {
                     "type": "string",
-                    "description": "What was delivered, for the person who asked.",
+                    "description": (
+                        "What was delivered, for the person who asked, in plain sentences "
+                        "(not JSON, no field names like next_check). Text they will use as it is (drafts, a reply, a list) "
+                        "goes here in full, not described."
+                    ),
                 },
                 "deliverables": {
                     "type": "array",
@@ -323,6 +347,49 @@ COMPLETE_TASK_TOOL = {
                         "Required when outcome is blocked: what is needed to go on, and from "
                         "whom (the user, an approver, an outside party)."
                     ),
+                },
+                "blocked_on": {
+                    "type": "string",
+                    "enum": list(BLOCKED_ON_VALUES),
+                    "description": (
+                        "Required with outcome=blocked, what stops the Task: person = input, material, "
+                        "permission or a decision from someone; system = a technical failure "
+                        "a later attempt can get past; capability = a tool or access "
+                        "you could neither acquire nor reach through a delegated agent; "
+                        "other_role = the work belongs to another Agent's role, no "
+                        "Workspace agent could take it and you could not do it yourself."
+                    ),
+                },
+                "follow_up": {
+                    "type": "array",
+                    "description": (
+                        "What you saw that needs a decision or work beyond this Task, in the "
+                        "records or outside them (a competitor's move, a new rule, a shift in demand). Each one "
+                        "is handed to the Workspace to decide on now, not at its next review."
+                    ),
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "what": {
+                                "type": "string",
+                                "description": "What you saw and what you would do about it, in one or two sentences.",
+                            },
+                            "urgent": {
+                                "type": "boolean",
+                                "description": "true when waiting until tomorrow causes real loss.",
+                            },
+                            "about": {
+                                "type": "string",
+                                "description": (
+                                    "The id of the record it is about in the connected system (a "
+                                    "ticket, an item, a post), so a later check that finds the same "
+                                    "thing is known to repeat it. Omit when there is none."
+                                ),
+                            },
+                        },
+                        "required": ["what", "urgent"],
+                        "additionalProperties": False,
+                    },
                 },
             },
             "required": ["outcome", "summary", "deliverables", "acceptance"],
@@ -485,10 +552,16 @@ def task_runtime_metadata(task: Any) -> dict[str, Any] | None:
     """
 
     details = getattr(task, "details", None)
-    authorization = details.get("proposal_external_authorization") if isinstance(details, dict) else None
-    if not isinstance(authorization, dict):
+    if not isinstance(details, dict):
         return None
-    return {"proposal_external_authorization": dict(authorization)}
+    metadata: dict[str, Any] = {}
+    authorization = details.get("proposal_external_authorization")
+    if isinstance(authorization, dict):
+        metadata["proposal_external_authorization"] = dict(authorization)
+    if isinstance(details.get("request_locale"), str):
+        # The language the person asked in; the run writes in it.
+        metadata["request_locale"] = details["request_locale"]
+    return metadata or None
 
 
 _MAX_PREDECESSORS = 10
@@ -550,9 +623,18 @@ def _task_section(
     work_line = (
         "- Do the work yourself with your tools, or hand parts to Workspace agents "
         "with delegate_to_agent. A delegated agent does not see this Task: give it "
-        "the goal, inputs and constraints, then check what it returns."
+        "the goal, inputs and constraints, then check what it returns.\n"
+        "- Your Agent instructions describe your role. When this Task, or part of it, "
+        "falls outside that role (even where they say to stay in your lane or defer "
+        "other requests), that is not a reason to stop: delegate that part with "
+        "delegate_to_agent to the Workspace agent whose role fits, and deliver its "
+        "result here. When no Workspace agent's role fits, hand it to \"Manor AI (takes "
+        "over)\" (\"Manor AI\" only reviews) or do it yourself: your role is your focus, "
+        "not a limit on what you may do for a Task you own."
         if can_delegate
-        else "- Do the work yourself with your tools."
+        else "- Do the work yourself with your tools. Your Agent instructions describe your "
+        "role; work outside it is still yours to do for a Task you own, even where they "
+        "say to stay in your lane or defer other requests."
     )
     if can_delegate and durable_delegation:
         work_line += (
@@ -563,11 +645,16 @@ def _task_section(
             "approval stops and reports what it needed; ask or decide it here."
         )
     if required_skills:
+        # Local run 2026-11-28: a setup Task loaded its Skill, saved one file of
+        # the eight it lists and finished; its title said "profile".
         work_line += (
-            "\n- This Task requires the Skill(s) "
+            "\n- This Task carries out the Skill(s) "
             + ", ".join(f"`{ref}`" for ref in required_skills)
-            + ": run each with invoke_skill. The tools they declare that you may use are "
-            "already loaded in this loop; use them directly instead of searching for them."
+            + ": run each with invoke_skill. The Skill's steps are this Task's scope: every step "
+            "it lists is an acceptance criterion, whatever the title or brief names. The Task is "
+            "done when each step is done, or recorded as blocked with what it waits for; a part "
+            "done is not the whole. The tools they declare that you may use are already loaded "
+            "in this loop; use them directly instead of searching for them."
         )
     create_task_line = (
         "- create_task creates a separate Task that is not part of this run and does no "
@@ -593,7 +680,10 @@ def _task_section(
         "last change, wait for media jobs and delegated agents to finish, and never "
         "report completed over a tool call whose effect you could not confirm. A sent "
         "message, an external link or a record is not a deliverable file: describe it "
-        "in summary or in the acceptance evidence.\n"
+        "in summary or in the acceptance evidence. Text the person will use as it is "
+        "(drafts, a reply, a script, a list) is the delivery itself: put it word for word "
+        "in summary, or in a Document when it is long. Saying it was written is not "
+        "delivering it.\n"
         "- Delivered work whose check falls short on a criterion (not met, or you could not "
         "verify it) is still a delivery: report outcome=completed with that criterion "
         "met=false and the evidence; the person sees it as an exception. Report "
@@ -604,6 +694,14 @@ def _task_section(
         "scheduled time, an update), call wait_until; to wait for media jobs, call "
         "wait_media_jobs. Either pauses the Task without holding a worker and it "
         "continues here when the wait ends.\n"
+        "- When the work is to check on the business, the areas the brief names are where "
+        "to start, not the whole check: also look at what else the connected systems hold "
+        "that this Workspace is responsible for (its description and rules say what) and "
+        "that changes from day to day, and deal with what you find the same way. What "
+        "happens around the business counts too (a competitor's offer, what customers are "
+        "saying, a supplier's new price). Do what the rules let you do; anything that "
+        "needs a decision or work beyond this Task goes in complete_task's follow_up, marked "
+        "urgent when it cannot wait until tomorrow, so the Workspace decides on it now.\n"
         "- Decide every detail you reasonably can yourself: infer it, check it with "
         "your tools, or choose a sensible default and say so. Only when the Task truly "
         "cannot continue without a fact, decision or material that only the user can "
@@ -612,6 +710,10 @@ def _task_section(
         "answer. An internal Manor error (a tool result with internal_error) is never a "
         "question for the user: if no other call gets past it, finish with "
         "complete_task(outcome=blocked) naming it.\n"
+        "- When you hold a step back until something is true (the service fixed, the stock "
+        "confirmed), that condition becomes part of this work: make it true yourself when "
+        "your tools and the rules allow, otherwise ask whoever can decide it. Never finish "
+        "with a step held back on a condition nobody owns.\n"
         "- Some actions need a person's approval first. The Task then pauses until they "
         "decide and continues here: an approved action runs, a rejected one did not run "
         "and must not be retried.\n"
@@ -726,6 +828,20 @@ def cap_submission(submission: dict[str, Any]) -> dict[str, Any]:
         })
     if _text(submission.get("blocked_reason")):
         capped["blocked_reason"] = _cap(submission.get("blocked_reason"), _SUMMARY_MAX_CHARS)
+    if submission.get("blocked_on") in BLOCKED_ON_VALUES:
+        capped["blocked_on"] = submission["blocked_on"]
+    follow_up = submission.get("follow_up")
+    findings = [
+        {
+            "what": _cap(item.get("what"), _FOLLOW_UP_MAX_CHARS),
+            "urgent": item.get("urgent") is True,
+            **({"about": _cap(item.get("about"), _FOLLOW_UP_ABOUT_MAX_CHARS)} if _text(item.get("about")) else {}),
+        }
+        for item in (follow_up if isinstance(follow_up, list) else [])
+        if isinstance(item, dict) and _text(item.get("what"))
+    ][:_MAX_FOLLOW_UP]
+    if findings:
+        capped["follow_up"] = findings
     result = submission.get("result")
     if isinstance(result, dict) and _result_size(result) <= _RESULT_MAX_CHARS:
         capped["result"] = copy.deepcopy(result)
@@ -749,6 +865,39 @@ def task_result_schema(task: Any) -> dict[str, Any] | None:
     return copy.deepcopy(schema) if isinstance(schema, dict) and schema else None
 
 
+#: How often a completion is refused for a result that does not match the
+#: Task's Expected output before the run may complete without it.
+_EXPECTED_RESULT_REFUSALS = 2
+
+
+def task_expected_result_schema(task: Any) -> dict[str, Any] | None:
+    """The object schema of a Task's ``expected_output``, if it is one.
+
+    The Strategist writes ``expected_output`` as a JSON Schema the Task agent
+    works to (plus the ``deliverables`` it lists). The brief shows it, so the
+    run needs a way to hand back that object: ``complete_task`` takes it as
+    ``result``. Unlike a declared ``result_schema`` it is not required, since
+    no settlement reads it; a mismatching result is refused a bounded number
+    of times, so a schema the run cannot satisfy never traps it.
+    """
+
+    expected = getattr(task, "expected_output", None)
+    if not isinstance(expected, dict):
+        return None
+    schema = {key: value for key, value in expected.items() if key != "deliverables"}
+    properties = schema.get("properties")
+    if schema.get("type") != "object" or not isinstance(properties, dict) or not properties:
+        return None
+    from jsonschema import Draft202012Validator
+    from jsonschema.exceptions import SchemaError
+
+    try:
+        Draft202012Validator.check_schema(schema)
+    except SchemaError:
+        return None
+    return copy.deepcopy(schema)
+
+
 # Schema keywords not every provider accepts in a function's parameters. The
 # advertised schema drops them; the host still validates the full schema.
 _UNPORTABLE_SCHEMA_KEYS = frozenset({"allOf", "anyOf", "oneOf", "not", "if", "then", "else"})
@@ -762,19 +911,31 @@ def _portable_schema(value: Any) -> Any:
     return value
 
 
-def _complete_task_tool(result_schema: dict[str, Any] | None) -> dict[str, Any]:
+def _complete_task_tool(
+    result_schema: dict[str, Any] | None,
+    expected_schema: dict[str, Any] | None = None,
+) -> dict[str, Any]:
     tool = copy.deepcopy(COMPLETE_TASK_TOOL)
-    if result_schema is None:
-        return tool
     function = tool["function"]
-    function["description"] += (
-        " This Task declares a structured result: with outcome=completed, pass it as "
-        "result, exactly matching its schema."
-    )
-    function["parameters"]["properties"]["result"] = {
-        **_portable_schema(result_schema),
-        "description": "The Task's structured result (required when outcome is completed).",
-    }
+    if result_schema is not None:
+        function["description"] += (
+            " This Task declares a structured result: with outcome=completed, pass it as "
+            "result, exactly matching its schema."
+        )
+        function["parameters"]["properties"]["result"] = {
+            **_portable_schema(result_schema),
+            "description": "The Task's structured result (required when outcome is completed).",
+        }
+    elif expected_schema is not None:
+        function["description"] += (
+            " The brief's Expected output describes a structured result: with "
+            "outcome=completed, pass it as result, matching that schema. Fields the brief "
+            "asks you to return go there, not in the summary."
+        )
+        function["parameters"]["properties"]["result"] = {
+            **_portable_schema(expected_schema),
+            "description": "The structured result the brief's Expected output describes.",
+        }
     return tool
 
 
@@ -802,15 +963,49 @@ def _result_error(result: Any, schema: dict[str, Any]) -> str | None:
     return f"result does not match the Task's result schema at {where}: {first.message}"[:1_000]
 
 
+def _is_json_document(value: Any) -> bool:
+    text = _text(value)
+    if not text or text[0] not in "{[":
+        return False
+    try:
+        return isinstance(json.loads(text), (dict, list))
+    except ValueError:
+        return False
+
+
+#: A line that opens with a field name (``source_evidence:``, ``## next_check｜``).
+_FIELD_LABEL = re.compile(
+    r"(?<![A-Za-z0-9_/.@-])(?:([a-z][a-z0-9]*(?:_[a-z0-9]+)+)\s*[:：|｜]|([a-z][a-z0-9]{2,})｜)"
+)
+
+
+def _field_labels(value: Any) -> list[str]:
+    found = (snake or word for snake, word in _FIELD_LABEL.findall(_text(value) or ""))
+    return list(dict.fromkeys(found))
+
+
 def _parse_submission(
     arguments: dict[str, Any],
     result_schema: dict[str, Any] | None = None,
+    *,
+    expected_schema: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     outcome = _text(arguments.get("outcome"))
     if outcome not in {"completed", "blocked"}:
         return None, "outcome must be completed or blocked."
     if not _text(arguments.get("summary")):
         return None, "summary is required."
+    if _is_json_document(arguments.get("summary")):
+        # The summary is posted to the person as it is.
+        return None, (
+            "summary is shown to the person as it is: write it in plain sentences, not JSON. "
+            "Put structured detail in a delivered file, or in result when complete_task offers it."
+        )
+    if labels := _field_labels(arguments.get("summary")):
+        return None, (
+            f"summary is shown to the person as it is: {', '.join(labels[:3])} are field names, not words "
+            "they use. Write plain headings and sentences."
+        )
     for key in ("deliverables", "acceptance"):
         if arguments.get(key) is not None and not isinstance(arguments.get(key), list):
             return None, f"{key} must be a list"
@@ -826,12 +1021,23 @@ def _parse_submission(
             return None, f"acceptance[{index}] needs criterion, met (boolean) and evidence."
     if outcome == "blocked" and not _text(arguments.get("blocked_reason")):
         return None, "blocked_reason is required when outcome is blocked."
+    if outcome == "blocked" and arguments.get("blocked_on") not in BLOCKED_ON_VALUES:
+        return None, (
+            "blocked_on is required when outcome is blocked: " + ", ".join(BLOCKED_ON_VALUES) + "."
+        )
+    if outcome != "blocked" and "blocked_on" in arguments:
+        arguments = {key: value for key, value in arguments.items() if key != "blocked_on"}
     if result_schema is not None and outcome == "completed":
         error = _result_error(arguments.get("result"), result_schema)
         if error is not None:
             return None, error
-    elif "result" in arguments:
-        # Only a declared result is carried; a blocked report has none.
+    elif "result" in arguments and not (
+        expected_schema is not None
+        and outcome == "completed"
+        and _result_error(arguments.get("result"), expected_schema) is None
+    ):
+        # Only a declared result, or one matching the Expected output, is
+        # carried; a blocked report has none.
         arguments = {key: value for key, value in arguments.items() if key != "result"}
     return cap_submission(arguments), None
 
@@ -993,10 +1199,12 @@ async def _loop_tools(
     conversation_id: str | None = None,
     task_id: str | None = None,
     result_schema: dict[str, Any] | None = None,
+    expected_schema: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], set[str] | None, Any, bool]:
     """The Agent's own tools plus delegation and the two loop controls.
 
-    ``complete_task`` carries the Task's declared result schema, if any.
+    ``complete_task`` carries the Task's declared result schema, if any, else
+    the object schema of its Expected output.
 
     A Workspace Task's scheduled surface normally already carries
     ``delegate_to_agent``. When it does not, it is added for this loop only,
@@ -1074,7 +1282,7 @@ async def _loop_tools(
     tools.extend([
         copy.deepcopy(waits.WAIT_UNTIL_TOOL),
         copy.deepcopy(UPDATE_TASK_PLAN_TOOL),
-        _complete_task_tool(result_schema),
+        _complete_task_tool(result_schema, expected_schema),
     ])
     if allowed is not None:
         allowed.update(loop_tools)
@@ -1120,13 +1328,16 @@ def _resource_poll_delay(value: Any) -> int:
     return max(_RESOURCE_POLL_MIN_SECONDS, min(_RESOURCE_POLL_MAX_SECONDS, seconds))
 
 
+_CREDIT_EXHAUSTED_CODE = "agent_loop_credit_exhausted"
+
+
 def _stop_block(stop_reason: str, *, exhausted_rounds: bool, error: str = "") -> tuple[str, str]:
     """An honest block code for a loop that ended without complete_task."""
 
     preserved = " Its transcript and plan were preserved; no user approval is being requested."
     if stop_reason == "credit_exhausted":
         return (
-            "agent_loop_credit_exhausted",
+            _CREDIT_EXHAUSTED_CODE,
             "The Task agent loop stopped because the account is out of credit." + preserved,
         )
     if stop_reason == "error" and error == "context_budget_exceeded":
@@ -1823,9 +2034,17 @@ async def _terminal_side_effects(
             posted["comment_log_id"] = str(log.id)
 
     async def announce_completion() -> None:
-        from packages.core.models.workspace import AgentSubscription
+        from packages.core.models.workspace import AgentSubscription, Workspace
         from packages.core.services.task_response_language import resolve_task_response_locale
+        from packages.core.services.workspace_autonomy import workspace_speaks_unprompted
         from packages.core.workspace_chat.notifiers import notify_task_completed
+
+        details = task.details if isinstance(task.details, dict) else {}
+        if not task.creator_id and details.get("strategist_review_id"):
+            # Nobody asked for this result: it is news like any review report.
+            workspace = await db.get(Workspace, task.workspace_id)
+            if not workspace_speaks_unprompted(workspace, urgency="fyi"):
+                return
 
         agent_name = (await db.execute(
             select(AgentSubscription.name).where(AgentSubscription.id == subscription_id)
@@ -1916,6 +2135,7 @@ async def _block(
     claim: TaskCoordinatorClaim,
     *,
     code: str,
+    blocked_by: str,
     message: str,
     checkpoint: dict[str, Any],
     details: dict[str, Any] | None = None,
@@ -1923,9 +2143,26 @@ async def _block(
     files: list[dict[str, Any]] | None = None,
     comment: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    """Stop the Task short of done.
+
+    ``blocked_by`` says who lifts the stop (``TASK_BLOCK_CLASSES``): the
+    platform itself, which retries without asking anyone, or a person. Every
+    stop names one, so none is left in front of the customer unrecovered.
+    """
+    if blocked_by not in TASK_BLOCK_CLASSES:
+        raise ValueError(f"unknown Task block class {blocked_by!r}")
+    details = dict(details or {})
+    if blocked_by == BLOCKED_BY_SYSTEM and "platform_reason" not in details:
+        # A technical stop the host decided: the customer reads the same plain
+        # line as for one the agent reported (it will be tried again, nothing
+        # is needed from them); the cause stays for the log and the staff report.
+        details["platform_reason"] = message
+        message = task_block_message(blocked_by, await _task_locale(session_factory, claim.task_id))
     outcome = tool_error_payload(
         tool_name="task_agent_loop", code=code, message=message,
-        details={**(details or {}), "task_id": claim.task_id, "checkpoint_preserved": True},
+        details={
+            **(details or {}), "blocked_by": blocked_by, "task_id": claim.task_id, "checkpoint_preserved": True,
+        },
     )
     if comment is None:
         stop = _host_stop_comment(checkpoint)
@@ -1955,6 +2192,15 @@ async def _block(
     if not written:
         return {"status": "stale", "task_id": claim.task_id}
     return {"status": task_status, "task_id": claim.task_id, "code": code}
+
+
+async def _task_locale(session_factory: Any, task_id: str) -> str:
+    """The language the Task reports in (the one it was asked in, else its member's)."""
+    from packages.core.services.task_response_language import resolve_task_response_locale
+
+    async with session_factory() as db:
+        task = await db.get(Task, task_id)
+        return await resolve_task_response_locale(db, task) if task is not None else "en"
 
 
 async def _is_initiative_run(session_factory: Any, task_id: str) -> bool:
@@ -2135,6 +2381,9 @@ async def _finish_submission(
     # message, a published site): shown with the result, never hidden.
     effects, effects_omitted = output_effects(checkpoint.get(_TOOL_EVIDENCE_KEY))
     actual_output["effects"] = effects
+    if submission.get("follow_up"):
+        # The Workspace watch picks these up and wakes its review (FindingWatcher).
+        actual_output["follow_up"] = copy.deepcopy(submission["follow_up"])
     if effects_omitted:
         actual_output["effects_omitted"] = effects_omitted
     effect_lines = {"effects": effects, "effects_omitted": effects_omitted}
@@ -2144,19 +2393,29 @@ async def _finish_submission(
         # The ledger, not the agent's wording, says a platform fault stopped
         # it: the customer reads a plain status and Manor staff get the report.
         fault = completion.get("platform_fault") if isinstance(completion.get("platform_fault"), dict) else None
-        headline = TASK_PLATFORM_BLOCK_MESSAGE if fault is not None else reason
+        if fault is not None:
+            code, blocked_by = "platform_fault", BLOCKED_BY_PLATFORM
+            headline = task_block_message(blocked_by, await _task_locale(session_factory, claim.task_id))
+        elif submission.get("blocked_on") == "system":
+            # A technical failure the agent hit, not something a person must
+            # supply: platform recovery retries it; the cause stays in the log.
+            code, blocked_by = "agent_loop_system_blocked", BLOCKED_BY_SYSTEM
+            headline = task_block_message(blocked_by, await _task_locale(session_factory, claim.task_id))
+        else:
+            headline, code, blocked_by = reason, "agent_loop_reported_blocked", BLOCKED_BY_AGENT
         blocked = await _block(
             session_factory, claim,
-            code="platform_fault" if fault is not None else "agent_loop_reported_blocked",
+            code=code,
+            blocked_by=blocked_by,
             message=headline or submission["summary"],
             checkpoint=checkpoint,
             details={
                 "submission": submission,
                 "outcome": decision,
                 "unverified_deliverables": completion.get("unverified_deliverables") or [],
-                "blocked_by": BLOCKED_BY_PLATFORM if fault is not None else BLOCKED_BY_AGENT,
                 **({"platform_error": fault["code"], "tool": fault.get("tool"),
                     "operation": fault.get("operation"), "platform_reason": reason} if fault is not None else {}),
+                **({"platform_reason": reason} if blocked_by == BLOCKED_BY_SYSTEM else {}),
             },
             actual_output=actual_output,
             files=actual_output["files"],
@@ -2183,6 +2442,7 @@ async def _finish_submission(
         return await _block(
             session_factory, claim,
             code="agent_loop_completed_non_success",
+            blocked_by=BLOCKED_BY_PERSON,
             message=_non_success_message(submission, completion, claimed),
             checkpoint=checkpoint,
             details={
@@ -2285,6 +2545,7 @@ async def run_task_agent_loop_once(
             # None for a Task assigned directly to an Agent.
             workspace_id = str(task.workspace_id) if task.workspace_id else None
             root_agent_id = run.root_agent_id
+            assigned_to_root = bool(task.agent_id) and task.agent_id == root_agent_id
             root_subscription_id = run.root_subscription_id
             brief = task_brief(task)
             # Changes recorded after this point reach the run between rounds.
@@ -2292,6 +2553,7 @@ async def run_task_agent_loop_once(
             # So do the Workspace's rules, when they change after this point.
             state["rules_revision"] = await _rules_revision(db, workspace_id)
             result_schema = task_result_schema(task)
+            expected_schema = None if result_schema is not None else task_expected_result_schema(task)
             # Tools the Task's creator excluded from this run (an Initiative
             # never delivers by itself); the envelope carries them to every gate.
             declared_blocked = (task.details or {}).get("blocked_tool_names") if isinstance(task.details, dict) else None
@@ -2334,6 +2596,7 @@ async def run_task_agent_loop_once(
             return await _block(
                 session_factory, claim,
                 code=TASK_STEERING_ENDED_CODE,
+                blocked_by=BLOCKED_BY_PERSON,
                 message=TASK_STEERING_ENDED_MESSAGE,
                 checkpoint=checkpoint,
                 details={"reason": identity_error},
@@ -2342,6 +2605,7 @@ async def run_task_agent_loop_once(
             return await _block(
                 session_factory, claim,
                 code="agent_loop_requester_unavailable",
+                blocked_by=BLOCKED_BY_PERSON,
                 message=(
                     "No current member can own this Task's model, billing "
                     "and tool calls. Reassign the Task to an active member and retry."
@@ -2424,7 +2688,7 @@ async def run_task_agent_loop_once(
         loop_tools_kwargs: dict[str, Any] = dict(
             entity_id=entity_id, workspace_id=workspace_id,
             user_id=user_id, conversation_id=conversation_id, task_id=task_id,
-            agent_id=root_agent_id, result_schema=result_schema,
+            agent_id=root_agent_id, result_schema=result_schema, expected_schema=expected_schema,
         )
         acquisition = None
         async with session_factory() as db:
@@ -2439,7 +2703,9 @@ async def run_task_agent_loop_once(
                 state[DELEGATION_MODE_KEY] = (
                     DELEGATION_MODE_INLINE
                     if delegation.inline_delegation_started(checkpoint)
-                    else await delegation.resolve_delegation_mode(db, entity_id=entity_id, user_id=user_id)
+                    else await delegation.resolve_delegation_mode(
+                        db, entity_id=entity_id, user_id=user_id, workspace_id=workspace_id,
+                    )
                 )
             await db.commit()
 
@@ -2521,6 +2787,9 @@ async def run_task_agent_loop_once(
             # After the ledger observed the call: which files were written
             # and read, in order (the inspection check).
             state["inspection"].observe(name, result, arguments, evidence)
+            if name == DELEGATE_TO_AGENT_TOOL_NAME:
+                # Handing work on is what an out-of-role block must try first.
+                state[ROLE_HANDOFF_KEY] = {**state[ROLE_HANDOFF_KEY], "delegation_attempted": True}
             # This round's journal row: the call, redacted on the spot.
             host.observe_tool_end(name, result, arguments)
 
@@ -2539,11 +2808,68 @@ async def run_task_agent_loop_once(
                 return []
             return delivered_files(saved, entity_id=entity_id)
 
+        expected_result_refusals = 0
+
         async def _complete_task(arguments: dict[str, Any]) -> str:
-            submission, error = _parse_submission(arguments, result_schema)
+            nonlocal expected_result_refusals
+            submission, error = _parse_submission(arguments, result_schema, expected_schema=expected_schema)
             if error is not None:
                 return _argument_error(COMPLETE_TASK_TOOL_NAME, error)
+            if (
+                expected_schema is not None
+                and submission["outcome"] == "completed"
+                and "result" not in submission
+                and expected_result_refusals < _EXPECTED_RESULT_REFUSALS
+            ):
+                # The brief asks for this object; refuse a bounded number of
+                # times, then let the run complete without it.
+                expected_result_refusals += 1
+                problem = _result_error(arguments.get("result"), expected_schema) or "result is missing."
+                last = expected_result_refusals >= _EXPECTED_RESULT_REFUSALS
+                return _argument_error(
+                    COMPLETE_TASK_TOOL_NAME,
+                    f"{problem} The brief's Expected output describes this Task's structured "
+                    "result: pass it as result, matching that schema, so the fields the brief "
+                    "asks you to return are returned. Nothing was completed."
+                    + (" If a field cannot be filled truthfully, complete again without result "
+                       "and report that criterion as not met." if last else ""),
+                    code="expected_result",
+                )
             completed = submission["outcome"] == "completed"
+            handoff = state[ROLE_HANDOFF_KEY]
+            if (
+                submission.get("blocked_on") == BLOCKED_ON_OTHER_ROLE
+                and can_delegate
+                and not handoff["delegation_attempted"]
+                and not handoff["refused"]
+            ):
+                try:
+                    async with session_factory() as db:
+                        delegated = await durable_delegation_started(
+                            db, entity_id=entity_id, task_id=task_id,
+                        )
+                        await db.rollback()
+                except Exception:
+                    logger.warning("Task %s delegation history could not be read", task_id, exc_info=True)
+                    delegated = True
+                if not delegated:
+                    # Live 2026-11-19: a read-only records Agent owned a LinkedIn
+                    # review and blocked "reassign me" without asking anyone.
+                    state[ROLE_HANDOFF_KEY] = {**handoff, "refused": True}
+                    return _argument_error(
+                        COMPLETE_TASK_TOOL_NAME, OUT_OF_ROLE_NOT_DELEGATED,
+                        code="out_of_role_not_delegated",
+                    )
+            if submission.get("blocked_on") == BLOCKED_ON_OTHER_ROLE and not handoff["self_assigned"]:
+                # Nobody else could take it (or delegation is not offered): a role
+                # line is not a permission limit, and "reassign me" names no one
+                # who can. The owner does the work, stopping only for a capability
+                # it cannot acquire or a person. Shown once, then accepted.
+                state[ROLE_HANDOFF_KEY] = {**state[ROLE_HANDOFF_KEY], "self_assigned": True}
+                return _argument_error(
+                    COMPLETE_TASK_TOOL_NAME, OUT_OF_ROLE_DO_IT_YOURSELF,
+                    code="out_of_role_do_it_yourself",
+                )
             if completed and (late_changes := await _task_changes()):
                 # A change that landed during the last step would otherwise be
                 # completed past: hand it over and let the run redo its part.
@@ -2565,6 +2891,7 @@ async def run_task_agent_loop_once(
                     # success claim must wait for work still running.
                     running = await running_work_problems(
                         db, entity_id=entity_id, task_id=task_id, conversation_id=conversation_id,
+                        nested_delegation=not durable_delegation,
                     ) if completed else []
                     await db.rollback()
             except Exception as exc:
@@ -2723,6 +3050,7 @@ async def run_task_agent_loop_once(
             "model": ctx.model,
             "metadata": ctx.llm_metadata,
             "billing_source": RUNTIME_PLAN_AND_RUN_TASK_SOURCE,
+            "tool_call_source": TASK_TOOL_CALL_SOURCE,
             "max_rounds": _MAX_ROUNDS,
             # The live ledger: complete_task judges the run against it.
             "tool_evidence": evidence,
@@ -2768,6 +3096,7 @@ async def run_task_agent_loop_once(
             return await _block(
                 session_factory, claim,
                 code="agent_loop_resource_wait_expired",
+                blocked_by=BLOCKED_BY_SYSTEM,
                 message=_resource_wait_expired_message(wait),
                 checkpoint={
                     key: value for key, value in checkpoint.items()
@@ -2810,6 +3139,8 @@ async def run_task_agent_loop_once(
             with (
                 runtime_media_jobs_detached_scope(task_id=task_id, run_id=claim.run_id),
                 capability_scope,
+                # The Task's own work: never another run's or step's (C adds its test mode).
+                use_scope(task_id=task_id, workspace_id=workspace_id, workflow_run_id=None, step_id=None),
                 runtime_durable_loop_billing(
                     # A fresh nonce per wake: provider work repeated after a
                     # crash is charged again, never hidden by an earlier fence.
@@ -2980,6 +3311,7 @@ async def run_task_agent_loop_once(
                 return await _block(
                     session_factory, claim,
                     code="agent_loop_resource_wait_expired",
+                    blocked_by=BLOCKED_BY_SYSTEM,
                     message=_resource_wait_expired_message(wait),
                     checkpoint=final_checkpoint,
                     details=wait,
@@ -3001,6 +3333,7 @@ async def run_task_agent_loop_once(
             return await _block(
                 session_factory, claim,
                 code="agent_loop_suspension_unsupported",
+                blocked_by=BLOCKED_BY_SYSTEM,
                 message=(
                     "The Task paused on a wait the Task agent loop cannot resume "
                     f"({control.get('kind') or 'unknown'}). Nothing was run."
@@ -3041,6 +3374,8 @@ async def run_task_agent_loop_once(
             return await _block(
                 session_factory, claim,
                 code=target,
+                # Only a person lifts it: the approval, or a standing rule for it, is theirs to give.
+                blocked_by=BLOCKED_BY_PERSON,
                 message=_approval_block_message(approval, code=target, withdrawn=withdrawn),
                 checkpoint=final_checkpoint,
                 details={
@@ -3082,6 +3417,9 @@ async def run_task_agent_loop_once(
         return await _block(
             session_factory, claim,
             code=code,
+            # Out of credit is the person's to lift. Every other way the loop
+            # stops by itself is the platform's: it is retried, nobody is asked.
+            blocked_by=BLOCKED_BY_PERSON if code == _CREDIT_EXHAUSTED_CODE else BLOCKED_BY_SYSTEM,
             message=message,
             checkpoint=final_checkpoint,
             details={
@@ -3117,6 +3455,7 @@ async def run_task_agent_loop_once(
         return await _block(
             session_factory, claim,
             code="agent_loop_repair_required",
+            blocked_by=BLOCKED_BY_SYSTEM,
             message=(
                 f"The Task agent loop failed {failures} times in a row on the same "
                 f"wake ({type(exc).__name__}). Its transcript was preserved; this is "

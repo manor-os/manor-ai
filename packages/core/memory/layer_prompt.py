@@ -86,16 +86,12 @@ async def memory_layer_sections(ctx, *, per_speaker: bool) -> list[dict]:
 
 
 def speaker_preferences_reminder(ctx) -> str | None:
-    """The speaker's preferences, to repeat after the turn's tool results.
-
-    A long tool result puts the memory block far from the answer, and the
-    answer then follows the document instead of the person.
-    """
+    """Keep the speaker's preferences visible after the request and tool results."""
     for section in [*(getattr(ctx, "runtime_turn_context_sections", None) or []),
                     *(getattr(ctx, "runtime_context_sections", None) or [])]:
         if section.get("key") == "memory_layer:preferences" and section.get("content"):
-            return ("Before you write the answer, apply the preferences of the person speaking "
-                    "from memory. They still hold after the tool results above.\n\n" + section["content"])
+            return ("Apply the speaker's remembered preferences when they fit the current request. "
+                    "Follow the speaker's current instruction if it conflicts.\n\n" + section["content"])
     return None
 
 

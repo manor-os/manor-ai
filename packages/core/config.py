@@ -105,6 +105,10 @@ class Settings:
     JWT_SECRET_KEY: str = os.getenv("JWT_SECRET_KEY", INSECURE_DEFAULT_JWT_SECRET)
     JWT_ALGORITHM: str = os.getenv("JWT_ALGORITHM", "HS256")
     JWT_EXPIRE_MINUTES: int = int(os.getenv("JWT_EXPIRE_MINUTES", "1440"))
+    # Google sign-in redirect URIs accepted on /auth/oauth/google, in addition
+    # to {APP_URL}/oauth/callback (comma-separated, exact match). For a web dev
+    # server on another origin, e.g. http://localhost:5213/oauth/callback.
+    GOOGLE_OAUTH_REDIRECT_URIS: str = os.getenv("GOOGLE_OAUTH_REDIRECT_URIS", "")
 
     # LLM
     LLM_MODEL: str = os.getenv("LLM_MODEL", "anthropic/claude-sonnet-4")
@@ -122,11 +126,35 @@ class Settings:
     MANOR_FS_ENABLED: bool = os.getenv("MANOR_FS_ENABLED", "false").lower() in ("true", "1")
     MANOR_FS_ROOT: str = os.getenv("MANOR_FS_ROOT", "/mnt/manor")
     MANOR_MAX_UPLOAD_MB: int = int(os.getenv("MANOR_MAX_UPLOAD_MB", "500"))
+    # Total size of the files attached to one chat message. They travel inside
+    # the chat request and are read into memory, so this must stay below the
+    # configured proxy body limit of the chat routes,
+    # with room for the rest of the form. Larger files belong in Knowledge,
+    # which has its own upload route.
+    MANOR_CHAT_MAX_ATTACHMENT_MB: int = int(os.getenv("MANOR_CHAT_MAX_ATTACHMENT_MB", "30"))
     MANOR_CHAT_UPLOAD_CLEANUP_ENABLED: bool = os.getenv("MANOR_CHAT_UPLOAD_CLEANUP_ENABLED", "true").lower() in ("true", "1")
     MANOR_CHAT_UPLOAD_RETENTION_DAYS: int = int(os.getenv("MANOR_CHAT_UPLOAD_RETENTION_DAYS", "30"))
+    # Files in Knowledge scratch directories (tmp/, temp/, sandbox output) are
+    # deleted once they have not been modified for this many days.
+    MANOR_KNOWLEDGE_TEMP_CLEANUP_ENABLED: bool = os.getenv("MANOR_KNOWLEDGE_TEMP_CLEANUP_ENABLED", "true").lower() in ("true", "1")
+    MANOR_KNOWLEDGE_TEMP_RETENTION_DAYS: int = int(os.getenv("MANOR_KNOWLEDGE_TEMP_RETENTION_DAYS", "7"))
+    # Work files that media tools register in Knowledge (loudness passes,
+    # narration timelines, QA frames) are permanently deleted once they are
+    # this old and nothing refers to them. At most LIMIT per team per run.
+    MANOR_WORK_ARTIFACT_CLEANUP_ENABLED: bool = os.getenv("MANOR_WORK_ARTIFACT_CLEANUP_ENABLED", "true").lower() in ("true", "1")
+    MANOR_WORK_ARTIFACT_RETENTION_DAYS: int = int(os.getenv("MANOR_WORK_ARTIFACT_RETENTION_DAYS", "14"))
+    # Set to count and log what would be deleted without deleting anything.
+    MANOR_WORK_ARTIFACT_CLEANUP_DRY_RUN: bool = os.getenv("MANOR_WORK_ARTIFACT_CLEANUP_DRY_RUN", "false").lower() in ("true", "1")
+    MANOR_WORK_ARTIFACT_CLEANUP_LIMIT: int = int(os.getenv("MANOR_WORK_ARTIFACT_CLEANUP_LIMIT", "500"))
+    # A Knowledge file larger than this travels as parts of this size, one
+    # request each. Keep it below the smallest request body a proxy in front
+    # of the API accepts (the default ingress allows 32 MiB, Cloudflare 100).
+    MANOR_UPLOAD_PART_MB: int = int(os.getenv("MANOR_UPLOAD_PART_MB", "16"))
     # Temporary product switch: disable AI file-operation HITL approval cards.
     # Set MANOR_AI_FILE_HITL_ENABLED=true to restore per-file approval prompts.
     MANOR_AI_FILE_HITL_ENABLED: bool = os.getenv("MANOR_AI_FILE_HITL_ENABLED", "false").lower() in ("true", "1")
+    # Recall's per-turn prefetch; the recall action works either way.
+    RECALL_PREFETCH_ENABLED: bool = os.getenv("RECALL_PREFETCH_ENABLED", "true").lower() in ("true", "1")
 
     # MinIO (object storage for skill files and other workspace assets)
     MINIO_ENDPOINT: str = os.getenv("MINIO_ENDPOINT", "")
@@ -140,6 +168,10 @@ class Settings:
     SANDBOX_API_TOKEN: str = os.getenv("SANDBOX_API_TOKEN", "")
     SANDBOX_COORDINATION_MODE: str = os.getenv("SANDBOX_COORDINATION_MODE", "local").lower()
     SANDBOX_RUNNERS_JSON: str = os.getenv("SANDBOX_RUNNERS_JSON", "")
+    # Runners added to SANDBOX_RUNNERS_JSON (or the SANDBOX_SERVICE_URL runner),
+    # e.g. hosts on another cloud reached at https://<ip>/<service> over mTLS
+    # (SANDBOX_RUNNER_TLS_CA / _CLIENT_CERT / _CLIENT_KEY, see sandbox_sdk/tls.py).
+    SANDBOX_EXTRA_RUNNERS_JSON: str = os.getenv("SANDBOX_EXTRA_RUNNERS_JSON", "")
     # Positive values cap observed runner capacity; zero leaves it uncapped.
     SANDBOX_RUNNER_ACTIVE_LIMIT: int = int(
         os.getenv("SANDBOX_RUNNER_ACTIVE_LIMIT", "5")
@@ -189,8 +221,47 @@ class Settings:
     )
     # App self-check: a read that fails on a designer's page sends it back, instead of warning.
     WORKSPACE_APP_SELF_CHECK_BLOCKS: bool = _env_bool("WORKSPACE_APP_SELF_CHECK_BLOCKS")
+    # App screenshot check (workspace_page_shot): each designer candidate is drawn in a sandbox and looked at.
+    WORKSPACE_APP_PAGE_SHOT: bool = _env_bool("WORKSPACE_APP_PAGE_SHOT", "true")
+    # Where the page bundle (apps/web ``vite.shot.config.ts``) was built to; empty: apps/web/dist-shot.
+    APP_PAGE_SHOT_BUNDLE_DIR: str = os.getenv("APP_PAGE_SHOT_BUNDLE_DIR", "")
 
 
+    # Workspace services (packages/core/services/workspace_service_runner.py):
+    # a Workspace's own backend code, run on runners of this pool. Empty = off.
+    # With WORKSPACE_SERVICE_CHANNELS (the default) each service runs with no
+    # network and reaches only its database and its declared domains through
+    # runner-served channels (sandbox-service/sandbox/channels.py); a runner
+    # that cannot do that is refused, never used with a network. The runner's
+    # SANDBOX_CHANNEL_DATABASE must be the Workspace data database
+    # (WORKSPACE_DATA_DATABASE_URL), never the platform's. Off = the older
+    # networked container, which needs a pool whose network reaches only that
+    # database; its address as those containers see it is
+    # WORKSPACE_SERVICE_DATABASE_HOST ("host:port").
+    WORKSPACE_SERVICE_RUNNER_POOL: str = os.getenv("WORKSPACE_SERVICE_RUNNER_POOL", "").strip()
+    WORKSPACE_SERVICE_CHANNELS: bool = os.getenv("WORKSPACE_SERVICE_CHANNELS", "true").lower() not in ("0", "false", "no")
+    # Independent code servers (packages/core/services/workspace_server_builds.py):
+    # builds run on runners of this pool, configured as builders
+    # (SANDBOX_BUILDER_ENABLED), never on the pool that runs customers'
+    # services. Empty = off. Images are named <repo>/<entity>/<workspace>:<build>.
+    WORKSPACE_SERVER_BUILD_POOL: str = os.getenv("WORKSPACE_SERVER_BUILD_POOL", "").strip()
+    WORKSPACE_SERVER_IMAGE_REPO: str = os.getenv("WORKSPACE_SERVER_IMAGE_REPO", "manor-servers").strip()
+    WORKSPACE_SERVER_BUILD_TIMEOUT_SECONDS: int = int(os.getenv("WORKSPACE_SERVER_BUILD_TIMEOUT_SECONDS", "1500"))
+    # The largest source a build takes (GitHub's archive of one commit, or a
+    # code project packed); streamed to the build machine, never held whole.
+    WORKSPACE_SERVER_SOURCE_MAX_MB: int = int(os.getenv("WORKSPACE_SERVER_SOURCE_MAX_MB", "200"))
+    # Where public GitHub repositories are read without an account (services/github_public.py):
+    # git's own protocol for branches and commits, and the archive host for a commit's files.
+    # Neither counts against GitHub's hourly API limit. Overridden only to test against a local copy.
+    GITHUB_GIT_URL: str = os.getenv("GITHUB_GIT_URL", "https://github.com").rstrip("/")
+    GITHUB_CODELOAD_URL: str = os.getenv("GITHUB_CODELOAD_URL", "https://codeload.github.com").rstrip("/")
+    GITHUB_API_URL: str = os.getenv("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+    # A Workspace in one folder of a larger repository: the whole archive downloaded to take that folder from
+    # may be up to this size; the folder itself stays within WORKSPACE_SERVER_SOURCE_MAX_MB.
+    WORKSPACE_REPOSITORY_ARCHIVE_MAX_MB: int = int(os.getenv("WORKSPACE_REPOSITORY_ARCHIVE_MAX_MB", "1000"))
+    WORKSPACE_SERVICE_DATABASE_HOST: str = os.getenv("WORKSPACE_SERVICE_DATABASE_HOST", "").strip()
+    WORKSPACE_SERVICE_MEMORY: str = os.getenv("WORKSPACE_SERVICE_MEMORY", "256m")
+    WORKSPACE_SERVICE_CPUS: str = os.getenv("WORKSPACE_SERVICE_CPUS", "0.5")
 
     # Deployment
     DEPLOYMENT_MODE: str = os.getenv("DEPLOYMENT_MODE", "oss")  # oss | cloud
@@ -222,6 +293,9 @@ class Settings:
     # ignores the port, so these only shape the published address.
     MANOR_SITES_PUBLIC_SCHEME: str = os.getenv("MANOR_SITES_PUBLIC_SCHEME", "https")
     MANOR_SITES_PUBLIC_PORT: str = os.getenv("MANOR_SITES_PUBLIC_PORT", "")
+    # Requests one visitor (by address) may send a site that serves a
+    # Workspace's server, per minute; 0 = no limit.
+    SITE_SERVER_REQUESTS_PER_MINUTE: int = int(os.getenv("SITE_SERVER_REQUESTS_PER_MINUTE", "600"))
 
     # Public base URL — used to construct channel webhook URLs (Telegram,
     # WhatsApp, WeChat, …). Must be an https endpoint reachable from the

@@ -54,6 +54,17 @@ def run_in_worker(coro: Awaitable[Any]) -> Any:
                 )
 
                 await drain_external_event_deliveries()
+                # A notification staged in a committed transaction is sent
+                # by a task on this loop; let it finish.
+                from packages.core.services.notify import (
+                    drain_after_commit_deliveries,
+                )
+
+                await drain_after_commit_deliveries()
+                # Last, and only briefly: nothing above waits for object storage.
+                from packages.core.services.run_capture import drain_run_captures
+
+                await drain_run_captures()
             finally:
                 # Close anything we opened before the loop is torn down.
                 await engine.dispose()

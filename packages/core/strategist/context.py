@@ -6,12 +6,13 @@ formats into the LLM message.
 """
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
-from sqlalchemy import desc, func, or_, select
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.core.constants.goals import GoalStatus
@@ -52,8 +53,6 @@ class StrategistContext:
     """Services the Strategist may name as owner/delegate. Derived from
     the subscriptions list, *not* from operating_model.services — what
     actually exists in DB wins over what setup intended."""
-    bound_skills_by_service: dict[str, list[str]] = field(default_factory=dict)
-    bound_skill_contracts_by_service: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
 
     service_capabilities: dict[str, EffectiveAgentCapabilities] = field(default_factory=dict)
     """Scheduled worker scopes, not the global configuration catalog or grants."""
@@ -117,6 +116,24 @@ class StrategistContext:
 
     knowledge_nets: list[dict[str, Any]] = field(default_factory=list)
     """Workspace knowledge nets with document counts."""
+
+    attention_items: list[dict[str, Any]] = field(default_factory=list)
+    """Open situations the Workspace watch found, most urgent first."""
+
+    watch_enabled: bool = False
+    """The Workspace watch feeds this review and it may tell people what it found."""
+
+    recent_conversation: list[dict[str, Any]] = field(default_factory=list)
+    """What people said in Workspace chat lately. Their words, as data."""
+
+    knowledge_changes: list[dict[str, Any]] = field(default_factory=list)
+    """Knowledge documents added or changed lately."""
+
+    automation_results: list[dict[str, Any]] = field(default_factory=list)
+    """What this Workspace's automations produced lately. May quote outside sources."""
+
+    tracking: dict[str, Any] = field(default_factory=dict)
+    """What this Workspace keeps an eye on, how often, and how much it says."""
 
     governance_policy: dict[str, Any] | None = None
     """Current workspace governance policy, if configured."""
@@ -199,8 +216,6 @@ async def gather_context(
     subs = await _list_subscriptions(db, workspace.id)
     agents_by_id = await _agents_by_id(db, [s.agent_id for s in subs])
     allowed = sorted({s.service_key for s in subs if s.service_key})
-    skill_contracts = await _bound_skill_contracts_by_service(db, subs, workspace.entity_id, workspace.id)
-    bound_skills = {key: [item["slug"] for item in items] for key, items in skill_contracts.items()}
     service_capabilities = await AgentEffectiveCapabilityFactory.create(
         db, entity_id=workspace.entity_id, user_id=user_id,
         workspace_id=workspace.id, subscriptions=subs, agents_by_id=agents_by_id,
@@ -276,8 +291,6 @@ async def gather_context(
         subscriptions=subs,
         agents_by_id=agents_by_id,
         allowed_service_keys=allowed,
-        bound_skills_by_service=bound_skills,
-        bound_skill_contracts_by_service=skill_contracts,
         service_capabilities=service_capabilities,
         installed_flows=installed_flows,
         goals=goals,
@@ -296,6 +309,7 @@ async def gather_context(
         configured_channels=configured_channels,
         missing_channel_requirements=missing_channel_requirements,
         knowledge_nets=knowledge_nets,
+        **(await _watch_context(db, workspace)),
         governance_policy=governance_policy,
         missing_setup=missing_setup,
         calibration=calibration,
@@ -319,56 +333,6 @@ async def _list_subscriptions(
             AgentSubscription.status == "active",
         )
     )).scalars().all())
-
-
-async def _bound_skills_by_service(
-    db: AsyncSession, subscriptions: list[AgentSubscription], entity_id: str,
-    workspace_id: str,
-) -> dict[str, list[str]]:
-    contracts = await _bound_skill_contracts_by_service(db, subscriptions, entity_id, workspace_id)
-    return {key: [item["slug"] for item in items] for key, items in contracts.items()}
-
-
-async def _bound_skill_contracts_by_service(
-    db: AsyncSession, subscriptions: list[AgentSubscription], entity_id: str,
-    workspace_id: str,
-) -> dict[str, list[dict[str, Any]]]:
-    """Expose bounded prerequisites from installed, owner-bound Skill schemas."""
-    from packages.core.models.skill import AgentSkillBinding, Skill
-
-    agent_ids = {sub.agent_id for sub in subscriptions if sub.service_key}
-    if not agent_ids:
-        return {}
-    rows = (await db.execute(
-        select(AgentSkillBinding.agent_id, Skill.slug, Skill.description, Skill.input_schema)
-        .join(Skill, Skill.id == AgentSkillBinding.skill_id)
-        .where(
-            AgentSkillBinding.agent_id.in_(agent_ids),
-            AgentSkillBinding.status == "active",
-            Skill.status == "active",
-            Skill.slug.is_not(None),
-            (Skill.entity_id == entity_id) | Skill.entity_id.is_(None),
-            or_(Skill.workspace_id.is_(None), Skill.workspace_id == workspace_id),
-        )
-    )).all()
-    by_agent: dict[str, dict[str, dict[str, Any]]] = {}
-    for agent_id, slug, description, schema in rows:
-        schema = schema if isinstance(schema, dict) else {}
-        properties = schema.get("properties") or {}
-        required = schema.get("required") or []
-        inputs = {}
-        for key in required[:32] if isinstance(required, list) else []:
-            if isinstance(key, str):
-                field_schema = properties.get(key) if isinstance(properties, dict) else None
-                inputs[key] = str((field_schema or {}).get("description") or "")[:240] if isinstance(field_schema, dict) else ""
-        by_agent.setdefault(agent_id, {})[slug] = {
-            "slug": slug, "description": str(description or "")[:400], "required_inputs": inputs,
-        }
-    by_service: dict[str, dict[str, dict[str, Any]]] = {}
-    for sub in subscriptions:
-        if sub.service_key and sub.agent_id in by_agent:
-            by_service.setdefault(sub.service_key, {}).update(by_agent[sub.agent_id])
-    return {key: [items[slug] for slug in sorted(items)] for key, items in by_service.items()}
 
 
 async def _installed_workspace_flows(
@@ -549,6 +513,111 @@ async def _knowledge_nets(db: AsyncSession, workspace: Workspace) -> list[dict[s
             row["starter_task_key"] = starter["task_key"]
         out.append(row)
     return out
+
+
+async def _watch_context(db: AsyncSession, workspace: Workspace) -> dict[str, Any]:
+    """What a review reads once the Workspace watch feeds it; nothing when it does not."""
+    from packages.core.attention.wake import FLAG
+    from packages.core.services.feature_flags import is_enabled
+    from packages.core.services.workspace_tracking import workspace_tracking
+
+    if not await is_enabled(db, FLAG, entity_id=workspace.entity_id, fallback=False):
+        return {}
+    return {
+        "watch_enabled": True,
+        "attention_items": await _attention_items(db, workspace),
+        "recent_conversation": await _recent_conversation(db, workspace),
+        "knowledge_changes": await _knowledge_changes(db, workspace),
+        "automation_results": await _automation_results(db, workspace),
+        "tracking": await workspace_tracking(db, workspace),
+    }
+
+
+async def _attention_items(db: AsyncSession, workspace: Workspace) -> list[dict[str, Any]]:
+    from packages.core.attention.delivery import is_told
+    from packages.core.attention.query import list_open_attention, serialize_attention_item
+
+    return [
+        {**serialize_attention_item(item), "told": is_told(item)}
+        for item in await list_open_attention(
+            db, entity_id=workspace.entity_id, workspace_id=workspace.id, limit=20,
+        )
+    ]
+
+
+_WATCH_WINDOW = timedelta(days=7)
+_WATCH_TEXT_CHARS = 400
+
+
+def _clipped(value: Any) -> str:
+    return " ".join(str(value or "").split())[:_WATCH_TEXT_CHARS]
+
+
+async def _recent_conversation(db: AsyncSession, workspace: Workspace) -> list[dict[str, Any]]:
+    from packages.core.models.task import Conversation, Message
+
+    rows = (await db.execute(
+        select(Message.content, Message.created_at)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(
+            Conversation.entity_id == workspace.entity_id,
+            Conversation.workspace_id == workspace.id,
+            Message.author_kind == "user",
+            Message.created_at >= datetime.now(timezone.utc) - _WATCH_WINDOW,
+        )
+        .order_by(desc(Message.created_at))
+        .limit(10)
+    )).all()
+    return [{"text": _clipped(row.content), "at": row.created_at.isoformat()} for row in rows if row.content]
+
+
+async def _knowledge_changes(db: AsyncSession, workspace: Workspace) -> list[dict[str, Any]]:
+    from packages.core.models.document import Document, DocumentGroup, DocumentGroupMember
+
+    rows = (await db.execute(
+        select(Document.name, Document.updated_at)
+        .join(DocumentGroupMember, DocumentGroupMember.document_id == Document.id)
+        .join(DocumentGroup, DocumentGroup.id == DocumentGroupMember.group_id)
+        .where(
+            DocumentGroup.entity_id == workspace.entity_id,
+            DocumentGroup.workspace_id == workspace.id,
+            Document.updated_at >= datetime.now(timezone.utc) - _WATCH_WINDOW,
+        )
+        .order_by(desc(Document.updated_at))
+        .limit(10)
+    )).all()
+    return [{"name": _clipped(row.name), "changed_at": row.updated_at.isoformat()} for row in rows]
+
+
+async def _automation_results(db: AsyncSession, workspace: Workspace) -> list[dict[str, Any]]:
+    from packages.core.models.scheduler import ScheduledJob, ScheduledJobRun
+    from packages.core.models.workflow import WorkflowRun
+
+    rows = (await db.execute(
+        select(ScheduledJob.name, ScheduledJobRun.result, ScheduledJobRun.completed_at)
+        .join(ScheduledJobRun, ScheduledJobRun.job_id == ScheduledJob.job_id)
+        .where(
+            ScheduledJob.workspace_id == workspace.id,
+            ScheduledJobRun.status.in_(("completed", "success")),
+            ScheduledJobRun.completed_at >= datetime.now(timezone.utc) - _WATCH_WINDOW,
+        )
+        .order_by(desc(ScheduledJobRun.completed_at))
+        .limit(10)
+    )).all()
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        result = row.result if isinstance(row.result, dict) else {}
+        output: Any = result.get("response") or result.get("output")
+        if result.get("workflow_run_id"):
+            run = await db.get(WorkflowRun, str(result["workflow_run_id"]))
+            output = (run.variables or {}) if run is not None else output
+        if output:
+            results.append({
+                "automation": _clipped(row.name),
+                "finished_at": row.completed_at.isoformat(),
+                "output": _clipped(json.dumps(output, ensure_ascii=False, default=str)),
+            })
+    return results
 
 
 async def _governance_policy(db: AsyncSession, workspace: Workspace) -> dict[str, Any] | None:
