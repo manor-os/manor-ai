@@ -23,12 +23,67 @@ class LegacyAgentModelSelection(str, Enum):
     INHERIT = "default"
 
 
+#: What runs an Agent's turns. ``manor`` is Manor's own loop; any other value
+#: names an outside coding agent that runs each turn in a sandbox. Engines
+#: beyond ``manor`` are registered below where the deployment has them.
+AGENT_ENGINE_MANOR = "manor"
+AGENT_ENGINES: dict[str, str] = {AGENT_ENGINE_MANOR: ""}
+
+
 @dataclass(frozen=True)
 class AgentRuntimeConfig:
     model_mode: AgentModelMode = AgentModelMode.INHERIT
     model: str | None = None
     temperature: float | None = None
     max_tokens: int | None = None
+    #: ``manor``, or the outside engine that runs this Agent's turns.
+    engine: str = AGENT_ENGINE_MANOR
+
+
+#: A model provider as a person reads it.
+_PROVIDER_NAMES = {"anthropic": "Anthropic", "openai": "OpenAI", "google": "Google"}
+
+
+def agent_engine(config: Mapping[str, Any] | None) -> str:
+    """The engine an Agent config names; ``manor`` for none or one this deployment does not have."""
+
+    value = str((config or {}).get("engine") or "").strip().lower() if isinstance(config, Mapping) else ""
+    return value if value in AGENT_ENGINES else AGENT_ENGINE_MANOR
+
+
+def agent_engine_problem(config: Mapping[str, Any] | None) -> str | None:
+    """Why the engine and model ``config`` asks for cannot go together, or None."""
+
+    values = config if isinstance(config, Mapping) else {}
+    raw = str(values.get("engine") or "").strip().lower()
+    if not raw or raw == AGENT_ENGINE_MANOR:
+        return None
+    if raw not in AGENT_ENGINES:
+        return f"Unknown run method {raw!r}. Choose one of: {', '.join(sorted(AGENT_ENGINES))}."
+    provider = AGENT_ENGINES[raw]
+    _, model = _model_config(values)
+    if model and provider and model_provider(model) != provider:
+        return (
+            f"This run method only works with {_PROVIDER_NAMES.get(provider, provider.capitalize())} models, "
+            f"and {model} is not one. "
+            "Choose one of its models, or leave the model on Default."
+        )
+    return None
+
+
+def model_provider(model: str) -> str:
+    """The provider a model id names: ``anthropic/claude-x`` and ``claude-x`` are both Anthropic's."""
+
+    name = str(model or "").strip().lower()
+    if "/" in name:
+        return name.split("/", 1)[0]
+    if name.startswith("claude"):
+        return "anthropic"
+    if name.startswith(("gpt", "o1", "o3", "o4")):
+        return "openai"
+    if name.startswith("gemini"):
+        return "google"
+    return ""
 
 
 def _enum_value(enum_type: type[Enum], value: Any) -> Enum | None:
@@ -90,6 +145,7 @@ def agent_runtime_config(config: Mapping[str, Any] | None) -> AgentRuntimeConfig
         model=model,
         temperature=_temperature_override(values.get("temperature")),
         max_tokens=_max_tokens_override(values.get("max_tokens")),
+        engine=agent_engine(values),
     )
 
 
@@ -105,6 +161,11 @@ def normalize_agent_runtime_config(
         normalized["model"] = runtime_config.model
     else:
         normalized.pop("model", None)
+    # Only an outside engine is stored; Manor's own loop is the absence of one.
+    if runtime_config.engine != AGENT_ENGINE_MANOR:
+        normalized["engine"] = runtime_config.engine
+    else:
+        normalized.pop("engine", None)
     return normalized
 
 
