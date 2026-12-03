@@ -797,6 +797,49 @@ class TestVisionFallbackRoutingMetadata:
 
 class TestOfficialProviderRouting:
     @pytest.mark.asyncio
+    async def test_child_without_metadata_verifies_sponsors_binding_before_platform(self, monkeypatch):
+        from unittest.mock import AsyncMock
+
+        from packages.core.ai import llm_client
+        from packages.core.services import model_resolver
+
+        monkeypatch.setenv("DEPLOYMENT_MODE", "cloud")
+        read = AsyncMock(return_value={"_byok_required": True})
+        monkeypatch.setattr(model_resolver, "resolve_llm_metadata_for_user", read)
+        monkeypatch.setattr(llm_client, "resolve_platform_model_relay", AsyncMock(side_effect=AssertionError))
+        ctx = llm_client.LLMBillingContext("customer", payer_entity_id="sponsor")
+        token = llm_client._billing_ctx_var.set(ctx)
+        try:
+            model = "anthropic/claude-fable-5.2"
+            route = await resolve_llm_routing_for_model(model)
+            assert not route.api_key and route.source == "byok_unusable"
+            read.assert_awaited_once_with("primary", entity_id="customer", payer_entity_id="sponsor", selected_model=model)
+        finally:
+            llm_client._billing_ctx_var.reset(token)
+
+    @pytest.mark.asyncio
+    async def test_fixed_model_without_matching_team_endpoint_never_leases_platform(self, monkeypatch):
+        from packages.core.ai import llm_client
+        from packages.core.services.model_resolver import resolve_llm_metadata_from_settings
+
+        monkeypatch.setenv("DEPLOYMENT_MODE", "cloud")
+        async def forbidden(*args, **kwargs):
+            pytest.fail("A team text key prohibits even a platform relay lookup")
+        monkeypatch.setattr(llm_client, "resolve_platform_model_relay", forbidden)
+        settings = {
+            "llm_api_keys": {"primary": "sk-relay-" + "r" * 32},
+            "llm_base_urls": {"primary": "https://relay.example/v1"},
+            "llm_api_key_models": {"primary": "gpt-6.1-sol"},
+        }
+        meta = resolve_llm_metadata_from_settings(settings, selected_model="gpt-6.1-sol")
+        model = "anthropic/claude-fable-5.2"
+        route = await resolve_llm_routing_for_model(model, {**meta, "_resolved_model": model})
+        assert route.source == "byok_unusable" and not route.api_key
+        del settings["llm_api_key_models"]
+        route = await resolve_llm_routing_for_model(model, resolve_llm_metadata_from_settings(settings, selected_model=model))
+        assert route.source == "byok_unusable" and not route.api_key
+
+    @pytest.mark.asyncio
     async def test_official_route_uses_vercel_gateway_first(self, monkeypatch):
         monkeypatch.setenv("DEPLOYMENT_MODE", "cloud")
         import packages.core.services.platform_model_provider_keys as provider_keys
@@ -847,6 +890,269 @@ class TestOfficialProviderRouting:
         assert routing.api_key == "sk-ant-user-byok-key-1234567890"
         assert routing.base_url == "https://api.anthropic.com/v1"
         assert routing.source == "byok"
+
+    @pytest.mark.asyncio
+    async def test_call_uses_the_saved_key_of_the_called_models_provider(self, monkeypatch):
+        """An agent fixed to another provider's model runs on that provider's key.
+
+        Metadata was resolved for the team's Anthropic Primary model; the call
+        runs an OpenAI model, so the team's OpenAI key must serve it instead of
+        the call falling back to Manor credits.
+        """
+        monkeypatch.setenv("DEPLOYMENT_MODE", "oss")
+        from packages.core.ai import llm_client
+
+        anthropic_key = "sk-ant-team-key-" + "a" * 24
+        openai_key = "sk-proj-team-key-" + "o" * 24
+        metadata = {
+            "llm_api_key": anthropic_key,
+            "llm_provider_keys": {
+                "anthropic": {"api_key": anthropic_key, "base_url": ""},
+                "openai": {"api_key": openai_key, "base_url": ""},
+            },
+            "_resolved_model": "openai/gpt-6-luna",
+        }
+
+        assert llm_client.metadata_has_native_byok(metadata) is True
+        token = llm_client._is_byok_call.set(False)
+        try:
+            routing = await resolve_llm_routing_for_model("openai/gpt-6-luna", metadata)
+            unkeyed = await resolve_llm_routing_for_model(
+                "deepseek/deepseek-v4-flash",
+                {**metadata, "_resolved_model": "deepseek/deepseek-v4-flash"},
+            )
+        finally:
+            llm_client._is_byok_call.reset(token)
+
+        assert (routing.api_key, routing.base_url, routing.source) == (
+            openai_key, "https://api.openai.com/v1", "byok",
+        )
+        # No saved DeepSeek key: the Anthropic key is never sent to DeepSeek.
+        assert unkeyed.api_key != anthropic_key
+        assert unkeyed.source != "byok"
+
+    @pytest.mark.asyncio
+    async def test_a_relay_key_routes_its_providers_models_through_the_relay(self, monkeypatch):
+        """A team key saved with a relay base URL serves its provider's models
+        through the relay: provider protocol, both auth headers, still BYOK."""
+        monkeypatch.setenv("DEPLOYMENT_MODE", "oss")
+        from packages.core.ai import llm_client
+
+        relay_key = "sk-" + "r" * 40
+        metadata = {
+            "llm_api_key": relay_key,
+            "llm_base_url": "https://relay.example.com",
+            "_byok_relay": "anthropic",
+            "llm_provider_keys": {
+                "anthropic": {"api_key": relay_key, "base_url": "https://relay.example.com", "relay": True},
+            },
+            "_resolved_model": "anthropic/claude-fable-5.2",
+        }
+        assert llm_client.metadata_has_native_byok(metadata) is True
+        byok = llm_client._is_byok_call.set(False)
+        try:
+            routing = await resolve_llm_routing_for_model("anthropic/claude-fable-5.2", metadata)
+            headers = llm_client._anthropic_request_headers(relay_key)
+            assert llm_client._is_byok_call.get() is True
+        finally:
+            llm_client._is_byok_call.reset(byok)
+            llm_client._model_relay_route.set(None)
+
+        assert (routing.api_key, routing.base_url, routing.provider) == (
+            relay_key, "https://relay.example.com/v1", "anthropic",
+        )
+        assert routing.is_byok and routing.is_model_relay and routing.pricing_source == "byok"
+        assert headers["x-api-key"] == relay_key and headers["authorization"] == f"Bearer {relay_key}"
+        # Another provider's model never goes to this relay.
+        other = await resolve_llm_routing_for_model(
+            "openai/gpt-6-luna", {**metadata, "_resolved_model": "openai/gpt-6-luna"},
+        )
+        llm_client._model_relay_route.set(None)
+        assert other.base_url != "https://relay.example.com/v1"
+
+    @pytest.mark.asyncio
+    async def test_an_endpoint_saved_with_a_model_alias_serves_its_catalog_model(self, monkeypatch):
+        """Live 2026-11-22: Primary AI was claude-opus-5-5 on a relay's sk- key. Calls run the catalog
+        id anthropic/claude-opus-5.5, so the key was taken for an OpenAI key and every Claude call
+        went to the platform route on credits, while AI models said "Your own key"."""
+        monkeypatch.setenv("DEPLOYMENT_MODE", "oss")
+        from packages.core.ai import llm_client
+
+        relay_key = "sk-" + "e" * 64
+        openai_key = "sk-proj-team-key-" + "o" * 24
+        metadata = {
+            "llm_api_key": relay_key,
+            "llm_base_url": "https://relay.example.com/v1",
+            "_byok_model": "claude-opus-5-5",
+            "_byok_tested_model": "claude-opus-5-5",
+            "llm_provider_keys": {"openai": {"api_key": openai_key, "base_url": ""}},
+        }
+        catalog_id = llm_client._resolve_llm_model("claude-opus-5-5")
+        assert catalog_id != "claude-opus-5-5"
+        call = {**metadata, "_resolved_model": catalog_id}
+        assert llm_client.metadata_has_native_byok(call) is True
+        byok = llm_client._is_byok_call.set(False)
+        try:
+            routing = await resolve_llm_routing_for_model(catalog_id, call)
+            assert llm_client._is_byok_call.get() is True
+            # Another model takes its provider's saved key, not the endpoint's.
+            other = await resolve_llm_routing_for_model(
+                "openai/gpt-6-luna", {**metadata, "_resolved_model": "openai/gpt-6-luna"},
+            )
+        finally:
+            llm_client._is_byok_call.reset(byok)
+
+        assert (routing.api_key, routing.base_url, routing.source) == (
+            relay_key, "https://relay.example.com/v1", "byok",
+        )
+        # The relay knows the model by the id it was tested with, not the catalog id.
+        assert routing.wire_model == "claude-opus-5-5"
+        llm_client._validate_llm_key_model_compatibility(relay_key, routing.base_url, routing.wire_model)
+        assert (other.api_key, other.wire_model) == (openai_key, "")
+
+    @pytest.mark.asyncio
+    async def test_a_team_key_set_for_the_model_fails_the_call_instead_of_spending_credits(self, monkeypatch):
+        """With the team's own key set for a model, a call it cannot run fails with a clear
+        error; a utility model without a matching key must not spend on the platform either.
+        The team's key is not another payer's BYOK configuration."""
+        monkeypatch.setenv("DEPLOYMENT_MODE", "cloud")
+        from packages.core.ai import llm_client
+        from packages.core.services.model_gateway import ModelGatewayRoute
+
+        catalog_id = llm_client._resolve_llm_model("claude-opus-5-5")
+        # An old Primary key that follows models.primary: an OpenAI key, Primary now on Claude.
+        stale = {"llm_api_key": "sk-proj-stale-key-" + "s" * 24, "_byok_model": "claude-opus-5-5"}
+        official = []
+
+        async def official_route(model_id, **kwargs):
+            official.append(model_id)
+            return ModelGatewayRoute(api_key="platform-key", base_url="https://gateway.example/v1",
+                                     provider="vercel", source="official")
+
+        async def no_relay(role, model_id):
+            return None
+
+        monkeypatch.setattr(llm_client, "resolve_official_model_route", official_route)
+        monkeypatch.setattr(llm_client, "resolve_platform_model_relay", no_relay)
+        byok = llm_client._is_byok_call.set(False)
+        try:
+            refused = await resolve_llm_routing_for_model(catalog_id, {**stale, "_resolved_model": catalog_id})
+            utility = await resolve_llm_routing_for_model(
+                "google/gemini-2.5-flash-lite", {**stale, "_resolved_model": "google/gemini-2.5-flash-lite"},
+            )
+            monkeypatch.setattr(llm_client, "_byok_owner_pays_bound_call", lambda metadata: False)
+            delivered = await resolve_llm_routing_for_model(catalog_id, {**stale, "_resolved_model": catalog_id})
+        finally:
+            llm_client._is_byok_call.reset(byok)
+
+        assert (refused.api_key, refused.source) == ("", "byok_unusable")
+        message, code = llm_client._unroutable_detail(refused, catalog_id)
+        assert code == "byok_key_unusable" and "never switch to Manor credits" in message
+        assert official == [catalog_id]
+        assert (utility.source, delivered.source) == ("byok_unusable", "official")
+
+    @pytest.mark.asyncio
+    async def test_a_key_never_tested_with_the_model_keeps_the_provider_checks(self, monkeypatch):
+        """An old Primary key only follows models.primary: after the role moved to a Claude
+        model, its OpenAI key must not be sent to Anthropic."""
+        monkeypatch.setenv("DEPLOYMENT_MODE", "oss")
+        from packages.core.ai import llm_client
+
+        stale_key = "sk-proj-stale-key-" + "s" * 24
+        catalog_id = llm_client._resolve_llm_model("claude-opus-5-5")
+        metadata = {"llm_api_key": stale_key, "_resolved_model": catalog_id}
+        assert llm_client.metadata_has_native_byok(metadata) is False
+        byok = llm_client._is_byok_call.set(False)
+        try:
+            routing = await resolve_llm_routing_for_model(catalog_id, metadata)
+        finally:
+            llm_client._is_byok_call.reset(byok)
+        assert routing.api_key != stale_key and not routing.is_byok
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("mode,blocked,key_field", [
+        ("cloud", False, "llm_api_key"), ("cloud", True, "llm_api_key"),
+        ("cloud", True, "_resolved_api_key"), ("oss", False, "llm_api_key"),
+    ])
+    async def test_native_byok_connections_use_the_public_boundary_only_in_cloud(self, monkeypatch, mode, blocked, key_field):
+        import httpx
+        from unittest.mock import AsyncMock
+        from packages.core.ai import llm_client
+        from packages.core.services import platform_model_relays
+        from packages.core.services.dashboard_http import DashboardHttpPolicyError
+
+        monkeypatch.setenv("DEPLOYMENT_MODE", mode)
+        base = "https://custom.example.test/v1" if mode == "cloud" else "http://127.0.0.1:8000/v1"
+        requests = []
+
+        def respond(request):
+            requests.append(request)
+            return httpx.Response(302, headers={"location": "https://127.0.0.1/private"})
+
+        client_factory = httpx.AsyncClient
+        monkeypatch.setattr(llm_client.httpx, "AsyncClient", lambda **options: client_factory(
+            **{**options, "transport": options.get("transport") or httpx.MockTransport(respond)},
+        ))
+        pin = AsyncMock(return_value={
+            "transport": httpx.MockTransport(respond), "trust_env": False, "follow_redirects": False,
+        })
+        if blocked:
+            pin.side_effect = DashboardHttpPolicyError("DNS no longer resolves to a public address")
+        monkeypatch.setattr(platform_model_relays, "relay_http_options", pin)
+        byok = llm_client._is_byok_call.set(False)
+        try:
+            route = await resolve_llm_routing_for_model("custom-model", {
+                key_field: "custom-fixture-key-000000000000",
+                "llm_base_url": base, "_resolved_model": "custom-model",
+            })
+            assert route.is_byok and route.base_url == base
+            if blocked:
+                with pytest.raises(DashboardHttpPolicyError):
+                    await llm_client.get_llm_client()
+            else:
+                client = await llm_client.get_llm_client()
+                if mode == "cloud":
+                    response = await client.post(f"{base}/chat/completions", json={})
+                    assert response.status_code == 302
+                    assert len(requests) == 1  # no redirect into a private host
+            if mode == "cloud":
+                pin.assert_awaited_once_with(base)
+            else:
+                pin.assert_not_awaited()
+        finally:
+            await llm_client.close_llm_client()
+            llm_client._is_byok_call.reset(byok)
+            llm_client._model_relay_route.set(None)
+
+    def test_a_platform_relay_keeps_sending_only_its_api_key_header(self):
+        from packages.core.ai import llm_client
+        from packages.core.services.model_gateway import ModelGatewayRoute
+
+        key = "relay-" + "p" * 30
+        llm_client._model_relay_route.set(ModelGatewayRoute(
+            api_key=key, base_url="https://relay.example.com/v1", provider="anthropic",
+            source="official", source_detail="model_relay:primary",
+        ))
+        try:
+            headers = llm_client._anthropic_request_headers(key)
+        finally:
+            llm_client._model_relay_route.set(None)
+        assert headers["x-api-key"] == key and "authorization" not in headers
+
+    def test_custom_endpoint_credential_keeps_serving_its_own_model(self):
+        from packages.core.ai.llm_client import bind_provider_key_for_model
+
+        metadata = {
+            "llm_api_key": "sk-relay-key-" + "r" * 24,
+            "llm_base_url": "https://relay.example.com/v1",
+            "_byok_model": "openai/gpt-5.5",
+            "llm_provider_keys": {"openai": {"api_key": "sk-proj-" + "o" * 24, "base_url": ""}},
+        }
+
+        assert bind_provider_key_for_model(metadata, "openai/gpt-5.5") is metadata
+        switched = bind_provider_key_for_model(metadata, "openai/gpt-6-luna")
+        assert switched["llm_api_key"] == "sk-proj-" + "o" * 24
+        assert "llm_base_url" not in switched and "_byok_model" not in switched
 
     @pytest.mark.asyncio
     async def test_openrouter_fallback_when_vercel_gateway_missing(self, monkeypatch):

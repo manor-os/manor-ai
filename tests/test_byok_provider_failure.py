@@ -65,6 +65,36 @@ RETRIED = " after 6 attempts over 0s"
 
 
 @pytest.mark.asyncio
+async def test_bound_custom_model_retries_only_its_own_endpoint(monkeypatch):
+    from packages.core.services.model_resolver import resolve_llm_metadata_from_settings
+
+    model = "anthropic/claude-fable-5.2"
+    key = "sk-" + "e" * 40
+    metadata = resolve_llm_metadata_from_settings({
+        "llm_api_keys": {"primary": key}, "llm_base_urls": {"primary": GATEWAY},
+        "llm_api_key_models": {"primary": model},
+    }, selected_model=model)
+    monkeypatch.setenv("DEPLOYMENT_MODE", "cloud")
+    monkeypatch.setenv("LLM_STREAM_TRANSPORT", "0")
+    monkeypatch.setattr(llm_client, "_MAX_RETRIES", 1)
+    monkeypatch.setattr(llm_client.asyncio, "sleep", AsyncMock())
+    monkeypatch.setattr(llm_client, "resolve_platform_model_relay", AsyncMock(side_effect=pytest.fail))
+    requests = []
+
+    def upstream(request):
+        requests.append((str(request.url), request.headers["authorization"]))
+        return httpx.Response(429)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(upstream)) as client:
+        monkeypatch.setattr(llm_client, "get_llm_client", AsyncMock(return_value=client))
+        async with llm_client.llm_billing_context("test-team", source="test"):
+            _, usage = await llm_client.chat_completion([{"role": "user", "content": "test"}],
+                                                        model=model, metadata=metadata)
+    assert requests == [(f"{GATEWAY}/chat/completions", f"Bearer {key}")] * 2
+    assert usage["error_code"] == BYOK_PROVIDER_ERROR_CODE
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("with_tools", [False, True])
 @pytest.mark.parametrize("source", ["byok", "official"])
 @pytest.mark.parametrize("failure, expected_detail, transient", [

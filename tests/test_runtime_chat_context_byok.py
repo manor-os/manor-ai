@@ -66,7 +66,7 @@ async def test_runtime_chat_context_resolves_active_tenant_llm_route(monkeypatch
         }
         return "openai/gpt-5.5"
 
-    async def fake_resolve_metadata(role, *, user_id=None, entity_id=None, db=None, workspace_id=None):
+    async def fake_resolve_metadata(role, *, user_id=None, entity_id=None, db=None, workspace_id=None, selected_model=None):
         seen["metadata"] = {
             "role": role,
             "user_id": user_id,

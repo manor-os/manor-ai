@@ -23,7 +23,9 @@ This module collapses that into:
 Resolution order is tenant-scoped whenever an entity is known:
 
     entity.settings.models.{role}
-      > legacy owner.preferences.models.{role}
+      > entity.settings.models.{tier}  (text roles, ``TEXT_ROLE_MODEL_TIERS``)
+      > legacy owner.preferences.models.{role}, then .models.{tier}
+      > platform default override for the role
       > env (LLM_MODEL / OPENROUTER_MODEL — primary only)
       > DEFAULTS[role]
 
@@ -95,6 +97,68 @@ PRIMARY_BYOK_FALLBACK_LLM_ROLES: frozenset[str] = frozenset({
     "internal_worker",
     "system",
 })
+
+
+# AI Models tier each internal text role follows. AI Models exposes only the
+# Primary and Worker chat models; every other text role runs the model the
+# account picked for its tier before falling back to the platform's default
+# for that role. Interactive and agentic work (what a person waits on, or
+# what acts on their behalf) follows Primary; background bookkeeping follows
+# Worker. Roles whose caller fixes the model (media analysis, listen-to-audio,
+# Workspace recommendation and translation) never resolve a role model.
+TEXT_ROLE_MODEL_TIERS: dict[str, str] = {
+    **dict.fromkeys(
+        (
+            "skill",
+            "skill_generator",
+            "subagent",
+            "workflow",
+            "workflow_runner",
+            "workflow_service",
+            "task_runner",
+            "planner",
+            "plan_executor",
+            "plan_supervisor",
+            "strategist",
+            "agentic_loop",
+            "channel",
+            "channel_hold",
+            "chat",
+            "chat_stream",
+            "runtime_completion",
+            "prompt_preview",
+            "workspace_architect",
+            "workspace_setup",
+            "docgen",
+            "document_ai_draft",
+            "knowledge_gen",
+            "extract_data_tool",
+        ),
+        "primary",
+    ),
+    **dict.fromkeys(
+        (
+            "memory",
+            "conversation_summary",
+            "chat_extractor",
+            "chat_insight_extraction",
+            "consolidator_l1",
+            "briefing",
+            "outcome_evaluation",
+            "goal_measurement",
+            "skill_matcher",
+            "system",
+            "internal_worker",
+        ),
+        "worker",
+    ),
+}
+
+
+def text_role_model_tier(role: str) -> str | None:
+    """The AI Models tier (``primary``/``worker``) a text role follows, if any."""
+
+    return TEXT_ROLE_MODEL_TIERS.get(str(role or "").strip())
 
 
 def sanitize_llm_api_key(api_key: str, source: str = "API key") -> str:
@@ -321,9 +385,10 @@ async def _load_prefs(
         e = (await db.execute(
             select(Entity).where(Entity.id == entity_id)
         )).scalar_one_or_none()
-        if e:
-            entity_settings = e.settings
-            entity_plan_id = getattr(e, "plan_id", None)
+        if e is None:
+            raise LookupError("Cannot verify model settings for a missing payer")
+        entity_settings = e.settings
+        entity_plan_id = getattr(e, "plan_id", None)
         owner_prefs = await load_entity_owner_preferences(db, entity_id)
 
     return user_prefs, entity_settings, entity_plan_id, owner_prefs
@@ -331,9 +396,15 @@ async def _load_prefs(
 
 async def load_entity_owner_preferences(db: AsyncSession, entity_id: str) -> dict | None:
     """Return the active owner preferences for legacy BYOK/model fallback."""
+    owner = await load_entity_owner(db, entity_id)
+    return dict(owner.preferences or {}) if owner else None
+
+
+async def load_entity_owner(db: AsyncSession, entity_id: str):
+    """The active owner whose preferences are the legacy BYOK/model fallback."""
     from packages.core.models.user import User, UserMembership
 
-    owner = (await db.execute(
+    return (await db.execute(
         select(User)
         .outerjoin(
             UserMembership,
@@ -351,7 +422,6 @@ async def load_entity_owner_preferences(db: AsyncSession, entity_id: str) -> dic
         .order_by(User.created_at.asc())
         .limit(1)
     )).scalar_one_or_none()
-    return dict(owner.preferences or {}) if owner else None
 
 
 def _configured_model(
@@ -368,17 +438,78 @@ def _configured_model(
     return None
 
 
-def _uses_primary_byok_fallback(role: str, settings: dict | None) -> bool:
+def _configured_tier_model(
+    role: str,
+    settings: dict | None,
+    platform_settings: dict | None,
+) -> str | None:
+    """The AI Models tier model ``settings`` picked for text ``role``.
+
+    It is validated as the tier's own pick (the tier's catalog and BYOK
+    bindings), and a model the platform disabled for ``role`` is skipped.
+    A role with its own saved key keeps that key's route: the tier's model
+    could belong to another provider or endpoint.
+    """
+    tier = text_role_model_tier(role)
+    if tier is None or _role_has_own_key(role, settings):
+        return None
+    model_id = _configured_model(tier, settings, platform_settings)
+    disabled = set(
+        ((platform_settings or {}).get("disabled_models") or {}).get(role) or []
+    )
+    return model_id if model_id and model_id not in disabled else None
+
+
+def _role_has_own_key(role: str, settings: dict | None) -> bool:
+    settings = settings or {}
+    if str((settings.get("llm_api_keys") or {}).get(role) or "").strip():
+        return True
+    from packages.core.services.byok_provider_keys import role_key_bindings
+
+    return role in role_key_bindings(settings)
+
+
+def _uses_primary_byok_fallback(
+    role: str,
+    settings: dict | None,
+    *,
+    role_default_model: str | None = None,
+) -> bool:
+    """Whether an unconfigured chat role runs the Primary model on BYOK.
+
+    A role with no model of its own inherits the Primary model when the
+    team's Primary key would serve it and the role's platform default would
+    not: pairing a Primary BYOK key with a platform default from another
+    provider makes background jobs fail without Manor routing (self-hosted)
+    or quietly spend credits.
+    """
     if role not in PRIMARY_BYOK_FALLBACK_LLM_ROLES or role == "primary":
         return False
     settings = settings or {}
     role_keys = settings.get("llm_api_keys") or {}
     if str(role_keys.get(role) or "").strip():
         return False
-    return bool(
-        str(role_keys.get("primary") or "").strip()
-        or str(settings.get("llm_api_key") or "").strip()
+    if str(role_keys.get("primary") or "").strip() or str(settings.get("llm_api_key") or "").strip():
+        return True
+    from packages.core.services.byok_provider_keys import role_key_bindings
+
+    key_bindings = role_key_bindings(settings)
+    if role in key_bindings:
+        return False
+    if "primary" in key_bindings:
+        return True
+    from packages.core.services.byok_provider_keys import (
+        chat_provider_for_model,
+        stored_provider_routes,
     )
+
+    routes = stored_provider_routes(settings)
+    if not routes:
+        return False
+    primary_provider = chat_provider_for_model(str((settings.get("models") or {}).get("primary") or ""))
+    if primary_provider not in routes:
+        return False
+    return chat_provider_for_model(role_default_model) not in routes
 
 
 def _resolve_entity_scoped_model(
@@ -392,23 +523,32 @@ def _resolve_entity_scoped_model(
     # unless the same settings source explicitly configures the role. Pairing
     # a Primary OpenAI-compatible key with the platform worker default can make
     # background jobs fail even though interactive chat works.
-    entity_fallback_to_primary = _uses_primary_byok_fallback(role, entity_settings)
-    owner_fallback_to_primary = _uses_primary_byok_fallback(role, owner_prefs)
+    role_default = resolve_model_for_role(role, None, None, platform_settings) or _role_default(role)
+    entity_fallback_to_primary = _uses_primary_byok_fallback(
+        role, entity_settings, role_default_model=role_default,
+    )
+    owner_fallback_to_primary = _uses_primary_byok_fallback(
+        role, owner_prefs, role_default_model=role_default,
+    )
+    # Per settings source: the role's own model, then the model the account
+    # picked in AI Models for the role's tier, then the BYOK servability
+    # fallback to Primary. Only then the platform's default for the role.
     return (
         _configured_model(role, entity_settings, platform_settings)
+        or _configured_tier_model(role, entity_settings, platform_settings)
         or (
             _configured_model("primary", entity_settings, platform_settings)
             if entity_fallback_to_primary
             else None
         )
         or _configured_model(role, owner_prefs, platform_settings)
+        or _configured_tier_model(role, owner_prefs, platform_settings)
         or (
             _configured_model("primary", owner_prefs, platform_settings)
             if owner_fallback_to_primary
             else None
         )
-        or resolve_model_for_role(role, None, None, platform_settings)
-        or _role_default(role)
+        or role_default
     )
 
 
@@ -419,16 +559,17 @@ async def resolve_llm_metadata_for_user(
     entity_id: Optional[str] = None,
     db: Optional[AsyncSession] = None,
     workspace_id: Optional[str] = None,
+    selected_model: str | None = None,
+    payer_entity_id: str | None = None,
 ) -> dict | None:
     """Resolve BYOK metadata for a role, loading preferences as needed.
 
-    Applies the BYOK plan gate (``byok_allowed_for_plan``) so a user on
-    the public Free plan has their stored API key silently ignored —
-    Manor's gateway stays in the loop and the credit meter keeps
-    counting.
+    Configured text BYOK must either serve the selected model or fail
+    closed, including a saved key suppressed by the plan gate.
 
-    ``workspace_id`` (or the bound billing context) selects the payer's
-    keys. Metadata resolved for a payer other than ``entity_id`` carries
+    A payer already verified by the billing context can be supplied directly;
+    otherwise ``workspace_id`` (or the bound context) selects the payer's keys.
+    Metadata resolved for a payer other than ``entity_id`` carries
     ``_byok_entity_id`` so the LLM client can refuse a key whose owner is
     not the payer of the call it serves."""
 
@@ -436,14 +577,14 @@ async def resolve_llm_metadata_for_user(
         return None
     requested_entity_id = entity_id
     try:
-        payer = await _payer_scope(entity_id, workspace_id=workspace_id, db=db)
+        payer = payer_entity_id or await _payer_scope(entity_id, workspace_id=workspace_id, db=db)
     except Exception:
         logger.debug("model_resolver: payer lookup failed for BYOK", exc_info=True)
-        return None
+        return _unverified_text_route(role)
     if payer is _PAYER_UNAVAILABLE:
-        return None
+        return _unverified_text_route(role)
     entity_id = payer
-    metadata = await _resolve_llm_metadata(role, user_id=user_id, entity_id=entity_id, db=db)
+    metadata = await _resolve_llm_metadata(role, user_id=user_id, entity_id=entity_id, db=db, selected_model=selected_model)
     if metadata and entity_id and entity_id != requested_entity_id:
         metadata = {**metadata, "_byok_entity_id": entity_id}
     return metadata
@@ -455,6 +596,7 @@ async def _resolve_llm_metadata(
     user_id: Optional[str],
     entity_id: Optional[str],
     db: Optional[AsyncSession],
+    selected_model: str | None = None,
 ) -> dict | None:
     try:
         if db is not None:
@@ -472,12 +614,12 @@ async def _resolve_llm_metadata(
             "model_resolver: llm metadata lookup failed (role=%s user=%s entity=%s): %s",
             role, user_id, entity_id, exc,
         )
-        return None
+        return _unverified_text_route(role)
     try:
         from packages.core.services.model_settings import get_model_settings_cached
 
-        platform_settings = await get_model_settings_cached(db)
-        selected_model = (
+        platform_settings = {} if selected_model else await get_model_settings_cached(db)
+        selected_model = selected_model or (
             _resolve_entity_scoped_model(
                 role,
                 entity_settings=entity_settings,
@@ -494,7 +636,7 @@ async def _resolve_llm_metadata(
         )
     except Exception:
         logger.debug("model_resolver: selected model lookup failed for BYOK", exc_info=True)
-        selected_model = ""
+        return _unverified_text_route(role)
     if entity_id and not byok_allowed_for_plan(entity_plan_id):
         if _settings_have_byok(entity_settings) or _settings_have_byok(owner_prefs):
             logger.info(
@@ -502,21 +644,19 @@ async def _resolve_llm_metadata(
                 "(entity_plan=%s role=%s user=%s)",
                 entity_plan_id, role, user_id,
             )
-        return None
+        from packages.core.services.byok_provider_keys import text_byok_configured
+
+        return _unverified_text_route(role) if any(text_byok_configured(s) for s in (entity_settings, owner_prefs)) else None
     if entity_id:
-        return (
-            resolve_llm_metadata_from_settings(
-                entity_settings,
-                role=role,
-                source="entity",
-                selected_model=selected_model,
-            )
-            or resolve_llm_metadata_from_settings(
-                owner_prefs,
-                role=role,
-                source="owner_legacy",
-                selected_model=selected_model,
-            )
+        from packages.core.services.byok_provider_keys import entity_key_store_is_authoritative
+
+        metadata = resolve_llm_metadata_from_settings(
+            entity_settings, role=role, source="entity", selected_model=selected_model,
+        )
+        if metadata is not None or entity_key_store_is_authoritative(entity_settings):
+            return metadata
+        return resolve_llm_metadata_from_settings(
+            owner_prefs, role=role, source="owner_legacy", selected_model=selected_model,
         )
     return resolve_llm_metadata_from_preferences(
         user_prefs,
@@ -595,8 +735,37 @@ def resolve_llm_metadata_from_preferences(
 
 
 def _settings_have_byok(settings: dict | None) -> bool:
+    from packages.core.services.byok_provider_keys import settings_have_provider_keys
+
+    from packages.core.services.byok_provider_keys import custom_endpoints
+
     settings = settings or {}
-    return bool(settings.get("llm_api_key") or settings.get("llm_api_keys"))
+    return bool(
+        settings.get("llm_api_key")
+        or settings.get("llm_api_keys")
+        or settings_have_provider_keys(settings)
+        or custom_endpoints(settings)
+    )
+
+
+# Metadata field carrying every saved chat key by provider, so the LLM client
+# can pick the key of the model a call actually runs (an agent's fixed model,
+# a workflow step's model) rather than the role's selected model.
+LLM_PROVIDER_KEYS_METADATA = "llm_provider_keys"
+BYOK_REQUIRED = "_byok_required"
+
+
+def _unverified_text_route(role: str) -> dict | None:
+    return {BYOK_REQUIRED: True} if role in PRIMARY_BYOK_FALLBACK_LLM_ROLES else None
+
+
+# Model a role-bound custom credential (own endpoint) was resolved for.
+BYOK_BOUND_MODEL_METADATA = "_byok_model"
+# Provider whose saved key goes through a third-party relay (its own base URL).
+BYOK_RELAY_METADATA = "_byok_relay"
+# Model a credential was explicitly saved and tested with: that model is its own,
+# whatever the key looks like, and it is sent under this id.
+BYOK_TESTED_MODEL_METADATA = "_byok_tested_model"
 
 
 def resolve_llm_metadata_from_settings(
@@ -606,12 +775,119 @@ def resolve_llm_metadata_from_settings(
     source: str = "settings",
     selected_model: str | None = None,
 ) -> dict | None:
-    """Resolve native-provider BYOK metadata from a settings document."""
+    """Resolve native-provider BYOK metadata from a settings document.
+
+    Chat roles use the team's key for the provider of ``selected_model``. A
+    role bound to a custom endpoint, or a role key saved with its own endpoint,
+    keeps serving only the model it was tested with. Media and embedding roles
+    use the saved key they picked for their model (or an older role-bound key).
+    """
+
+    from packages.core.services.byok_provider_keys import role_key_route
 
     settings = settings or {}
+    if role not in PRIMARY_BYOK_FALLBACK_LLM_ROLES:
+        meta = _role_key_metadata(settings, role, source=source, selected_model=selected_model)
+        picked = role_key_route(settings, role, selected_model) if meta is None else None
+        if picked is not None:
+            meta = {"llm_api_key": picked["api_key"]}
+            if picked.get("base_url"):
+                meta["llm_base_url"] = picked["base_url"]
+        return meta
+
+    from packages.core.services.byok_provider_keys import (
+        bound_text_endpoint,
+        chat_provider_for_model,
+        legacy_provider_roles,
+        provider_routes_from_settings,
+        text_byok_configured,
+    )
+
+    selected = str(selected_model or "").strip()
+    routes = provider_routes_from_settings(settings)
+    selected_provider = chat_provider_for_model(selected)
+    endpoint = role_key_route(settings, role, selected)
+    if endpoint is not None:
+        meta = {"llm_api_key": endpoint["api_key"], BYOK_TESTED_MODEL_METADATA: selected}
+        if endpoint.get("base_url"):
+            meta["llm_base_url"] = endpoint["base_url"]
+        limits = model_limits_from_settings(settings, role, selected) or model_limits_from_settings(
+            settings, "primary", selected
+        )
+        if limits:
+            from packages.core.services.model_context_window import MODEL_LIMITS_METADATA_KEY
+
+            meta[MODEL_LIMITS_METADATA_KEY] = limits
+    else:
+        meta = _role_key_metadata(
+            settings,
+            role,
+            source=source,
+            selected_model=selected,
+            # A model without a known provider (a bare or self-hosted id) keeps
+            # the role's saved credential, whatever provider its key looks like.
+            provider_roles=frozenset(legacy_provider_roles(settings)) if selected_provider else frozenset(),
+        )
+        if meta is None and (bound := bound_text_endpoint(settings, selected, role)):
+            meta = {"llm_api_key": bound["api_key"], "llm_base_url": bound["base_url"],
+                    BYOK_TESTED_MODEL_METADATA: bound["model"]}
+    if meta is not None and selected:
+        # Tells the LLM client this credential is the team's own for ``selected``:
+        # those calls run on it or fail, and other models switch to the matching
+        # provider key.
+        meta[BYOK_BOUND_MODEL_METADATA] = selected
+    else:
+        route = routes.get(selected_provider or "")
+        if route:
+            meta = {"llm_api_key": route["api_key"]}
+            if route.get("base_url"):
+                meta["llm_base_url"] = route["base_url"]
+            if route.get("relay"):
+                meta[BYOK_RELAY_METADATA] = selected_provider
+            limits = (
+                model_limits_from_settings(settings, role, selected)
+                or model_limits_from_settings(settings, "primary", selected)
+            )
+            if limits:
+                from packages.core.services.model_context_window import MODEL_LIMITS_METADATA_KEY
+
+                meta[MODEL_LIMITS_METADATA_KEY] = limits
+    if routes:
+        meta = {**(meta or {}), LLM_PROVIDER_KEYS_METADATA: {p: dict(r) for p, r in routes.items()}}
+    return meta or (_unverified_text_route(role) if text_byok_configured(settings) else None)
+
+
+def _role_key_metadata(
+    settings: dict,
+    role: str,
+    *,
+    source: str,
+    selected_model: str | None,
+    provider_roles: frozenset[str] = frozenset(),
+) -> dict | None:
+    """Metadata for the key saved on ``role`` (or its tier's, or Primary's), bound to one model.
+
+    ``provider_roles`` names roles whose key is a provider key; those are
+    resolved by provider instead.
+    """
     role_keys = settings.get("llm_api_keys") or {}
+    tier = text_role_model_tier(role)
+    if not role_keys.get(role) and tier and tier != "primary" and role_keys.get(tier):
+        tier_model = str(
+            (settings.get("llm_api_key_models") or {}).get(tier)
+            or (settings.get("models") or {}).get(tier)
+            or ""
+        ).strip()
+        if tier_model and tier_model == str(selected_model or "").strip():
+            # A role running its tier's model uses the tier's own key.
+            return _role_key_metadata(
+                settings, tier, source=source,
+                selected_model=selected_model, provider_roles=provider_roles,
+            )
     fallback_to_primary = role in PRIMARY_BYOK_FALLBACK_LLM_ROLES
     key_role = role if role_keys.get(role) else "primary"
+    if key_role in provider_roles:
+        return None
     api_key = (
         role_keys.get(role)
         or (role_keys.get("primary") if fallback_to_primary else "")
@@ -631,7 +907,7 @@ def resolve_llm_metadata_from_settings(
         return None
     bound_model = str(
         key_model_bindings.get(key_role)
-        or ((settings.get("models") or {}).get(key_role) if key_role == "primary" else "")
+        or ((settings.get("models") or {}).get(key_role) if key_role in PRIMARY_BYOK_FALLBACK_LLM_ROLES else "")
         or ""
     ).strip()
     if bound_model and bound_model != str(selected_model or "").strip():
@@ -640,13 +916,18 @@ def resolve_llm_metadata_from_settings(
     if not key or key.startswith("sk-or-"):
         return None
     meta: dict = {"llm_api_key": key}
+    if key_model_bindings.get(key_role):
+        # Saved with this model after a live test; an implicit binding (an old Primary
+        # key that only follows models.primary) keeps the provider checks.
+        meta[BYOK_TESTED_MODEL_METADATA] = bound_model
     role_urls = settings.get("llm_base_urls") or {}
-    base_url = (
-        role_urls.get(role)
-        or (role_urls.get("primary") if fallback_to_primary else "")
-        or (settings.get("llm_base_url", "") if fallback_to_primary else "")
-    )
+    base_url = role_urls.get(key_role) or (settings.get("llm_base_url", "") if key_role == "primary" else "")
     if base_url and str(base_url).strip():
+        if not bound_model and fallback_to_primary:
+            from packages.core.services.model_provider_handlers import provider_from_base_url
+
+            if not provider_from_base_url(str(base_url)):
+                return None
         meta["llm_base_url"] = str(base_url).strip()
     limits = model_limits_from_settings(settings, key_role, bound_model or str(selected_model or "").strip())
     if limits:
@@ -683,15 +964,17 @@ def resolve_llm_metadata_from_objects(
 ) -> dict | None:
     """Resolve BYOK metadata from already-loaded user/entity objects.
 
-    Applies the BYOK plan gate: if the entity is on the public Free
-    plan (``plan_free``), BYOK is suppressed and Manor's gateway
-    handles the request. Existing customers grandfathered onto
+    On the public Free plan (``plan_free``), a stored text key cannot
+    be used and does not authorize managed billing. Customers grandfathered onto
     ``plan_free_legacy`` keep BYOK access."""
 
     plan_id = getattr(entity, "plan_id", None) if entity is not None else None
-    if not byok_allowed_for_plan(plan_id):
-        return None
     entity_settings = getattr(entity, "settings", None) if entity is not None else None
+    if not byok_allowed_for_plan(plan_id):
+        from packages.core.services.byok_provider_keys import text_byok_configured
+
+        owner = getattr(user, "preferences", None) if getattr(user, "role", None) == "owner" else None
+        return _unverified_text_route(role) if any(text_byok_configured(s) for s in (entity_settings, owner)) else None
     selected_model = resolve_model_from_objects(role, user=user, entity=entity)
     entity_metadata = resolve_llm_metadata_from_settings(
         entity_settings,
@@ -764,6 +1047,8 @@ __all__ = [
     "resolve_llm_metadata_from_settings",
     "load_entity_owner_preferences",
     "PRIMARY_BYOK_FALLBACK_LLM_ROLES",
+    "TEXT_ROLE_MODEL_TIERS",
+    "text_role_model_tier",
     "byok_allowed_for_plan",
     "BYOK_BLOCKED_PLANS",
 ]
