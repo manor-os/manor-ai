@@ -117,6 +117,7 @@ async def _resolve_starter(
     user: User,
 ) -> str | None:
     from packages.core.services.workflow_record_source import record_selection_errors
+    from packages.core.services.workflow_service import without_reserved_trigger_fields
     from packages.core.services.workspace_workflow_router import (
         assemble_workspace_workflow_inputs,
         get_workspace_chat_entrypoint,
@@ -165,8 +166,9 @@ async def _resolve_starter(
         _fail(422, {"message": "Invalid workflow inputs", "errors": record_errors})
     mapped = assemble_workspace_workflow_inputs(entrypoint, input_values)
     trigger_data = dict(run.trigger_data or {})
-    trigger_data.update(input_values)
-    trigger_data.update(mapped)
+    # An author names the inputs and where they go; neither may reach the run's server-owned fields.
+    trigger_data.update(without_reserved_trigger_fields(input_values))
+    trigger_data.update(without_reserved_trigger_fields(mapped))
     run.trigger_data = trigger_data
     variables = dict(run.variables or {})
     variables.update(input_values)

@@ -7390,6 +7390,8 @@ async def test_retry_of_a_run_its_flow_could_not_advance_starts_over_on_the_curr
     client: AsyncClient, db_session, surface: str,
 ) -> None:
     """Retrying the frozen Flow would stop at the same step; once the Flow changed, Retry starts over."""
+    from datetime import datetime, timedelta, timezone
+
     from packages.core.models.task import Message
     from packages.core.models.workflow import WorkflowRun
     from packages.core.services.workflow_chat_projection import project_workflow_run_status
@@ -7413,6 +7415,11 @@ async def test_retry_of_a_run_its_flow_could_not_advance_starts_over_on_the_curr
     stalled.status = "failed"
     stalled.current_step_id = "end"
     stalled.error = "No runnable steps and workflow not complete (current step: end). Steps: end [end]: not run"
+    # A test that keeps full records; starting it over must not make a live run of it.
+    stalled.execution_mode, stalled.test_run_id = "test", "tr_1"
+    stalled.capture_expires_at = datetime.now(timezone.utc) + timedelta(days=1)
+    mode_context = {"capture": "full", "test_attempt_id": "ta_1"}
+    stalled.trigger_data = {**stalled.trigger_data, "_workflow_runtime_context": {"task_id": "t", **mode_context}}
     await db_session.commit()
 
     summary_url = f"/api/v1/workflows/runs/{run_id}?detail=false"
@@ -7458,6 +7465,9 @@ async def test_retry_of_a_run_its_flow_could_not_advance_starts_over_on_the_curr
     assert fresh.trigger_data["_workspace_app_action"] == "action:tips"
     assert [node["id"] for node in fresh.definition_snapshot["nodes"]] == ["trigger", "finish"]
     assert stalled.trigger_data["_restarted_as_run_id"] == fresh.id
+    assert (fresh.execution_mode, fresh.test_run_id) == ("test", "tr_1")
+    assert fresh.capture_expires_at is not None
+    assert fresh.trigger_data["_workflow_runtime_context"] == mode_context
     # Once started again, the stalled run offers nothing more and a second Retry starts nothing.
     assert (await client.get(summary_url, headers=headers)).json()["intervention"] is None
     again = await client.post(f"/api/v1/workflows/runs/{run_id}/retry", headers=headers, json={})

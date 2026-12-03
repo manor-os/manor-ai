@@ -1,8 +1,8 @@
 """Token usage tracking service — log and query LLM token consumption.
 
-Primary API for callers:
-    record_llm_usage(db, entity_id, usage, source)  — one call records everything
-    log_token_usage(db, entity_id, model, tokens...)  — low-level row insert
+Token, media and direct usage are written by ``metering.meter_usage``. This
+module keeps the LLM usage normalisation (``llm_usage_event``), the durable LLM
+reservation callbacks, and the low-level row insert (``log_token_usage``).
 """
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import json
 import os
 import logging
 from hashlib import sha256
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,6 +19,9 @@ from packages.core.constants.plans import is_cloud
 from packages.core.models.usage import TokenUsageLog, ToolCallLog
 from packages.core.models.base import generate_ulid
 from packages.core.services.timezone_utils import user_range_start_utc
+
+if TYPE_CHECKING:
+    from packages.core.services.metering import UsageEvent
 
 logger = logging.getLogger(__name__)
 _token_usage_context_breakdown_exists: Optional[bool] = None
@@ -108,6 +111,79 @@ def _billing_task_id(entity_id: str | None, task_id: str | None) -> str | None:
     from packages.core.ai.runtime.billing import runtime_current_billing_task_id
 
     return runtime_current_billing_task_id(entity_id)
+
+
+def llm_usage_event(
+    usage: dict, *, source: str, duration_ms: int | None = None, rounds: int | None = None,
+) -> "UsageEvent | None":
+    """One LLM call's usage dict as a metering event; None when it used no tokens."""
+    from packages.core.services.metering import UsageEvent
+
+    def tokens(*keys: str) -> int:
+        return int(next((usage.get(key) for key in keys if usage.get(key)), 0) or 0)
+
+    prompt = tokens("prompt_tokens", "prompt")
+    completion = tokens("completion_tokens", "completion")
+    total = tokens("total_tokens", "total") or (prompt + completion)
+    if total == 0:
+        return None
+    breakdown = (
+        usage.get("context_attribution_total")
+        or usage.get("context_attribution")
+        or usage.get("context_breakdown")
+    )
+    is_byok = _usage_is_byok(usage)
+    return UsageEvent(
+        kind="llm", model=str(usage.get("model") or "unknown"), source=source, byok=is_byok,
+        prompt_tokens=prompt, completion_tokens=completion, total_tokens=total, provider_usage=usage,
+        provider=usage.get("provider") or None,
+        cache_read_tokens=tokens("cache_read", "cache_read_input_tokens"),
+        cache_creation_tokens=tokens("cache_creation", "cache_creation_input_tokens"),
+        audio_input_tokens=tokens("audio_in", "audio_input_tokens"),
+        audio_output_tokens=tokens("audio_out", "audio_output_tokens"),
+        cached_audio_input_tokens=tokens("cached_audio_input_tokens"),
+        context_breakdown=breakdown if isinstance(breakdown, dict) else None,
+        rounds=rounds, duration_ms=duration_ms,
+        billing_mode=str(
+            usage.get("billing_mode") or usage.get("llm_billing_mode") or ("byok" if is_byok else "platform")
+        ).lower(),
+        api_key_source=str(
+            usage.get("api_key_source") or usage.get("llm_api_key_source") or ("byok" if is_byok else "platform")
+        ).lower(),
+        # The token row keeps the route the call took (openrouter, official, byok, ...).
+        route_pricing_source=(
+            usage.get("pricing_source")
+            or usage.get("llm_pricing_source")
+            or usage.get("route_source")
+            or usage.get("api_key_source")
+            or usage.get("llm_api_key_source")
+            or None
+        ),
+        token_row_id=usage.get("token_usage_log_id") or None,
+    )
+
+
+def _chat_llm_usage(usage: dict) -> dict:
+    """A chat call's usage with its BYOK route and provider filled in."""
+    from packages.core.ai.runtime import runtime_is_byok_call_active
+    from packages.core.services.model_resolver import llm_provider_from_model
+
+    has_explicit_billing_source = any(
+        key in usage
+        for key in ("byok", "billing_mode", "llm_billing_mode", "api_key_source", "llm_api_key_source")
+    )
+    if runtime_is_byok_call_active() and not has_explicit_billing_source:
+        usage = {
+            **usage,
+            "byok": True,
+            "billing_mode": "byok",
+            "llm_billing_mode": "byok",
+            "api_key_source": "byok",
+            "llm_api_key_source": "byok",
+        }
+    if "provider" not in usage:
+        usage = {**usage, "provider": llm_provider_from_model(usage.get("model"))}
+    return usage
 
 
 def chat_llm_usage_is_byok(usage: dict | None = None) -> bool:
@@ -362,22 +438,37 @@ def build_durable_llm_billing_callbacks(
                 )
                 await db.commit()
 
+        from packages.core.ai.runtime import RUNTIME_CHAT_SOURCE
+        from packages.core.services.metering import ReservationRef, UsageEvent, UsageScope, meter_usage
+
+        call_source = source or RUNTIME_CHAT_SOURCE
+        cloud = is_cloud()
+        if not cloud:
+            # OSS has no reservation ledger: native-provider usage is the caller's own key.
+            billed_usage.update(byok=True, billing_mode="byok", api_key_source="byok")
+        billed = _chat_llm_usage(billed_usage)
+        event = llm_usage_event(billed, source=call_source, duration_ms=int(duration_ms)) or UsageEvent(
+            # No tokens: the call never reached the provider. Its hold still
+            # settles, at zero; in OSS the writer's zero-token guard writes nothing.
+            kind="llm", model=str(billed.get("model") or "unknown"), source=call_source,
+            byok=_usage_is_byok(billed), duration_ms=int(duration_ms),
+        )
+        scope = UsageScope(
+            entity_id=entity_id,
+            # Cloud: the hold pins the payer. OSS: the data owner, who holds the key.
+            payer_entity_id=pinned_payer["entity_id"] if cloud else entity_id,
+            workspace_id=workspace_id,
+            user_id=user_id,
+            agent_id=agent_id,
+            conversation_id=conversation_id,
+            operation_id=operation_id or call_source_id,
+            task_id=_billing_task_id(entity_id, task_id),
+        )
         async with async_session() as db:
             try:
-                await settle_chat_llm_call_usage(
-                    db,
-                    entity_id=entity_id,
-                    source_id=call_source_id,
-                    user_id=user_id,
-                    agent_id=agent_id,
-                    workspace_id=workspace_id,
-                    conversation_id=conversation_id,
-                    usage=billed_usage,
-                    duration_ms=int(duration_ms),
-                    consumed_credits=actual_credits,
-                    payer_entity_id=pinned_payer["entity_id"],
-                    source=source,
-                    operation_id=operation_id,
+                await meter_usage(
+                    db, event, scope=scope,
+                    reservation=ReservationRef("chat_llm_call", call_source_id), strict=True,
                 )
                 await db.commit()
             except Exception:
@@ -457,9 +548,17 @@ async def log_token_usage(
     operation_id: Optional[str] = None,
     media_job_id: Optional[str] = None,
     task_id: Optional[str] = None,
+    workflow_run_id: Optional[str] = None,
+    step_id: Optional[str] = None,
+    test_run_id: Optional[str] = None,
+    entry_id: Optional[str] = None,
 ) -> TokenUsageLog:
-    """Insert a new token usage log entry."""
-    entry_id = generate_ulid()
+    """Insert a new token usage log entry.
+
+    ``entry_id`` is an id the caller generated for this one call. Logging the
+    same call again keeps the row already written under it.
+    """
+    given_id, entry_id = entry_id, entry_id or generate_ulid()
     has_context_breakdown = await _token_usage_has_context_breakdown(db)
     has_billing_mode = await _token_usage_has_column(db, "billing_mode")
     has_api_key_source = await _token_usage_has_column(db, "api_key_source")
@@ -468,6 +567,9 @@ async def log_token_usage(
     has_operation_id = await _token_usage_has_column(db, "operation_id")
     has_media_job_id = await _token_usage_has_column(db, "media_job_id")
     has_task_id = await _token_usage_has_column(db, "task_id")
+    has_workflow_run_id = await _token_usage_has_column(db, "workflow_run_id")
+    has_step_id = await _token_usage_has_column(db, "step_id")
+    has_test_run_id = await _token_usage_has_column(db, "test_run_id")
     if not (
         has_context_breakdown
         and has_billing_mode
@@ -477,6 +579,9 @@ async def log_token_usage(
         and has_operation_id
         and has_media_job_id
         and has_task_id
+        and has_workflow_run_id
+        and has_step_id
+        and has_test_run_id
     ):
         columns = [
             "id", "entity_id", "workspace_id", "agent_id", "user_id", "conversation_id",
@@ -541,11 +646,21 @@ async def log_token_usage(
             columns.append("task_id")
             values.append(":task_id")
             params["task_id"] = task_id
+        for name, present, value in (
+            ("workflow_run_id", has_workflow_run_id, workflow_run_id),
+            ("step_id", has_step_id, step_id),
+            ("test_run_id", has_test_run_id, test_run_id),
+        ):
+            if present:
+                columns.append(name)
+                values.append(f":{name}")
+                params[name] = value
         # Column and placeholder names come only from the fixed lists above.
         await db.execute(
             text(
                 "INSERT INTO token_usage_logs "
                 f"({', '.join(columns)}) VALUES ({', '.join(values)})"  # nosec B608
+                + (" ON CONFLICT (id) DO NOTHING" if given_id else "")
             ),
             params,
         )
@@ -573,6 +688,9 @@ async def log_token_usage(
             operation_id=operation_id if has_operation_id else None,
             media_job_id=media_job_id if has_media_job_id else None,
             task_id=task_id if has_task_id else None,
+            workflow_run_id=workflow_run_id if has_workflow_run_id else None,
+            step_id=step_id if has_step_id else None,
+            test_run_id=test_run_id if has_test_run_id else None,
         )
 
     entry_kwargs = {
@@ -608,6 +726,21 @@ async def log_token_usage(
         entry_kwargs["media_job_id"] = media_job_id
     if has_task_id:
         entry_kwargs["task_id"] = task_id
+    if has_workflow_run_id:
+        entry_kwargs["workflow_run_id"] = workflow_run_id
+    if has_step_id:
+        entry_kwargs["step_id"] = step_id
+    if has_test_run_id:
+        entry_kwargs["test_run_id"] = test_run_id
+    if given_id:
+        from sqlalchemy.dialects.postgresql import insert
+
+        await db.execute(
+            insert(TokenUsageLog).values(**entry_kwargs).on_conflict_do_nothing(index_elements=["id"])
+        )
+        return (await db.execute(
+            select(TokenUsageLog).where(TokenUsageLog.id == given_id, TokenUsageLog.entity_id == entity_id)
+        )).scalar_one()
     entry = TokenUsageLog(**entry_kwargs)
     db.add(entry)
     await db.flush()
@@ -709,431 +842,6 @@ async def get_usage_summary(
     }
 
 
-# ---------------------------------------------------------------------------
-# High-level recording — single call does all tracking + billing
-# ---------------------------------------------------------------------------
-
-async def record_llm_usage(
-    db: AsyncSession,
-    *,
-    entity_id: str,
-    user_id: str | None = None,
-    agent_id: str | None = None,
-    workspace_id: str | None = None,
-    conversation_id: str | None = None,
-    usage: dict,
-    duration_ms: int = 0,
-    rounds: int | None = None,
-    source: str = "chat",
-    operation_id: str | None = None,
-    strict: bool = False,
-    payer_entity_id: str | None = None,
-    task_id: str | None = None,
-) -> None:
-    """Record LLM usage in one call: token log + billing + AI budget.
-
-    ``entity_id`` owns the data and keeps the token log. The credit charge,
-    usage counters and AI budget go to the payer (``payer_entity_id``, or the
-    Workspace's current payer when omitted).
-
-    ``usage`` dict should contain: prompt_tokens (or prompt),
-    completion_tokens (or completion), total_tokens (or total), model,
-    and (optionally) ``provider`` — captured at auto-record time so
-    fallback routing is visible in slice-by-provider reports.
-
-    ``task_id`` names the Task whose execution made the call; the bound
-    billing context's Task when omitted.
-
-    Best-effort by default — failures are logged, never raised. Callers that
-    need a durable provider settlement can use ``strict=True`` and commit the
-    resulting transaction themselves.
-    """
-    task_id = _billing_task_id(entity_id, task_id)
-    prompt_tokens = int(usage.get("prompt_tokens") or usage.get("prompt") or 0)
-    completion_tokens = int(usage.get("completion_tokens") or usage.get("completion") or 0)
-    total_tokens = int(usage.get("total_tokens") or usage.get("total") or 0)
-    cache_read = int(usage.get("cache_read") or usage.get("cache_read_input_tokens") or 0)
-    cache_creation = int(usage.get("cache_creation") or usage.get("cache_creation_input_tokens") or 0)
-    audio_in = int(usage.get("audio_in") or usage.get("audio_input_tokens") or 0)
-    audio_out = int(usage.get("audio_out") or usage.get("audio_output_tokens") or 0)
-    cached_audio_in = int(usage.get("cached_audio_input_tokens") or 0)
-    context_breakdown = (
-        usage.get("context_attribution_total")
-        or usage.get("context_attribution")
-        or usage.get("context_breakdown")
-    )
-    if not isinstance(context_breakdown, dict):
-        context_breakdown = None
-    if total_tokens == 0 and (prompt_tokens or completion_tokens):
-        total_tokens = prompt_tokens + completion_tokens
-    if total_tokens == 0:
-        return
-
-    model_name = str(usage.get("model") or "unknown")
-    provider = usage.get("provider") or None
-    pricing_source = (
-        usage.get("pricing_source")
-        or usage.get("llm_pricing_source")
-        or usage.get("route_source")
-        or usage.get("api_key_source")
-        or usage.get("llm_api_key_source")
-        or None
-    )
-    is_byok = _usage_is_byok(usage)
-    billing_mode = str(
-        usage.get("billing_mode")
-        or usage.get("llm_billing_mode")
-        or ("byok" if is_byok else "platform")
-    ).lower()
-    api_key_source = str(
-        usage.get("api_key_source")
-        or usage.get("llm_api_key_source")
-        or ("byok" if is_byok else "platform")
-    ).lower()
-    # The provider cost this call is billed on (official tokens; see
-    # llm_call_cost_usd). BYOK rows keep the same figure as an estimate.
-    estimated_cost, _cost_basis = llm_call_cost_usd(
-        {
-            **usage,
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "cache_read": cache_read,
-            "cache_creation": cache_creation,
-            "audio_in": audio_in,
-            "audio_out": audio_out,
-            "cached_audio_input_tokens": cached_audio_in,
-            "pricing_source": str(pricing_source or ""),
-            "provider": str(provider or ""),
-        },
-        model_name,
-    )
-    reported_cost = estimated_cost
-
-    # 1. Token usage log row
-    try:
-        await log_token_usage(
-            db, entity_id, model=model_name,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            total_tokens=total_tokens,
-            workspace_id=workspace_id,
-            agent_id=agent_id, user_id=user_id,
-            conversation_id=conversation_id,
-            provider=provider,
-            cache_read_tokens=cache_read,
-            cache_creation_tokens=cache_creation,
-            context_breakdown=context_breakdown,
-            cost_usd=float(estimated_cost) if estimated_cost is not None else None,
-            duration_ms=duration_ms, rounds=rounds, source=source,
-            billing_mode=billing_mode,
-            api_key_source=api_key_source,
-            # A BYOK call no price source knows keeps no made-up estimate: its
-            # row says so, rather than carrying a default rate.
-            pricing_source=(
-                "byok_unpriced" if is_byok and estimated_cost is None else str(pricing_source or "")
-            ),
-            operation_id=operation_id,
-            task_id=task_id,
-        )
-    except Exception:
-        logger.warning("record_llm_usage: token log failed", exc_info=True)
-        if strict:
-            raise
-        await db.rollback()
-
-    # 2. Credit billing (model-aware pricing)
-    # BYOK (Bring Your Own Key): log usage for analytics but charge 0 credits
-    try:
-        from packages.core.services.billing_service import record_token_usage as record_billing
-
-        # An unpriced call (no price and no reported cost) is logged above and
-        # warned about in llm_call_cost_usd; it is never charged a guessed rate.
-        payer = None if is_byok or reported_cost is None else await _ledger_payer_or_uncharged(
-            db, writer="record_llm_usage", entity_id=entity_id, workspace_id=workspace_id,
-            payer_entity_id=payer_entity_id, strict=strict, operation_id=operation_id,
-        )
-        if payer is not None:
-            billing_log = await record_billing(
-                db, payer,
-                input_tokens=prompt_tokens, output_tokens=completion_tokens,
-                model=model_name, provider=provider,
-                pricing_source=str(pricing_source or ""),
-                workspace_id=workspace_id,
-                agent_id=agent_id, user_id=user_id,
-                conversation_id=conversation_id,
-                operation_id=operation_id,
-                task_id=task_id,
-                cache_read_tokens=cache_read,
-                cache_creation_tokens=cache_creation,
-                audio_input_tokens=audio_in,
-                audio_output_tokens=audio_out,
-                cached_audio_input_tokens=cached_audio_in,
-                cost_usd=reported_cost,
-                business_type=source, duration_ms=duration_ms,
-            )
-            # 4. AI budget tracking (dollar-based metering for plan limits)
-            provider_cost = reported_cost
-            if workspace_id:
-                try:
-                    from packages.core.budget import accumulate_workspace_ai_cost
-                    from packages.core.services.credit_service import credits_to_usd
-
-                    # Non-strict observers may keep the ledger write when a
-                    # workspace projection is temporarily unavailable, but
-                    # the spend/state/message projection itself must remain
-                    # atomic. Strict Runtime settlement propagates the error
-                    # so its caller rolls the whole provider settlement back.
-                    async with db.begin_nested():
-                        await accumulate_workspace_ai_cost(
-                            db,
-                            workspace_id=workspace_id,
-                            # Cloud billing returns the authoritative, margin-
-                            # adjusted credit charge.  The OSS facade deliberately
-                            # returns no billing row; local workspaces must still
-                            # account for provider-reported spend instead of
-                            # silently leaving their budget at zero.
-                            cost_usd=(
-                                credits_to_usd(int(billing_log.total_credit or 0))
-                                if billing_log is not None
-                                else provider_cost
-                            ),
-                        )
-                except Exception:
-                    logger.warning(
-                        "record_llm_usage: workspace budget accumulation failed",
-                        exc_info=True,
-                    )
-                    if strict:
-                        raise
-            from packages.core.services.plan_enforcement import record_ai_cost
-            await record_ai_cost(db, payer, provider_cost, model_name)
-    except Exception:
-        logger.warning("record_llm_usage: billing failed", exc_info=True)
-        if strict:
-            raise
-
-
-async def record_chat_llm_usage(
-    db: AsyncSession | None,
-    *,
-    entity_id: str | None,
-    user_id: str | None,
-    agent_id: str | None,
-    workspace_id: str | None = None,
-    conversation_id: str | None,
-    usage: dict,
-    duration_ms: int | None = None,
-    fallback_model: str | None = None,
-    rounds: int | None = None,
-    operation_id: str | None = None,
-    strict: bool = False,
-    payer_entity_id: str | None = None,
-    source: str | None = None,
-) -> None:
-    """Best-effort chat LLM usage persistence with chat-specific metadata.
-
-    ``source`` labels the row; chat when omitted.
-    """
-
-    if not db or not entity_id:
-        return
-    try:
-        from packages.core.ai.runtime import RUNTIME_CHAT_SOURCE, runtime_is_byok_call_active
-        from packages.core.services.model_resolver import llm_provider_from_model
-
-        has_explicit_billing_source = any(
-            key in usage
-            for key in ("byok", "billing_mode", "llm_billing_mode", "api_key_source", "llm_api_key_source")
-        )
-        if runtime_is_byok_call_active() and not has_explicit_billing_source:
-            usage = {
-                **usage,
-                "byok": True,
-                "billing_mode": "byok",
-                "llm_billing_mode": "byok",
-                "api_key_source": "byok",
-                "llm_api_key_source": "byok",
-            }
-        if fallback_model and not usage.get("model"):
-            usage = {**usage, "model": fallback_model}
-        if "provider" not in usage:
-            usage = {**usage, "provider": llm_provider_from_model(usage.get("model"))}
-
-        await record_llm_usage(
-            db,
-            entity_id=entity_id,
-            user_id=user_id,
-            agent_id=agent_id,
-            workspace_id=workspace_id,
-            conversation_id=conversation_id,
-            usage=usage,
-            duration_ms=duration_ms or 0,
-            rounds=rounds,
-            source=source or RUNTIME_CHAT_SOURCE,
-            operation_id=operation_id,
-            strict=strict,
-            payer_entity_id=payer_entity_id,
-        )
-    except Exception:
-        logger.warning("record_chat_llm_usage: failed", exc_info=True)
-        if strict:
-            raise
-
-
-async def settle_chat_llm_call_usage(
-    db: AsyncSession,
-    *,
-    entity_id: str,
-    source_id: str,
-    user_id: str | None,
-    agent_id: str | None,
-    workspace_id: str | None,
-    conversation_id: str | None,
-    usage: dict,
-    duration_ms: int,
-    consumed_credits: int | None = None,
-    payer_entity_id: str | None = None,
-    source: str | None = None,
-    operation_id: str | None = None,
-) -> bool:
-    """Write one completed chat LLM call and consume its durable reservation.
-
-    ``source`` and ``operation_id`` label the row; chat and the call's own
-    source id when omitted.
-
-    The charge goes to the reservation's entity, the payer pinned when the
-    call was reserved, even if the Workspace's payer changed since.
-    ``payer_entity_id`` only matters for a BYOK call without a reservation.
-
-    The caller must commit this transaction. If it fails, the separately
-    committed active reservation continues to block further billable work.
-    The reservation row is also the idempotency fence: a concurrent retry or
-    a retry after a lost commit acknowledgement observes ``consumed`` and
-    must not write the ledger/workspace cost a second time.
-
-    Return ``True`` only when this transaction transitions a durable
-    reservation from active to consumed. BYOK calls deliberately may have no
-    reservation and therefore only retain best-effort analytics semantics;
-    they do not consume credits or workspace budget, but their token analytics
-    are not deduplicated here.
-    """
-    if not is_cloud():
-        # The public migration graph has no Cloud reservation ledger. OSS
-        # records native-provider usage even when no billing metadata was
-        # attached, without reading or charging a platform credit balance.
-        await record_chat_llm_usage(
-            db,
-            entity_id=entity_id,
-            user_id=user_id,
-            agent_id=agent_id,
-            workspace_id=workspace_id,
-            conversation_id=conversation_id,
-            usage={**usage, "byok": True, "billing_mode": "byok", "api_key_source": "byok"},
-            duration_ms=duration_ms,
-            operation_id=operation_id or source_id,
-            source=source,
-            strict=True,
-            payer_entity_id=entity_id,
-        )
-        return False
-
-    from packages.core.models.billing import CreditReservation
-    from packages.core.services.credit_reservations import (
-        RESERVATION_STATUS_ACTIVE,
-        RESERVATION_STATUS_CONSUMED,
-        CreditReservationError,
-        _lock_entity,
-        consume_reservation,
-    )
-
-    byok = chat_llm_usage_is_byok(usage)
-    reservation_query = (
-        select(CreditReservation)
-        .where(
-            CreditReservation.source_kind == "chat_llm_call",
-            CreditReservation.source_id == source_id,
-        )
-        .order_by(
-            (CreditReservation.status == RESERVATION_STATUS_ACTIVE).desc(),
-            CreditReservation.created_at.desc(),
-            CreditReservation.id.desc(),
-        )
-    )
-    # Keep the same Entity -> reservation order as reserve/resize. Two
-    # callbacks for one provider response can otherwise deadlock when one is
-    # resizing the active reservation while the other starts settlement.
-    # The locked Entity is the payer the reservation is held against, so read
-    # the reservation without a lock first.
-    reservation = (await db.execute(reservation_query)).scalars().first()
-    if reservation is not None:
-        locked_payer = reservation.entity_id
-        await _lock_entity(db, locked_payer)
-        reservation = (
-            await db.execute(
-                reservation_query.with_for_update().execution_options(populate_existing=True)
-            )
-        ).scalars().first()
-        # The charge must land on the Entity locked above: a row that changed
-        # (or vanished) between the two reads would settle unserialized.
-        if reservation is None or reservation.entity_id != locked_payer:
-            raise CreditReservationError(
-                f"chat settlement {source_id!r} reservation changed while settling"
-            )
-    elif byok:
-        if payer_entity_id is None:
-            from packages.core.services.billing_payer import TrialSponsorUnavailable
-
-            try:
-                payer_entity_id = await _ledger_payer(
-                    db, entity_id=entity_id, workspace_id=workspace_id, payer_entity_id=None,
-                )
-            except TrialSponsorUnavailable:
-                # BYOK charges no credits; only the lock order needs an Entity.
-                payer_entity_id = entity_id
-        await _lock_entity(db, payer_entity_id)
-    if reservation is not None:
-        data_owner = (reservation.meta or {}).get("data_owner_entity_id")
-        if reservation.workspace_id != workspace_id or entity_id not in (
-            reservation.entity_id, data_owner,
-        ):
-            raise CreditReservationError(
-                f"chat settlement {source_id!r} crosses entity scope"
-            )
-        if reservation.status == RESERVATION_STATUS_CONSUMED:
-            return False
-        if reservation.status != RESERVATION_STATUS_ACTIVE:
-            raise CreditReservationError(
-                f"chat settlement {source_id!r} reservation is {reservation.status!r}"
-            )
-    elif not byok:
-        raise CreditReservationError(
-            f"chat settlement {source_id!r} has no durable reservation"
-        )
-
-    await record_chat_llm_usage(
-        db,
-        entity_id=entity_id,
-        user_id=user_id,
-        agent_id=agent_id,
-        workspace_id=workspace_id,
-        conversation_id=conversation_id,
-        usage=usage,
-        duration_ms=duration_ms,
-        operation_id=operation_id or source_id,
-        source=source,
-        strict=True,
-        payer_entity_id=reservation.entity_id if reservation is not None else payer_entity_id,
-    )
-    if reservation is not None:
-        await consume_reservation(
-            db,
-            reservation_id=reservation.id,
-            consumed_credits=consumed_credits,
-        )
-        return True
-    return False
-
-
 # ── Tool-call logging ────────────────────────────────────────────────
 
 
@@ -1154,6 +862,11 @@ async def record_tool_call(
     error: Optional[str] = None,
     tool_args: Optional[dict] = None,
     outcome: str = "success",
+    id: Optional[str] = None,  # noqa: A002 - the column name; pre-generated so a capture can use it as its key
+    workflow_run_id: Optional[str] = None,
+    step_id: Optional[str] = None,
+    task_id: Optional[str] = None,
+    test_run_id: Optional[str] = None,
 ) -> None:
     """Append-only insert into ``tool_call_logs``. Best-effort.
 
@@ -1165,12 +878,16 @@ async def record_tool_call(
     """
     try:
         row = ToolCallLog(
-            id=generate_ulid(),
+            id=id or generate_ulid(),
             entity_id=entity_id,
             workspace_id=workspace_id,
             agent_id=agent_id,
             user_id=user_id,
             conversation_id=conversation_id,
+            workflow_run_id=workflow_run_id,
+            step_id=step_id,
+            task_id=task_id,
+            test_run_id=test_run_id,
             tool_name=tool_name,
             source=source,
             round_num=round_num,
@@ -1189,64 +906,6 @@ async def record_tool_call(
 
 # ── Media usage (image / video / audio / embedding) ─────────────────
 
-async def _record_byok_media_usage(
-    db: AsyncSession,
-    *,
-    entity_id: str,
-    kind: str,
-    model: str,
-    source: str,
-    workspace_id: Optional[str],
-    user_id: Optional[str],
-    agent_id: Optional[str],
-    conversation_id: Optional[str],
-    duration_ms: Optional[int],
-    operation_id: Optional[str],
-    prompt_tokens: int,
-    completion_tokens: int,
-    strict: bool,
-    media_job_id: Optional[str] = None,
-    pricing_source: Optional[str] = None,
-    estimate_usd: Optional[float] = None,
-    task_id: Optional[str] = None,
-) -> None:
-    """Write the ``token_usage_logs`` row for a media call on the user's key.
-
-    No credit row and no budget movement: the provider bills the user. The
-    row keeps the call's model, source, run and any provider token counts so
-    BYOK work stays visible next to platform work. ``estimate_usd`` is the
-    approximate cost of those tokens, stored on the row only.
-    """
-    prompt = int(prompt_tokens or 0)
-    completion = int(completion_tokens or 0)
-    try:
-        await log_token_usage(
-            db,
-            entity_id,
-            model=model,
-            prompt_tokens=prompt,
-            completion_tokens=completion,
-            total_tokens=prompt + completion,
-            cost_usd=estimate_usd,
-            workspace_id=workspace_id,
-            agent_id=agent_id,
-            user_id=user_id,
-            conversation_id=conversation_id,
-            duration_ms=int(duration_ms) if duration_ms else None,
-            source=source,
-            billing_mode="byok",
-            api_key_source="byok",
-            operation_id=operation_id,
-            media_job_id=media_job_id,
-            pricing_source=pricing_source,
-            task_id=task_id,
-        )
-    except Exception:
-        logger.warning("record_media_usage: byok token log failed kind=%s", kind, exc_info=True)
-        if strict:
-            raise
-
-
 def media_cost_credits(cost_usd: float) -> int:
     """Credits a platform media call costs; at least one credit for a call with cost."""
     from packages.core.services.billing_service import AI_MARGIN, CREDITS_PER_USD
@@ -1260,257 +919,5 @@ def media_cost_credits(cost_usd: float) -> int:
             ai_margin=AI_MARGIN,
         ),
     )
-
-
-async def record_media_call_unknown_cost(
-    db: AsyncSession,
-    entity_id: str,
-    *,
-    kind: str,
-    model: str,
-    media_job_id: Optional[str] = None,
-    operation_id: Optional[str] = None,
-    workspace_id: Optional[str] = None,
-    user_id: Optional[str] = None,
-    agent_id: Optional[str] = None,
-    conversation_id: Optional[str] = None,
-    units: Optional[int] = None,
-    payer_entity_id: Optional[str] = None,
-    pricing_source: str = "unknown",
-    strict: bool = False,
-    task_id: Optional[str] = None,
-) -> bool:
-    """Log a platform media call that has no known cost, and charge nothing.
-
-    ``pricing_source`` says why: ``unknown`` for a failed gateway request with no
-    reported cost, ``unpriced`` for a completed call whose model has no price.
-    The row keeps the call's run, media job and model with ``cost_usd`` NULL and
-    no credits, and no budget moves. The media job holds the generation id to
-    reconcile against the gateway's billing later. Like ``record_media_usage``,
-    an omitted ``operation_id`` is the bound billing context's run.
-    """
-    if operation_id is None:
-        from packages.core.ai.runtime.billing import runtime_current_billing_operation_id
-
-        operation_id = runtime_current_billing_operation_id(entity_id)
-    task_id = _billing_task_id(entity_id, task_id)
-    try:
-        from packages.core.models.billing import CreditUsageLog
-        payer = await _ledger_payer_or_uncharged(
-            db, writer="record_media_call_unknown_cost", entity_id=entity_id, workspace_id=workspace_id,
-            payer_entity_id=payer_entity_id, strict=strict,
-        )
-        if payer is None:
-            return False
-        db.add(CreditUsageLog(
-            id=generate_ulid(),
-            entity_id=payer,
-            workspace_id=workspace_id,
-            agent_id=agent_id,
-            conversation_id=conversation_id,
-            user_id=user_id,
-            operation_id=operation_id,
-            input_tokens=0, output_tokens=0,
-            total_tokens=int(units or 0),
-            input_credit=0, output_credit=0,
-            direct_credit=0, total_credit=0,
-            model=model,
-            cost_usd=None,
-            business_type=kind,
-            duration_ms=0,
-            media_job_id=media_job_id,
-            pricing_source=pricing_source,
-            task_id=task_id,
-        ))
-        await db.flush()
-        return True
-    except Exception:
-        logger.warning("record_media_call_unknown_cost: log failed kind=%s", kind, exc_info=True)
-        if strict:
-            raise
-        return False
-
-
-async def record_media_usage(
-    db: AsyncSession,
-    entity_id: str,
-    *,
-    kind: str,
-    model: str,
-    cost_usd: Optional[float],
-    units: Optional[int] = None,
-    workspace_id: Optional[str] = None,
-    user_id: Optional[str] = None,
-    agent_id: Optional[str] = None,
-    conversation_id: Optional[str] = None,
-    duration_ms: Optional[int] = None,
-    source: str = "tool",
-    byok: bool = False,
-    strict: bool = False,
-    payer_entity_id: Optional[str] = None,
-    operation_id: Optional[str] = None,
-    prompt_tokens: int = 0,
-    completion_tokens: int = 0,
-    media_job_id: Optional[str] = None,
-    pricing_source: Optional[str] = None,
-    byok_estimate_usd: Optional[float] = None,
-    task_id: Optional[str] = None,
-) -> bool:
-    """Record a non-token-based LLM-style call (image / video / TTS /
-    Whisper / embedding).
-
-    For these calls the cost can't be derived from a token count — it's
-    set by the API provider (per image, per second of video, per char
-    of speech). The caller computes ``cost_usd`` from its own pricing
-    table and we handle credit conversion + budget tracking here.
-
-    ``kind`` is a free-form label: ``image`` / ``video`` / ``tts`` /
-    ``whisper`` / ``embedding``. Stored in ``credit_usage_logs.business_type``.
-
-    ``units`` is optional metadata (image count, video seconds, char
-    count) — written into the log row for analytics but not billed
-    again here.
-
-    ``operation_id`` names the run that made the call. When omitted, the
-    bound billing context's run id is used if it belongs to ``entity_id``,
-    so a tool call inside a Workflow run is tied to that run. A media job
-    passes its owning run here and its own id as ``media_job_id``.
-
-    ``prompt_tokens`` / ``completion_tokens`` are the provider's token counts
-    when it reported them (or the estimate's), stored on the log row.
-    ``pricing_source`` says where ``cost_usd`` came from: ``official_tokens``
-    (the provider's output tokens at the model's token price), ``estimated``
-    (the list price for the clip's duration), or ``unknown``.
-
-    BYOK calls (the user's own key) charge nothing. They still get one
-    ``token_usage_logs`` row with ``billing_mode='byok'`` and any
-    provider-reported ``prompt_tokens`` / ``completion_tokens``, so every
-    provider call leaves a record. ``byok_estimate_usd`` is the approximate
-    cost of those tokens, kept on that row for reporting; it is never charged,
-    since the user pays the provider directly. A BYOK caller that passes no
-    estimate writes no cost.
-
-    Caller MUST commit. Failure is logged but not raised by default. Durable
-    reservation settlement can pass ``strict=True`` so a caller-owned rollback
-    keeps the ledger, workspace budget state, and threshold alert atomic.
-
-    The charge, counters and AI budget go to the payer (``payer_entity_id``,
-    or the Workspace's current payer when omitted).
-    """
-    if operation_id is None:
-        from packages.core.ai.runtime.billing import runtime_current_billing_operation_id
-
-        operation_id = runtime_current_billing_operation_id(entity_id)
-    task_id = _billing_task_id(entity_id, task_id)
-
-    if byok:
-        await _record_byok_media_usage(
-            db,
-            entity_id=entity_id,
-            kind=kind,
-            model=model,
-            source=source,
-            workspace_id=workspace_id,
-            user_id=user_id,
-            agent_id=agent_id,
-            conversation_id=conversation_id,
-            duration_ms=duration_ms,
-            operation_id=operation_id,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            strict=strict,
-            media_job_id=media_job_id,
-            pricing_source=pricing_source,
-            estimate_usd=byok_estimate_usd,
-            task_id=task_id,
-        )
-        return False
-
-    if cost_usd is None or cost_usd <= 0:
-        return False
-
-    credits = media_cost_credits(float(cost_usd))
-
-    # 1. credit_usage_logs row (analytics + audit)
-    try:
-        from packages.core.models.billing import CreditUsageLog
-        payer = await _ledger_payer_or_uncharged(
-            db, writer="record_media_usage", entity_id=entity_id, workspace_id=workspace_id,
-            payer_entity_id=payer_entity_id, strict=strict,
-        )
-        if payer is None:
-            return False
-        row = CreditUsageLog(
-            id=generate_ulid(),
-            entity_id=payer,
-            workspace_id=workspace_id,
-            agent_id=agent_id,
-            conversation_id=conversation_id,
-            user_id=user_id,
-            operation_id=operation_id,
-            input_tokens=int(prompt_tokens or 0), output_tokens=int(completion_tokens or 0),
-            total_tokens=int(units or 0),  # repurpose for unit count
-            input_credit=0, output_credit=0,
-            direct_credit=int(credits),
-            total_credit=int(credits),
-            model=model,
-            cost_usd=float(cost_usd),
-            business_type=kind,
-            duration_ms=int(duration_ms or 0),
-            media_job_id=media_job_id,
-            pricing_source=pricing_source,
-            task_id=task_id,
-        )
-        db.add(row)
-        await db.flush()
-    except Exception:
-        logger.warning("record_media_usage: log failed", exc_info=True)
-        if strict:
-            raise
-        return False
-
-    # 2. Mirror credit total onto Entity.settings.used_credits
-    try:
-        from packages.core.services.entity_settings import (
-            increment_entity_settings_counters,
-        )
-        await increment_entity_settings_counters(
-            db, payer, {"used_credits": int(credits)},
-        )
-    except Exception:
-        logger.warning("record_media_usage: used_credits update failed", exc_info=True)
-        if strict:
-            raise
-
-    # 3. Workspace monthly budget uses the same credit charge as the ledger.
-    if workspace_id:
-        try:
-            from packages.core.budget import accumulate_workspace_ai_cost
-            from packages.core.services.credit_service import credits_to_usd
-
-            async with db.begin_nested():
-                await accumulate_workspace_ai_cost(
-                    db,
-                    workspace_id=workspace_id,
-                    cost_usd=credits_to_usd(credits),
-                )
-        except Exception:
-            logger.warning(
-                "record_media_usage: workspace budget accumulation failed",
-                exc_info=True,
-            )
-            if strict:
-                raise
-
-    # 4. Entity AI budget (ai_usage_usd)
-    try:
-        from packages.core.services.plan_enforcement import record_ai_cost
-        await record_ai_cost(db, payer, float(cost_usd), model)
-    except Exception:
-        logger.warning("record_media_usage: budget update failed", exc_info=True)
-        if strict:
-            raise
-
-    return True
 
 

@@ -299,3 +299,28 @@ def test_the_automatic_record_skips_a_round_its_callback_settles(monkeypatch):
 
     # Only the call outside a round is recorded here; the round's call is the callback's.
     assert len(scheduled) == 1
+
+
+def test_an_automatic_record_of_a_full_run_hands_its_row_id_to_the_round(monkeypatch):
+    # Catches: a skill step's rounds (no settle callback) kept under ids no token row has,
+    # or two calls that share one usage dict sharing one row id.
+    from packages.core.ai import llm_client
+    from packages.core.execution_scope import use_scope
+
+    scheduled = []
+    monkeypatch.setattr(
+        llm_client, "_schedule_billing_record", lambda _billing, payload, *args, **kwargs: scheduled.append(payload),
+    )
+    usage = {"prompt_tokens": 1, "completion_tokens": 1}
+    returned = []
+    token = llm_client._billing_ctx_var.set(llm_client.LLMBillingContext(entity_id="ent_1"))
+    try:
+        for capture in ("summary", "full", "full"):
+            with use_scope(workflow_run_id="run_1", capture=capture):
+                llm_client._record_llm_call(call_type="completion", model="m", usage=usage)
+            returned.append(usage.get("token_usage_log_id"))
+    finally:
+        llm_client._billing_ctx_var.reset(token)
+
+    assert [payload.get("token_usage_log_id") for payload in scheduled] == returned
+    assert returned[0] is None and returned[1] and returned[2] and returned[1] != returned[2]
