@@ -77,9 +77,24 @@ def _load_template(name: str) -> str:
     return _template_cache[name]
 
 
+# Values these keys carry are HTML fragments the server builds itself (and
+# escapes any user text inside). Every other value is plain text.
+_HTML_FRAGMENT_KEYS = frozenset({
+    "body_html", "content", "cta_block", "extra_block_html", "extra_block_style",
+    "greeting", "preheader_block", "receipt_rows_html", "unsubscribe_block",
+})
+_PLACEHOLDER = re.compile(r"\{\{ ([a-z_]+) \}\}")
+
+
 def _render(template_name: str, **kwargs) -> str:
-    """Load a standalone template and replace {{ var }} placeholders."""
-    html = _load_template(template_name)
+    """Load a standalone template and fill its {{ var }} placeholders.
+
+    Plain-text values are HTML-escaped, so a name or title a person chose
+    cannot add markup or links to an email sent to someone else. The template
+    is filled in one pass: a value that itself contains "{{ key }}" is left
+    as typed, never substituted again.
+    """
+    template = _load_template(template_name)
 
     # Inject common variables
     kwargs.setdefault("app_url", os.getenv("APP_URL", "http://localhost:3010").rstrip("/"))
@@ -90,9 +105,14 @@ def _render(template_name: str, **kwargs) -> str:
         kwargs.setdefault("footer_title", "Empowering Progress, Simplifying Success")
         kwargs.setdefault("rights_reserved", "All rights reserved")
 
-    for key, value in kwargs.items():
-        html = html.replace("{{ " + key + " }}", str(value))
-    return html
+    def fill(match: re.Match) -> str:
+        key = match.group(1)
+        if key not in kwargs:
+            return match.group(0)
+        value = str(kwargs[key])
+        return value if key in _HTML_FRAGMENT_KEYS else html.escape(value, quote=True)
+
+    return _PLACEHOLDER.sub(fill, template)
 
 
 # Test/throwaway domains — never send real emails to these
@@ -768,7 +788,7 @@ def render_announcement_email_html(
     return _render(
         "announcement",
         email_locale=email_locale,
-        title=html.escape(title or ""),
+        title=title or "",
         body_html=body_html,
         severity_label=severity_label,
         severity_color=style["color"],
@@ -1169,15 +1189,15 @@ def _render_payment_email(
 ) -> str:
     return _render(
         "payment_receipt",
-        subject=html.escape(subject),
-        badge_label=html.escape(badge_label),
+        subject=subject,
+        badge_label=badge_label,
         badge_color=badge_color,
         badge_bg=badge_bg,
-        hero_text=html.escape(hero_text),
-        subhead=html.escape(subhead),
-        display_name=html.escape(display_name or "there"),
+        hero_text=hero_text,
+        subhead=subhead,
+        display_name=display_name or "there",
         body_html=body_html,
-        receipt_title=html.escape(receipt_title),
+        receipt_title=receipt_title,
         receipt_rows_html=receipt_rows_html,
         cta_block=_payment_cta_block(cta_url, cta_label or "Open dashboard"),
         extra_block_html=extra_block_html,

@@ -438,3 +438,41 @@ async def test_forgot_password_mail_failure_preserves_generic_response(client, r
     )
     assert known.status_code == unknown.status_code == 200
     assert known.json() == unknown.json()
+
+
+@pytest.mark.asyncio
+async def test_waitlist_confirmation_escapes_the_name_a_stranger_typed(monkeypatch):
+    # The public waitlist form mails any address with the name the submitter typed.
+    from packages.core.services import email_service
+
+    sent = AsyncMock(return_value=True)
+    monkeypatch.setattr(email_service, "send_email", sent)
+    hostile = '<a href="https://evil.example/login">Verify your account</a>'
+    await email_service.send_waitlist_confirmation_email("victim@example.com", hostile)
+
+    body = sent.await_args.args[2]
+    assert 'href="https://evil.example' not in body
+    assert "&lt;a href=&quot;https://evil.example/login&quot;&gt;" in body
+
+
+def test_render_fills_placeholders_once_and_keeps_server_html():
+    from packages.core.services import email_service
+
+    welcome = email_service._render("welcome", display_name="{{ app_url }} & co")
+    assert "{{ app_url }} &amp; co" in welcome
+
+    common = email_service._render("common", content="<p>Built by the server</p>")
+    assert "<p>Built by the server</p>" in common
+
+
+def test_payment_receipt_text_is_escaped_exactly_once():
+    from packages.core.services import email_service
+
+    rendered = email_service._render_payment_email(
+        subject="Receipt", badge_label="Paid", badge_color="#000", badge_bg="#fff",
+        hero_text="Tom & Jerry's plan", subhead="<script>x</script>", display_name="Ann & Bo",
+        body_html="<p>ok</p>", receipt_title="Receipt", receipt_rows_html="<tr></tr>", cta_url=None, cta_label=None,
+    )
+    assert "Tom &amp; Jerry&#x27;s plan" in rendered and "&amp;amp;" not in rendered
+    assert "&lt;script&gt;" in rendered and "<script>x" not in rendered
+    assert "Ann &amp; Bo" in rendered

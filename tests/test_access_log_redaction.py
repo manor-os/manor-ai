@@ -36,6 +36,43 @@ def test_redacts_sensitive_query_values_from_text():
     assert "TICKET=<redacted>" in redacted
 
 
+def test_redacts_a_jwt_under_any_name():
+    from base64 import urlsafe_b64encode
+    from packages.core.services.sensitive_data import redact_sensitive_text
+
+    def encoded(text):
+        return urlsafe_b64encode(text.encode()).decode().rstrip("=")
+
+    jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ1c2VyLTEifQ.c2lnbmF0dXJlLXZhbHVl"
+    lines = (
+        f'127.0.0.1:1 - "GET /api/v1/auth/me?jwt={jwt}&page=2 HTTP/1.1" 401',
+        f"upstream rejected credential {jwt} for user-1",
+        f'{{"session": "{jwt}"}}',
+    )
+
+    for line in lines:
+        redacted = redact_sensitive_log_text(line)
+        assert jwt not in redacted and "eyJzdWIi" not in redacted
+    assert "page=2" in redact_sensitive_log_text(lines[0])
+    assert "for user-1" in redact_sensitive_log_text(lines[1])
+
+    # Claims can be empty, JSON can carry whitespace, and encrypted JWTs have
+    # five segments (a direct-encryption key segment can itself be empty).
+    short = ".".join((encoded('{"alg":"HS256"}'), encoded("{}"), "c2ln"))
+    spaced = ".".join((encoded(' \n{\n "alg": "HS256"\n}\n'), encoded("{}"), "c2ln"))
+    encrypted = ".".join((encoded('{"alg":"dir","enc":"A256GCM"}'), "", "aXY", "cGF5bG9hZA", "dGFn"))
+    for value in (short, spaced, encrypted):
+        assert redact_sensitive_log_text(f"opaque={value}&page=2") == "opaque=<redacted>&page=2"
+    assert redact_sensitive_text(short, replacement="[hidden]") == "[hidden]"
+    assert redact_sensitive_log_text(f"error.{short}") == "error.<redacted>"
+
+    # Ordinary dotted names and JSON without a JOSE algorithm are not credentials.
+    ordinary = "standalone.example.test packages.core.services"
+    assert redact_sensitive_log_text(ordinary) == ordinary
+    not_jwt = ".".join((encoded('{"name":"report"}'), "part", "txt"))
+    assert redact_sensitive_log_text(not_jwt) == not_jwt
+
+
 def test_log_filter_redacts_headers_passwords_and_private_keys():
     secrets = ["dummy-bearer-secret", "dummy-password-secret", "dummy-cookie-secret", "dummy-private-key-secret"]
     text = "\n".join([
