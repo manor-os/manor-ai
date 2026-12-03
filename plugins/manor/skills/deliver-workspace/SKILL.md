@@ -126,6 +126,10 @@ trial with maintainer access), use the same review the upgrade dialog shows:
 4. `revert_workspace_upgrade` undoes the most recent upgrade while nothing has
    changed since.
 
+When your account has the developer tools, `list_workspace_releases` shows the
+listed releases, which one is installed, every upgrade so far (and whether it
+was undone) and whether the latest one can still be undone.
+
 A reviewed upgrade refreshes the installed usage guide too. Undo
 restores the previous guide and refuses to overwrite a later guide edit.
 Machine-generated component translations do not count as customer edits;
