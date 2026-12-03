@@ -236,14 +236,20 @@ async def test_required_malware_scanner_fails_closed(monkeypatch):
     assert raised.value.status_code == 503
 
     # A scanner that stops answering still fails closed, and says the file can simply be sent again.
-    def stalled(*_args, **_kwargs):
+    # An unreachable scanner fails within seconds, not after the long scan timeout.
+    connect_timeouts = []
+
+    def stalled(*_args, timeout=None, **_kwargs):
+        connect_timeouts.append(timeout)
         raise TimeoutError("timed out")
 
     monkeypatch.setenv("CLAMAV_HOST", "clamav.invalid")
+    monkeypatch.setenv("CLAMAV_TIMEOUT_SECONDS", "300")
     monkeypatch.setattr(upload_security.socket, "create_connection", stalled)
     with pytest.raises(UploadSecurityError) as raised:
         await inspect_upload_content(b"hello", filename="note.txt", declared_content_type="text/plain")
     assert raised.value.status_code == 503
+    assert connect_timeouts and 0 < connect_timeouts[0] <= 10
     assert str(raised.value) == upload_security.SCAN_UNAVAILABLE_MESSAGE
     assert "Try uploading it again" in str(raised.value)
 
