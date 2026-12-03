@@ -561,3 +561,33 @@ def test_canonical_shape_normalizer_runs_after_bare_contract_classification() ->
         {"files": [{"name": "brief.md", "path": "workspace/brief.md"}]},
     )
     assert coerced["files"][0]["fs_path"] == "workspace/brief.md"
+
+
+def test_reused_contract_validation_follows_the_schema_content() -> None:
+    """Contract validation is reused across identical schemas (an upgrade
+    preview validates the same Workflow contracts dozens of times); the reuse
+    must never let one schema answer for different content or hide an error."""
+    def counted(kind: str) -> dict:
+        return {
+            "type": "object",
+            "properties": {"count": {"$ref": "#/$defs/count"}},
+            "$defs": {"count": {"type": kind}},
+            "required": ["count"],
+        }
+
+    schema = counted("integer")
+    first = SchemaContractValidatorFactory.build(schema)
+    assert first.is_valid({"count": 1}) and not first.is_valid({"count": "1"})
+
+    # The first caller changes its own dict afterwards; another caller asking
+    # for the original content must still get integer references.
+    schema["$defs"]["count"]["type"] = "string"
+    again = SchemaContractValidatorFactory.build(counted("integer"))
+    assert again.is_valid({"count": 1}) and not again.is_valid({"count": "1"})
+
+    changed = SchemaContractValidatorFactory.build(schema)
+    assert changed.is_valid({"count": "1"}) and not changed.is_valid({"count": 1})
+
+    for _ in range(2):
+        with pytest.raises(SchemaContractError):
+            validate_schema_contract({"type": "object", "properties": {"x": {"$ref": "#/$defs/missing"}}})
