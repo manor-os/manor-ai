@@ -9,6 +9,7 @@
 import { createContext, memo, useContext, useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import Markdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkCjkFriendly from "remark-cjk-friendly";
 import remarkBreaks from "remark-breaks";
 import { PrismLight as SyntaxHighlighter } from "react-syntax-highlighter";
 import { oneLight } from "react-syntax-highlighter/dist/esm/styles/prism";
@@ -198,8 +199,8 @@ function InPlaceFiles({ files, returnTo }: { files: InPlaceLine["files"]; return
   </div>;
 }
 
-const assistantRemarkPlugins = [remarkGfm, remarkSourceCitations, remarkBreaks];
-const userRemarkPlugins = [remarkGfm, remarkBreaks];
+const assistantRemarkPlugins = [remarkGfm, remarkCjkFriendly, remarkSourceCitations, remarkBreaks];
+const userRemarkPlugins = [remarkGfm, remarkCjkFriendly, remarkBreaks];
 
 function transformChatUrl(url: string): string {
   if (url.startsWith("manor-route:") || url.startsWith("manor-file:")) return url;

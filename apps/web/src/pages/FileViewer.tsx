@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import ReactMarkdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
+import remarkCjkFriendly from "remark-cjk-friendly";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { api } from "../lib/api";
 import type { Comment, CommentAnchor, Document, DocumentGrant, DocumentShare, UserSummary } from "../lib/types";
@@ -6085,7 +6086,7 @@ function MarkdownViewer({
         }}
       >
         <ReactMarkdown
-          remarkPlugins={[remarkGfm, remarkBreaks]}
+          remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkBreaks]}
           rehypePlugins={[commentMarkerPlugin]}
           components={{
             a({ href, children, ...props }: any) {

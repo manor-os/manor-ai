@@ -265,6 +265,11 @@ export function relativeTime(dateStr?: string, fallback = t("lib.format.never"))
 }
 
 /** Human-readable file size  →  "1.2 MB" */
+/** A credit amount the way a person reads it: "10M", "1002万", "850". */
+export function formatCredits(credits: number): string {
+  return new Intl.NumberFormat(getLocale(), { notation: "compact", maximumFractionDigits: 1 }).format(credits);
+}
+
 export function formatFileSize(bytes: number): string {
   if (bytes === 0) return "0 B";
   const units = ["B", "KB", "MB", "GB"];

@@ -277,6 +277,8 @@ const fr: Record<string, string> = {
   "page.account.interface_mode": "Mode d’interface",
   "page.account.interface_mode_simple": "Simple",
   "page.account.interface_mode_professional": "Professionnel",
+  "page.account.credits_left": "{credits} crédits restants",
+  "page.account.credits_used_by_you": "{credits} crédits utilisés par vous",
   "page.account.interface_mode_simple_description": "Concentrez-vous sur les conversations et l’installation de Workspaces.",
   "page.account.interface_mode_professional_description": "Affichez l’activité détaillée des conversations, les pages Workspace et leur configuration.",
   "page.account.interface_mode_saved_locally": "Les changements s’appliquent immédiatement et sont enregistrés dans ce navigateur.",

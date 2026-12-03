@@ -12,6 +12,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import ReactMarkdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
+import remarkCjkFriendly from "remark-cjk-friendly";
 import { PrismAsync as CodeSyntaxHighlighter } from "react-syntax-highlighter";
 import { vs, vscDarkPlus } from "react-syntax-highlighter/dist/esm/styles/prism";
 import { api, ApiError } from "../lib/api";
@@ -12034,7 +12035,7 @@ export default function DocEditor() {
                     onKeyUp={refreshMarkdownPreviewCommentAnchor}
                   >
                     <ReactMarkdown
-                      remarkPlugins={[remarkGfm, remarkBreaks]}
+                      remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkBreaks]}
                       components={{
                         a({ href, children, ...props }: any) {
                           const hrefString = String(href || "");
