@@ -362,7 +362,9 @@ _UPGRADE_TOOLS = [
          "installable content changed. A Workspace with no package yet (built by hand or installed "
          "before packages) needs adopt=true: its components are matched to the file's and its current "
          "content becomes the merge base. dry_run=true returns the version step, reasons and, for an "
-         "adoption, which components matched; run it first and show the user. A Workspace installed "
+         "adoption, which components matched; run it first and show the user. awaiting_upgrade=true "
+         "means the file is already a release this Workspace has not applied: go straight to "
+         "preview_workspace_upgrade. A Workspace installed "
          "from a Marketplace listing or client delivery updates from there instead.",
          publish_workspace_release,
          properties={"workspace_id": string("Workspace to receive the release."), "upload_id": _UPLOAD_ID,

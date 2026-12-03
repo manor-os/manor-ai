@@ -88,6 +88,7 @@ async def test_a_newer_file_reaches_the_workspace_installed_from_it(client, db_s
     dry = await _publish(client, headers, target, second, dry_run=True)
     assert dry.status_code == 200, dry.text
     assert dry.json()["dry_run"] is True and dry.json()["current_version"] == "1.0.0"
+    assert dry.json()["awaiting_upgrade"] is False
 
     published = await _publish(client, headers, target, second, release_notes="Clearer last step")
     assert published.status_code == 200, published.text
@@ -96,6 +97,9 @@ async def test_a_newer_file_reaches_the_workspace_installed_from_it(client, db_s
     again = await _publish(client, headers, target, second)
     assert again.status_code == 200, again.text
     assert again.json()["published"] is False and again.json()["version"] == published.json()["version"]
+    # Its review closed unapplied, the same file leads back to that review instead of a dead end.
+    pending = await _publish(client, headers, target, second, dry_run=True)
+    assert pending.json()["would_publish"] is False and pending.json()["awaiting_upgrade"] is True
 
     update = (await client.get(f"/api/v1/workspaces/{target}", headers=headers)).json()["blueprint_update"]
     assert update["status"] == "update_available"
@@ -106,6 +110,8 @@ async def test_a_newer_file_reaches_the_workspace_installed_from_it(client, db_s
     assert copies["Intake"].steps[-1]["name"] == "Done v2"
     after = (await client.get(f"/api/v1/workspaces/{target}", headers=headers)).json()["blueprint_update"]
     assert after["status"] == "current" and after["installed_version"] == published.json()["version"]
+    applied = await _publish(client, headers, target, second, dry_run=True)
+    assert applied.json()["would_publish"] is False and applied.json()["awaiting_upgrade"] is False
 
     # Its next export names the package, so any environment recognises it.
     assert (await _export(client, headers, target))["manifest"]["package"]["name"] == update["blueprint_id"].split(":", 2)[2]

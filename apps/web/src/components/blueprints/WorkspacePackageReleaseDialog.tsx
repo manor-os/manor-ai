@@ -45,7 +45,9 @@ export default function WorkspacePackageReleaseDialog({ open, onClose, onPublish
         <p className="mono text-xs text-stone-500">{preview.package.name}</p>
         <p className="font-medium text-stone-800">{preview.would_publish
           ? t("page.clients.update_preview_version", { version: preview.version || "" })
-          : t("page.clients.update_unchanged", { version: preview.version || preview.current_version || "1.0.0" })}</p>
+          : preview.awaiting_upgrade
+            ? t("page.workspaces.package_release_awaiting", { version: preview.version || "" })
+            : t("page.clients.update_unchanged", { version: preview.version || preview.current_version || "1.0.0" })}</p>
         {preview.would_publish && preview.level && <p className="text-stone-500">{t(`page.blueprints.upgrade_version_${preview.level}`)}</p>}
         {preview.components && <p className="mono text-xs text-stone-500">{t("page.clients.update_preview_components", {
           added: preview.components.added.length, changed: preview.components.changed.length, removed: preview.components.removed.length,
@@ -62,7 +64,10 @@ export default function WorkspacePackageReleaseDialog({ open, onClose, onPublish
         ? <Button loading={busy} disabled={!file} onClick={() => { if (file) void run(async () => {
             setPreview(await api.workspaces.publishPackageRelease(workspaceId, file, { ...options, dry_run: true }));
           }); }}>{t("page.clients.update_preview")}</Button>
-        : <Button loading={busy} disabled={!preview.would_publish && !needsAdoption} onClick={() => { if (file) void run(async () => {
+        : preview.awaiting_upgrade && !preview.would_publish
+          // Released earlier but its review was closed: reopen that review, nothing to publish.
+          ? <Button onClick={() => { reset(); onPublished(); }}>{t("page.workspaces.package_release_review")}</Button>
+          : <Button loading={busy} disabled={!preview.would_publish && !needsAdoption} onClick={() => { if (file) void run(async () => {
             await api.workspaces.publishPackageRelease(workspaceId, file, { ...options, release_notes: notes.trim() || undefined });
             await cache.invalidateQueries({ queryKey: ["workspace", workspaceId] });
             reset();
