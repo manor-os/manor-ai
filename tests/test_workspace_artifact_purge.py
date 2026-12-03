@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from packages.core.models.artifact_purge import (
@@ -33,6 +33,7 @@ from packages.core.services.document_access import user_can_read_document
 from packages.core.services.workspace_artifact_purge import (
     ARTIFACT_CLEANUP_KIND_EMPTY_DIRECTORY,
     ARTIFACT_CLEANUP_KIND_FILE,
+    clear_artifact_cleanup_jobs,
     drain_workspace_artifact_purge_jobs,
     enqueue_artifact_cleanup_jobs,
 )
@@ -95,6 +96,26 @@ async def test_cleanup_job_enqueue_is_concurrency_idempotent(db_session) -> None
     )).scalars().all()
     assert len(jobs) == 1
     await db_session.delete(jobs[0])
+    await db_session.commit()
+
+
+@pytest.mark.asyncio
+async def test_cleanup_jobs_for_a_large_workspace_stay_under_bind_limit(
+    db_session,
+) -> None:
+    # 7,000 rows x 5 columns exceeds the 32,767 parameters one statement may bind.
+    entity_id = generate_ulid()
+    storage_bases = {f".document-page-cache/doc-{index:05d}" for index in range(7000)}
+
+    queued = await enqueue_artifact_cleanup_jobs(db_session, entity_id, storage_bases)
+    assert queued == storage_bases
+    count = select(func.count()).select_from(WorkspaceArtifactPurgeJob).where(
+        WorkspaceArtifactPurgeJob.entity_id == entity_id,
+    )
+    assert (await db_session.execute(count)).scalar_one() == 7000
+
+    await clear_artifact_cleanup_jobs(db_session, entity_id, storage_bases)
+    assert (await db_session.execute(count)).scalar_one() == 0
     await db_session.commit()
 
 
