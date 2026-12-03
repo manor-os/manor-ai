@@ -1828,6 +1828,27 @@ async def _task_grants_skill(
     return eligible
 
 
+_CHROME_RUNTIME_STATE_KEY = "chrome_runtime_contract_v1"
+
+
+def _metadata_with_child_chrome_state(metadata: Optional[dict], child_envelope: Any) -> Optional[dict]:
+    """The child loop's metadata, carrying the Chrome state of its own envelope.
+
+    A fresh Chrome Skill invocation starts a new Chrome turn: its envelope's copy
+    of the state no longer says ``finalized``. The loop and its tool executor
+    read the same state from their metadata, which is copied from the parent and
+    still says ``finalized`` after an earlier invocation in the turn; reading it,
+    the loop withholds every Chrome tool. Both must read the one state the
+    child's Chrome tools write to. The parent's metadata is left untouched.
+    """
+    child_state = (getattr(child_envelope, "metadata", None) or {}).get(_CHROME_RUNTIME_STATE_KEY)
+    if not isinstance(metadata, dict) or not isinstance(child_state, dict):
+        return metadata
+    if _CHROME_RUNTIME_STATE_KEY not in metadata:
+        return metadata
+    return {**metadata, _CHROME_RUNTIME_STATE_KEY: child_state}
+
+
 def _skill_invocation_stack_error(skill: Skill, bound_skill_id: str) -> dict | None:
     """Refuse re-entering a running Skill or invoking one the parent Skill does not list."""
     stack = _running_skill_invocations.get()
@@ -2392,6 +2413,8 @@ async def invoke_skill(
         if tool_surface.harness is not None
         else runtime_envelope
     )
+    if fresh_chrome_task:
+        metadata = _metadata_with_child_chrome_state(metadata, skill_runtime_envelope)
 
     # A skill is real work — generating documents, running scripts,
     # iterating on errors — and cutting it off mid-task produces worse

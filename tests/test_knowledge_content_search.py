@@ -169,3 +169,55 @@ async def test_file_reads_run_after_the_listing_transaction_is_released(
     assert result["matches"] and result["matches"][0]["doc"].name == "门店手册.md"
     assert released == [db_session]
     assert released_before_read and all(released_before_read)
+
+
+async def test_a_slow_parse_stays_within_the_budget_and_is_cached_for_the_next_search(
+    client: AsyncClient, db_session, fs_enabled, monkeypatch,
+):
+    """A slow file must neither stall the event loop past the budget nor be parsed again."""
+    import asyncio
+    import time
+
+    from packages.core.services import knowledge_content_search as kcs
+    from packages.core.services import text_extraction
+
+    owner = await _auth(client, "kcs_budget_owner")
+    me = (await client.get("/api/v1/auth/me", headers=owner)).json()
+    await _upload(client, owner, "冷链报价.md", "冷柜租赁每月 480 元。")
+    parses: list[str] = []
+    parse = text_extraction._extract_markdown
+
+    def slow_parse(path):
+        parses.append(path)
+        time.sleep(0.8)  # a large document, parsed synchronously
+        return parse(path)
+
+    monkeypatch.setattr(text_extraction, "_extract_markdown", slow_parse)
+    kcs._text_cache.clear()
+
+    started = time.monotonic()
+    first = await kcs.search_knowledge_content(
+        db_session, entity_id=me["entity_id"], user_id=me["id"], query="冷柜租赁", time_budget_seconds=0.2,
+    )
+    assert time.monotonic() - started < 0.6
+    assert first["partial"] and not first["matches"]
+
+    await asyncio.gather(*list(kcs._background_reads))
+    second = await kcs.search_knowledge_content(
+        db_session, entity_id=me["entity_id"], user_id=me["id"], query="冷柜租赁",
+    )
+    assert [match["doc"].name for match in second["matches"]] == ["冷链报价.md"]
+    assert len(parses) == 1
+
+
+def test_anchor_terms_are_what_a_trigram_index_can_filter_on():
+    from packages.core.services.knowledge_content_search import anchor_terms
+
+    assert anchor_terms("Which Thanksgiving TikTok cut is final? oloso-v7.mp4") == [
+        "thanksgiving", "oloso-v7.mp4", "tiktok", "final", "cut"]
+    # Chinese has no spaces: three-character windows between function characters.
+    assert anchor_terms("开店前应该用哪份开店清单？") == [
+        "开店前", "店前应", "前应该", "应该用", "份开店", "开店清", "店清单"]
+    assert anchor_terms("好的") == []
+    assert anchor_terms("ok v7") == []
+    assert len(anchor_terms("春夏秋冬东南西北金木水火土日月星辰山川河")) == 12

@@ -32,7 +32,7 @@
   ],
   "invocation_policy": {
     "mode": "required_before_answer",
-    "semantic_trigger": "the user asks for new business ideas or asks to generate, discover, brainstorm, or suggest side projects, productized services, digital products, niche tools, creator offers, or other one-person company opportunities that should fit their experience, customer access, assets, time, budget, risk limits, or income goals, rather than evaluating one or more already-described ideas, regardless of language",
+    "semantic_trigger": "the user asks for new business ideas to start themselves, or asks to generate, discover, brainstorm, or suggest side projects, productized services, digital products, niche tools, creator offers, or other one-person company opportunities that should fit their experience, customer access, assets, time, budget, risk limits, or income goals, regardless of language. Not when they evaluate one or more already-described ideas, ask what news, an article, an event, or a program means for an existing company or product, or ask about that company's strategy",
     "result_authority": "primary_source"
   },
   "search": {

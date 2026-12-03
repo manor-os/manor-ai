@@ -20,6 +20,7 @@ from packages.core.ai.runtime.profiles import RuntimeProfile
 from packages.core.ai.runtime.skills import (
     _prompt_skill_runtime_envelope,
     runtime_format_invoke_skill_result,
+    runtime_skill_invocation_metadata,
 )
 from packages.core.ai.runtime.skill_capability_companion import (
     trusted_skill_capability_companion,
@@ -205,7 +206,9 @@ async def test_second_fresh_chrome_skill_invocation_reloads_discovered_tools(
                 tools=kwargs["tools"],
                 tool_executor=executor,
                 tool_schema_resolver=lambda name: _tool_schema(name),
-                metadata=child_metadata,
+                # The loop's own metadata, as the harness passes it: the
+                # parent's, copied by runtime_skill_invocation_metadata.
+                metadata=kwargs["metadata"],
                 max_rounds=4,
             )
 
@@ -226,15 +229,19 @@ async def test_second_fresh_chrome_skill_invocation_reloads_discovered_tools(
         lambda names: [_tool_schema(name) for name in names if name in provider_tools],
     )
 
+    parent_context = SimpleNamespace(runtime_envelope=parent, llm_metadata=None)
     first = await invoke_skill(
         MagicMock(), "chrome", "entity-1", "first browser task",
         user_id="user-1", runtime_envelope=parent,
         allowed_tool_names={"search_tools", "mcp__chrome__finalize_tabs", "mcp__chrome__read_page"},
+        metadata=runtime_skill_invocation_metadata(parent_context),
     )
+    # The first invocation committed its finalized state back to the parent.
     second = await invoke_skill(
         MagicMock(), "chrome", "entity-1", "second browser task",
         user_id="user-1", runtime_envelope=parent,
         allowed_tool_names={"search_tools", "mcp__chrome__finalize_tabs", "mcp__chrome__read_page"},
+        metadata=runtime_skill_invocation_metadata(parent_context),
     )
 
     assert "chrome_outcome" in first, first

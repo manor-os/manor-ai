@@ -158,8 +158,10 @@ TOOLS = [
          "Full-text search of the Knowledge documents this user can read: documents whose "
          "text matches 'query' (words, numbers, Chinese phrases), best first, each with a "
          "score and the snippet that matched. Uploaded images, video and audio match on "
-         "their automatic description, on-screen text and transcript. Scans the newest visible documents within a "
-         "time budget; 'partial' says it stopped before covering them all, so narrow it to "
+         "their automatic description, on-screen text and transcript. A scanned PDF with no text "
+         "layer matches by its name only. Scans the newest visible documents within a "
+         "time budget; 'partial' says it stopped before covering them all (a file still being "
+         "read is ready for the next search), so narrow it to "
          "a Workspace or folder. Read a whole match with read_knowledge_document.",
          search_knowledge_content,
          properties={"query": string("What the documents say, e.g. annual plan price."),

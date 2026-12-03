@@ -11,7 +11,7 @@ from dataclasses import dataclass
 
 from packages.core.ai.runtime.memory import memory_mounts_from_envelope
 from packages.core.ai.runtime.profiles import runtime_profile_is_external, runtime_surface_is_external
-from packages.core.ai.runtime.surfaces import ChatSurface
+from packages.core.ai.runtime.surfaces import SPEAKER_SURFACES, ChatSurface
 
 MEMORY_LAYERS: tuple[str, ...] = ("org", "profile", "preferences", "private", "workspace")
 
@@ -27,13 +27,8 @@ _TITLES = {
     "workspace": "This Workspace",
 }
 
-# A person wrote the current message. Workflow steps and scheduled runs have
-# no speaker, so no personal layer applies to them.
-_SPEAKER_SURFACES = frozenset({
-    ChatSurface.GLOBAL_OWNER_CHAT, ChatSurface.AGENT_DM, ChatSurface.WORKSPACE_CHAT,
-    ChatSurface.VOICE_CHAT, ChatSurface.FILE_EDITOR_CHAT, ChatSurface.TASK_COMMENT_THREAD,
-    ChatSurface.WORKSPACE_DRAFT_ARCHITECT,
-})
+# Workflow steps and scheduled runs have no speaker, so no personal layer applies to them.
+_SPEAKER_SURFACES = SPEAKER_SURFACES
 # Without an envelope there are no mounts: only these surfaces are a person's own chat.
 _OWN_CHAT_SURFACES = frozenset({ChatSurface.GLOBAL_OWNER_CHAT, ChatSurface.AGENT_DM})
 
@@ -41,8 +36,9 @@ MEMORY_BLOCK_HEADER = (
     "## Memory\n"
     "What follows is what you were told in earlier conversations. When two layers disagree, "
     "the more specific one wins: this Workspace, then the speaker's preferences, then the "
-    "organization. A past decision that is not here may still be in chat history: search it "
-    "with manor action search_conversation_messages before saying there is no record."
+    "organization. A date in brackets is the day an entry was written; within one layer the "
+    "newer entry wins. A past decision that is not here may still be in chat, files or decisions: "
+    "search them with manor action recall before saying there is no record."
 )
 
 
@@ -172,7 +168,7 @@ def _read_hint(file: MemoryLayerFile) -> str:
 
 
 def render_layer_file(entity_id: str, file: MemoryLayerFile) -> dict | None:
-    """One context section for a non-empty layer file, cut at its soft limit."""
+    """One context section for a non-empty layer file, its newest entries within the soft limit."""
     from packages.core.ai.runtime.context_window import context_section
 
     text = read_layer_text(file.path)
@@ -185,8 +181,20 @@ def render_layer_file(entity_id: str, file: MemoryLayerFile) -> dict | None:
         return None
     limit = SOFT_LIMITS[file.layer]
     if len(text) > limit:
-        text = (text[:limit].rstrip()
-                + f"\n\n(Shortened at {limit} characters. Read the rest with {_read_hint(file)}.)")
+        # New entries land at the end of a section: the oldest go, not the
+        # latest, and facts and decisions only after every other entry.
+        from packages.core.memory.entries import fit_entries
+
+        text, left_out = fit_entries(text, limit)
+        if left_out:
+            per_section: dict[str, int] = {}
+            for entry in left_out:
+                per_section[entry.section or "untitled"] = per_section.get(entry.section or "untitled", 0) + 1
+            counts = ", ".join(f"{section} {count}" for section, count in per_section.items())
+            what = f"the {len(left_out)} oldest entries are left out ({counts})"
+        else:
+            what = "the beginning is left out"
+        text += f"\n\n(Shortened at {limit} characters: {what}. Read the whole file with {_read_hint(file)}.)"
     return context_section(
         f"memory_layer:{file.layer}", f"### {_TITLES[file.layer]}\n{text}",
         category="memory_files",
