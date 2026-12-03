@@ -16,12 +16,26 @@ import {
 } from "../lib/fileReferences";
 import InlineFileReferenceCard from "./InlineFileReferenceCard";
 import GeneratedResultFiles from "./GeneratedResultFiles";
+import { ProjectCards } from "./ProjectCard";
 import { PublishedSiteCards } from "./PublishedSiteCard";
+import { RepositoryCards } from "./RepositoryCard";
 import {
   isSiteAttachment,
   publishedSitesFromAttachments,
   type PublishedSiteAttachment,
 } from "../lib/publishedSites";
+import {
+  isRepositoryAttachment,
+  repositoryFromAttachment,
+  type RepositoryAttachment,
+} from "../lib/repositoryAttachments";
+import {
+  groupByProject,
+  projectFileChange,
+  projectRefFromAttachment,
+  type ProjectFileChange,
+  type ProjectRef,
+} from "../lib/projectAttachments";
 import { partitionGeneratedResultFiles, prioritizeGeneratedResultFiles } from "../lib/resultFiles";
 import {
   displayContentForAssistantMessage,
@@ -52,6 +66,11 @@ export type ChatMessageDisplayReference = {
   fsPath?: string;
   isOutput?: boolean;
   file?: File;
+  /** The code project the file belongs to: its files are shown as one project card. */
+  project?: ProjectRef;
+  change?: ProjectFileChange;
+  /** Not a file: work that came back as a pull request, shown as a repository card. */
+  repository?: RepositoryAttachment;
 };
 
 export type ParsedUserMessageDisplay = {
@@ -280,6 +299,9 @@ function pushReference(
     openUrl: ref.openUrl,
     fsPath: ref.fsPath,
     file: ref.file,
+    project: ref.project,
+    change: ref.change,
+    repository: ref.repository,
   };
   if (
     references.some((item) => item.key === key)
@@ -339,6 +361,17 @@ export function chatMessageReferencesFromAttachments(
     if (!value || typeof value !== "object" || Array.isArray(value)) continue;
     // A published website is shown as a site card, never as a file.
     if (isSiteAttachment(value)) continue;
+    // Work that came back as a pull request rides along as a reference of its
+    // own kind, so every chat surface that draws the strip draws its card.
+    const repository = repositoryFromAttachment(value);
+    if (repository) {
+      const key = `repository:${repository.repo}@${repository.branch}`;
+      if (!references.some((item) => item.key === key)) {
+        references.push({ key, name: repository.repo, kind: "file", repository });
+      }
+      continue;
+    }
+    if (isRepositoryAttachment(value)) continue;
     const attachment = value as Record<string, unknown>;
     const ref = normalizeFileRef(attachment);
     pushReference(references, {
@@ -353,6 +386,8 @@ export function chatMessageReferencesFromAttachments(
       openUrl: ref.open_url,
       fsPath: ref.fs_path,
       file: typeof File !== "undefined" && attachment.file instanceof File ? attachment.file : undefined,
+      project: projectRefFromAttachment(attachment),
+      change: projectFileChange(attachment),
     });
   }
   return references;
@@ -571,13 +606,18 @@ function computeUserMessageDisplay(
       ? cleanContent
       : options.renderedContent;
 
-  const visibleReferences = filterChatMessageReferencesAlreadyLinked(
+  const unlinkedReferences = filterChatMessageReferencesAlreadyLinked(
     renderedChatMessageMarkdownForFileDedupe(
       msg,
       renderedContent,
       Boolean(options.streaming),
     ),
     references,
+  );
+  // A project card says what the reply changed in the project, so a file the
+  // text also links stays on it.
+  const visibleReferences = references.filter(
+    (ref) => ref.project || ref.repository || unlinkedReferences.includes(ref),
   );
 
   if (attachmentLineCount > 0 && !(msg.attachments || []).length) {
@@ -652,6 +692,24 @@ export function ChatMessageReferenceStrip({
     return <>
       <PublishedSiteCards sites={sites} />
       <ChatMessageReferenceStrip references={references} align={align}
+        onOpenReference={onOpenReference} inlineFileCards={inlineFileCards} returnTo={returnTo} />
+    </>;
+  }
+  const repositories = references.flatMap((ref) => (ref.repository ? [ref.repository] : []));
+  if (repositories.length) {
+    return <>
+      <RepositoryCards repositories={repositories} />
+      <ChatMessageReferenceStrip references={references.filter((ref) => !ref.repository)} align={align}
+        onOpenReference={onOpenReference} inlineFileCards={inlineFileCards} returnTo={returnTo} />
+    </>;
+  }
+  // The files of one code project are one card; the rest stay file cards.
+  const projects = groupByProject(references);
+  if (projects.length) {
+    const inProject = new Set(projects.flatMap((group) => group.files));
+    return <>
+      <ProjectCards projects={projects} returnTo={returnTo} />
+      <ChatMessageReferenceStrip references={references.filter((ref) => !inProject.has(ref))} align={align}
         onOpenReference={onOpenReference} inlineFileCards={inlineFileCards} returnTo={returnTo} />
     </>;
   }
