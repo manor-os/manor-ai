@@ -5,16 +5,18 @@ import pytest
 from packages.core.ai import workflow_runner
 from packages.core.ai.runtime.billing import runtime_current_billing_context
 from packages.core.ai.runtime.harness import RUNTIME_WORKFLOW_AGENT_BILLING_SOURCE
-from packages.core.services import usage_service
+from packages.core.services import metering, usage_service
 
 
 @pytest.mark.asyncio
 async def test_settlement_labels_the_row_with_its_source_and_run(monkeypatch):
-    captured = {}
+    calls = []
 
-    async def fake_settle(db, **kwargs):
-        captured.update(kwargs)
-        return True
+    async def fake_meter_usage(db, event, *, scope=None, price=None, strict=False, charge=True, reservation=None):
+        calls.append({"event": event, "scope": scope, "reservation": reservation, "strict": strict})
+        return metering.MeterResult(
+            price=metering.Price(None, "test"), credits=0, recorded=False, charged=False, settled=True,
+        )
 
     class _Session:
         async def __aenter__(self):
@@ -29,7 +31,7 @@ async def test_settlement_labels_the_row_with_its_source_and_run(monkeypatch):
         async def rollback(self):
             return None
 
-    monkeypatch.setattr(usage_service, "settle_chat_llm_call_usage", fake_settle)
+    monkeypatch.setattr(metering, "meter_usage", fake_meter_usage)
     monkeypatch.setattr("packages.core.database.async_session", lambda: _Session())
     _reserve, settle = usage_service.build_durable_llm_billing_callbacks(
         source_prefix="workflow:run_1:step_a:nonce",
@@ -41,13 +43,18 @@ async def test_settlement_labels_the_row_with_its_source_and_run(monkeypatch):
         fallback_model="openai/gpt-x",
         source=RUNTIME_WORKFLOW_AGENT_BILLING_SOURCE,
         operation_id="run_1",
+        task_id="task_1",
     )
 
     await settle(0, 120.0, {"prompt_tokens": 10, "completion_tokens": 5, "model": "openai/gpt-x"})
 
-    assert captured["source"] == RUNTIME_WORKFLOW_AGENT_BILLING_SOURCE
-    assert captured["operation_id"] == "run_1"
-    assert captured["source_id"] == "workflow:run_1:step_a:nonce:0"
+    (call,) = calls
+    assert call["event"].source == RUNTIME_WORKFLOW_AGENT_BILLING_SOURCE
+    assert call["scope"].operation_id == "run_1"
+    # The settlement names its Task itself rather than relying on the bound context.
+    assert call["scope"].task_id == "task_1"
+    assert call["reservation"] == metering.ReservationRef("chat_llm_call", "workflow:run_1:step_a:nonce:0")
+    assert call["strict"] is True
 
 
 @pytest.mark.asyncio

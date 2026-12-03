@@ -491,10 +491,6 @@ async def test_run_chat_message_wires_real_tool_exec_site_to_recording(
             new=AsyncMock(return_value="openai/gpt-5.5"),
         ),
         patch(
-            "packages.core.services.chat_service.record_chat_llm_usage",
-            new=AsyncMock(),
-        ),
-        patch(
             "packages.core.services.chat_service.resolve_author_subscription_id",
             new=AsyncMock(return_value=None),
         ),
@@ -617,10 +613,6 @@ async def test_approval_interrupt_and_gate_statuses_never_record(
             patch(
                 "packages.core.services.model_resolver.resolve_model_for_user",
                 new=AsyncMock(return_value="openai/gpt-5.5"),
-            ),
-            patch(
-                "packages.core.services.chat_service.record_chat_llm_usage",
-                new=AsyncMock(),
             ),
             patch(
                 "packages.core.services.chat_service.resolve_author_subscription_id",

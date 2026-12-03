@@ -206,7 +206,7 @@ async def test_worker_llm_step_cost_is_attributed_to_plan_without_double_countin
         entity_id=entity_id,
         name="LLM budget accounting",
         # Simulate the provider-call settlement that already happened through
-        # record_llm_usage before Dispatcher completes the worker step.
+        # metering.meter_usage before Dispatcher completes the worker step.
         monthly_spent_usd=Decimal("0.70"),
     )
     worker = Worker(

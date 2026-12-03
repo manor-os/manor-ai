@@ -169,8 +169,8 @@ async def test_rollup_upsert_refreshes_values_on_rerun(db_session):
 
 @pytest.mark.asyncio
 async def test_rollup_buckets_null_source_rows_as_unknown(db_session):
-    """record_llm_usage's source param is genuinely optional at the call
-    site, but metrics_daily_usage/metrics_daily_tool_calls.source is
+    """A token row's source can be NULL (log_token_usage's source param is
+    optional), but metrics_daily_usage/metrics_daily_tool_calls.source is
     NOT NULL — a NULL-source raw row must land in an "unknown" bucket
     rather than fail the upsert.
 

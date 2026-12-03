@@ -1066,10 +1066,6 @@ async def test_stream_nested_manor_hitl_is_promoted_to_approval_event() -> None:
             "packages.core.services.chat_service.runtime_persist_chat_stream_runtime_events",
             new=AsyncMock(),
         ),
-        patch(
-            "packages.core.services.chat_service.record_chat_llm_usage",
-            new=AsyncMock(),
-        ),
     ):
         async for raw in stream_chat_response(
             "Delete the temporary calendar event",
@@ -3081,10 +3077,6 @@ async def test_non_stream_nested_provider_approval_is_persisted_as_hitl(
         patch(
             "packages.core.services.model_resolver.resolve_model_for_user",
             new=AsyncMock(return_value="openai/gpt-5.5"),
-        ),
-        patch(
-            "packages.core.services.chat_service.record_chat_llm_usage",
-            new=AsyncMock(),
         ),
         patch(
             "packages.core.services.chat_service.resolve_author_subscription_id",

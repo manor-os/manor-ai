@@ -59,7 +59,6 @@ async def test_http_disconnect_shields_interrupted_persistence_from_cancel_scope
         patch.object(chat_service, 'save_assistant_stream_error_message', new=AsyncMock()),
         patch.object(chat_service, 'save_assistant_stream_interrupted_message', new=interrupted_save),
         patch.object(chat_service, 'runtime_persist_chat_stream_runtime_events', new=AsyncMock()),
-        patch.object(chat_service, 'record_chat_llm_usage', new=AsyncMock()),
         patch('packages.core.cache._get_redis', new=AsyncMock(return_value=redis)),
     ):
         source = chat_service.stream_chat_response(

@@ -643,7 +643,8 @@ async def test_llm_usage_budget_alert_failure_propagates_when_strict_and_isolate
     db_session,
     monkeypatch,
 ):
-    from packages.core.services import billing_service, usage_service
+    from packages.core.services import usage_service
+    from packages.core.services.metering import UsageScope, meter_usage
 
     entity_id = generate_ulid()
     workspace_id = generate_ulid()
@@ -669,7 +670,6 @@ async def test_llm_usage_budget_alert_failure_propagates_when_strict_and_isolate
     )
 
     monkeypatch.setattr(usage_service, "log_token_usage", AsyncMock())
-    monkeypatch.setattr(billing_service, "record_token_usage", AsyncMock(return_value=None))
     monkeypatch.setattr(
         "packages.core.services.plan_enforcement.record_ai_cost",
         AsyncMock(),
@@ -688,12 +688,10 @@ async def test_llm_usage_budget_alert_failure_propagates_when_strict_and_isolate
     }
 
     with pytest.raises(RuntimeError, match="LLM budget alert write failed"):
-        await usage_service.record_llm_usage(
+        await meter_usage(
             db_session,
-            entity_id=entity_id,
-            workspace_id=workspace_id,
-            usage=usage,
-            source="runtime",
+            usage_service.llm_usage_event(usage, source="runtime"),
+            scope=UsageScope(entity_id=entity_id, workspace_id=workspace_id),
             strict=True,
         )
     await db_session.rollback()
@@ -711,12 +709,10 @@ async def test_llm_usage_budget_alert_failure_propagates_when_strict_and_isolate
 
     # Legacy observers remain best-effort, but the SAVEPOINT prevents them
     # from committing a threshold state whose matching alert rolled back.
-    await usage_service.record_llm_usage(
+    await meter_usage(
         db_session,
-        entity_id=entity_id,
-        workspace_id=workspace_id,
-        usage=usage,
-        source="observer",
+        usage_service.llm_usage_event(usage, source="observer"),
+        scope=UsageScope(entity_id=entity_id, workspace_id=workspace_id),
         strict=False,
     )
     await db_session.commit()
@@ -735,11 +731,13 @@ async def test_llm_usage_budget_alert_failure_propagates_when_strict_and_isolate
 @pytest.mark.asyncio
 async def test_strict_media_usage_rolls_back_ledger_and_budget_alert_then_retries_once(
     db_session,
+    cloud,
     monkeypatch,
 ):
+    # The credit ledger is Cloud-only: this asserts the media credit row.
     from packages.core.models.billing import CreditUsageLog
     from packages.core.models.user import Entity
-    from packages.core.services import usage_service
+    from packages.core.services.metering import Price, UsageEvent, UsageScope, meter_usage
 
     entity_id = generate_ulid()
     workspace_id = generate_ulid()
@@ -753,8 +751,8 @@ async def test_strict_media_usage_rolls_back_ledger_and_budget_alert_then_retrie
                 status="active",
                 operating_model={},
                 settings={},
-                # OSS media accounting floors a positive call at one display
-                # credit (= $0.001 with the test rate), enough to cross this cap.
+                # A Cloud media charge is at least one credit, and the
+                # $0.02 call below costs well over this cap.
                 monthly_budget_usd=Decimal("0.001"),
                 monthly_spent_usd=Decimal("0"),
                 auto_pause_on_budget=True,
@@ -781,14 +779,11 @@ async def test_strict_media_usage_rolls_back_ledger_and_budget_alert_then_retrie
 
     monkeypatch.setattr(chat_service, "post_message", fail_post)
     with pytest.raises(RuntimeError, match="media budget alert write failed"):
-        await usage_service.record_media_usage(
+        await meter_usage(
             db_session,
-            entity_id=entity_id,
-            workspace_id=workspace_id,
-            kind="video",
-            model="test-video",
-            cost_usd=0.02,
-            units=1,
+            UsageEvent(kind="video", model="test-video", units=1),
+            scope=UsageScope(entity_id=entity_id, workspace_id=workspace_id),
+            price=Price(0.02, None),
             strict=True,
         )
     await db_session.rollback()
@@ -812,16 +807,13 @@ async def test_strict_media_usage_rolls_back_ledger_and_budget_alert_then_retrie
     assert publish.await_count == 0
 
     monkeypatch.setattr(chat_service, "post_message", post_message)
-    assert await usage_service.record_media_usage(
+    assert (await meter_usage(
         db_session,
-        entity_id=entity_id,
-        workspace_id=workspace_id,
-        kind="video",
-        model="test-video",
-        cost_usd=0.02,
-        units=1,
+        UsageEvent(kind="video", model="test-video", units=1),
+        scope=UsageScope(entity_id=entity_id, workspace_id=workspace_id),
+        price=Price(0.02, None),
         strict=True,
-    ) is True
+    )).charged is True
     await db_session.commit()
     await asyncio.sleep(0)
 

@@ -338,19 +338,6 @@ def runtime_current_billing_context() -> Any | None:
     return _billing_ctx_var.get()
 
 
-def runtime_current_billing_operation_id(entity_id: str | None) -> str | None:
-    """The run id the bound billing context attributes calls to, for ``entity_id``.
-
-    Only a context for the same data owner counts, so a call on another
-    entity's data is never tied to this run.
-    """
-
-    context = runtime_current_billing_context()
-    if context is None or not entity_id or getattr(context, "entity_id", None) != entity_id:
-        return None
-    return getattr(context, "operation_id", None) or None
-
-
 def runtime_current_billing_task_id(entity_id: str | None) -> str | None:
     """The Task the bound billing context attributes calls to, for ``entity_id``.
 

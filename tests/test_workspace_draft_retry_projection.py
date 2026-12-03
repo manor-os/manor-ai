@@ -127,7 +127,6 @@ async def test_stream_callback_persists_recovery_using_context_scope_and_full_re
         patch("packages.core.services.chat_service.runtime_execute_chat_agent_loop", new=fake_loop),
         patch("packages.core.services.chat_service.save_or_update_assistant_stream_message", new=fake_save),
         patch("packages.core.services.chat_service.runtime_persist_chat_stream_runtime_events", new=AsyncMock()),
-        patch("packages.core.services.chat_service.record_chat_llm_usage", new=AsyncMock()),
         patch("packages.core.services.chat_service.record_chat_runtime_learning", new=AsyncMock(return_value=[])),
     ):
         events = [raw async for raw in stream_chat_response(

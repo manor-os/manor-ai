@@ -102,10 +102,10 @@ async def check_quota(
     return True, ""
 
 
-# NOTE: record_token_usage / record_api_call removed — they were the
-# shadow-write helpers backing EntityQuota counters that nothing
-# enforced against. Real LLM accounting lives in TokenUsageLog +
-# CreditUsageLog (see ``services/usage_service.py``). The existing
+# NOTE: the token and API-call shadow-write helpers were removed — they
+# backed EntityQuota counters that nothing enforced against. Real usage
+# accounting lives in TokenUsageLog + CreditUsageLog, written by
+# ``services/metering.py`` (``meter_usage``). The existing
 # ``EntityQuota.tokens_used_this_month`` / ``api_calls_today`` columns
 # stop incrementing here on; ``get_usage_report`` now derives the plan
 # label from ``Entity.plan_id`` and leaves the stale counter columns

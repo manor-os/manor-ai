@@ -97,7 +97,6 @@ async def _run_turn(
             "packages.core.services.chat_service.runtime_persist_chat_stream_runtime_events",
             new=AsyncMock(),
         ),
-        patch("packages.core.services.chat_service.record_chat_llm_usage", new=AsyncMock()),
         patch("packages.core.cache._get_redis", new=AsyncMock(return_value=redis)),
     ):
         async for _raw in stream_chat_response(
@@ -168,7 +167,6 @@ async def _run_turn_with_disconnect(*, loop, events_before_disconnect: int = 1):
             "packages.core.services.chat_service.runtime_persist_chat_stream_runtime_events",
             new=AsyncMock(),
         ),
-        patch("packages.core.services.chat_service.record_chat_llm_usage", new=AsyncMock()),
         patch("packages.core.cache._get_redis", new=AsyncMock(return_value=redis)),
     ):
         generator = stream_chat_response(

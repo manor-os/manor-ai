@@ -102,7 +102,6 @@ from packages.core.services.runtime_learning import (
     schedule_learning_candidate_applies,
 )
 from packages.core.services.sse_events import format_sse
-from packages.core.services.usage_service import record_chat_llm_usage  # noqa: F401
 from packages.core.services.usage_service import (
     build_durable_llm_billing_callbacks,
 )
