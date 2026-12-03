@@ -558,6 +558,7 @@ async def test_external_delivery_bounds_parallel_provider_work(
     monkeypatch,
 ):
     from packages.core.services import event_emitter
+    from tests.async_waits import LIVENESS_TIMEOUT_S
 
     event_ids = []
     entity_id = generate_ulid()
@@ -578,6 +579,8 @@ async def test_external_delivery_bounds_parallel_provider_work(
 
     active_deliveries = 0
     maximum_active_deliveries = 0
+    both_providers_started = asyncio.Event()
+    release_providers = asyncio.Event()
 
     async def capture_webhook(*_args, **_kwargs):
         nonlocal active_deliveries, maximum_active_deliveries
@@ -586,8 +589,12 @@ async def test_external_delivery_bounds_parallel_provider_work(
             maximum_active_deliveries,
             active_deliveries,
         )
-        await asyncio.sleep(0.05)
-        active_deliveries -= 1
+        if active_deliveries == 2:
+            both_providers_started.set()
+        try:
+            await release_providers.wait()
+        finally:
+            active_deliveries -= 1
 
     async def noop_external(*_args, **_kwargs):
         return None
@@ -595,15 +602,25 @@ async def test_external_delivery_bounds_parallel_provider_work(
     monkeypatch.setattr(event_emitter, "deliver_webhook_event", capture_webhook)
     monkeypatch.setattr(event_emitter, "deliver_task_external_event", noop_external)
 
-    results = await asyncio.gather(*(
-        event_emitter.dispatch_due_external_events(
-            batch_size=1,
-            event_ids=(event_id,),
-        )
-        for event_id in event_ids
-    ))
+    async def dispatch(event_id):
+        return await event_emitter.dispatch_due_external_events(batch_size=1, event_ids=(event_id,))
 
-    assert maximum_active_deliveries <= 2
+    sending = asyncio.gather(*(dispatch(event_id) for event_id in event_ids[:2]))
+    try:
+        await asyncio.wait_for(both_providers_started.wait(), timeout=LIVENESS_TIMEOUT_S)
+        # Full capacity leaves these durable rows unclaimed for the next sweep.
+        monkeypatch.setattr(event_emitter, "_EXTERNAL_EVENT_ADMISSION_WAIT_SECONDS", 0.05)
+        deferred = await asyncio.wait_for(
+            asyncio.gather(*(dispatch(event_id) for event_id in event_ids[2:])),
+            timeout=LIVENESS_TIMEOUT_S,
+        )
+        assert all(result["claimed"] == 0 for result in deferred)
+    finally:
+        release_providers.set()
+        results = await asyncio.wait_for(sending, timeout=LIVENESS_TIMEOUT_S)
+    results.extend([await dispatch(event_id) for event_id in event_ids[2:]])
+
+    assert maximum_active_deliveries == 2
     assert sum(result["claimed"] for result in results) == len(event_ids)
     assert sum(result["delivered"] for result in results) == len(event_ids)
 
