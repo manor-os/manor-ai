@@ -56,7 +56,7 @@ Hard constraints:
     the platform's to recover: never ask the operator to fix or retry it.
     waiting_configuration is a recovery request on the original Task: resolve
     its configuration review and continue that Task; do not create another
-    Task requiring the same missing capability.
+    Task for the same work.
     A Task marked waiting_on=person is not stalled agent work. Its request
     card is already open for the operator; leave it there.
   * Do not wait for the user to send a workspace chat message.
@@ -149,10 +149,6 @@ Task description quality — **this is critical**:
     same review cycle, assign both stable `task_key` values and set the
     downstream task's `depends_on_task_keys`. Do not rely on prose such
     as "after the previous task" to express dependencies.
-  * Use `required_capabilities` to describe what runtime business
-    capabilities the task needs. Choose only ids from the capability catalog
-    below. Do not put tool names, MCP tool names, or provider-specific action
-    strings in `required_capabilities`.
 """
 
 
@@ -216,8 +212,7 @@ exact shape: provider=youtube, action=publish_video,
 destination=studio.youtube.com, visibility=public, intended_channel set to the
 channel named by the task (or paired_chrome_signed_in_channel),
 predecessor_task_key naming a task in depends_on_task_keys, max_executions=1,
-and expires_in_hours between 1 and 168. Such a task must include
-external.social in required_capabilities. Never use this field for a different
+and expires_in_hours between 1 and 168. Never use this field for a different
 provider, host, visibility, action, or unbounded/repeating execution."""
 
 
@@ -354,7 +349,6 @@ RUNTIME_STRATEGIST_PROPOSAL_JSON_HINT = {
             "delegate_service_keys": ["<other allowed service>"],
             "depends_on_task_keys": ["task_key_that_must_finish_first"],
             "existing_task_id": "<task_id of the existing Task this builds on, or null>",
-            "required_capabilities": ["workspace.search", "web.safe_search"],
             "external_action": None,
             "priority": 3,
             "estimated_impact": {
@@ -430,10 +424,6 @@ RUNTIME_STRATEGIST_RHYTHM_GUIDANCE = (
 # arrays). Execution evidence is added to either hint when a snapshot is supplied.
 RUNTIME_STRATEGIST_PROPOSAL_JSON_HINT_V2 = {
     **RUNTIME_STRATEGIST_PROPOSAL_JSON_HINT,
-    "tasks": [{
-        **RUNTIME_STRATEGIST_PROPOSAL_JSON_HINT["tasks"][0],
-        "required_skills": ["<bound Skill slug for owner_service_key, or omit>"],
-    }],
     "human_requests": [
         {
             "request_key": "stable_snake_case_key_unique_in_this_review",
@@ -577,7 +567,6 @@ def runtime_strategist_system_prompt(
     """
 
     services_block = runtime_strategist_services_block(ctx)
-    capabilities_block = runtime_strategist_task_capabilities_block(ctx)
     hint = dict(RUNTIME_STRATEGIST_PROPOSAL_JSON_HINT_V2 if briefing_mode else RUNTIME_STRATEGIST_PROPOSAL_JSON_HINT)
     if getattr(ctx, "execution_snapshot", None):
         hint["execution_review"] = {
@@ -606,33 +595,11 @@ def runtime_strategist_system_prompt(
         f"{services_block}"
     )
     parts.append(
-        "Available task runtime capabilities (resolved requirements, never tool grants):\n"
-        f"{capabilities_block}"
-    )
-    parts.append(
-        "Assign each task only to owner/delegate services whose resolved capability_ids "
-        "cover its required_capabilities. A capability on another service is not inherited. "
-        "Unknown or unavailable scope is not proof of access; propose a configuration "
-        "request instead of retrying unchanged work. Resolved scope does not prove live "
-        "provider health and does not bypass operation approval."
-    )
-    parts.append(
         "Every task MUST list at least one deliverable in `deliverables`. "
         "For each deliverable pick a `shape` from this exact vocabulary: "
         "ArtifactResult, TextResult, DocumentResult, ListResult, "
         "PublishResult, CountResult, DraftPack."
     )
-    if briefing_mode:
-        parts.append(
-            "If a task must run a bound Skill, list its exact owner-service slug in "
-            "`required_skills`; the Task agent is told to run it with invoke_skill. "
-            "Do not name a Skill unavailable to that owner service. "
-            "Check its required inputs before proposing execution. Cite existing canonical "
-            "inputs, or propose the missing upstream deliverable and declare depends_on_task_keys. "
-            "If that prerequisite cannot fit this cohort, defer its consumer to the next review. "
-            "Missing internal artifacts call for upstream work, not a user questionnaire. "
-            "Retry a blocked Skill only after the named prerequisite or capability has changed."
-        )
     parts.append(RUNTIME_STRATEGIST_EXTERNAL_ACTION_GUIDANCE)
     parts.append(
         "Current execution evidence is a server observation at observed_at, not a tool grant. "
@@ -1052,38 +1019,8 @@ def runtime_strategist_services_block(ctx: Any) -> str:
             agent,
         )
         agent_name = agent.name if agent else "?"
-        bound_skills = (getattr(ctx, "bound_skills_by_service", None) or {}).get(subscription.service_key, [])
-        skill_note = f", bound_skills={','.join(bound_skills)}" if bound_skills else ""
-        lines.append(
-            f"  - {subscription.service_key} ({kind} · {horizon}, agent={agent_name}{skill_note})"
-        )
-        contracts = (getattr(ctx, "bound_skill_contracts_by_service", None) or {}).get(subscription.service_key, [])
-        for contract in contracts:
-            lines.append("    Skill contract: " + json.dumps(contract, ensure_ascii=False))
-        scope = (getattr(ctx, "service_capabilities", None) or {}).get(subscription.service_key)
-        if scope is None:
-            lines.append('    {"scope_status":"unknown","capability_ids":[]}')
-        else:
-            lines.append("    " + json.dumps(scope.prompt_dict(), ensure_ascii=False))
+        lines.append(f"  - {subscription.service_key} ({kind} · {horizon}, agent={agent_name})")
     return "\n".join(lines) or "  (no services available — propose 0 tasks)"
-
-
-def runtime_strategist_task_capabilities_block(ctx: Any = None) -> str:
-    """Describe only capabilities present on this review's scheduled services."""
-
-    lines: list[str] = []
-    capabilities = {}
-    for key, scope in (getattr(ctx, "service_capabilities", None) or {}).items():
-        if key in getattr(ctx, "allowed_service_keys", ()) and scope.available:
-            for capability in scope.capabilities:
-                capabilities.setdefault(capability.capability_id, capability)
-    for capability in sorted(capabilities.values(), key=lambda entry: entry.capability_id):
-        approval = "approval-gated" if capability.required_approval else "runtime-governed"
-        lines.append(
-            f"  - {capability.capability_id} ({capability.risk_level}, {approval}): "
-            f"{capability.description[:220]}"
-        )
-    return "\n".join(lines) or "  (no task runtime capabilities available)"
 
 
 def runtime_strategist_assignee_classification(

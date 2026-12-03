@@ -25,7 +25,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
-from sqlalchemy import or_, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.core.constants.goals import GoalStatus
@@ -724,7 +724,6 @@ async def run_review(
     _suppress_starter_document_proposals(proposal, ctx)
     _suppress_meta_learning_proposals(proposal)
     _suppress_duplicate_completed_work_proposals(proposal, ctx)
-    _suppress_capability_recovery_duplicates(proposal, ctx)
     _suppress_open_task_follow_ups(proposal, ctx)
     _enforce_allowlists(proposal, ctx.allowed_service_keys)
     _enforce_proposal_shape(proposal, ctx)
@@ -3066,74 +3065,6 @@ def _recent_completed_tasks(ctx) -> list:
     return out
 
 
-def _suppress_capability_recovery_duplicates(proposal: Proposal, ctx) -> None:
-    """A configuration wait belongs to the original Task, not a new attempt.
-
-Only suppress tasks requiring the same unavailable capability on the same
-owner, without a capable selected delegate. Drop their dependent proposals
-too; removing dependency edges would otherwise manufacture runnable work.
-"""
-    from packages.core.services.task_capability_recovery import current_capability_blocker
-
-    waiting = []
-    execution_snapshot = getattr(ctx, "execution_snapshot", None) or {}
-    if execution_snapshot:
-        # Use the same Task-owned occurrence and current Agent scope supplied
-        # to the model, not an independent read of historical failure details.
-        for fact in execution_snapshot.get("tasks", []):
-            blocker = fact.get("current_blocker") or {}
-            if (blocker.get("source_task_id") != fact.get("task_id")
-                or blocker.get("scope_status") != "still_missing"):
-                continue
-            for agent in blocker.get("affected_agents", []):
-                if agent.get("service_key"):
-                    waiting.append((agent["service_key"], set(blocker.get("current_missing_capabilities") or ())))
-    else:
-        for task in getattr(ctx, "recent_tasks", ()) or ():
-            blocker = current_capability_blocker(task)
-            if blocker:
-                waiting.append((task.owner_service_key, set(blocker.get("missing_capabilities") or ())))
-    if not waiting:
-        return
-    snapshots = getattr(ctx, "service_capabilities", {}) or {}
-    dropped_keys = set()
-    dropped_ids = set()
-    for task in proposal.tasks:
-        requirements = set(task.required_capabilities or ())
-        selected = {task.owner_service_key, *(task.delegate_service_keys or ())}
-        available = set()
-        for key in selected:
-            snapshot = snapshots.get(key)
-            if snapshot is not None:
-                available.update(
-                    snapshot.get("capability_ids", ()) if isinstance(snapshot, dict)
-                    else snapshot.capability_ids
-                )
-        if any(
-            task.owner_service_key == blocked_owner
-            and (requirements & missing) - available
-            for blocked_owner, missing in waiting
-        ):
-            dropped_ids.add(id(task))
-            if task.task_key:
-                dropped_keys.add(task.task_key)
-    while True:
-        dependents = [task for task in proposal.tasks if id(task) not in dropped_ids
-                      and set(task.depends_on_task_keys or ()) & dropped_keys]
-        if not dependents:
-            break
-        for task in dependents:
-            dropped_ids.add(id(task))
-            if task.task_key:
-                dropped_keys.add(task.task_key)
-    if dropped_ids:
-        proposal.tasks = [task for task in proposal.tasks if id(task) not in dropped_ids]
-        proposal.notes = _append_note(
-            proposal.notes,
-            "Existing tasks are waiting for Agent configuration. Resolve their configuration requests and continue those tasks instead of creating duplicate recovery work.",
-        )
-
-
 _OPEN_TASK_STATUSES = frozenset({
     TaskStatus.IN_PROGRESS.value,
     TaskStatus.WAITING_ON_CUSTOMER.value,
@@ -3210,20 +3141,22 @@ def _open_task_target(
 ) -> str | None:
     """The open Task this proposed item acts on, if any.
 
-    An explicit existing_task_id or a cited task id decides it. Otherwise an
-    item that reads as a follow-up (recover, retry, unblock, verify, ...; every
-    human request about an open Task's subject relays for it) acts on the open
-    Task whose subject its title names, and any item whose title restates a
+    An explicit existing_task_id decides it. An item that reads as a follow-up
+    (recover, retry, unblock, verify, ...; every human request about an open
+    Task's subject relays for it) acts on the open Task it cites by id, or else
+    on the one whose subject its title names. Any item whose title restates a
     stalled Task's title acts on that Task.
     """
     if existing_task_id and existing_task_id in open_tasks:
         return existing_task_id
-    for task_id in open_tasks:
-        if task_id in text:
-            return task_id
+    follow_up = follow_up or bool(_FOLLOW_UP_INTENT_RE.search(text))
+    # Citing an open Task only as context ("separate from Task X") is not acting on it.
+    if follow_up:
+        for task_id in open_tasks:
+            if task_id in text:
+                return task_id
     proposed = _task_title_tokens(title)
     proposed_subject = _subject_tokens(proposed)
-    follow_up = follow_up or bool(_FOLLOW_UP_INTENT_RE.search(text))
     best: tuple[float, str] | None = None
     for task_id, task in open_tasks.items():
         tokens = _task_title_tokens(task["title"])
@@ -4299,10 +4232,6 @@ async def _persist_tasks(
         )).scalars().all())
 
     for pt in proposal.tasks:
-        if pt.required_skills:
-            await _validate_owner_required_skills(db, workspace, pt)
-
-    for pt in proposal.tasks:
         base_key = _proposal_task_key(pt.task_key or pt.title)
         count = used_keys.get(base_key, 0)
         used_keys[base_key] = count + 1
@@ -4342,7 +4271,6 @@ async def _persist_tasks(
             owner_service_key=pt.owner_service_key,
             owner_subscription_id=owner_sub_id,
             delegate_service_keys=list(pt.delegate_service_keys),
-            required_skills=list(pt.required_skills),
             expected_output=_task_expected_output_from_proposed(pt),
             creator_id=None,
         )
@@ -4504,38 +4432,6 @@ async def _resolve_subscription_id(
     )
     row = result.scalar_one_or_none()
     return row
-
-
-async def _validate_owner_required_skills(
-    db: AsyncSession, workspace: Workspace, task: ProposedTask,
-) -> None:
-    from packages.core.models.skill import AgentSkillBinding, Skill
-    from packages.core.models.workspace import AgentSubscription
-
-    agent_ids = select(AgentSubscription.agent_id).where(
-        AgentSubscription.workspace_id == workspace.id,
-        AgentSubscription.entity_id == workspace.entity_id,
-        AgentSubscription.service_key == task.owner_service_key,
-        AgentSubscription.status == "active",
-    )
-    bound_ids = select(AgentSkillBinding.skill_id).where(
-        AgentSkillBinding.agent_id.in_(agent_ids),
-        AgentSkillBinding.status == "active",
-    )
-    available = set((await db.execute(
-        select(Skill.slug).where(
-            Skill.slug.in_(task.required_skills),
-            Skill.status == "active",
-            or_(Skill.entity_id == workspace.entity_id, Skill.entity_id.is_(None)),
-            or_(Skill.workspace_id.is_(None), Skill.workspace_id == workspace.id),
-            or_(Skill.is_public.is_(True), Skill.id.in_(bound_ids)),
-        )
-    )).scalars().all())
-    missing = set(task.required_skills) - available
-    if missing:
-        raise StrategistError(
-            f"Task {task.title!r} requires unavailable owner Skills: {sorted(missing)}"
-        )
 
 
 # ── Non-task item digests for the cohort card ─────────────────────────

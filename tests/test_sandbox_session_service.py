@@ -949,6 +949,63 @@ async def test_acquire_maps_missing_image_and_capacity_errors(
 
 
 @pytest.mark.asyncio
+async def test_a_workflow_run_waits_out_a_full_local_runner(
+    fake_cache, scripted_client, local_sandbox_settings, recorded_contexts
+) -> None:
+    """Local run 2026-11-28: two Flows started together; the runner's limit of
+    two answered the second at once and its step failed instead of waiting."""
+    from packages.core.services.sandbox_sdk.exceptions import SandboxCapacityError
+    from packages.core.services.sandbox_session_service import (
+        SandboxBinding,
+        SandboxBundle,
+        SandboxLifetime,
+        SandboxOwner,
+        SandboxSession,
+        SandboxSessionError,
+        acquire_sandbox_session,
+    )
+
+    owner = SandboxOwner(entity_id="ent_1", user_id="user_1")
+    bundle = SandboxBundle(
+        skill_name="workflow-code-pick", files={"SKILL.md": "# code"}, env={}, source="workspace",
+        lifetime=SandboxLifetime.ONE_SHOT, purpose="workflow-code",
+    )
+    now = [0.0]
+    slept: list[float] = []
+
+    async def sleep(seconds):
+        slept.append(seconds)
+        now[0] += seconds
+        if len(slept) == 2:
+            scripted_client.create_exc = None
+
+    scripted_client.create_exc = SandboxCapacityError("Max active sandbox instance limit reached (2)", status_code=429)
+    result = await acquire_sandbox_session(
+        owner=owner, bundle=bundle, binding=SandboxBinding(agent_id="", workflow_run_id="run_1"),
+        sleep=sleep, clock=lambda: now[0],
+    )
+    assert isinstance(result, SandboxSession) and slept == [1, 1]
+
+    # A chat call cannot wait; it hears at once, and a run stops at the budget.
+    slept.clear()
+    scripted_client.create_exc = SandboxCapacityError("full", status_code=429)
+    chat = await acquire_sandbox_session(
+        owner=owner, bundle=bundle, binding=_binding(), sleep=sleep, clock=lambda: now[0],
+    )
+    assert isinstance(chat, SandboxSessionError) and chat.code == "capacity_full" and slept == []
+    scripted_client.created_ids = ["sb_late"]
+    run = await acquire_sandbox_session(
+        owner=owner, bundle=bundle, binding=SandboxBinding(agent_id="", workflow_run_id="run_2"),
+        sleep=lambda s: _advance(now, s), clock=lambda: now[0],
+    )
+    assert isinstance(run, SandboxSessionError) and run.code == "capacity_full"
+
+
+async def _advance(now: list[float], seconds: float) -> None:
+    now[0] += seconds
+
+
+@pytest.mark.asyncio
 async def test_acquire_destroys_new_container_when_binding_fails(
     fake_cache, scripted_client, local_sandbox_settings, monkeypatch
 ) -> None:

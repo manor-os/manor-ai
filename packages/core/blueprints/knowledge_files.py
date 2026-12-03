@@ -73,7 +73,7 @@ def _after_transaction_end(session, transaction) -> None:
         file.undo()
 
 
-def create_starter_file(db: AsyncSession, *, entity_id: str, path: str, body: str) -> None:
+def create_starter_file(db: AsyncSession, *, entity_id: str, path: str, body: str | bytes) -> None:
     """Write only a new path and attach its cleanup to the owning transaction."""
     session = db.sync_session
     owner = session.get_nested_transaction() or session.get_transaction()
@@ -100,7 +100,7 @@ def create_starter_file(db: AsyncSession, *, entity_id: str, path: str, body: st
 
     try:
         write_entity_file_atomic(
-            entity_id, path, body.encode("utf-8"),
+            entity_id, path, body if isinstance(body, bytes) else body.encode("utf-8"),
             write_precondition=require_new, installed_receipt=receipt,
         )
     except BaseException:

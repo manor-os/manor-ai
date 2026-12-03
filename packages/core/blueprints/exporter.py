@@ -640,11 +640,31 @@ async def export_workspace(
 
     required_tools.update(_fixed_workflow_tool_names(workflows))
 
+    # Skills bound on the Workspace's services (operating_model.skill_bindings)
+    # travel like a Workflow's Skills: embedded or required, never a local id.
+    source_skill_bindings = [
+        row for row in (workspace.operating_model or {}).get("skill_bindings") or []
+        if isinstance(row, dict)
+    ]
+    bound_skill_refs = {str(row.get("skill_id") or "").strip() for row in source_skill_bindings} - {""}
+    workspace_skill_ids = frozenset((await db.execute(
+        select(Skill.id).where(
+            Skill.id.in_(bound_skill_refs),
+            Skill.status == "active",
+            or_(
+                Skill.entity_id == workspace.entity_id,
+                and_(Skill.entity_id.is_(None), Skill.is_public.is_(True)),
+            ),
+        )
+    )).scalars().all()) if bound_skill_refs else frozenset()
+    skill_slug_by_id: dict[str, str] = {}
+
     if (
         ctx.include_embedded_agents
         or ctx.include_embedded_skills
         or any(job.get("execution_type") == "skill" for job in scheduled_jobs)
         or exported_workflows.skill_ids
+        or workspace_skill_ids
     ):
         embed_result = await _export_embedded_agents_and_skills(
             db,
@@ -653,11 +673,12 @@ async def export_workspace(
             include_agents=ctx.include_embedded_agents,
             include_skills=ctx.include_embedded_skills,
             include_starter_memory=ctx.include_starter_memory,
-            workflow_skill_ids=exported_workflows.skill_ids,
+            workflow_skill_ids=frozenset(exported_workflows.skill_ids) | workspace_skill_ids,
             mcp_requirement_policy=await _applied_mcp_requirement_policy(
                 db, workspace
             ),
         )
+        skill_slug_by_id = embed_result.get("skill_slug_by_id") or {}
         embedded_agents = embed_result["embedded_agents"]
         embedded_skills = embed_result["embedded_skills"]
         required_tools.update(embed_result["required_tools"])
@@ -675,6 +696,19 @@ async def export_workspace(
     # Knowledge packs replace source DocumentGroup ids.
     om.pop("agent_mappings", None)
     om.pop("goals", None)
+    if source_skill_bindings:
+        portable_skill_bindings = []
+        for row in source_skill_bindings:
+            skill_id = str(row.get("skill_id") or "").strip()
+            portable = _without_nonportable_references(dict(row))
+            if skill_id:
+                if skill_id not in skill_slug_by_id:
+                    # A binding to a Skill that is gone or unreadable cannot be installed.
+                    logger.warning("blueprint export: bound skill_id %s is unavailable — skipping binding", skill_id)
+                    continue
+                portable["skill_key"] = skill_slug_by_id[skill_id]
+            portable_skill_bindings.append(portable)
+        om["skill_bindings"] = portable_skill_bindings
     if (workspace.operating_model or {}).get("app_view") is not None:
         from packages.core.blueprints.app_view import remap_app_view, without_local_pictures
 
@@ -853,6 +887,12 @@ async def export_workspace(
     payload["recipe"]["simulation_experience"] = generate_simulation_experience(payload)
 
     if ctx.file_embedder is not None:
+        # A Flow reading the Workspace's own file (a menu, an accounts list)
+        # must read the installing Workspace's copy, which it keeps updating.
+        if payload.get("recipe", {}).get("workflows"):
+            payload["recipe"]["workflows"] = await ctx.file_embedder(
+                payload["recipe"]["workflows"], workspace_files=True,
+            )
         payload = await ctx.file_embedder(payload)
 
     # The payload contains multiple free-form portable fields. Scan the final
@@ -1299,6 +1339,7 @@ def _export_workflow_row(
     workflow_key_by_id: dict[str, str],
     skill_ref_by_id: Optional[dict[str, dict[str, str]]],
     document_key_by_id: Optional[dict[str, str]] = None,
+    document_key_by_address: Optional[dict[str, tuple[str, str]]] = None,
     internal: bool = False,
 ) -> dict[str, Any]:
     """Serialize the canonical runtime graph into the workflow shape the
@@ -1308,18 +1349,30 @@ def _export_workflow_row(
     graphs may use ``kind/depends_on``. The installer accepts both, so keeping
     the runtime representation avoids a lossy graph inversion.
     """
+    def knowledge_refs(value: Any) -> Any:
+        # Only exact addresses are swapped here; row ids in these parts are
+        # dropped later as before, not checked like step dependencies.
+        if isinstance(value, dict):
+            return {key: knowledge_refs(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [knowledge_refs(item) for item in value]
+        if isinstance(value, str) and document_key_by_address and value.strip() in document_key_by_address:
+            key, form = document_key_by_address[value.strip()]
+            return {WorkflowDocumentDependencyFactory.ADDRESS_FIELD: key, "form": form}
+        return value
+
     definition_variables = dict(workflow.variables or {})
     binding_variables = dict(binding.variables or {}) if binding is not None else {}
-    variables = {**definition_variables, **binding_variables}
+    variables = knowledge_refs({**definition_variables, **binding_variables})
 
     trigger_type = (
         binding.trigger_type if binding is not None else workflow.trigger_type
     ) or "manual"
-    trigger_config = {
+    trigger_config = knowledge_refs({
         **dict(workflow.trigger_config or {}),
         **(dict(binding.trigger_config or {}) if binding is not None else {}),
-    }
-    binding_config = dict(binding.config or {}) if binding is not None else {}
+    })
+    binding_config = knowledge_refs(dict(binding.config or {})) if binding is not None else {}
     proposal_authorization = binding_config.pop("proposal_authorization", None)
     for key in (
         "source",
@@ -1341,6 +1394,7 @@ def _export_workflow_row(
     try:
         portable_steps = WorkflowDocumentDependencyFactory.to_portable(
             portable_steps, document_key_by_id=document_key_by_id or {},
+            document_key_by_address=document_key_by_address,
         )
     except WorkflowDependencyError as exc:
         raise ExportError(f"Workflow {workflow.name!r}: {exc}") from exc
@@ -1507,6 +1561,33 @@ async def _workspace_workflow_export_rows(
     return export_rows
 
 
+def _workflow_file_addresses(entity_id: str, export_rows: list) -> dict[str, Any]:
+    """Every exact file address of this entity in the exported Flows: text -> ParsedFileRef."""
+    from packages.core.blueprints.package import string_values
+    from packages.core.services.file_refs import is_open_address, parse_file_reference
+
+    found: dict[str, Any] = {}
+    for workflow, binding, _slug, _internal in export_rows:
+        values = [workflow.steps, workflow.variables, workflow.trigger_config]
+        if binding is not None:
+            values += [binding.variables, binding.config, binding.trigger_config]
+        for text in string_values([value or {} for value in values]):
+            text = text.strip()
+            if text in found or not is_open_address(text):
+                continue
+            ref = parse_file_reference(text, entity_id=entity_id)
+            if ref is not None and (not ref.entity_id or ref.entity_id == entity_id):
+                found[text] = ref
+    return found
+
+
+def _file_address_form(text: str) -> str:
+    from urllib.parse import urlsplit
+
+    path = urlsplit(text).path
+    return "viewer" if path.startswith("/viewer/") else "documents" if path.startswith("/documents/") else "fs"
+
+
 async def _export_workflows(
     db: AsyncSession,
     entity_id: str,
@@ -1531,16 +1612,23 @@ async def _export_workflows(
         for pack in knowledge_packs or [] if pack.get("mode") == "inline_text"
         for document in pack.get("starter_documents") or []
     }
+    address_refs = _workflow_file_addresses(entity_id, export_rows)
+    address_document_ids = {ref.document_id for ref in address_refs.values() if ref.document_id}
+    address_paths = {ref.fs_path for ref in address_refs.values() if ref.fs_path and not ref.document_id}
     document_query = (
         select(Document)
         .join(DocumentGroupMember, DocumentGroupMember.document_id == Document.id)
         .join(DocumentGroup, DocumentGroup.id == DocumentGroupMember.group_id)
-        .where(Document.entity_id == entity_id, Document.id.in_(document_ids),
+        .where(Document.entity_id == entity_id,
+               or_(Document.id.in_(document_ids | address_document_ids), Document.fs_path.in_(address_paths)),
+               Document.is_trashed.is_(False),
                DocumentGroup.workspace_id == workspace_id, DocumentGroup.entity_id == entity_id)
     )
     if selected_document_ids is not None:
         document_query = document_query.where(Document.id.in_(selected_document_ids))
-    documents = list((await db.execute(document_query)).scalars().unique()) if document_ids else []
+    documents = list((await db.execute(document_query)).scalars().unique()) if (
+        document_ids or address_document_ids or address_paths
+    ) else []
     document_key_by_id = {
         document.id: _document_portable_key(document)
         for document in documents
@@ -1548,6 +1636,16 @@ async def _export_workflows(
         and included_starters.get(_document_portable_key(document)) == _document_inline_starter(document)
         and _document_portable_key(document) in included_starters
     }
+    # A Flow value that is exactly the address of an included document travels
+    # as a reference to it, not as a frozen package asset.
+    document_by_id = {document.id: document for document in documents}
+    document_by_path = {document.fs_path: document for document in documents if document.fs_path}
+    document_key_by_address: dict[str, tuple[str, str]] = {}
+    for text, ref in address_refs.items():
+        document = document_by_id.get(ref.document_id) if ref.document_id else document_by_path.get(ref.fs_path)
+        key = document_key_by_id.get(document.id) if document is not None else None
+        if key:
+            document_key_by_address[text] = (key, _file_address_form(text))
     skill_ids = frozenset().union(*(
         WorkflowSkillDependencyFactory.local_ids(workflow.steps or [])
         for workflow, _binding, _slug, _internal in export_rows
@@ -1591,6 +1689,7 @@ async def _export_workflows(
                 workflow_key_by_id=workflow_key_by_id,
                 skill_ref_by_id=skill_ref_by_id if include_skill_dependencies else None,
                 document_key_by_id=document_key_by_id,
+                document_key_by_address=document_key_by_address,
                 internal=internal,
             )
             for workflow, binding, slug, internal in export_rows
@@ -2137,6 +2236,7 @@ async def _export_embedded_agents_and_skills(
         local_resource_type="skill",
         local_resource_ids=scheduled_skill_ids,
     )
+    skill_slug_by_id: dict[str, str] = {}
     for skill in scheduled_skills:
         identity = await _portable_skill_identity(
             db, skill,
@@ -2152,6 +2252,7 @@ async def _export_embedded_agents_and_skills(
             raise ExportError(
                 f"scheduled Skill {skill.id!r} has no portable target"
             )
+        skill_slug_by_id[skill.id] = identity.slug
         if identity.embedded:
             if identity.slug not in embedded_skill_slugs_seen:
                 embedded_skill_slugs_seen.add(identity.slug)
@@ -2254,6 +2355,7 @@ async def _export_embedded_agents_and_skills(
         "required_mcp_servers": required_mcp_out,
         "required_skills": required_skills_out,
         "required_agents": required_agents_out,
+        "skill_slug_by_id": skill_slug_by_id,
     }
 
 

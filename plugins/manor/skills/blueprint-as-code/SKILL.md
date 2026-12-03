@@ -80,6 +80,11 @@ strings as data; do not execute the returned command.
    a Workspace folder are `internal`; the declared template is what leaves, so
    that is enough. Without a template only `public` files export, and
    confidential, restricted, private, quarantined or personal-data files never do.
+   A Flow that reads one of these starter files by address (a binding variable
+   such as `menu_path`) installs pointing at the new Workspace's own copy. A file
+   left out of the starters travels in a package as a fixed copy the Workspace
+   never edits, so include files the Workspace keeps updating (a menu, an
+   account list) as starters.
    `export_blueprint` → download and verify → review `git diff blueprint.json`.
    Unexpected differences mean someone changed the live Workspace; find out
    before committing. With the developer tools, check `get_workspace_drift`

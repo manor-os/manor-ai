@@ -491,17 +491,21 @@ async def ensure_task_input_hitl(
     if existing is not None:
         return existing
 
+    from packages.core.i18n import t
+    from packages.core.services.task_response_language import resolve_task_response_locale
+
+    locale = await resolve_task_response_locale(db, task)
     body_lines = [
-        f"Asked by {agent_label}, an agent working on “{task.title}”:"
+        t("task.input.asked_by", locale, agent=agent_label, title=task.title)
         if agent_label
-        else f"Question from the agent working on “{task.title}”:",
+        else t("task.input.asked", locale, title=task.title),
         "",
         text,
     ]
     options = question.get("options")
     if isinstance(options, list) and options:
         body_lines.append("")
-        body_lines.append("Options: " + " / ".join(str(item) for item in options))
+        body_lines.append(t("task.input.options", locale, options=" / ".join(str(item) for item in options)))
     pending_action = {
         "kind": PendingActionKind.HUMAN_INPUT.value,
         "display_context": attention_display_context(

@@ -2608,6 +2608,7 @@ def render_runtime_available_skills_section(
             if id(skill) in required_ids
             or str(getattr(skill, "source", "") or "")
             in {"agent_binding", "workspace_operation"}
+            or (getattr(skill, "metadata", None) or {}).get("workspace_bound") is True
         ]
 
     if not filtered:
@@ -4883,6 +4884,24 @@ async def resolve_skill_descriptors(
         source_id for copy_id, source_id in legacy_builtin_copies.items()
         if copy_id in agent_bound_skill_ids
     }
+    # Skills this Workspace binds to the agent's service are its own as much as
+    # an agent binding; without this they never reached its Available Skills and
+    # a Task wrote its own process instead (local run 2026-11-28).
+    workspace_operation_skill_ids: set[str] = set()
+    if agent_id and workspace_id and not owner_chat_master_scope:
+        try:
+            from packages.core.services.skill_service import workspace_operation_skill_ids_for_agent
+
+            workspace_operation_skill_ids = await workspace_operation_skill_ids_for_agent(
+                db,
+                entity_id=entity_id,
+                agent_id=agent_id,
+                workspace_id=workspace_id,
+                agent_subscription_id=agent_subscription_id,
+            )
+        except Exception:
+            if raise_on_error:
+                raise
     if public_customer_surface:
         if not agent_id:
             return []
@@ -4916,18 +4935,25 @@ async def resolve_skill_descriptors(
                 skill,
                 agent_id=agent_id,
                 agent_bound_skill_ids=agent_bound_skill_ids,
+                workspace_operation_skill_ids=workspace_operation_skill_ids,
             ),
             surface=surface,
             profile=profile,
             visible_declared_tools=tuple(sorted(visible_declared_tools)),
             reason=f"visible on {surface.value}",
         )
+        if descriptor.id in workspace_operation_skill_ids:
+            # A catalog Skill keeps its built-in source (its trusted policy
+            # depends on it) and is still listed as this service's own.
+            descriptor = replace(descriptor, metadata={**descriptor.metadata, "workspace_bound": True})
         if (
             not manual_skill_selected
             and trusted_skill_invocation_policy(skill) is not None
         ):
             required_descriptors.append(descriptor)
-        elif not manual_skill_selected and descriptor.id in agent_bound_skill_ids:
+        elif not manual_skill_selected and (
+            descriptor.id in agent_bound_skill_ids or descriptor.id in workspace_operation_skill_ids
+        ):
             # An explicit agent binding is stronger routing intent than a
             # generally visible entity or built-in catalog entry. Keep bound
             # skills inside the prompt budget even when many built-ins share
@@ -4948,8 +4974,9 @@ async def resolve_skill_descriptors(
     # ``limit`` is a soft prompt-catalog budget, not permission to violate a
     # required-before-answer policy. Required descriptors are always retained;
     # ordinary descriptors fill whatever portion of the budget remains.
-    bound_slots = max(max_count - len(required_descriptors), 0)
-    selected_bound = bound_descriptors[:bound_slots]
+    # The agent's own Skills (bound to it or to its service) keep their own
+    # budget: six catalog policies once left room for two of a Workspace's five.
+    selected_bound = bound_descriptors[:max_count]
     workspace_slots = max(
         max_count - len(required_descriptors) - len(selected_bound),
         0,

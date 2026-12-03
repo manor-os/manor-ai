@@ -3580,14 +3580,30 @@ async def _acquire_unscoped(
             "tool_call_id) under external-runner coordination; refusing to "
             "bypass reservation and runner admission.",
         )
-    return await _create_session(
-        owner=owner,
-        bundle=bundle,
-        binding=binding,
-        settings=settings,
-        register=False,
-        scope=None,
-    )
+    # Local coordination has no queue. A background requester (a task, a
+    # Workflow run) can wait, so a full runner is retried within the queue's
+    # own budget instead of failing the step at once.
+    from packages.core.services.sandbox_queue_service import pool_wait_seconds
+
+    poll = max(1, int(settings.SANDBOX_QUEUE_POLL_SECONDS))
+    deadline = clock() + max(poll, pool_wait_seconds(bundle.pool))
+    while True:
+        outcome = await _create_session(
+            owner=owner,
+            bundle=bundle,
+            binding=binding,
+            settings=settings,
+            register=False,
+            scope=None,
+        )
+        if not (
+            binding.waits_for_ticket
+            and isinstance(outcome, SandboxSessionError)
+            and outcome.code == "capacity_full"
+            and clock() + poll <= deadline
+        ):
+            return outcome
+        await sleep(poll)
 
 
 async def _acquire_polled_unscoped(

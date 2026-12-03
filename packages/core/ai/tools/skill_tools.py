@@ -110,7 +110,7 @@ async def _delete_skill_handler(entity_id: str = "", skill_id: str = "", **kwarg
 
 async def _get_skill_handler(entity_id: str = "", skill_id: str = "", **kwargs):
     """Get full details of a skill."""
-    return await runtime_get_skill_details_action(skill_id=skill_id, tool_kwargs=kwargs)
+    return await runtime_get_skill_details_action(entity_id=entity_id, skill_id=skill_id, tool_kwargs=kwargs)
 
 
 def get_tools():

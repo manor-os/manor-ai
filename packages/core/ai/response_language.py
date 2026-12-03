@@ -21,6 +21,22 @@ _LANGUAGE_NAMES = {
 }
 
 
+def written_language(text: str | None) -> str | None:
+    """zh or en when a person's message plainly reads as one; None otherwise.
+
+    A few Chinese characters outweigh Latin file names, links and dish names.
+    """
+    import re
+
+    cjk = len(re.findall(r"[㐀-鿿]", text or ""))
+    latin_words = len(re.findall(r"[A-Za-z]{2,}", text or ""))
+    if cjk >= 2 and cjk >= latin_words:
+        return "zh"
+    if cjk == 0 and latin_words >= 3:
+        return "en"
+    return None
+
+
 def normalize_response_locale(locale: str | None) -> str | None:
     if not isinstance(locale, str):
         return None

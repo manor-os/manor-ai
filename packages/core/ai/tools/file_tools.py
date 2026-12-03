@@ -2348,6 +2348,10 @@ async def _list_files_locked(entity_id: str, **kwargs: Any) -> str:
         return _FS_DISABLED_MSG
 
     rel_path = str(kwargs.get("path", "") or "")
+    if not rel_path.strip("/."):
+        # Local run 2026-11-29: a Task agent listed "/" for "the top" and was
+        # told "Path traversal detected".
+        rel_path = ""
     recursive = bool(kwargs.get("recursive", False))
     limit = _bounded_int(kwargs.get("limit"), LIST_FILES_DEFAULT_LIMIT, LIST_FILES_MAX_LIMIT, 1)
     offset = _bounded_int(kwargs.get("offset"), 0, 100_000, 0)
@@ -2382,15 +2386,18 @@ async def _list_files_locked(entity_id: str, **kwargs: Any) -> str:
             scoped_abs = _safe_path(root, scoped_rel)
             workspace_home = workspace_storage_root(workspace_base)
             if (
-                rel_path.strip("./")
-                and not (scoped_abs and os.path.isdir(scoped_abs))
+                not (scoped_abs and os.path.isdir(scoped_abs))
                 and workspace_home
                 and workspace_home != workspace_base
             ):
                 # Like read_file, a logical folder missing from this run's
                 # archive resolves to the shared Workspace home, where
-                # generate_file(storage_scope='workspace') writes.
-                home_rel = scope_workspace_artifact_path(logical_rel, workspace_home)
+                # generate_file(storage_scope='workspace') writes. So does the
+                # top of a Task that has not written its own folder yet.
+                home_rel = (
+                    scope_workspace_artifact_path(logical_rel, workspace_home)
+                    if rel_path.strip("./") else workspace_home
+                )
                 home_abs = _safe_path(root, home_rel)
                 if home_abs and os.path.isdir(home_abs):
                     scoped_rel, scoped_abs = home_rel, home_abs

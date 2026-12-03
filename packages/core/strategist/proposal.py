@@ -11,10 +11,6 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from packages.core.ai.runtime.task_requirements import (
-    STRATEGIST_TASK_CAPABILITY_IDS,
-    normalize_task_runtime_capability_ids,
-)
 from packages.core.contracts.shapes import shape_names
 
 
@@ -177,9 +173,6 @@ class ProposedTask(BaseModel):
     delegate_service_keys: list[str] = Field(default_factory=list)
     """Other services the Planner is allowed to use for steps."""
 
-    required_skills: list[str] = Field(default_factory=list)
-    """Owner-bound Skill slugs that must run before the Task can complete."""
-
     depends_on_task_keys: list[str] = Field(default_factory=list)
     """Other task_key values in this proposal that must complete before
     this task starts. Use when this task needs a predecessor deliverable."""
@@ -199,13 +192,6 @@ class ProposedTask(BaseModel):
     default); each carries a validated contract shape so downstream steps know
     what artifact or value to expect."""
 
-    required_capabilities: list[str] = Field(default_factory=list)
-    """Runtime BusinessCapability ids this task expects the worker to have.
-
-    These are capability ids (for example ``workspace.search``), not tool
-    names. Tool expansion is handled later by the Manor Runtime Harness.
-    """
-
     external_action: Optional[ProposedExternalAction] = None
     """Exact one-use external action approved with this Proposal task."""
 
@@ -219,18 +205,6 @@ class ProposedTask(BaseModel):
     existing_task_id: Optional[str] = Field(default=None, max_length=64)
     """The existing Task this one repairs, retries, resumes, verifies or
     follows up, copied from the execution evidence; null for new work."""
-
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_capability_aliases(cls, data):
-        if not isinstance(data, dict) or "required_capabilities" in data:
-            return data
-        for key in ("business_capabilities", "runtime_capabilities", "capability_ids"):
-            if key in data:
-                out = dict(data)
-                out["required_capabilities"] = data.get(key)
-                return out
-        return data
 
     @field_validator("task_key", mode="before")
     @classmethod
@@ -246,14 +220,6 @@ class ProposedTask(BaseModel):
             return [s.strip() for s in v.split(",") if s.strip()]
         return list(v)
 
-    @field_validator("required_skills", mode="before")
-    @classmethod
-    def _coerce_required_skills(cls, v):
-        if v is None:
-            return []
-        values = v.split(",") if isinstance(v, str) else list(v)
-        return list(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
-
     @field_validator("depends_on_task_keys", mode="before")
     @classmethod
     def _coerce_dependency_keys(cls, v):
@@ -265,24 +231,17 @@ class ProposedTask(BaseModel):
             raw = list(v)
         return [key for key in (_normalize_task_key(item) for item in raw) if key]
 
-    @field_validator("required_capabilities", mode="before")
-    @classmethod
-    def _coerce_required_capabilities(cls, v):
-        return list(normalize_task_runtime_capability_ids(
-            v,
-            allowed_ids=STRATEGIST_TASK_CAPABILITY_IDS,
-            strict=True,
-        ))
+    @property
+    def required_capabilities(self) -> list[str]:
+        """Derived, never written by the model: the Task agent acquires what
+        it needs while it works; an external action marks external.social."""
+        return ["external.social"] if self.external_action is not None else []
 
     @model_validator(mode="after")
     def _validate_external_action(self):
         action = self.external_action
         if action is None:
             return self
-        if "external.social" not in self.required_capabilities:
-            raise ValueError(
-                "external_action requires the external.social runtime capability"
-            )
         if action.predecessor_task_key not in self.depends_on_task_keys:
             raise ValueError(
                 "external_action predecessor_task_key must be a task dependency"

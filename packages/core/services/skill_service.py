@@ -22,6 +22,7 @@ from packages.core.ai.runtime import (
     runtime_public_failure_payload,
     runtime_skill_binding_ref,
 )
+from packages.core.ai.runtime.capability_bindings import runtime_binding_has_owner, runtime_binding_service_key
 from packages.core.ai.runtime.sandbox_toolset import sandbox_toolset_summary
 from packages.core.database_runtime import release_read_transaction
 from packages.core.models.base import generate_ulid
@@ -812,7 +813,7 @@ async def list_skills(
     return list(result.scalars().all())
 
 
-async def _workspace_operation_skill_ids(
+async def workspace_operation_skill_ids_for_agent(
     db: AsyncSession,
     *,
     entity_id: str,
@@ -876,6 +877,7 @@ async def _workspace_operation_skill_ids(
     is_master = is_master_agent(agent_id, None)
 
     refs: set[str] = set()
+    key_refs: set[str] = set()
     for binding in bindings:
         if runtime_binding_owner_matches(
             binding,
@@ -895,14 +897,25 @@ async def _workspace_operation_skill_ids(
             ref = runtime_skill_binding_ref(binding)
             if ref:
                 refs.add(ref)
-    if not refs:
+            elif key := str(binding.get("skill_key") or "").strip():
+                # A Blueprint binds catalog Skills by key, spelled with hyphens
+                # where the slug often has underscores; workspace_bound_skills
+                # reads them the same way.
+                key_refs.update({key, key.replace("-", "_"), key.replace("_", "-")})
+    if not refs and not key_refs:
         return set()
 
     rows = list((await db.execute(
         select(Skill).where(
             Skill.status == "active",
             or_(Skill.entity_id == entity_id, Skill.entity_id.is_(None)),
-            or_(Skill.id.in_(refs), Skill.slug.in_(refs), Skill.name.in_(refs)),
+            or_(
+                Skill.id.in_(refs), Skill.slug.in_(refs), Skill.name.in_(refs),
+                and_(
+                    or_(Skill.slug.in_(key_refs), Skill.name.in_(key_refs)),
+                    or_(Skill.workspace_id.is_(None), Skill.workspace_id == workspace_id),
+                ),
+            ),
         )
     )).scalars().all())
     return {skill.id for skill in rows}
@@ -936,7 +949,7 @@ async def list_skills_for_agent(
         )
     )
     bound_ids = set(bound_result.scalars().all())
-    bound_ids.update(await _workspace_operation_skill_ids(
+    bound_ids.update(await workspace_operation_skill_ids_for_agent(
         db,
         entity_id=entity_id,
         agent_id=agent_id,
@@ -2618,6 +2631,52 @@ async def invoke_skill(
 
 
 # ── Agent Skill Bindings ──
+
+async def workspace_bound_skills(db: AsyncSession, workspace: Any) -> list[tuple[Skill, str | None, dict[str, Any]]]:
+    """The Skills this Workspace binds: (Skill, owner service or None, binding row).
+
+    One reading for every caller that asks what Skills a Workspace has. A
+    catalog key (``skill_key``) is spelled with hyphens, its Skill slug often
+    with underscores. Only bindings some agent can run are listed: a row with
+    no owner, a Task owner, or a service owner without a service key matches no
+    one in ``runtime_binding_owner_matches``, so offering it would route work
+    to an agent that never sees the Skill.
+    """
+    operating_model = getattr(workspace, "operating_model", None)
+    bindings = [
+        dict(row) for row in ((operating_model if isinstance(operating_model, dict) else {}).get("skill_bindings") or [])
+        if isinstance(row, dict) and row.get("enabled") is not False and runtime_binding_has_owner(row)
+    ]
+    skill_ids = [str(row["skill_id"]) for row in bindings if row.get("skill_id")]
+    skill_keys = sorted({
+        spelling
+        for row in bindings if row.get("skill_key") and not row.get("skill_id")
+        for spelling in (str(row["skill_key"]), str(row["skill_key"]).replace("-", "_"),
+                         str(row["skill_key"]).replace("_", "-"))
+    })
+    if not skill_ids and not skill_keys:
+        return []
+    found = list((await db.execute(select(Skill).where(
+        or_(Skill.id.in_(skill_ids), Skill.slug.in_(skill_keys), Skill.name.in_(skill_keys)),
+        Skill.status == "active",
+        or_(Skill.entity_id == workspace.entity_id, Skill.entity_id.is_(None)),
+        or_(Skill.workspace_id.is_(None), Skill.workspace_id == workspace.id),
+    ))).scalars().all())
+    by_id = {str(skill.id): skill for skill in found}
+
+    def _key(value: Any) -> str:
+        return re.sub(r"[\s_\-]+", "-", str(value or "").strip().lower())
+
+    by_key = {_key(name): skill for skill in found for name in (skill.slug, skill.name) if name}
+    bound: list[tuple[Skill, str | None, dict[str, Any]]] = []
+    for row in bindings:
+        skill = by_id.get(str(row["skill_id"])) if row.get("skill_id") else by_key.get(_key(row.get("skill_key")))
+        if skill is None:
+            continue
+        service = runtime_binding_service_key(row) or None if row.get("owner_scope") == "service" else None
+        bound.append((skill, service, row))
+    return bound
+
 
 async def list_agent_skill_bindings(
     db: AsyncSession, agent_id: str, entity_id: str,

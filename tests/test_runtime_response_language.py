@@ -497,3 +497,27 @@ def test_legacy_checkpoint_language_is_replaced_by_current_setting():
     assert "English (en)" in prompt
     external = language_runtime.RuntimeResponseLanguage("entity", "alice", external_audience=True)
     assert language_runtime.response_language_prompt(original, external) == "Return only JSON."
+
+
+@pytest.mark.asyncio
+async def test_a_task_started_from_chat_writes_in_the_language_it_was_asked_in(language_calls):
+    """Staging 2026-11-28: a Chinese request on an English account got an English "done" notice."""
+    from packages.core.ai.response_language import written_language
+    from packages.core.services.task_response_language import resolve_task_response_locale
+    from packages.core.workers.task_agent_loop import task_runtime_metadata
+
+    assert written_language("我们店是纽约唐人街的 Wo Hop，17 Mott St，帮我把店铺建档做了。") == "zh"
+    assert written_language("Set up the profile for our restaurant") == "en"
+    assert written_language("ok") is None
+
+    _, resolve, _ = language_calls  # bob's saved setting is French
+    result = await language_runtime.resolve_runtime_response_language(
+        entity_id="entity", user_id="bob", request_locale="zh",
+    )
+    assert result.locale == "zh"
+    resolve.assert_not_awaited()
+
+    task = SimpleNamespace(details={"request_locale": "zh", "created_from": "workspace_agent"})
+    assert task_runtime_metadata(task) == {"request_locale": "zh"}
+    assert await resolve_task_response_locale(None, task) == "zh"
+    assert task_runtime_metadata(SimpleNamespace(details={})) is None

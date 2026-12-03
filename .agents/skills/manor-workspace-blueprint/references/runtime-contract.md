@@ -147,8 +147,14 @@ being silently discarded.
 
 Inline starters use `.md` or `.csv` paths and UTF-8 text in the legacy
 `body_md` field. A Workflow's fixed `document_id` becomes a
-`knowledge_document_key` referencing an explicitly included starter. Installation
-resolves it only inside the new Workspace. Missing or excluded dependencies
+`knowledge_document_key` referencing an explicitly included starter. A Flow
+value that is exactly the address of an included starter (a binding variable
+such as `menu_path`, a step argument; `/api/v1/fs/…`, `/documents/<id>` or
+`/viewer/<id>`) becomes `{"knowledge_document_address": <key>, "form": …}` and
+installs as the same form of address of the new Workspace's own copy. An address
+of a file that is not an included starter still travels as a package asset: a
+fixed copy the Workspace never edits. Installation
+resolves both only inside the new Workspace. Missing or excluded dependencies
 block export/install rather than silently removing the file locator. Runtime
 output templates such as `{{delivery.document_id}}` stay unchanged. Fixed
 references carrying both a local path and ID must be reduced to the exact ID

@@ -15,8 +15,9 @@ REMEMBER_SCHEMA = {
             "Not one-off task instructions; update an entry a new statement replaces. "
             "org: company-wide (owners/admins). workspace: this Workspace. my_profile: name, role, contacts. "
             "my_preferences: how to work with them. my_private: health, money, relationships, anything "
-            "not for others. Never passwords, keys or codes. Then end the reply with "
-            "'Remembered (<target>): <entry>'. undo reverts your last save here."
+            "not for others. Never passwords, keys or codes. Then end the reply with one short line, "
+            "in the reply's language and plain words, saying what you will remember (e.g. "
+            "'记住了：…' or 'Noted: …'); never the target name. undo reverts your last save here."
         ),
         "parameters": {
             "type": "object",

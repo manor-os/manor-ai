@@ -805,7 +805,7 @@ class ChatStopGate(RuntimeToolEvidence):
             text = links.text
         evidence: tuple[dict, ...] = ()
         if self.workspace_scope is not None and self._current_turn_task_reader is not None:
-            section, evidence = await self._current_turn_task_section()
+            section, evidence = await self._current_turn_task_section(text)
             if section:
                 text = f"{text.rstrip()}\n\n{section}" if text.strip() else section
         from packages.core.ai.runtime.chat_outcome import derive_chat_outcome_from_ledger
@@ -857,7 +857,7 @@ class ChatStopGate(RuntimeToolEvidence):
             self.gate_attempts[code] = 1
         return found
 
-    async def _current_turn_task_section(self) -> tuple[str, tuple[dict, ...]]:
+    async def _current_turn_task_section(self, reply: str = "") -> tuple[str, tuple[dict, ...]]:
         from packages.core.ai.runtime.workspace_response import render_verified_task_status
 
         try:
@@ -876,11 +876,32 @@ class ChatStopGate(RuntimeToolEvidence):
         ordered = [fact for _ref, fact in pairs]
         from packages.core.ai.runtime.response_language import current_response_locale
 
-        # Rendered inside the run, where the user's reply language is known;
-        # the request locale is not (a worker turn has no request headers).
+        # The lines sit under the reply, so they take the reply's language. Staging
+        # 2026-11-28: an English account wrote in Chinese, got a Chinese reply and an
+        # English "Verified task status:" under it. With no reply text to go by, the
+        # run's saved language (the request locale is unknown in a worker turn).
+        locale = _reply_locale(reply) or current_response_locale() or self.locale
         return render_verified_task_status(
-            [ref for ref, _fact in pairs], ordered, locale=current_response_locale() or self.locale,
+            [ref for ref, _fact in pairs], ordered, locale=locale,
         ), tuple(ordered)
+
+
+_CJK_CHAR = re.compile(r"[㐀-鿿]")
+_LATIN_WORD = re.compile(r"[A-Za-z]{2,}")
+
+
+def _reply_locale(reply: str) -> str | None:
+    """zh or en, as the reply reads; None when it has no words to judge by.
+
+    File names, links and an odd dish name do not make a reply English or Chinese:
+    Chinese wins with a few sentences' worth of characters.
+    """
+    cjk = len(_CJK_CHAR.findall(reply or ""))
+    if cjk >= 8:
+        return "zh"
+    if len(_LATIN_WORD.findall(reply or "")) >= 3:
+        return "en"
+    return None
 
 
 def _chat_stop_gate(ctx, plan) -> ChatStopGate:

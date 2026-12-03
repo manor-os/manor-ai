@@ -996,14 +996,20 @@ async def plan(
             if row is not None:
                 installed_components[(kind, slug)] = row
 
-    from packages.core.blueprints.installer import _materialize_workflow_skill_refs
+    from packages.core.blueprints.installer import (
+        _materialize_workflow_skill_refs,
+        _materialize_workflow_spec_document_refs,
+    )
 
     workflow_specs = copy.deepcopy((payload.get("recipe") or {}).get("workflows") or [])
-    for spec in workflow_specs:
+    for index, spec in enumerate(workflow_specs):
         spec["steps"] = await _materialize_workflow_skill_refs(
             db, entity_id=workspace.entity_id, workspace_id=workspace.id,
             user_id=None, node=spec.get("steps") or [],
             allow_install_external=False,
+        )
+        workflow_specs[index] = await _materialize_workflow_spec_document_refs(
+            db, entity_id=workspace.entity_id, workspace_id=workspace.id, spec=spec,
         )
     workflow_component_keys = {
         str(spec.get("slug") or "").strip(): str(
@@ -2046,13 +2052,19 @@ async def apply(
                     )
                 except WorkflowDependencyError as exc:
                     raise BlueprintUpgradeIncompleteError(str(exc)) from exc
-            from packages.core.blueprints.installer import _materialize_workflow_skill_refs
+            from packages.core.blueprints.installer import (
+                _materialize_workflow_skill_refs,
+                _materialize_workflow_spec_document_refs,
+            )
 
             resolved_spec = copy.deepcopy(resolved_spec)
             resolved_spec["steps"] = await _materialize_workflow_skill_refs(
                 db, entity_id=workspace.entity_id, workspace_id=workspace.id,
                 user_id=by_user_id, node=resolved_spec.get("steps") or [],
                 allow_install_external=False,
+            )
+            resolved_spec = await _materialize_workflow_spec_document_refs(
+                db, entity_id=workspace.entity_id, workspace_id=workspace.id, spec=resolved_spec,
             )
             desired_workflow = _blueprint_workflow_definition_values(resolved_spec)
 
@@ -2319,13 +2331,19 @@ async def apply(
             item["id"] = row.id
 
         if kind == "workflow":
-            from packages.core.blueprints.installer import _materialize_workflow_skill_refs
+            from packages.core.blueprints.installer import (
+                _materialize_workflow_skill_refs,
+                _materialize_workflow_spec_document_refs,
+            )
 
             spec = copy.deepcopy(spec)
             spec["steps"] = await _materialize_workflow_skill_refs(
                 db, entity_id=workspace.entity_id, workspace_id=workspace.id,
                 user_id=by_user_id, node=spec.get("steps") or [],
                 allow_install_external=False,
+            )
+            spec = await _materialize_workflow_spec_document_refs(
+                db, entity_id=workspace.entity_id, workspace_id=workspace.id, spec=spec,
             )
         try:
             desired_content = _desired_content(

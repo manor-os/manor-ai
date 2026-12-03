@@ -18,7 +18,7 @@ from packages.core.strategist import context as strategist_context, prompt
 from packages.core.strategist.context import StrategistContext
 from packages.core.strategist.proposal import Proposal
 from packages.core.strategist.service import (
-    _suppress_capability_recovery_duplicates, _suppress_open_task_follow_ups,
+    _suppress_open_task_follow_ups,
 )
 
 
@@ -266,21 +266,6 @@ async def test_recent_outcomes_keep_queued_and_blocked_tasks_out_of_running_and_
     db.execute.assert_awaited_once()
 
 
-def _recovery_proposal():
-    def task(key, owner, capabilities=(), dependencies=()):
-        return SimpleNamespace(
-            task_key=key, owner_service_key=owner, required_capabilities=list(capabilities),
-            delegate_service_keys=[], depends_on_task_keys=list(dependencies),
-        )
-    return SimpleNamespace(notes=None, tasks=[
-        task("recover", "research", ["web.safe_search"]),
-        task("dependent", "analysis", dependencies=["recover"]),
-        task("dependent-chain", "delivery", dependencies=["dependent"]),
-        task("other-owner", "publishing", ["web.safe_search"]),
-        task("independent", "research", ["file.write"]),
-    ])
-
-
 def _historical_blocker(context, *, owner="research"):
     task = Task(
         id="task-B", entity_id="entity-1", workspace_id="workspace-1",
@@ -302,55 +287,13 @@ def test_old_capability_failure_cannot_override_changed_or_unknown_scope(context
     blocker = _historical_blocker(context)
     blocker["scope_status"] = scope_status
     blocker["current_missing_capabilities"] = []
-    proposal = _recovery_proposal()
-    original = list(proposal.tasks)
 
-    _suppress_capability_recovery_duplicates(proposal, context)
-
-    assert proposal.tasks == original
-    assert proposal.notes is None
     historical = runtime._format_tasks(context)
     assert "waiting_configuration" not in historical
     assert "web.safe_search" not in historical
     rendered = runtime.runtime_strategist_user_prompt(context, review_id="review-1")
     assert scope_status in rendered
     assert '"scope_status": "still_missing"' not in rendered
-
-
-@pytest.mark.parametrize("old_owner", ["research", None])
-def test_current_exact_task_agent_scope_suppresses_only_its_matching_recovery_chain(context, old_owner):
-    _historical_blocker(context, owner=old_owner)
-    proposal = _recovery_proposal()
-
-    _suppress_capability_recovery_duplicates(proposal, context)
-
-    assert [task.task_key for task in proposal.tasks] == ["other-owner", "independent"]
-    assert "waiting for Agent configuration" in proposal.notes
-
-
-def test_blocker_from_another_task_cannot_suppress_recovery(context):
-    blocker = _historical_blocker(context)
-    blocker["source_task_id"] = "task-A"
-    proposal = _recovery_proposal()
-    original = list(proposal.tasks)
-
-    _suppress_capability_recovery_duplicates(proposal, context)
-
-    assert proposal.tasks == original
-    assert proposal.notes is None
-
-
-def test_capable_selected_delegate_keeps_recovery_proposal_runnable(context):
-    _historical_blocker(context)
-    context.service_capabilities = {"research-delegate": {"capability_ids": ["web.safe_search"]}}
-    proposal = _recovery_proposal()
-    proposal.tasks[0].delegate_service_keys = ["research-delegate"]
-    original = list(proposal.tasks)
-
-    _suppress_capability_recovery_duplicates(proposal, context)
-
-    assert proposal.tasks == original
-    assert proposal.notes is None
 
 
 @pytest.mark.parametrize("observed_state,observed_plan_id,live", [
@@ -494,6 +437,21 @@ def test_follow_up_on_running_task_is_dropped_without_retry(context):
     assert [task.task_key for task in proposal.tasks] == ["faq"]
     assert proposal.retry_task_ids == []
     assert "Already open" in proposal.notes
+
+
+def test_new_work_that_cites_a_running_task_as_context_is_kept(context):
+    # 2026-11-28 local: a requested health check said it was separate from the
+    # running weekly-plan Task, cited its id, and was dropped as its follow-up.
+    context.open_tasks = [{"task_id": "01PLAN", "title": "Adapt this week's marketing plan",
+                           "status": "in_progress", "waiting_on_human": False}]
+    proposal = Proposal.model_validate({"review_id": "review-1", "summary": "Next steps.", "tasks": [
+        _work("health", "Check the restaurant's public channels and listings",
+              description="Separate from Task 01PLAN; do not duplicate that plan."),
+    ]})
+
+    _suppress_open_task_follow_ups(proposal, context)
+
+    assert [task.task_key for task in proposal.tasks] == ["health"]
 
 
 @pytest.mark.asyncio

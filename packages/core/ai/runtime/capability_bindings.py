@@ -314,6 +314,22 @@ def runtime_binding_owner_matches(
     return False
 
 
+def runtime_binding_has_owner(binding: dict[str, Any]) -> bool:
+    """Whether ``runtime_binding_owner_matches`` can match this binding for anyone.
+
+    A row with no owner, a Task owner, or a service owner without a service key
+    grants nothing at runtime; listing it as available would send work to an
+    agent that never sees it.
+    """
+    owner_scope = str(binding.get("owner_scope") or "").strip()
+    if owner_scope == "service":
+        return bool(runtime_binding_service_key(binding))
+    if owner_scope == "agent":
+        return bool(str(
+            binding.get("agent_id") or binding.get("owner_id") or binding.get("agent_subscription_id") or ""
+        ).strip())
+    return owner_scope == "workspace_agent"
+
 def runtime_capability_binding_identity(
     binding: dict[str, Any],
     *,

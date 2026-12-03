@@ -1411,7 +1411,11 @@ def _validate_v11(p: dict[str, Any]) -> None:
     }
     for workflow in recipe.get("workflows") or []:
         try:
-            required_keys = WorkflowDocumentDependencyFactory.portable_keys(workflow.get("steps") or [])
+            required_keys = WorkflowDocumentDependencyFactory.portable_keys(
+                [workflow.get(name) for name in (
+                    "steps", "variables", "binding_config", "trigger_config", "trigger_ref", "proposal_authorization",
+                )]
+            )
         except WorkflowDependencyError as exc:
             raise PayloadError(str(exc)) from exc
         if required_keys - inline_keys:

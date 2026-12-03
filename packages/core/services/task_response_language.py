@@ -45,6 +45,11 @@ async def resolve_task_response_locale(db, task, *, user_id: str | None = None) 
     The Task's execution member's language, like a Plan's; nothing is cached
     because there is no Plan state to cache it in.
     """
+    details = getattr(task, "details", None)
+    requested = normalize_response_locale(details.get("request_locale")) if isinstance(details, dict) else None
+    if requested:
+        # The language the person asked in outranks their saved setting.
+        return requested
     if not user_id:
         user_id = await _task_execution_user_id(db, task)
     return await _user_response_locale(db, user_id)

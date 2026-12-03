@@ -596,6 +596,118 @@ async def test_a_task_that_names_its_agent_must_set_it_as_owner(client, db_sessi
 
 
 @pytest.mark.asyncio
+async def test_a_service_task_finds_its_workspace_skills_itself(client, db_session):
+    """Local runs 2026-11-28: a Task wrote its own process instead of the Skill
+    its Workspace binds to its service. The Task's agent finds and runs that
+    Skill itself; chat states the request and never picks or checks the Skill."""
+    from types import SimpleNamespace
+
+    from packages.core.ai.runtime.prompt_sections import workspace_skills
+    from packages.core.ai.runtime.skills import render_runtime_available_skills_section, resolve_skill_descriptors
+    from packages.core.ai.runtime.surfaces import ChatSurface
+    from packages.core.ai.runtime.workspace_task_actions import runtime_workspace_create_task_action
+    from packages.core.models.skill import Skill
+    from packages.core.models.workspace import Workspace
+    from packages.core.services.skill_service import list_skills_for_agent
+
+    _headers, me, workspace, subs = await _workspace(client, db_session)
+    skill = Skill(
+        id=generate_ulid(), entity_id=me["entity_id"], workspace_id=workspace["id"],
+        name="restaurant-public-profile", slug="restaurant_public_profile",
+        description="Use when setting up or refreshing a restaurant.",
+        system_prompt="Fill the profile.", status="active",
+    )
+    catalog = Skill(  # bound by catalog key, not id, as a Blueprint install does
+        id=generate_ulid(), entity_id=None, name="Launch playbook", slug="launch_playbook_for_tests",
+        system_prompt="Plan a launch.", status="active", is_public=True,
+    )
+    orphan = Skill(  # bound with no runnable owner: no agent sees it, so chat must not offer it
+        id=generate_ulid(), entity_id=me["entity_id"], workspace_id=workspace["id"], name="Orphan digest",
+        slug="orphan_digest", system_prompt="Digest.", status="active",
+    )
+    db_session.add_all([skill, catalog, orphan])
+    row = await db_session.get(Workspace, workspace["id"])
+    row.operating_model = {**(row.operating_model or {}), "skill_bindings": [
+        {"skill_id": skill.id, "binding_key": "skill:rma-public-profile",
+         "owner_scope": "service", "owner_service_key": "content_creation"},
+        {"skill_key": "launch-playbook-for-tests", "binding_key": "skill:launch-playbook",
+         "owner_scope": "service", "service_key": "product_promotion"},
+        {"skill_id": orphan.id, "binding_key": "skill:orphan"},
+        {"skill_id": orphan.id, "binding_key": "skill:orphan-task", "owner_scope": "task", "task_id": "t1"},
+    ]}
+    await db_session.commit()
+    kwargs = {"entity_id": me["entity_id"], "workspace_id": workspace["id"], "user_id": me["id"]}
+
+    # Chat names the Skill in its brief; nothing refuses it and the Task carries no pick.
+    created = json.loads(await runtime_workspace_create_task_action(**kwargs, params={
+        "title": "Set up the restaurant", "owner_service_key": "content_creation",
+        "runtime_instructions": "Run restaurant_public_profile.", "required_skills": ["weekly-plan"],
+        "start": False,
+    }))
+    assert created["created"] is True, created
+    assert (await db_session.get(Task, created["task"]["id"])).required_skills in (None, [])
+
+    # Each service's agent has its own Workspace Skill, listed and runnable.
+    for service, expected in (("content_creation", skill), ("product_promotion", catalog)):
+        sub = subs[service]
+        available = {item.id for item in await list_skills_for_agent(
+            db_session, me["entity_id"], sub.agent_id, workspace_id=workspace["id"],
+            agent_subscription_id=sub.id,
+        )}
+        assert expected.id in available, service
+        descriptors = await resolve_skill_descriptors(
+            db_session, entity_id=me["entity_id"], agent_id=sub.agent_id, workspace_id=workspace["id"],
+            surface=ChatSurface.SCHEDULED_AGENT_RUN, invoke_skill_visible=True,
+            agent_subscription_id=sub.id, raise_on_error=True,
+        )
+        listed = render_runtime_available_skills_section(
+            descriptors, active_user_message=None, loaded_tool_names={"invoke_skill"}, include_ordinary=False,
+        ) or ""
+        assert expected.id in listed, service
+    other = subs["analytics"]
+    assert skill.id not in {item.id for item in await list_skills_for_agent(
+        db_session, me["entity_id"], other.agent_id, workspace_id=workspace["id"],
+        agent_subscription_id=other.id,
+    )}
+
+    # The Workspace agent routes the request to the Skill's service.
+    ctx = SimpleNamespace(db=db_session, workspace=row, workspace_id=row.id, agent_id=None, runtime_envelope=None)
+    section = await workspace_skills(ctx)
+    assert "`restaurant-public-profile` (content_creation): Use when setting up or refreshing a restaurant." in section
+    assert "`Launch playbook` (product_promotion)" in section
+    assert "Orphan digest" not in section
+    assert "required_skills" not in section
+
+
+
+@pytest.mark.asyncio
+async def test_a_task_agent_can_read_a_skill_it_found(client, monkeypatch):
+    """Local run 2026-11-29: inside a Task, every manor(get_skill) failed with
+    "unexpected keyword argument 'skill_key'", so the agent could not read the
+    Skill it had just found and searched files for it instead."""
+    from types import SimpleNamespace
+
+    from packages.core.ai.runtime.skills import descriptor_from_skill
+    from packages.core.ai.runtime.surfaces import ChatSurface
+    from packages.core.ai.tools import manor_tool
+
+    descriptor = descriptor_from_skill(
+        SimpleNamespace(id="skill_weekly", slug="weekly_plan", display_name="Weekly marketing plan",
+                        description="Plan next week.", tools=[], category="marketing", output_format="markdown"),
+        source="workspace", surface=ChatSurface.SCHEDULED_AGENT_RUN, visible_declared_tools=(),
+        reason="bound to this service",
+    )
+
+    async def descriptors(_db, _kwargs, *, limit):
+        return [descriptor]
+
+    monkeypatch.setattr(manor_tool, "runtime_skill_descriptors_from_tool_kwargs", descriptors)
+    found = json.loads(await manor_tool._dispatch_action(
+        "get_skill", {"skill_id": "skill_weekly"}, "ent_get_skill", runtime_envelope=SimpleNamespace(),
+    ))
+    assert found["slug"] == "weekly_plan" and found["runtime_scoped"] is True, found
+
+@pytest.mark.asyncio
 async def test_a_flow_step_does_not_hand_its_own_project_on_as_a_task(client, db_session):
     """Staging 2026-11-03: the article Flow's editor made a revise Task nobody ran; the Flow's next step was that revision."""
     from packages.core.ai.runtime.workspace_task_actions import runtime_workspace_create_task_action

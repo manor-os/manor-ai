@@ -277,7 +277,7 @@ async def test_discovery_gate_is_off_by_default():
 # ── Workspace: verified Task status is appended by the host ──────────
 
 
-def _workspace_gate(*, references, facts, fail=False):
+def _workspace_gate(*, references, facts, fail=False, locale="zh-CN"):
     async def current_turn(scope):
         if fail:
             raise RuntimeError("db down")
@@ -287,9 +287,24 @@ def _workspace_gate(*, references, facts, fail=False):
         return facts
 
     return ChatStopGate(
-        workspace_scope=SimpleNamespace(), locale="zh-CN",
+        workspace_scope=SimpleNamespace(), locale=locale,
         task_reader=reader, current_turn_task_reader=current_turn,
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("locale", "reply", "header"), [
+    ("en", "已安排先建立 Wo Hop 的店铺资料和菜单，见 restaurant-profile.md。", "已核实的任务状态："),
+    ("zh-CN", "I set up the profile and menu for Wo Hop (和合饭店).", "Verified task status:"),
+])
+async def test_the_task_status_lines_follow_the_reply_language(locale, reply, header):
+    fact = {"kind": "task", "id": "T1", "title": "Profile", "state": "running", "url": "/tasks/T1",
+            "origin": "current_turn", "revision": "r"}
+    gate = _workspace_gate(
+        references=[{"kind": "task", "id": "T1", "scope": "current_turn"}], facts=[fact], locale=locale,
+    )
+    decision = await gate.validate(reply)
+    assert decision.content.split("\n\n")[1] == header
 
 
 @pytest.mark.asyncio

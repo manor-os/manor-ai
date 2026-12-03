@@ -69,6 +69,12 @@ DEFAULT_RUNTIME_PROMPT_SECTIONS: tuple[RuntimePromptSectionSpec, ...] = (
         "Workspace operating contract.",
     ),
     RuntimePromptSectionSpec(
+        "workspace_skills",
+        ("full",),
+        "routing",
+        "This Workspace's bound Skills and when to start a Task that runs one.",
+    ),
+    RuntimePromptSectionSpec(
         "workspace_operating_memory",
         ("full",),
         "memory",
@@ -275,6 +281,25 @@ def workspace_agent_mode(ctx: Any) -> str | None:
         envelope=getattr(ctx, "runtime_envelope", None),
         workspace_id=getattr(ctx, "workspace_id", None),
     )
+
+
+async def workspace_skills(ctx: Any) -> str | None:
+    """This Workspace's bound Skills, for the Workspace agent (Manor AI) in Workspace chat."""
+    db = getattr(ctx, "db", None)
+    workspace = getattr(ctx, "workspace", None)
+    if db is None or workspace is None or not getattr(ctx, "workspace_id", None) or getattr(ctx, "agent_id", None):
+        return None
+    from packages.core.ai.runtime.prompt_guidance import runtime_allows_prompt_guidance
+
+    if not runtime_allows_prompt_guidance(getattr(ctx, "runtime_envelope", None), "workspace_agent_mode"):
+        return None
+    try:
+        from packages.core.ai.runtime.workspace_task_actions import render_workspace_bound_skills
+
+        return await render_workspace_bound_skills(db, workspace)
+    except Exception:
+        logger.debug("Failed to list the Workspace's Skills for the prompt", exc_info=True)
+        return None
 
 
 def workspace_operating_memory(ctx: Any) -> str | None:
@@ -649,6 +674,7 @@ def runtime_prompt_section_renderers() -> dict[str, RuntimePromptSectionFn]:
         "entity_context": entity_context,
         "workspace_context": workspace_context,
         "workspace_agent_mode": workspace_agent_mode,
+        "workspace_skills": workspace_skills,
         "workspace_operating_memory": workspace_operating_memory,
         "memory_layers": memory_layers,
         "workspace_file_verdicts": workspace_file_verdicts,

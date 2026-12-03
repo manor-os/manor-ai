@@ -71,7 +71,8 @@ LIST_WORKFLOWS_SCHEMA = _schema(
 )
 LIST_WORKSPACE_FLOWS_SCHEMA = _schema(
     "list_workspace_flows",
-    "List user-facing Flows installed in Workspaces the current user can access.",
+    "List user-facing Flows: this Workspace's inside one of its Tasks, otherwise every Workspace the "
+    "current user can access.",
     {
         "query": {
             "type": "string",
@@ -518,10 +519,51 @@ def _run_dict(run, *, detailed: bool = True) -> dict:
         "completed_at": run.completed_at,
     }
     if detailed:
+        # The result first: local run 2026-11-29, a plan gate's three-line
+        # rejection sat after 40 KB of inputs and file reads, so the agent saw
+        # "completed" without the reasons and called for a diagnosis.
+        variables = run.variables if isinstance(run.variables, dict) else {}
+        if "__result" in variables:
+            payload["result"] = variables["__result"]
+        if waiting := _run_waiting(run):
+            payload["waiting"] = waiting
         payload["variables"] = dict(run.variables or {})
         payload["step_results"] = dict(run.step_results or {})
         payload["trigger_data"] = dict(run.trigger_data or {})
     return payload
+
+
+_WAITING_MESSAGE_CHARS = 2000
+_PERSON_WAIT_TYPES = frozenset({"approval", "input", "human_input"})
+
+
+def _run_waiting(run) -> dict | None:
+    """What a paused run waits for, read before its inputs.
+
+    Local run 2026-11-30: a plan gate paused at the owner's approval card; the
+    run came back as 400 KB with only "paused" in front, and the agent polled
+    it six times and asked another Skill what was wrong.
+    """
+    if str(run.status or "") != "paused" or not run.current_step_id:
+        return None
+    step = (run.step_results or {}).get(run.current_step_id) if isinstance(run.step_results, dict) else None
+    if not isinstance(step, dict) or not step.get("wait_type"):
+        return None
+    message = step.get("output")
+    waiting = {
+        "step_id": run.current_step_id,
+        "wait_type": step["wait_type"],
+        "message": message[:_WAITING_MESSAGE_CHARS] if isinstance(message, str) else None,
+        "requested_at": step.get("attention_requested_at"),
+    }
+    if step["wait_type"] in _PERSON_WAIT_TYPES:
+        waiting["answered_by"] = (
+            "a person in Manor; the run continues on its own once they answer, so there is nothing to retry "
+            "or poll and an agent cannot answer it for them"
+        )
+    else:
+        waiting["answered_by"] = "the platform; the run continues on its own when that wait ends"
+    return waiting
 
 
 def _binding_dict(binding) -> dict:
@@ -738,6 +780,12 @@ def _run_workspace_id(kwargs: dict[str, Any]) -> str | None:
     return runtime_trusted_workspace_id_from_context(runtime_tool_call_context_from_kwargs(kwargs))
 
 
+def _run_task_id(kwargs: dict[str, Any]) -> str | None:
+    from packages.core.ai.runtime.tool_context import runtime_tool_call_context_from_kwargs
+
+    return runtime_tool_call_context_from_kwargs(kwargs).task_id or None
+
+
 async def _workspace_flow_rows(
     db,
     *,
@@ -745,6 +793,7 @@ async def _workspace_flow_rows(
     user_id: str,
     require_control: bool = False,
     run_workspace_id: str | None = None,
+    run_task_id: str | None = None,
 ) -> list[tuple[Any, Any, Any, Any]]:
     """The Workspace flows a user may see (or, ``require_control``, start).
 
@@ -772,7 +821,7 @@ async def _workspace_flow_rows(
         collaborator_scope = collaborator_scope & {str(run_workspace_id or "")}
     elif user.entity_id != entity_id:
         return []
-    rows = (await db.execute(
+    query = (
         select(WorkflowBinding, WorkflowDefinition, Workspace)
         .join(WorkflowDefinition, WorkflowDefinition.id == WorkflowBinding.workflow_id)
         .join(Workspace, Workspace.id == WorkflowBinding.workspace_id)
@@ -784,7 +833,13 @@ async def _workspace_flow_rows(
             WorkflowDefinition.status == "active",
             Workspace.deleted_at.is_(None),
         )
-        .order_by(Workspace.name.asc(), WorkflowBinding.name.asc(), WorkflowBinding.id.asc())
+    )
+    if run_workspace_id and run_task_id:
+        # A Task works for its own Workspace and starts only that Workspace's Flows;
+        # chat keeps listing every Workspace the user can reach.
+        query = query.where(WorkflowBinding.workspace_id == run_workspace_id)
+    rows = (await db.execute(
+        query.order_by(Workspace.name.asc(), WorkflowBinding.name.asc(), WorkflowBinding.id.asc())
     )).all()
     visible: list[tuple[Any, Any, Any, Any]] = []
     for binding, workflow, workspace in rows:
@@ -834,6 +889,7 @@ async def _list_workspace_flows(
             entity_id=entity_id,
             user_id=user_id,
             run_workspace_id=_run_workspace_id(kwargs),
+            run_task_id=_run_task_id(kwargs),
         )
         descriptors = [
             _workspace_flow_descriptor(*row)
@@ -905,6 +961,51 @@ def _explicit_workspace_matches(
     ]
 
 
+async def _task_flow_origin_message(
+    db,
+    *,
+    conversation_id: str,
+    task_id: str,
+    tool_call_id: str | None,
+    user_id: str,
+    flow_title: str,
+    binding_id: str,
+) -> str:
+    """The message a Task's Flow start is anchored to, made once per start.
+
+    A Flow launch hangs off one conversation message (its chat row and its
+    idempotency key), the way a Proposal's run does. A Task's start is keyed by
+    its tool call, so a resumed call reuses its run and a second start is new.
+    """
+    from sqlalchemy import select
+
+    from packages.core.models.task import Message
+    from packages.core.services.conversation_messages import add_message
+
+    launch_ref = f"{task_id}:{tool_call_id or binding_id}"
+    existing = await db.scalar(
+        select(Message.id)
+        .where(
+            Message.conversation_id == conversation_id,
+            Message.meta["task_flow_launch"].astext == launch_ref,
+        )
+        .limit(1)
+    )
+    if existing:
+        return str(existing)
+    message = await add_message(
+        db,
+        conversation_id,
+        role="system",
+        # A short start line; chat folds it into the run's row.
+        content=flow_title[:200],
+        message_kind="system",
+        meta={"author_user_id": user_id, "task_flow_launch": launch_ref, "task_id": task_id},
+        refs=[{"type": "task", "id": task_id}],
+    )
+    return str(message.id)
+
+
 async def _start_workspace_flow(
     entity_id: str = "",
     user_id: str = "",
@@ -940,6 +1041,7 @@ async def _start_workspace_flow(
             user_id=user_id,
             require_control=True,
             run_workspace_id=_run_workspace_id(kwargs),
+            run_task_id=_run_task_id(kwargs),
         )
         described = [(*row, _workspace_flow_descriptor(*row)) for row in rows]
         matches = []
@@ -1004,12 +1106,27 @@ async def _start_workspace_flow(
         )).scalar_one_or_none()
         if conversation is None:
             return _error("conversation_not_found")
+        from packages.core.ai.runtime.tool_context import runtime_tool_call_context_from_kwargs
+
+        call_context = runtime_tool_call_context_from_kwargs(kwargs, entity_id=entity_id)
         context = kwargs.get("_runtime_envelope_from_context")
         metadata = getattr(context, "metadata", None)
         origin_message_id = str(
             ((metadata or {}).get("origin_user_message_id") or "")
             if isinstance(metadata, dict) else ""
         ).strip()
+        if call_context.task_id:
+            # Inside a Task the start is the Task's own step, not a chat message: a
+            # Strategist Task's thread has none, and each start is its own launch.
+            origin_message_id = await _task_flow_origin_message(
+                db,
+                conversation_id=conversation_id,
+                task_id=call_context.task_id,
+                tool_call_id=call_context.runtime_tool_call_id,
+                user_id=user_id,
+                flow_title=str(matches[0][4].get("title") or matches[0][1].name or "Flow"),
+                binding_id=matches[0][1].id,
+            )
         if not origin_message_id:
             origin_message_id = str((await db.execute(
                 select(Message.id)
@@ -1027,6 +1144,13 @@ async def _start_workspace_flow(
         user_requested = await _workflow_tool_user_requested(
             db, entity_id=entity_id, workspace_id=workspace.id, kwargs=kwargs,
         )
+
+        # In a person's chat turn the inputs are shown for review before the run
+        # starts. Inside a Task nobody is watching that form: local run
+        # 2026-11-28, a setup Task's findings and weekly plan Flows sat paused at
+        # Start with complete inputs. There the run starts unless an input is
+        # missing or invalid, as a Strategist proposal's run does.
+        in_task = bool(call_context.task_id)
         launched = await launch_workspace_flow(
             db,
             source="global_chat" if user_requested and _global_flow_context(kwargs) else "mcp",
@@ -1042,7 +1166,7 @@ async def _start_workspace_flow(
                 dict(kwargs["inputs"])
                 if isinstance(kwargs.get("inputs"), dict) else None
             ),
-            starter_policy="always_review",
+            starter_policy="only_missing" if in_task else "always_review",
             user_requested=user_requested,
         )
         return _dump({
