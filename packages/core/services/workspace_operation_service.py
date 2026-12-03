@@ -4661,11 +4661,14 @@ async def check_work_batch_completion(
     task: Task,
     *,
     trigger_source: str = "task_status_changed",
+    wake_strategist: bool = True,
 ) -> WorkspaceWorkBatch | None:
     """Complete a task wave once all tasks in it reach a terminal state.
 
     Strategist should react to a whole wave finishing, not to every individual
     task. This keeps workspace autonomy useful without creating review spam.
+    ``wake_strategist=False`` completes the wave without a review: closing
+    stale work (``stale_work``) leaves nothing for the Strategist to react to.
     """
     from packages.core.services.task_state_machine import TERMINAL_STATUSES
     from packages.core.services.workspace_service import record_activity
@@ -4759,6 +4762,9 @@ async def check_work_batch_completion(
     except Exception:
         pass
 
+    if not wake_strategist:
+        await db.flush()
+        return batch
     try:
         from packages.core.tasks.ai_tasks import run_strategist_review
 

@@ -259,26 +259,43 @@ async def test_work_needing_a_person_but_not_platform_faults(db_session):
 
     needs_person, needs_person_log = blocked_task("Design the launch banner", "agent")
     platform, platform_log = blocked_task("Render the video", "platform")
+    # Delivered text, but a call's effect could not be confirmed (W1a): a
+    # person checks it, and sees what was delivered, not the host's detail.
+    unconfirmed = Task(id=generate_ulid(), entity_id=entity_id, workspace_id=workspace_id,
+                       title="Email Philip the deck", status="blocked")
+    unconfirmed_log = TaskLog(task_id=unconfirmed.id, log_type="ai_execution_failed",
+                              content="The Task agent reported the work complete, but ...",
+                              meta={"error": "agent_loop_completed_non_success", "coordinator_outcome": {
+                                  "details": {"submission": {"summary": "Drafted the email to Philip."}},
+                              }})
+    behind_failed = Task(id=generate_ulid(), entity_id=entity_id, workspace_id=workspace_id,
+                         title="Publish the recap", status="blocked", status_changed_at=NOW - 30 * H,
+                         details={"dependency_status": "blocked", "depends_on_task_ids": [platform.id]})
     late = Task(id=generate_ulid(), entity_id=entity_id, workspace_id=workspace_id, title="Send the proposal",
                 status="in_progress", deadline=NOW - 2 * H)
     done_late = Task(id=generate_ulid(), entity_id=entity_id, workspace_id=workspace_id, title="Old",
                      status="completed", deadline=NOW - 2 * H)
-    db_session.add_all([needs_person, needs_person_log, platform, platform_log, late, done_late])
+    db_session.add_all([needs_person, needs_person_log, platform, platform_log, unconfirmed, unconfirmed_log,
+                        behind_failed, late, done_late])
     await db_session.flush()
 
     blocked, overdue = WorkBlockedWatcher(), WorkOverdueWatcher()
     await reconcile_watcher(db_session, blocked, now=NOW, entity_id=entity_id)
     await reconcile_watcher(db_session, overdue, now=NOW, entity_id=entity_id)
-    [blocked_item] = await _items(db_session, blocked.key, entity_id)
-    assert (blocked_item.subject_id, blocked_item.summary) == (
-        needs_person.id, "Need the client's logo files from the owner.",
-    )
+    by_subject = {item.subject_id: item for item in await _items(db_session, blocked.key, entity_id)}
+    assert set(by_subject) == {needs_person.id, unconfirmed.id, behind_failed.id}
+    assert by_subject[needs_person.id].summary == "Need the client's logo files from the owner."
+    assert by_subject[unconfirmed.id].summary == "Drafted the email to Philip."
+    assert by_subject[behind_failed.id].summary == "An earlier task it waits for did not finish."
+    assert by_subject[behind_failed.id].stage == 1
+    unconfirmed.status = behind_failed.status = "cancelled"
+    await db_session.flush()
     assert [item.subject_id for item in await _items(db_session, overdue.key, entity_id)] == [late.id]
 
     needs_person.status = "in_progress"
     late.deadline = NOW + 24 * H
     await db_session.flush()
-    assert (await reconcile_watcher(db_session, blocked, now=NOW, entity_id=entity_id))["resolved"] == 1
+    assert (await reconcile_watcher(db_session, blocked, now=NOW, entity_id=entity_id))["resolved"] == 3
     assert (await reconcile_watcher(db_session, overdue, now=NOW, entity_id=entity_id))["resolved"] == 1
 
 

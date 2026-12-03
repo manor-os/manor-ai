@@ -96,6 +96,34 @@ def workspace_attention_sweep() -> dict:
     return results
 
 
+@celery_app.task(name="automation.platform_recovery")
+def automation_platform_recovery() -> dict:
+    """Retry what a platform fault stopped, without asking anyone (every 5 min)."""
+    if not MONITOR_ENABLED:
+        logger.info("automation_platform_recovery: disabled via MONITOR_ENABLED=false")
+        return {}
+    from packages.core.services.platform_recovery import run_platform_recovery
+
+    results = _run_async(run_platform_recovery())
+    if any(results.values()):
+        logger.info("automation_platform_recovery: %s", results)
+    return results
+
+
+@celery_app.task(name="automation.stale_work_sweep")
+def automation_stale_work_sweep() -> dict:
+    """Close work nothing will move again and expire old asks (hourly)."""
+    if not MONITOR_ENABLED:
+        logger.info("automation_stale_work_sweep: disabled via MONITOR_ENABLED=false")
+        return {}
+    from packages.core.services.stale_work import run_stale_work_sweep
+
+    results = _run_async(run_stale_work_sweep())
+    if any(results.values()):
+        logger.info("automation_stale_work_sweep: %s", results)
+    return results
+
+
 # ---------------------------------------------------------------------------
 # 2. SLA Breach Check
 # ---------------------------------------------------------------------------
