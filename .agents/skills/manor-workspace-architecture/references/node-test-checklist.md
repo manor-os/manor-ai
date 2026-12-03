@@ -1435,6 +1435,10 @@ and **Pass criteria**. A skipped category needs a reason.
   unreferenced bytes are removed while a committed Document's source survives.
   Switch principals and assert no retry, toast, or cache mutation crosses the
   identity boundary.
+  Chunked upload coverage in `tests/test_documents.py` additionally verifies
+  direct PUT admission without begin, cross-uploader staged storage, replacement
+  retries and competing admissions under one entity budget; browser/mobile
+  transport tests cover part offsets, resume, refusal and single-request fallback.
   Create one PDF signature request, verify the exact recipient by OTP, view the
   pinned page/placement, sign it, and assert the source bytes/version remain
   unchanged while one adjacent readable `-signed` Document with one initial
