@@ -2925,16 +2925,10 @@ async def _runtime_workspace_delegate_service_action(
         from packages.core.ai.agentic_loop import LOOP_COMPACT_RATIO
         from packages.core.services.model_context_window import effective_context_window_tokens
         from packages.core.ai.runtime.context_window import runtime_context_window_usage, context_tool_manifest
-        from packages.core.ai.chat_logger import (
-            DELEGATION_TOOL_CALL_SOURCE,
-            safe_tool_args,
-            schedule_tool_call_log,
-        )
+        from packages.core.ai.chat_logger import DELEGATION_TOOL_CALL_SOURCE
         from packages.core.ai.runtime.harness import runtime_execute_chat_agent_loop
         from packages.core.ai.runtime.streams import (
             runtime_tool_arguments_for_chat,
-            runtime_tool_call_error,
-            runtime_tool_call_outcome,
             runtime_tool_status_for_chat,
             runtime_tool_stream_sink_var,
         )
@@ -3123,23 +3117,6 @@ async def _runtime_workspace_delegate_service_action(
             # Observe only this turn's receipts. Historical failed attempts in
             # the private session must not poison a later successful turn.
             current_tool_results.append(runtime_delegated_tool_outcome(name, result))
-            tool_error = runtime_tool_call_error(result)
-            schedule_tool_call_log(
-                entity_id=entity_id,
-                workspace_id=workspace_id,
-                agent_id=sub.agent_id,
-                user_id=user_id or None,
-                conversation_id=conversation_id or None,
-                tool_name=name,
-                round_num=None,
-                duration_ms=int(duration_ms),
-                result_chars=len(result or ""),
-                success=tool_error is None,
-                error=tool_error,
-                tool_args=safe_tool_args(args),
-                source=DELEGATION_TOOL_CALL_SOURCE,
-                outcome=runtime_tool_call_outcome(name, result),
-            )
             parsed_hitl = _child_callback_hitl(result)
             if parsed_hitl is not None and isinstance(args, dict):
                 nested_hitl.append((name, dict(args), parsed_hitl))
@@ -3256,6 +3233,7 @@ async def _runtime_workspace_delegate_service_action(
                     metadata=getattr(ctx, "llm_metadata", None),
                     on_tool_start=on_tool_start,
                     on_tool_end=on_tool_end,
+                    tool_call_source=DELEGATION_TOOL_CALL_SOURCE,
                     on_llm_call_before=on_llm_call_before if session_id else reserve_llm_call,
                     on_llm_usage_settled=settle_llm_call,
                     on_context_compacted=on_context_compacted if session_id else None,

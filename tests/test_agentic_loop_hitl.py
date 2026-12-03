@@ -452,3 +452,43 @@ def test_serialization_is_fail_closed_but_keeps_reads_parallel_eligible() -> Non
         "write_file", {"path": "x", "content": "y"}
     ) is True
     assert loop_module._requires_serial_tool_execution("future_vendor_mutation", {}) is True
+
+
+@pytest.mark.unit
+async def test_a_restored_result_and_a_live_call_each_write_one_tool_row(monkeypatch) -> None:
+    # Catches: a request_input answer (restored, not re-run) leaving no row, or a call logged twice.
+    from packages.core.ai import chat_logger
+    from packages.core.ai.chat_logger import ToolCallLogTarget
+
+    rows: list[dict] = []
+    monkeypatch.setattr(chat_logger, "schedule_tool_call_log", lambda **kwargs: rows.append(kwargs) or "id")
+    answered = {"id": "call-answered", "name": "request_input", "arguments": {"question": "Which city?"}}
+    gated = {"id": "call-gated", "name": "write_file", "arguments": {"path": "a.md", "content": "a"}}
+    checkpoint = RuntimeAgentCheckpoint(
+        messages=[
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "plan"},
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": call["id"], "type": "function",
+                 "function": {"name": call["name"], "arguments": json.dumps(call["arguments"])}}
+                for call in (answered, gated)
+            ]},
+        ],
+        usage={}, rounds=1, tool_calls_made=[],
+        pending_tool_call=answered, remaining_tool_calls=[gated],
+        pending_tool_result={"id": "call-answered", "content": "Paris"},
+    )
+
+    async def tool_executor(name: str, _arguments: dict):
+        return _hitl_payload("hitl-after-answer")
+
+    monkeypatch.setattr(loop_module, "runtime_execute_agentic_round_tool_completion", AsyncMock())
+    await loop_module.agentic_loop(
+        system_prompt="system", user_message="plan",
+        tools=[_tool("request_input"), _tool("write_file")], tool_executor=tool_executor,
+        resume_checkpoint=checkpoint.to_dict(), max_rounds=3,
+        tool_call_log=ToolCallLogTarget(entity_id="e1", source="task"),
+    )
+
+    assert [(row["tool_name"], row["source"]) for row in rows] == [("request_input", "task"), ("write_file", "task")]
+    assert rows[0]["duration_ms"] == 0

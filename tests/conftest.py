@@ -391,6 +391,31 @@ def _reset_builtin_skill_seed_verification() -> None:
 
 
 @pytest.fixture(autouse=True)
+def _tool_call_log_skips_shared_session_doubles(monkeypatch) -> None:
+    """Every agent loop writes its tool calls in a background task that opens
+    ``database.async_session()`` and commits. In production that is always a
+    fresh session. Many tests replace it with a double that hands back the
+    test's one ``db_session``; the background commit then runs on that session
+    while the code under test is still using it (asyncpg "another operation is
+    in progress", "session is in 'prepared' state") and commits the test's
+    rows. Under such a double the row is not written; tests that check rows use
+    a real session factory (the ``client`` fixture or the default one).
+    """
+    from packages.core import database
+    from packages.core.ai import chat_logger
+    from packages.core.models.base import generate_ulid
+
+    write = chat_logger.schedule_tool_call_log
+
+    def schedule_tool_call_log(**kwargs):
+        if isinstance(database.async_session, async_sessionmaker):
+            return write(**kwargs)
+        return generate_ulid()
+
+    monkeypatch.setattr(chat_logger, "schedule_tool_call_log", schedule_tool_call_log)
+
+
+@pytest.fixture(autouse=True)
 def _isolate_plan_cache() -> Generator[None, None, None]:
     """Plan gates re-read subscription_plans into a process-global cache; a
     test that seeds plan rows must not leave its plans to the next test."""

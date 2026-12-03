@@ -140,6 +140,60 @@ async def test_a_tool_step_binds_its_run_and_task_for_the_calls_it_makes(monkeyp
     assert runtime_current_billing_context() is None
 
 
+@pytest.mark.asyncio
+async def test_a_tool_step_writes_one_tool_row_for_its_call(monkeypatch):
+    # Catches: tool steps (no agent loop) leaving no trace of the call they made.
+    from types import SimpleNamespace
+
+    from packages.core.ai import chat_logger
+
+    rows = []
+
+    async def fake_execute(**_kwargs):
+        return SimpleNamespace(output='{"url": "u"}', envelope=None)
+
+    async def fake_attach(result, _envelope):
+        return result
+
+    monkeypatch.setattr(workflow_runner, "runtime_execute_workflow_tool_step", fake_execute)
+    monkeypatch.setattr(workflow_runner, "runtime_attach_and_persist_workflow_runner_result", fake_attach)
+    monkeypatch.setattr(chat_logger, "schedule_tool_call_log", lambda **kwargs: rows.append(kwargs) or "id")
+
+    await workflow_runner.WorkflowRunner()._execute_tool_step(
+        {"id": "image", "type": "tool", "config": {"tool": "generate_image", "args": {"prompt": "a cat"}}},
+        {}, "ent_1", "user_1", {"workflow_run_id": "run_1", "workspace_id": "ws_1"},
+    )
+
+    assert [(row["tool_name"], row["source"], row["workspace_id"]) for row in rows] == [
+        ("generate_image", chat_logger.WORKFLOW_TOOL_STEP_SOURCE, "ws_1"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_tool_step_that_raises_still_writes_one_failed_tool_row(monkeypatch):
+    # Catches: a tool step whose tool raised leaving no row, so the run's failure has no tool trace.
+    from packages.core.ai import chat_logger
+
+    rows = []
+
+    async def failing_execute(**_kwargs):
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(workflow_runner, "runtime_execute_workflow_tool_step", failing_execute)
+    monkeypatch.setattr(chat_logger, "schedule_tool_call_log", lambda **kwargs: rows.append(kwargs) or "id")
+
+    with pytest.raises(RuntimeError, match="provider down"):
+        await workflow_runner.WorkflowRunner()._execute_tool_step(
+            {"id": "image", "type": "tool", "config": {"tool": "generate_image", "args": {"prompt": "a cat"}}},
+            {}, "ent_1", "user_1", {"workflow_run_id": "run_1", "workspace_id": "ws_1"},
+        )
+
+    assert [(row["tool_name"], row["success"], row["outcome"]) for row in rows] == [
+        ("generate_image", False, "error"),
+    ]
+    assert "provider down" in rows[0]["error"]
+
+
 def test_the_round_mark_is_scoped_to_the_provider_call_and_restored_on_error():
     from packages.core.ai import llm_client
 
