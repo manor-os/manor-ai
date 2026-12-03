@@ -217,8 +217,9 @@ def canonical_step_subject(subject: "ApprovalSubject") -> "ApprovalSubject":
     declared effect replace the step's own, so facts, hard constraints
     (``decide``) and task rules all judge the same action. The classifier's
     risk is the truth in both directions: a planner-declared risk can neither
-    lower nor raise it. The raw key stays an alias and the raw resource an
-    extra target, so explicit rules written against them keep applying.
+    lower nor raise it. The raw key stays an alias beside the classifier's own
+    aliases, and the raw resource an extra target, so explicit rules written
+    against any of them keep applying.
     Runtime subjects (which carry their factory's effect), declared keys and
     unclassifiable steps are returned unchanged.
     """
@@ -241,7 +242,7 @@ def canonical_step_subject(subject: "ApprovalSubject") -> "ApprovalSubject":
         resource_kind=action.resource_kind or subject.resource_kind,
         resource_id=action.resource_id or subject.resource_id,
         operation=action.operation, impact=action.impact, category=action.category, gate=action.gate,
-        action_key_aliases=(*subject.action_key_aliases, subject.action_key),
+        action_key_aliases=(*subject.action_key_aliases, subject.action_key, *action.aliases),
         extra_targets=(
             (*subject.extra_targets, (subject.resource_kind or "resource", subject.resource_id))
             if subject.resource_id else subject.extra_targets
