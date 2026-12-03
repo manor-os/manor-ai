@@ -194,6 +194,8 @@ async def log_reminder_on_task(db, item: dict[str, Any], *, now: datetime) -> No
 #: An authorization nobody answered stops waiting after this long: the one
 #: action it held is skipped (it never runs) and the card records why. Past the
 #: final reminder by default, so a person is reminded twice before it lapses.
+#: A Workflow run waiting on a person lapses after the same time
+#: (``workflow_wait_expiry``).
 UNANSWERED_AUTHORIZATION_HOURS = int(os.getenv("APPROVAL_UNANSWERED_EXPIRE_HOURS", "120"))
 UNANSWERED_REASON = "unanswered"
 

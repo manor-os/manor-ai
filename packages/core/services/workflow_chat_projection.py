@@ -1125,13 +1125,74 @@ async def _project_cancelled_family_activities(
         await _notify_update(db, activity)
 
 
+def _workflow_project_ids(run: Any) -> set[str]:
+    """The Workflow projects a run's steps read or wrote."""
+    return {
+        str(output["project_id"])
+        for result in (getattr(run, "step_results", None) or {}).values()
+        if isinstance(result, dict) and isinstance(output := result.get("output"), dict) and output.get("project_id")
+    }
+
+
+async def _runs_replaced_through_projects(db: AsyncSession, *, run: Any) -> set[str]:
+    """Stopped runs with an open Retry card whose Workflow project this run wrote since.
+
+    Going on with one would write that project back over the newer version, so
+    the retry route refuses it (``workflow_run_superseded_project``) and its card
+    has nothing left to offer, whichever entry either run started from. A run of
+    the same Flow that worked on another project is other work and stays open.
+    """
+    from sqlalchemy import func
+
+    from packages.core.models.workflow import WorkflowProject
+    from packages.core.services.workflow_service import workflow_run_superseded_project
+
+    touched = _workflow_project_ids(run)
+    if not touched or not getattr(run, "workspace_id", None):
+        return set()
+    root = str(getattr(run, "lineage_root_run_id", None) or run.id)
+    family = select(WorkflowRun.id).where(
+        WorkflowRun.entity_id == run.entity_id,
+        or_(WorkflowRun.id == root, WorkflowRun.lineage_root_run_id == root),
+    )
+    written = set((await db.execute(select(WorkflowProject.id).where(
+        WorkflowProject.entity_id == run.entity_id,
+        WorkflowProject.id.in_(touched),
+        WorkflowProject.workspace_id == run.workspace_id,
+        WorkflowProject.last_run_id.in_(family),
+    ))).scalars())
+    if not written:
+        return set()
+    owner = Message.pending_action["workflow_run_id"].as_string()
+    open_cards = select(owner).join(Conversation, Conversation.id == Message.conversation_id).where(
+        Conversation.entity_id == str(run.entity_id),
+        Message.resolved_at.is_(None),
+        Message.pending_action["kind"].as_string() == PendingActionKind.WORKFLOW_RETRY.value,
+    )
+    candidates = (await db.execute(select(WorkflowRun).where(
+        WorkflowRun.id.in_(open_cards),
+        WorkflowRun.entity_id == run.entity_id,
+        WorkflowRun.workspace_id == run.workspace_id,
+        WorkflowRun.status.in_(("failed", "cancelled")),
+        # A retry of its own family carries on from it instead.
+        func.coalesce(WorkflowRun.lineage_root_run_id, WorkflowRun.id) != root,
+    ))).scalars().all()
+    replaced: set[str] = set()
+    for candidate in candidates:
+        if _workflow_project_ids(candidate) & written and await workflow_run_superseded_project(db, candidate) is not None:
+            replaced.add(str(candidate.id))
+    return replaced
+
+
 async def close_stale_workflow_cards(db: AsyncSession, *, run: Any) -> list[Message]:
     """Close the open cards an ended run leaves with nothing to decide.
 
     Its own questions and approvals can no longer be answered, and every card
     of an earlier ended run of the same Flow was replaced by this one (see
-    ``ended_run_replaced``). The run's own Retry card is its activity's, which
-    the status projection keeps. Cards being answered right now are skipped.
+    ``ended_run_replaced``), as is the Retry card of a stopped run whose
+    Workflow project this run wrote since (``_runs_replaced_through_projects``).
+    The run's own Retry card is its activity's, which the status projection
+    keeps. Cards being answered right now are skipped.
     """
     from packages.core.services.workflow_runtime_approvals import ENDED_RUN_STATUSES
     from packages.core.workspace_chat.pending_actions import ended_run_replaced
@@ -1140,7 +1201,10 @@ async def close_stale_workflow_cards(db: AsyncSession, *, run: Any) -> list[Mess
         return []
     owner = Message.pending_action["workflow_run_id"].as_string()
     kind = Message.pending_action["kind"].as_string()
+    project_replaced = await _runs_replaced_through_projects(db, run=run)
     stale = [and_(owner == str(run.id), kind != PendingActionKind.WORKFLOW_RETRY.value)]
+    if project_replaced:
+        stale.append(and_(owner.in_(project_replaced), kind == PendingActionKind.WORKFLOW_RETRY.value))
     if run.workspace_id and run.workflow_id:
         stale.append(owner.in_(select(WorkflowRun.id).where(
             WorkflowRun.entity_id == run.entity_id,
@@ -1158,14 +1222,28 @@ async def close_stale_workflow_cards(db: AsyncSession, *, run: Any) -> list[Mess
             or_(*stale),
         ).with_for_update(of=Message, skip_locked=True).execution_options(populate_existing=True)
     )).scalars().all())
+    from packages.core.services.workflow_wait_expiry import ended_unanswered
+
     now = datetime.now(timezone.utc)
+    unanswered = ended_unanswered(run)
     for message in messages:
+        owner_id = (message.pending_action or {}).get("workflow_run_id")
         choice = (
-            "superseded" if (message.pending_action or {}).get("workflow_run_id") != str(run.id)
-            else "stopped" if run.status == "cancelled" else "expired"
+            "superseded" if owner_id != str(run.id)
+            else "stopped" if run.status == "cancelled" and not unanswered else "expired"
         )
         message.resolved_at = now
         message.resolution = {"choice": choice}
+        if owner_id in project_replaced and (message.pending_action or {}).get("kind") == PendingActionKind.WORKFLOW_RETRY:
+            message.resolution = {
+                "choice": choice,
+                "superseded_by_run_id": str(run.id),
+                "note": t(
+                    "workflow.run.replaced_by_finished_run" if run.status == "completed"
+                    else "workflow.run.replaced_by_later_run",
+                    locale=_text_locale(str(message.content or "")),
+                ),
+            }
         # The Personal Chat mirror of the same card closes with it.
         requests = (message.meta or {}).get("hitl_requests")
         if isinstance(requests, list):
@@ -1840,7 +1918,13 @@ async def _project_workflow_run_status_chat(
     else:
         restartable = False
     if run.status == "cancelled":
-        activity.content = t("workflow.run.cancelled", locale=_text_locale(title), title=title)
+        from packages.core.services.workflow_wait_expiry import ended_unanswered, lapse_after
+
+        activity.content = (
+            t("workflow.run.unanswered", locale=_text_locale(title), title=title, days=lapse_after().days)
+            if ended_unanswered(run)
+            else t("workflow.run.cancelled", locale=_text_locale(title), title=title)
+        )
     elif business_outcome == "needs_input":
         activity.content = f"{title} needs input before it can continue."
     elif business_outcome == "revision_required":

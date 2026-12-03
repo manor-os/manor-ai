@@ -52,9 +52,14 @@ def hitl_waiting_reminder(self):
             run_unanswered_authorization_expiry,
         )
 
+        from packages.core.services.workflow_wait_expiry import expire_unanswered_workflow_waits
+
         expired = _run_async(run_unanswered_authorization_expiry())
         if expired:
             logger.info("hitl_waiting_reminder: skipped %d unanswered authorization(s)", expired)
+        ended = _run_async(expire_unanswered_workflow_waits())
+        if ended:
+            logger.info("hitl_waiting_reminder: ended %d Workflow run(s) nobody answered", ended)
         delivered = _run_async(run_hitl_reminder_sweep())
         if delivered:
             logger.info("hitl_waiting_reminder: delivered %d reminder(s)", delivered)
