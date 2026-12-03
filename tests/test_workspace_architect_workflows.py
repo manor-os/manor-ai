@@ -195,6 +195,36 @@ def test_an_unknown_operation_is_rejected_for_every_operation_node():
     assert any(error["code"] == "unsupported_node_operation" for error in result["errors"]), result["errors"]
 
 
+def _grant_issues(config):
+    result = validate_workflow_steps([
+        {"id": "start", "type": "trigger", "config": {}, "next": ["grant"]},
+        {"id": "grant", "type": "workflow_action_grant", "config": config, "next": []},
+    ])
+    return [issue["message"] for issue in result["errors"] + result.get("warnings", [])
+            if "requires config." in issue["message"] or "unsupported config.operation" in issue["message"]]
+
+
+@pytest.mark.parametrize("config", [
+    {"operation": "attach", "project_id": "{{item_project_id}}"},
+    {"operation": "find_standing"},
+    # One plan approval, one grant per approved item.
+    {"operation": "create", "grant_type": "planned_action_v1", "approval_step_id": "approve", "scopes": "{{items}}"},
+    # The owner's own words, for one item.
+    {"operation": "create", "grant_type": "planned_action_v1", "consent_message_id": "{{message_id}}",
+     "project_id": "{{item.project_id}}", "scope": {"version": 1}},
+    {"operation": "create", "grant_type": "planned_action_standing_v1", "approval_step_id": "approve",
+     "accounts": ["acct"]},
+])
+def test_planned_grant_nodes_validate(config):
+    assert _grant_issues(config) == []
+
+
+def test_other_grant_types_still_need_their_scope_schema():
+    issues = _grant_issues({"operation": "create", "grant_type": "browser_capture", "approval_step_id": "approve",
+                            "project_id": "{{item.project_id}}", "scope": {}})
+    assert any("scope_schema" in message for message in issues), issues
+
+
 # ── Project state a person can follow ─────────────────────────────────────
 # Two unrelated processes kept the way the Architect is told to: what identifies
 # the item, every file a stage saves, what a stage reports, each decision, dates.

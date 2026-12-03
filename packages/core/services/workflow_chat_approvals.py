@@ -6,7 +6,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -479,4 +479,56 @@ async def resolve_chat_workflow_wait(
         "operations will not ask again until you change the approval setting."
         if normalized_choice == "always_approve"
         else "The Workflow approval was recorded and the Workflow is continuing."
+    )
+
+
+async def resolve_pending_workflow_wait_from_reply(
+    db: AsyncSession,
+    *,
+    conversation_id: str,
+    entity_id: str,
+    user_id: str,
+    message: str,
+) -> str | None:
+    """Resolve the one open Workflow approval card from a short typed or spoken verdict.
+
+    Only a complete verdict counts ("可以", "不要", "yes"): a question or an
+    instruction ("可以吗？", "可以，把价格改一下") goes to the agent, and so does
+    any reply while more than one card is open. The card's own checks run as
+    if its button had been pressed.
+    """
+    from packages.core.models.task import MESSAGE_OPEN_CARD_CONDITION
+    from packages.core.services.voice.approvals import voice_approval_reply_choice
+    from packages.core.services.workflow_contracts import WORKFLOW_DECLINE_CHOICES, with_workflow_decline
+
+    choice = voice_approval_reply_choice(message)
+    if choice is None:
+        return None
+    open_cards = (await db.execute(
+        select(Message.id, Message.pending_action)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(
+            Message.conversation_id == conversation_id,
+            Conversation.entity_id == entity_id,
+            text(MESSAGE_OPEN_CARD_CONDITION),
+        )
+        .limit(2)
+    )).all()
+    if len(open_cards) != 1:
+        return None
+    card_id, pending = open_cards[0]
+    if not isinstance(pending, dict) or pending.get("kind") != PendingActionKind.WORKFLOW_APPROVAL.value:
+        return None
+    options = [str(item).strip().lower() for item in with_workflow_decline(list(pending.get("options") or []))]
+    if choice == "reject":
+        action = next((option for option in options if option in WORKFLOW_DECLINE_CHOICES), None)
+    elif choice == "always_approve" and "always_approve" in options:
+        action = "always_approve"
+    else:
+        action = "approve" if "approve" in options else None
+    if action is None:
+        return None
+    return await resolve_chat_workflow_wait(
+        db, conversation_id=conversation_id, entity_id=entity_id, user_id=user_id,
+        hitl_id=card_id, action=action,
     )

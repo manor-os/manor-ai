@@ -46,7 +46,7 @@ Instagram (two-step publish):
 ## Common Recipes
 
 **Publish a Page post**
-1. `list_pages` → choose the Page, or `get_page` with a known Page ID (Connection). 2. Verify the publication authority described in Guardrails. 3. `create_post` (or `create_multi_photo_post` / `create_video_post`).
+1. `list_pages` → choose the Page, or `get_page` with a known Page ID (Connection). 2. Verify the publication authority described in Guardrails. 3. `create_post` (or `create_multi_photo_post` / `create_video_post`). Pass a saved image or video as its exact media reference below, in `image_url`, `image_urls` or `file_url`; Page images may be JPEG or PNG.
 
 **Publish to Instagram**
 1. `list_instagram_accounts` → the selected IG account; pass a known `page_id` for a direct lookup when discovery is empty (Connection). 2. Verify the publication authority described in Guardrails. 3. `create_instagram_media` (container with media + caption), using the exact media reference below. 4. Poll `get_instagram_container_status` with the returned `creation_id`; publish only when `status_code` is `FINISHED`. 5. `publish_instagram_media`, then `get_instagram_media` for the native published ID and permalink. A container ID alone is not publication evidence. On an uncertain publish outcome, verify status before attempting another publication.

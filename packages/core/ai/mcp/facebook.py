@@ -110,7 +110,7 @@ class InstagramMediaSourceKind(StrEnum):
     WORKSPACE_DOCUMENT = "workspace_document"
 
 
-def _instagram_media_reference_schema(media_label: str) -> Dict[str, Any]:
+def _media_reference_schema(media_label: str, *, image_formats: str = "JPEG") -> Dict[str, Any]:
     is_image = media_label == "image"
     schema = {
         "description": (
@@ -118,7 +118,7 @@ def _instagram_media_reference_schema(media_label: str) -> Dict[str, Any]:
             "Use chat_attachment with the uploaded path for current-chat attachments; "
             "knowledge_document with document_id for saved files in ordinary chat; "
             "workspace_document with document_id for active Workspace Knowledge. "
-            "Images must be JPEG and at most 8 MiB."
+            f"Images must be {image_formats} and at most 8 MiB."
         ) if is_image else (
             "Public HTTPS video URL or an active Workspace Knowledge document "
             "with source_kind=workspace_document and document_id."
@@ -202,17 +202,15 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
     "create_post": {
         "description": (
             "Publish a post to a Facebook Page wall. Supports plain text, "
-            "an external link (Meta auto-renders the OG card), or an "
-            "image URL. Requires pages_manage_posts."
+            "an external link (Meta auto-renders the OG card), or one "
+            "image. With image_url, posts as a photo with `message` as "
+            "caption. Requires pages_manage_posts."
         ),
         "properties": {
             "page_id": _prop("Page id"),
             "message": _prop("Post body (max 63206 chars)"),
             "link": _prop("Optional URL — Meta fetches OG metadata"),
-            "image_url": _prop(
-                "Optional public image URL. If set, posts as a photo "
-                "with `message` as caption."
-            ),
+            "image_url": _media_reference_schema("image", image_formats="JPEG or PNG"),
             "scheduled_publish_time": _prop(
                 "Optional Unix timestamp; Meta schedules the post "
                 "(10 min – 75 days out).",
@@ -231,8 +229,8 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
             "page_id": _prop("Page id"),
             "message": _prop("Post body / caption"),
             "image_urls": _prop(
-                "Public image URLs (2-10)", "array",
-                items={"type": "string"},
+                "2-10 images, each a public URL or an exact Manor media reference", "array",
+                items=_media_reference_schema("image", image_formats="JPEG or PNG"),
             ),
             "scheduled_publish_time": _prop(
                 "Optional Unix timestamp", "integer",
@@ -242,12 +240,12 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
     },
     "create_video_post": {
         "description": (
-            "Publish a video post to a Page using a hosted video URL "
-            "(Meta downloads it)."
+            "Publish a video post to a Page from a hosted video URL or a "
+            "Workspace video (Meta downloads it)."
         ),
         "properties": {
             "page_id": _prop("Page id"),
-            "file_url": _prop("Public video URL"),
+            "file_url": _media_reference_schema("video"),
             "description": _prop("Caption / body"),
             "title": _prop("Video title"),
         },
@@ -599,8 +597,8 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
         "properties": {
             "page_id": _prop("Page id (for token)"),
             "ig_user_id": _prop("Instagram user id"),
-            "image_url": _instagram_media_reference_schema("image"),
-            "video_url": _instagram_media_reference_schema("video"),
+            "image_url": _media_reference_schema("image"),
+            "video_url": _media_reference_schema("video"),
             "caption": _prop("Caption (≤2200 chars)"),
             "media_type": _prop("REELS, STORIES, IMAGE (default: image if image_url, REELS if video_url)"),
             "thumb_offset_ms": _prop("Reel thumbnail offset (ms)", "integer"),
@@ -750,12 +748,13 @@ async def _create_post(user_token: str, args: Dict[str, Any]) -> Dict[str, Any]:
         body["published"] = "false"
 
     if image_url:
-        # /photos endpoint with an external URL: Meta fetches the image.
-        photo_body = {"url": image_url, "caption": message, "message": message}
+        # /photos endpoint: Meta fetches the image from the URL it is given.
+        source = await _page_image_url(image_url, "create_post")
+        photo_body = {"url": source, "caption": message, "message": message}
         if args.get("scheduled_publish_time"):
             photo_body["scheduled_publish_time"] = body["scheduled_publish_time"]
             photo_body["published"] = "false"
-        return await _graph_post(f"/{page_id}/photos", photo_body, token=page_token)
+        return await _graph_post_media(f"/{page_id}/photos", photo_body, token=page_token, media_url=source)
     return await _graph_post(f"/{page_id}/feed", body, token=page_token)
 
 
@@ -766,16 +765,19 @@ async def _create_multi_photo_post(user_token: str, args: Dict[str, Any]) -> Dic
         raise ValueError("image_urls must contain 2-10 URLs")
     page_token = await _resolve_page_token(user_token, page_id)
 
+    # Check every image before the first upload, so a bad one leaves nothing half made.
+    sources = [await _page_image_url(url, "create_multi_photo_post") for url in image_urls]
     # 1. Upload each photo as unpublished, collect the photo ids.
     media_ids: List[str] = []
-    for url in image_urls:
-        photo = await _graph_post(
+    for source in sources:
+        photo = await _graph_post_media(
             f"/{page_id}/photos",
-            {"url": url, "published": "false"},
+            {"url": source, "published": "false"},
             token=page_token,
+            media_url=source,
         )
         if not photo.get("id"):
-            detail = json.dumps(photo, ensure_ascii=False, default=str)[:300]
+            detail = _redact_media_url(json.dumps(photo, ensure_ascii=False, default=str), source)[:300]
             raise RuntimeError(f"photo upload failed: {detail}")
         media_ids.append(photo["id"])
 
@@ -796,12 +798,13 @@ async def _create_multi_photo_post(user_token: str, args: Dict[str, Any]) -> Dic
 async def _create_video_post(user_token: str, args: Dict[str, Any]) -> Dict[str, Any]:
     page_id = args["page_id"]
     page_token = await _resolve_page_token(user_token, page_id)
-    body: Dict[str, Any] = {"file_url": args["file_url"]}
+    source = await _page_video_url(args["file_url"])
+    body: Dict[str, Any] = {"file_url": source}
     if args.get("description"):
         body["description"] = args["description"]
     if args.get("title"):
         body["title"] = args["title"]
-    return await _graph_post(f"/{page_id}/videos", body, token=page_token)
+    return await _graph_post_media(f"/{page_id}/videos", body, token=page_token, media_url=source)
 
 
 async def _list_posts(user_token: str, args: Dict[str, Any]) -> Dict[str, Any]:
@@ -1255,22 +1258,27 @@ async def _create_instagram_media(user_token: str, args: Dict[str, Any]) -> Dict
     if args.get("caption"):
         body["caption"] = args["caption"]
 
-    media_url = body.get("image_url") or body["video_url"]
+    return await _graph_post_media(
+        f"/{args['ig_user_id']}/media", body, token=page_token,
+        media_url=body.get("image_url") or body["video_url"],
+    )
+
+
+async def _graph_post_media(path: str, body: Dict[str, Any], *, token: str, media_url: str) -> Dict[str, Any]:
+    """Post a body holding ``media_url`` without letting an error echo its signed source."""
     try:
-        return await _graph_post(
-            f"/{args['ig_user_id']}/media", body, token=page_token,
-        )
+        return await _graph_post(path, body, token=token)
     except _GraphError as exc:
         if signed_file_url_capability(media_url) is None:
             raise
         # A provider error can echo the private download capability. Keep
         # Graph diagnostics, but do not retain its unfiltered response body.
         raise _GraphError(
-            exc.code, _redact_instagram_media_url(exc.message, media_url),
+            exc.code, _redact_media_url(exc.message, media_url),
             subcode=exc.subcode,
         ) from None
     except Exception as exc:
-        redacted = _redact_instagram_media_url(str(exc), media_url)
+        redacted = _redact_media_url(str(exc), media_url)
         if redacted == str(exc):
             raise
         # ValueError uses the clean tool-error path without logging the
@@ -1278,7 +1286,7 @@ async def _create_instagram_media(user_token: str, args: Dict[str, Any]) -> Dict
         raise ValueError(f"{type(exc).__name__}: {redacted}") from None
 
 
-def _redact_instagram_media_url(text: str, media_url: str) -> str:
+def _redact_media_url(text: str, media_url: str) -> str:
     """Remove only the signed source handed to this media-creation request."""
     capability = signed_file_url_capability(media_url)
     if capability:
@@ -1286,7 +1294,32 @@ def _redact_instagram_media_url(text: str, media_url: str) -> str:
     return text
 
 
-async def _provider_readable_video_url(reference: Any) -> str:
+async def _page_image_url(reference: Any, tool: str) -> str:
+    """A Page image as a URL Meta can fetch; a plain http link is passed on as before."""
+    if isinstance(reference, str) and reference.startswith("http://"):
+        return reference
+    return await _provider_readable_media_url(
+        reference,
+        media_label="image",
+        allowed_suffixes={".jpg", ".jpeg", ".png"},
+        max_bytes=8 * 1024 * 1024,
+        inspect_snapshot=_inspect_page_image_snapshot,
+        provider="Facebook Page",
+        tool_name=f"mcp__facebook__{tool}",
+    )
+
+
+async def _page_video_url(reference: Any) -> str:
+    if isinstance(reference, str) and reference.startswith("http://"):
+        return reference
+    return await _provider_readable_video_url(
+        reference, provider="Facebook Page", tool_name="mcp__facebook__create_video_post",
+    )
+
+
+async def _provider_readable_video_url(
+    reference: Any, *, provider: str = "Instagram", tool_name: str = "mcp__facebook__create_instagram_media",
+) -> str:
     if isinstance(reference, str) and reference.startswith("https://"):
         return reference
     if (
@@ -1294,7 +1327,7 @@ async def _provider_readable_video_url(reference: Any) -> str:
         or reference.get("source_kind") != InstagramMediaSourceKind.WORKSPACE_DOCUMENT
     ):
         raise ValueError(
-            "Instagram video publishing requires an HTTPS video URL "
+            f"{provider} video publishing requires an HTTPS video URL "
             "or Workspace Knowledge document."
         )
     return await _provider_readable_media_url(
@@ -1302,6 +1335,8 @@ async def _provider_readable_video_url(reference: Any) -> str:
         media_label="video",
         allowed_suffixes={".mp4", ".mov", ".webm"},
         max_bytes=512 * 1024 * 1024,
+        provider=provider,
+        tool_name=tool_name,
     )
 
 
@@ -1322,6 +1357,8 @@ async def _provider_readable_media_url(
     allowed_suffixes: set[str],
     max_bytes: int,
     inspect_snapshot: Any = None,
+    provider: str = "Instagram",
+    tool_name: str = "mcp__facebook__create_instagram_media",
 ) -> str:
     ctx = _call_ctx_var.get()
     from packages.core.config import get_settings
@@ -1350,7 +1387,7 @@ async def _provider_readable_media_url(
         elif reference.startswith("https://"):
             return reference
         else:
-            raise ValueError(f"Instagram {media_label} publishing requires an HTTPS URL or an exact Manor media reference.")
+            raise ValueError(f"{provider} {media_label} publishing requires an HTTPS URL or an exact Manor media reference.")
     try:
         source_kind = InstagramMediaSourceKind(reference.get("source_kind"))
     except (AttributeError, TypeError, ValueError):
@@ -1364,14 +1401,14 @@ async def _provider_readable_media_url(
     public_base = str(get_settings().PUBLIC_BASE_URL or "").rstrip("/")
     parsed = urlsplit(public_base)
     if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
-        raise ValueError(f"Instagram {media_label} publishing requires a public HTTPS base URL.")
+        raise ValueError(f"{provider} {media_label} publishing requires a public HTTPS base URL.")
     media = await inspector(
         reference,
         entity_id=str(ctx.get("entity_id") or ""),
         user_id=str(ctx.get("user_id") or ""),
         conversation_id=str(ctx.get("conversation_id") or ""),
         workspace_id=ctx.get("workspace_id") or None,
-        tool_name="mcp__facebook__create_instagram_media",
+        tool_name=tool_name,
         allowed_suffixes=allowed_suffixes,
         max_bytes=max_bytes,
         inspect_snapshot=inspect_snapshot,
@@ -1389,19 +1426,28 @@ async def _provider_readable_media_url(
 
 def _inspect_instagram_image_snapshot(path: str) -> dict[str, int]:
     """Verify the exact bytes are a JPEG before Meta fetches the signed URL."""
+    return _inspect_image_snapshot(path, provider="Instagram", formats=("JPEG",))
+
+
+def _inspect_page_image_snapshot(path: str) -> dict[str, int]:
+    """Verify the exact bytes are an image a Page post accepts."""
+    return _inspect_image_snapshot(path, provider="Facebook Page", formats=("JPEG", "PNG"))
+
+
+def _inspect_image_snapshot(path: str, *, provider: str, formats: tuple[str, ...]) -> dict[str, int]:
     try:
         from PIL import Image, UnidentifiedImageError
 
         with Image.open(path) as image:
             image.verify()
         with Image.open(path) as image:
-            if image.format != "JPEG":
-                raise ValueError("Instagram images must be JPEG files.")
+            if image.format not in formats:
+                raise ValueError(f"{provider} images must be {' or '.join(formats)} files.")
             width, height = image.size
     except (OSError, UnidentifiedImageError) as exc:
-        raise ValueError("Instagram image bytes are invalid.") from exc
+        raise ValueError(f"{provider} image bytes are invalid.") from exc
     if width <= 0 or height <= 0:
-        raise ValueError("Instagram image dimensions are invalid.")
+        raise ValueError(f"{provider} image dimensions are invalid.")
     return {"width": width, "height": height}
 
 
