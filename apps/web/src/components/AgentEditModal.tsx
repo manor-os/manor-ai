@@ -3,6 +3,7 @@ import React, { useState, useRef, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { skillListQueryOptions, useCatalogScope } from "../lib/catalogQueries";
 import { useNavigate } from "react-router-dom";
+import { Check } from "lucide-react";
 import { api } from "../lib/api";
 import { useToastStore } from "../stores/toast";
 import { useAuthStore } from "../stores/auth";
@@ -26,6 +27,11 @@ import {
   AgentModelMode,
   RUNTIME_PROFILE_OPTIONS,
   agentModelSelectOptions,
+  harnessDefaultModelKey,
+  harnessTakesSamplingSettings,
+  modelBelongsTo,
+  modelOptionsForProfile,
+  runtimeProfileModelProvider,
   fixedAgentModel,
   mergeAgentConfig,
   runtimeLearningEnabled,
@@ -287,6 +293,11 @@ export default function AgentEditModal() {
   const [formRuntimeProfile, setFormRuntimeProfile] =
     useState<AgentRuntimeProfile>("hosted");
   const [formModel, setFormModel] = useState("");
+  const selectedHarness =
+    RUNTIME_PROFILE_OPTIONS.find((option) => option.key === formRuntimeProfile) || RUNTIME_PROFILE_OPTIONS[0];
+  // "Default" names whose default it is when the harness has its own.
+  const harnessDefaultModelLabel =
+    t(harnessDefaultModelKey(formRuntimeProfile));
   const [formTemperature, setFormTemperature] = useState<number | null>(null);
   const [formMaxTokens, setFormMaxTokens] = useState("");
 
@@ -963,28 +974,89 @@ export default function AgentEditModal() {
             </div>
           </div>
           <div className="rounded-xl border border-stone-200 bg-white px-3.5 py-3">
-            <div className="mb-3 text-[13px] font-semibold text-stone-900">
-              {t("page.flows.configuration")}
+            <div className="mb-3 flex items-start justify-between gap-4">
+              <div className="min-w-0">
+                <div className="text-[13px] font-semibold text-stone-900">
+                  {t("ui.harness")}
+                </div>
+                <p className="mt-1 text-xs leading-5 text-stone-500">
+                  {t("ui.harness_description")}
+                </p>
+              </div>
+              <span className="shrink-0 rounded-md bg-stone-100 px-2.5 py-1 text-[11px] font-semibold text-stone-600">
+                {t(selectedHarness.titleKey)}
+              </span>
             </div>
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
+            <div className={`grid grid-cols-1 gap-2 ${RUNTIME_PROFILE_OPTIONS.length > 2 ? "md:grid-cols-3" : "md:grid-cols-2"}`}>
+              {RUNTIME_PROFILE_OPTIONS.map((option) => {
+                const selected = option.key === formRuntimeProfile;
+                return (
+                  <button
+                    key={option.key}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => {
+                      setFormRuntimeProfile(option.key);
+                      // A model this harness cannot run goes back to Default.
+                      if (formModel && !modelBelongsTo(formModel, runtimeProfileModelProvider(option.key))) setFormModel("");
+                    }}
+                    className={`rounded-xl border p-3 text-left transition-colors ${
+                      selected
+                        ? "border-manor-300 bg-manor-50"
+                        : "border-stone-200 bg-white hover:bg-stone-50"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span
+                        className={`text-[13px] font-bold ${
+                          selected ? "text-manor-800" : "text-stone-800"
+                        }`}
+                      >
+                        {t(option.titleKey)}
+                      </span>
+                      {selected ? (
+                        <Check className="h-4 w-4 shrink-0 text-manor-700" aria-hidden="true" />
+                      ) : option.badgeKey ? (
+                        <span className="rounded-md bg-stone-100 px-2 py-0.5 text-[10px] font-semibold text-stone-500">
+                          {t(option.badgeKey)}
+                        </span>
+                      ) : null}
+                    </div>
+                    <p className="mt-1.5 text-xs leading-5 text-stone-500">
+                      {t(option.bodyKey)}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+            <div className="mt-3 grid grid-cols-1 items-end gap-3 md:grid-cols-2">
               <div>
-                <label className="manor-label">
-                  {t("page.agent_detail.model_override")}
-                </label>
+                <label className="manor-label">{t("ui.model")}</label>
                 <Select
                   value={formModel || AGENT_MODEL_INHERIT_VALUE}
                   onChange={(selection) =>
                     setFormModel(selection === AGENT_MODEL_INHERIT_VALUE ? "" : selection)
                   }
-                  options={agentModelSelectOptions(
+                  options={modelOptionsForProfile(agentModelSelectOptions(
                     modelCatalog?.catalog,
                     formModel,
-                    t("page.api_keys.default"),
-                  )}
-                  placeholder={t("page.api_keys.default")}
+                    harnessDefaultModelLabel,
+                  ), formRuntimeProfile)}
+                  placeholder={harnessDefaultModelLabel}
                   filterable
                 />
               </div>
+              {runtimeProfileModelProvider(formRuntimeProfile) && (
+                <p className="pb-2 text-xs leading-5 text-stone-500">{t("ui.harness_model_hint")}</p>
+              )}
+            </div>
+          </div>
+          {harnessTakesSamplingSettings(formRuntimeProfile) && (
+          <div className="rounded-xl border border-stone-200 bg-white px-3.5 py-3">
+            <div className="mb-3 text-[13px] font-semibold text-stone-900">
+              {t("page.flows.configuration")}
+            </div>
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               <div>
                 <label className="manor-label">
                   {t("page.agent_detail.temperature")} {formTemperature ?? 0.7}
@@ -1009,63 +1081,7 @@ export default function AgentEditModal() {
               />
             </div>
           </div>
-          <div className="rounded-xl border border-stone-200 bg-white px-3.5 py-3">
-            <div className="mb-3 flex items-start justify-between gap-4">
-              <div className="min-w-0">
-                <div className="text-[13px] font-semibold text-stone-900">
-                  {t("ui.run_method")}
-                </div>
-                <p className="mt-1 text-xs leading-5 text-stone-500">
-                  This describes where the agent runs. HTTPS endpoints are
-                  configured from Workspace &gt; Agents.
-                </p>
-              </div>
-              <span className="shrink-0 rounded-md bg-stone-100 px-2.5 py-1 text-[11px] font-semibold text-stone-600">
-                {RUNTIME_PROFILE_OPTIONS.find(
-                  (option) => option.key === formRuntimeProfile,
-                )?.badge || "Run method"}
-              </span>
-            </div>
-            <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
-              {RUNTIME_PROFILE_OPTIONS.map((option) => {
-                const selected = option.key === formRuntimeProfile;
-                return (
-                  <button
-                    key={option.key}
-                    type="button"
-                    onClick={() => setFormRuntimeProfile(option.key)}
-                    className={`rounded-xl border p-3 text-left transition-colors ${
-                      selected
-                        ? "border-manor-300 bg-manor-50"
-                        : "border-stone-200 bg-white hover:bg-stone-50"
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span
-                        className={`text-[13px] font-bold ${
-                          selected ? "text-manor-800" : "text-stone-800"
-                        }`}
-                      >
-                        {option.title}
-                      </span>
-                      <span
-                        className={`rounded-md px-2 py-0.5 text-[10px] font-semibold ${
-                          selected
-                            ? "bg-white text-manor-700"
-                            : "bg-stone-100 text-stone-500"
-                        }`}
-                      >
-                        {option.badge}
-                      </span>
-                    </div>
-                    <p className="mt-1.5 text-xs leading-5 text-stone-500">
-                      {option.body}
-                    </p>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+          )}
           <div className="rounded-xl border border-stone-200 bg-white px-3.5 py-3">
             <div className="mb-2 flex items-center justify-between gap-3">
               <label className="manor-label mb-0">{t("page.skill_form.system_prompt")}</label>
