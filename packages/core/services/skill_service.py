@@ -984,6 +984,7 @@ async def get_skill(db: AsyncSession, skill_id: str) -> Skill | None:
 
 async def get_skill_by_slug(
     db: AsyncSession, slug: str, entity_id: Optional[str] = None,
+    *, workspace_id: Optional[str] = None,
 ) -> Skill | None:
     """Get a skill by slug, preferring entity-owned skills over built-ins.
 
@@ -991,6 +992,10 @@ async def get_skill_by_slug(
     with the same slug as a platform skill, and older seeders may leave
     duplicate active rows. Runtime invocation must choose deterministically
     instead of raising MultipleResultsFound in the middle of a plan.
+
+    With ``workspace_id`` only a Skill whose home is that Workspace counts:
+    each Workspace of a company may keep its own Skill under one slug, and
+    neither a company-wide Skill nor a built-in stands in for it.
     """
     requested_slug = _normalize_requested_slug(slug)
     if not requested_slug:
@@ -1001,7 +1006,12 @@ async def get_skill_by_slug(
         Skill.status == "active",
     ]
     exact_priority = case((Skill.slug == requested_slug, 0), else_=1)
-    if entity_id:
+    if workspace_id:
+        if not entity_id:
+            return None
+        conditions.extend((Skill.entity_id == entity_id, Skill.workspace_id == workspace_id))
+        priority = case((Skill.workspace_id == workspace_id, 0), else_=1)
+    elif entity_id:
         conditions.append(
             or_(Skill.entity_id == entity_id, Skill.entity_id.is_(None))
         )

@@ -2173,6 +2173,26 @@ async def _export_embedded_agents_and_skills(
             ),
         })
 
+    # The Workspace's own review preamble Skill is bound to no Agent; it
+    # travels as an embedded Skill so the installed copy keeps it as its own.
+    if include_skills:
+        from packages.core.services.skill_service import get_skill_by_slug
+        from packages.core.strategist.planning_policy import STRATEGIST_PROMPT_SKILL_SLUG
+
+        review_skill = await get_skill_by_slug(
+            db, STRATEGIST_PROMPT_SKILL_SLUG, entity_id, workspace_id=workspace_id,
+        )
+        if review_skill is not None and STRATEGIST_PROMPT_SKILL_SLUG not in embedded_skill_slugs_seen:
+            embedded_skill_slugs_seen.add(STRATEGIST_PROMPT_SKILL_SLUG)
+            embedded_skills_out.append(_export_skill_row(
+                review_skill,
+                slug=STRATEGIST_PROMPT_SKILL_SLUG,
+                files=await _skill_bundle_files(review_skill),
+            ))
+            required_tools.update(
+                tool for tool in (review_skill.tools or []) if isinstance(tool, str)
+            )
+
     required_skills_out = [
         required_skill_keys[key] for key in sorted(required_skill_keys)
     ]
