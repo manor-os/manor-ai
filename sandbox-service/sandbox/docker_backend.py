@@ -39,6 +39,7 @@ from .baked_skills import (
     BakedSkill,
     BakedSkillIndex,
 )
+from .channels import SandboxChannels, container_env as channel_env, CONTAINER_DIR as CHANNEL_DIR, SHIM_FILE as CHANNEL_SHIM, LOCAL_PROXY_PORT
 from .errors import (
     BakedSkillUnavailable,
     CancelFailed,

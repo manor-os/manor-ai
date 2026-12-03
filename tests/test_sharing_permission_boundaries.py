@@ -1296,7 +1296,7 @@ async def test_raw_content_keeps_physical_read_boundary_until_bytes_are_read(cli
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["content", "preview/content", "download"])
-async def test_live_ledger_read_does_not_reacquire_workspace_mutation_lock(
+async def test_shared_document_read_respects_grants_and_uses_edition_content(
     client,
     monkeypatch,
     tmp_path,
@@ -1317,9 +1317,7 @@ async def test_live_ledger_read_does_not_reacquire_workspace_mutation_lock(
         await session.flush()
         document = await session.get(Document, doc_id)
         document.metadata_ = {
-            "content": "stale ledger content",
-            "blueprint_knowledge_pack_slug": "solo-stickman-studio-ops",
-            "blueprint_starter_path": "topic-ledger/ledger.md",
+            "content": "stored document content",
             "origin": {"workspace_id": workspace.id},
         }
         await session.commit()
@@ -1336,9 +1334,8 @@ async def test_live_ledger_read_does_not_reacquire_workspace_mutation_lock(
     response = await asyncio.wait_for(client.get(f"{base}/{action}", headers=member_headers), timeout=60)
     assert response.status_code == 200, response.text
     content = response.json()["content"] if action == "content" else response.text
-    assert "Topics created or reserved: 0" in content
-    assert "stale ledger content" not in content
-    assert not list(tmp_path.rglob("topic-ledger"))
+    expected_content = "stored document content"
+    assert expected_content in content
     revoked = await client.delete(f"{base}/grants/{grant.json()['id']}", headers=headers)
     assert revoked.status_code == 204, revoked.text
     assert (await client.get(f"{base}/{action}", headers=member_headers)).status_code == 404

@@ -284,6 +284,44 @@ async def test_integration_account_context_caches_structured_accounts_without_in
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("chrome_checked", [True, False])
+async def test_integration_account_context_says_what_each_connected_source_can_do(
+    monkeypatch, chrome_checked,
+):
+    from packages.core.services import agent_permission_service, integration_account_service
+
+    registry = SimpleNamespace(
+        public_catalog=lambda **_kwargs: [{"provider": "linkedin", "connected": True}],
+    )
+
+    async def load_registry(*_args, **_kwargs):
+        return RuntimeIntegrationRegistryLoadResult(
+            status=IntegrationRegistryLoadStatus.READY, registry=registry,
+        )
+
+    async def presence(_db, **_kwargs):
+        # A paired Chrome; unchecked means the decision was a fail-open guess.
+        return frozenset({"chrome"}), chrome_checked
+
+    monkeypatch.setattr(integration_account_service, "try_load_runtime_integration_registry", load_registry)
+    monkeypatch.setattr(agent_permission_service, "resolve_usable_mcp_providers_checked", presence)
+    ctx = SimpleNamespace(
+        db=object(), entity_id="entity-1", user_id="user-1",
+        tool_names=["search_tools"], allowed_tool_names=set(),
+        integration_account_registry=None, integration_account_registry_loaded=False,
+        integration_account_registry_status=None,
+    )
+
+    rendered = await integration_account_context(ctx)
+
+    linkedin = next(line for line in rendered.splitlines() if line.startswith("- LinkedIn"))
+    # The API's limits and where to go instead reach the model before it searches.
+    assert "cannot read connections" in linkedin
+    chrome_lines = [line for line in rendered.splitlines() if line.startswith("- Chrome")]
+    assert chrome_lines == []
+
+
+@pytest.mark.asyncio
 async def test_integration_account_context_preserves_registry_failure_as_unknown(
     monkeypatch,
 ):
@@ -423,3 +461,15 @@ async def test_agentic_loop_continues_after_provider_search_and_can_render_setup
     )]
     assert not (result.control or {}).get("blocked_capability")
     assert result.content.endswith("](/integrations?provider=gmail)")
+
+
+def test_a_not_connected_provider_says_what_it_can_do_once_connected():
+    from packages.core.ai.runtime.tool_discovery import _runtime_empty_matches_suppression_hint
+
+    hint = _runtime_empty_matches_suppression_hint([{"server_key": "linkedin", "reason": "not_usable"}])
+    # Connecting LinkedIn would not let anyone read invitations; the hint says
+    # so before the model asks the user to connect it.
+    assert hint.startswith("'linkedin' is not connected.")
+    assert "cannot read connections, invitations" in hint
+    recommends_chrome = False
+    assert ("Chrome" in hint) == recommends_chrome
