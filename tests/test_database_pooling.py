@@ -7,9 +7,10 @@ from sqlalchemy.pool import NullPool
 from packages.core import database
 
 
-def test_cloud_pgbouncer_mode_keeps_a_client_pool_and_unique_prepared_names() -> None:
+def test_cloud_pgbouncer_mode_keeps_a_client_pool_and_unnamed_statements() -> None:
     """Each new PgBouncer client connection costs a TLS + SCRAM handshake
-    (~105ms on managed Postgres); API/chat reuse connections from a bounded pool."""
+    (~105ms on managed Postgres); API/chat reuse connections from a bounded pool.
+    Statements are unnamed: a named one costs a round trip of its own to close."""
     settings = SimpleNamespace(
         DATABASE_ECHO=False,
         DATABASE_POOL_MODE="pgbouncer",
@@ -27,9 +28,8 @@ def test_cloud_pgbouncer_mode_keeps_a_client_pool_and_unique_prepared_names() ->
     assert kwargs["pool_recycle"] == 1800
     assert kwargs["pool_pre_ping"] is True
     assert kwargs["connect_args"]["prepared_statement_cache_size"] == 0
-    prepared_name = kwargs["connect_args"]["prepared_statement_name_func"]
-    assert callable(prepared_name)
-    assert prepared_name() != prepared_name()
+    assert kwargs["connect_args"]["statement_cache_size"] == 0
+    assert kwargs["connect_args"]["prepared_statement_name_func"]() == ""
 
 
 def test_pgbouncer_mode_on_a_test_database_still_uses_null_pool() -> None:
@@ -72,7 +72,38 @@ def test_worker_engine_uses_pgbouncer_connect_contract() -> None:
 
     assert kwargs["poolclass"] is NullPool
     assert kwargs["connect_args"]["prepared_statement_cache_size"] == 0
-    assert callable(kwargs["connect_args"]["prepared_statement_name_func"])
+    assert kwargs["connect_args"]["statement_cache_size"] == 0
+    assert kwargs["connect_args"]["prepared_statement_name_func"]() == ""
+
+
+async def test_pgbouncer_connect_args_run_queries_on_unnamed_statements() -> None:
+    """The PgBouncer contract on a real server: parameters, JSONB and a failed
+    statement inside a savepoint all work on unnamed, uncached statements."""
+    import os
+
+    from sqlalchemy import text
+    from sqlalchemy.ext.asyncio import create_async_engine
+
+    settings = SimpleNamespace(DATABASE_POOL_MODE="pgbouncer", MANOR_SERVICE_ROLE="api")
+    engine = create_async_engine(
+        os.environ["TEST_DATABASE_URL"], poolclass=NullPool,
+        connect_args=database._pgbouncer_connect_args(settings),
+    )
+    try:
+        async with engine.connect() as conn:
+            for value in range(3):
+                assert (await conn.execute(text("select cast(:v as integer) * 2"), {"v": value})).scalar() == value * 2
+            assert (await conn.execute(
+                text("select jsonb_build_object('k', cast(:v as text))"), {"v": "x"},
+            )).scalar() == {"k": "x"}
+            savepoint = await conn.begin_nested()
+            try:
+                await conn.execute(text("select cast(:v as integer)"), {"v": "not a number"})
+            except Exception:
+                await savepoint.rollback()
+            assert (await conn.execute(text("select cast(:v as text)"), {"v": "after"})).scalar() == "after"
+    finally:
+        await engine.dispose()
 
 
 def test_test_database_is_recognised_by_suffix_or_explicit_test_url() -> None:
