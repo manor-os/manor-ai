@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import json
+from email.message import Message
 
 import pytest
 
@@ -34,7 +35,7 @@ class _Client:
     async def __aexit__(self, *_args):
         return None
 
-    async def request(self, method, url, headers=None, json=None, params=None):
+    async def request(self, method, url, headers=None, json=None, params=None, content=None):
         self.calls.append(
             {
                 "method": method,
@@ -42,6 +43,7 @@ class _Client:
                 "headers": headers,
                 "json": json,
                 "params": params,
+                "content": content,
             }
         )
         for suffix, payload in self.routes.items():
@@ -356,3 +358,211 @@ async def test_simulated_message_feeds_the_inbox_briefing():
 
     assert signal["sender"] == "Sarah Chen <sarah.chen@example.com>"
     assert "kickoff to Tuesday April 21st" in signal["body_text"]
+
+
+# ── Outgoing attachments ─────────────────────────────────────────────────────
+
+_UPLOAD = "https://gmail.googleapis.com/upload/gmail/v1/"
+
+
+def _attachment(filename: str, data: bytes, content_type: str = "application/pdf") -> dict:
+    return {
+        "filename": filename,
+        "content_type": content_type,
+        "data_base64": base64.b64encode(data).decode("ascii"),
+    }
+
+
+def _uploaded(call: dict) -> tuple[dict | None, Message]:
+    """Split a Gmail media upload into its JSON metadata and the sent message."""
+    from email import message_from_bytes
+
+    if call["params"]["uploadType"] == "media":
+        assert call["headers"]["Content-Type"] == "message/rfc822"
+        return None, message_from_bytes(call["content"])
+    envelope = message_from_bytes(
+        f"Content-Type: {call['headers']['Content-Type']}\r\n\r\n".encode() + call["content"]
+    )
+    meta_part, message_part = envelope.get_payload()
+    assert message_part.get_content_type() == "message/rfc822"
+    return json.loads(meta_part.get_payload()), message_part.get_payload()[0]
+
+
+def _files(message) -> list[tuple[str, str, bytes]]:
+    return [
+        (part.get_filename(), part.get_content_type(), part.get_payload(decode=True))
+        for part in message.walk()
+        if part.get_content_disposition() == "attachment"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_plain_send_stays_a_single_text_part(gmail_http):
+    from email import message_from_bytes
+
+    await gmail_http.call_tool(
+        "send_message", {"to": "qa@example.com", "subject": "Hi", "body": "No files."}, "t",
+    )
+
+    call = _Client.calls[-1]
+    assert call["url"].endswith("/gmail/v1/users/me/messages/send")
+    assert not call["url"].startswith(_UPLOAD)
+    sent = message_from_bytes(base64.urlsafe_b64decode(call["json"]["raw"]))
+    assert sent.get_content_type() == "text/plain"
+    assert sent.get_payload() == "No files."
+
+
+@pytest.mark.asyncio
+async def test_send_with_attachment_uploads_one_message_in_the_thread(gmail_http):
+    pdf = b"%PDF-1.7\n" + bytes(range(256))
+    _Client.routes = {"/users/me/messages/msg-1": {"id": "msg-1", "threadId": "thread-1"}}
+
+    result = await gmail_http.call_tool(
+        "send_message",
+        {
+            "to": "qa@example.com",
+            "subject": "Quote",
+            "body": "Attached.",
+            "reply_to_message_id": "msg-1",
+            "attachments": [_attachment("报价.pdf", pdf), _attachment("a.csv", b"a,b\n", "text/csv")],
+        },
+        "t",
+    )
+
+    assert result["isError"] is False, result
+    call = _Client.calls[-1]
+    assert call["url"] == _UPLOAD + "users/me/messages/send"
+    metadata, sent = _uploaded(call)
+    assert metadata == {"threadId": "thread-1"}
+    assert sent["to"] == "qa@example.com"
+    assert sent["subject"] == "Quote"
+    assert sent.get_content_type() == "multipart/mixed"
+    assert sent.get_payload()[0].get_payload() == "Attached."
+    assert _files(sent) == [
+        ("报价.pdf", "application/pdf", pdf),
+        ("a.csv", "text/csv", b"a,b\n"),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_reply_attaches_a_workspace_document_and_keeps_threading(gmail_http, monkeypatch):
+    from packages.core.services import email_attachments
+
+    _Client.routes = {"/users/me/messages/msg-1": {
+        "id": "msg-1",
+        "threadId": "thread-1",
+        "payload": {"headers": [
+            {"name": "Subject", "value": "Contract"},
+            {"name": "From", "value": "Gary <gary@example.com>"},
+            {"name": "Message-ID", "value": "<orig@example.com>"},
+            {"name": "References", "value": "<root@example.com>"},
+        ]},
+    }}
+    captured = {}
+
+    async def load_attachment(**kwargs):
+        captured.update(kwargs)
+        return _attachment("signed.pdf", b"%PDF signed")
+
+    monkeypatch.setattr(email_attachments, "load_workspace_document_email_attachment", load_attachment)
+    gmail_http.set_call_context({"entity_id": "entity-1", "workspace_id": "workspace-1", "user_id": "user-1"})
+    try:
+        result = await gmail_http.call_tool(
+            "reply_to_message",
+            {"message_id": "msg-1", "body": "Signed copy attached.", "attachments": [{"document_id": "doc-1"}]},
+            "t",
+        )
+    finally:
+        gmail_http.clear_call_context()
+
+    assert result["isError"] is False, result
+    assert captured == {
+        "entity_id": "entity-1",
+        "user_id": "user-1",
+        "workspace_id": "workspace-1",
+        "document_id": "doc-1",
+        "filename": None,
+    }
+    metadata, sent = _uploaded(_Client.calls[-1])
+    assert metadata == {"threadId": "thread-1"}
+    assert sent["to"] == "Gary <gary@example.com>"
+    assert sent["subject"] == "Re: Contract"
+    assert sent["In-Reply-To"] == "<orig@example.com>"
+    assert sent["References"] == "<root@example.com> <orig@example.com>"
+    assert _files(sent) == [("signed.pdf", "application/pdf", b"%PDF signed")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("thread_message_id", "uploaded_metadata"),
+    [("msg-1", {"message": {"threadId": "thread-1"}}), (None, None)],
+)
+async def test_draft_with_attachment_is_uploaded_as_a_draft(gmail_http, thread_message_id, uploaded_metadata):
+    _Client.routes = {"/users/me/messages/msg-1": {"id": "msg-1", "threadId": "thread-1"}}
+    args = {
+        "to": "qa@example.com",
+        "subject": "Draft",
+        "body": "For review.",
+        "attachments": [_attachment("plan.pdf", b"%PDF plan")],
+    }
+    if thread_message_id:
+        args["thread_message_id"] = thread_message_id
+
+    result = await gmail_http.call_tool("create_draft", args, "t")
+
+    assert result["isError"] is False, result
+    call = _Client.calls[-1]
+    assert (call["method"], call["url"]) == ("POST", _UPLOAD + "users/me/drafts")
+    metadata, sent = _uploaded(call)
+    assert metadata == uploaded_metadata
+    assert _files(sent) == [("plan.pdf", "application/pdf", b"%PDF plan")]
+
+
+@pytest.mark.asyncio
+async def test_unreadable_document_stops_the_reply_before_any_gmail_request(gmail_http, monkeypatch):
+    from packages.core.services import email_attachments
+
+    async def refuse(**_kwargs):
+        raise email_attachments.EmailAttachmentError("Workspace document is unavailable or not readable.")
+
+    monkeypatch.setattr(email_attachments, "load_workspace_document_email_attachment", refuse)
+    gmail_http.set_call_context({"entity_id": "entity-1", "user_id": "user-1"})
+    try:
+        result = await gmail_http.call_tool(
+            "reply_to_message",
+            {"message_id": "msg-1", "body": "See file.", "attachments": [{"document_id": "doc-other"}]},
+            "t",
+        )
+    finally:
+        gmail_http.clear_call_context()
+
+    assert result["isError"] is True
+    assert "not readable" in result["content"][0]["text"]
+    assert _Client.calls == []
+
+
+_MIB = 1024 * 1024
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("attachments", "error"),
+    [
+        ([_attachment(f"f{i}.txt", b"x") for i in range(11)], "At most 10 attachments"),
+        ([_attachment("big.bin", b"\0" * (10 * _MIB + 1))], "exceeds the 10 MiB limit"),
+        ([_attachment(f"part{i}.bin", b"\0" * (7 * _MIB)) for i in range(3)], "20 MiB total limit"),
+        ([{"filename": "bad.bin", "data_base64": "not base64!"}], "invalid base64"),
+        ([{"document_id": "doc-1", "data_base64": "YQ=="}], "not both"),
+    ],
+    ids=["too-many", "file-too-large", "total-too-large", "invalid-base64", "document-and-data"],
+)
+async def test_attachment_limits_fail_before_any_gmail_request(gmail_http, attachments, error):
+    result = await gmail_http.call_tool(
+        "create_draft",
+        {"to": "qa@example.com", "subject": "S", "body": "B", "attachments": attachments},
+        "t",
+    )
+
+    assert result["isError"] is True
+    assert error in result["content"][0]["text"]
+    assert _Client.calls == []

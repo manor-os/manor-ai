@@ -17,17 +17,23 @@ import base64
 import json
 import logging
 import re
+import uuid
+from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 from typing import Any, Dict, List, Optional
 from urllib.parse import quote
 
 import httpx
 
+from packages.core.ai.mcp import _email_attachments as outgoing_attachments
 from packages.core.ai.mcp import _email_message as readable
 
 logger = logging.getLogger(__name__)
 
 _API = "https://gmail.googleapis.com/gmail/v1"
+# Messages with attachments go through the media upload endpoint: the JSON
+# ``raw`` body is meant for small messages.
+_UPLOAD_API = "https://gmail.googleapis.com/upload/gmail/v1"
 _MAX_CHARS = 12_000
 _call_context = readable.CallContext("gmail_mcp_call_context")
 set_call_context = _call_context.set
@@ -87,6 +93,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
             "cc": {"type": "string"},
             "bcc": {"type": "string"},
             "reply_to_message_id": {"type": "string", "description": "Optional — include to reply in thread."},
+            "attachments": outgoing_attachments.ATTACHMENTS_SCHEMA,
         },
     },
     "reply_to_message": {
@@ -95,6 +102,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
         "properties": {
             "message_id": {"type": "string"},
             "body": {"type": "string"},
+            "attachments": outgoing_attachments.ATTACHMENTS_SCHEMA,
         },
     },
     # ── Messages: status ───────────────────────────────────────────────────
@@ -172,6 +180,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
             "cc": {"type": "string"},
             "bcc": {"type": "string"},
             "thread_message_id": {"type": "string", "description": "If set, creates a reply draft in that thread."},
+            "attachments": outgoing_attachments.ATTACHMENTS_SCHEMA,
         },
     },
     "update_draft": {
@@ -184,6 +193,14 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
             "body": {"type": "string"},
             "cc": {"type": "string"},
             "bcc": {"type": "string"},
+            "attachments": {
+                **outgoing_attachments.ATTACHMENTS_SCHEMA,
+                "description": (
+                    "Attachments of the updated draft; the draft is replaced, so "
+                    "repeat any attachment it should keep. "
+                    + outgoing_attachments.ATTACHMENTS_SCHEMA["description"]
+                ),
+            },
         },
     },
     "send_draft": {
@@ -547,7 +564,10 @@ async def _api(
     body: Optional[Dict] = None,
     params: Optional[Dict] = None,
 ) -> str:
-    data = await _request(token, method, path, body=body, params=params)
+    return _as_text(await _request(token, method, path, body=body, params=params))
+
+
+def _as_text(data: Any) -> str:
     if isinstance(data, str):
         return data[:_MAX_CHARS]
     out = json.dumps(data, ensure_ascii=False, indent=2, default=str)
@@ -574,7 +594,48 @@ async def _request(
         resp = await client.request(
             method, url, headers=headers, json=body, params=params or {},
         )
+    return _response_data(resp)
 
+
+async def _upload(
+    token: str,
+    method: str,
+    path: str,
+    raw: bytes,
+    metadata: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Send a whole RFC 822 message through Gmail's media upload endpoint.
+
+    ``metadata`` is the resource around the message (``threadId`` for a
+    message, ``{"message": {"threadId": ...}}`` for a draft); without it the
+    message is uploaded on its own.
+    """
+    url = f"{_UPLOAD_API}/{path.lstrip('/')}"
+    headers = {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+    if metadata:
+        boundary = f"manor-{uuid.uuid4().hex}"
+        headers["Content-Type"] = f'multipart/related; boundary="{boundary}"'
+        content = b"".join([
+            f"--{boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n".encode(),
+            json.dumps(metadata).encode(),
+            f"\r\n--{boundary}\r\nContent-Type: message/rfc822\r\n\r\n".encode(),
+            raw,
+            f"\r\n--{boundary}--\r\n".encode(),
+        ])
+        params = {"uploadType": "multipart"}
+    else:
+        headers["Content-Type"] = "message/rfc822"
+        content = raw
+        params = {"uploadType": "media"}
+    # Up to 20 MiB of attachments is a large upload; give it time.
+    async with httpx.AsyncClient(timeout=120.0) as client:
+        resp = await client.request(
+            method, url, headers=headers, content=content, params=params,
+        )
+    return _as_text(_response_data(resp))
+
+
+def _response_data(resp: Any) -> Any:
     if resp.status_code == 401:
         raise RuntimeError("Gmail auth failed. Reconnect Google under Settings → Integrations.")
     if resp.status_code == 403:
@@ -805,32 +866,93 @@ async def _get_message(token: str, args: Dict) -> str:
     return json.dumps(_readable_message(data, offset=offset), ensure_ascii=False)
 
 
-async def _send_message(token: str, args: Dict) -> str:
-    msg = MIMEText(args["body"])
-    msg["to"] = args["to"]
-    msg["subject"] = args["subject"]
-    if args.get("cc"):
-        msg["cc"] = args["cc"]
-    if args.get("bcc"):
-        msg["bcc"] = args["bcc"]
+async def _attachments_to_send(args: Dict) -> List[outgoing_attachments.OutgoingAttachment]:
+    """Resolve and check ``attachments`` before any request to Gmail."""
+    return outgoing_attachments.decode(
+        await outgoing_attachments.hydrate(args.get("attachments"), _call_context.get())
+    )
 
-    body: Dict[str, Any] = {
-        "raw": base64.urlsafe_b64encode(msg.as_bytes()).decode(),
-    }
+
+def _mime_message(
+    body: str,
+    attachments: List[outgoing_attachments.OutgoingAttachment],
+    headers: List[tuple[str, Optional[str]]],
+) -> Any:
+    """A single text/plain part, or multipart/mixed when there are attachments.
+
+    Headers whose value is None are left out. Without attachments the bytes
+    are the same as before attachments were supported.
+    """
+    msg: Any = MIMEText(body)
+    if attachments:
+        text, msg = msg, MIMEMultipart()
+        msg.attach(text)
+        for item in attachments:
+            msg.attach(outgoing_attachments.mime_part(item))
+    for name, value in headers:
+        if value is not None:
+            msg[name] = value
+    return msg
+
+
+def _raw(msg: Any) -> str:
+    return base64.urlsafe_b64encode(msg.as_bytes()).decode()
+
+
+async def _thread_id_of(token: str, message_id: str) -> Optional[str]:
+    meta = await _api(
+        token, "GET", f"users/me/messages/{_path_segment(message_id)}",
+        params={"format": "metadata"},
+    )
+    try:
+        return json.loads(meta).get("threadId")
+    except Exception:
+        return None
+
+
+async def _submit(
+    token: str,
+    method: str,
+    path: str,
+    msg: Any,
+    *,
+    has_attachments: bool,
+    thread_id: Optional[str] = None,
+    draft: bool = False,
+) -> str:
+    """messages.send or drafts.create/update with one MIME message.
+
+    Plain text goes as the JSON ``raw`` field, as it always has; a message
+    with attachments goes through the media upload endpoint.
+    """
+    message: Dict[str, Any] = {} if has_attachments else {"raw": _raw(msg)}
+    if thread_id:
+        message["threadId"] = thread_id
+    resource = {"message": message} if draft else message
+    if has_attachments:
+        return await _upload(token, method, path, msg.as_bytes(), resource if thread_id else None)
+    return await _api(token, method, path, body=resource)
+
+
+async def _send_message(token: str, args: Dict) -> str:
+    attachments = await _attachments_to_send(args)
+    msg = _mime_message(args["body"], attachments, [
+        ("to", args["to"]),
+        ("subject", args["subject"]),
+        ("cc", args.get("cc") or None),
+        ("bcc", args.get("bcc") or None),
+    ])
+    thread_id = None
     if args.get("reply_to_message_id"):
-        thread_resp = await _api(
-            token, "GET", f"users/me/messages/{_path_segment(args['reply_to_message_id'])}",
-            params={"format": "metadata"},
-        )
-        try:
-            thread_data = json.loads(thread_resp)
-            body["threadId"] = thread_data.get("threadId")
-        except Exception:
-            pass
-    return await _api(token, "POST", "users/me/messages/send", body=body)
+        thread_id = await _thread_id_of(token, args["reply_to_message_id"])
+    return await _submit(
+        token, "POST", "users/me/messages/send", msg,
+        has_attachments=bool(attachments), thread_id=thread_id,
+    )
 
 
 async def _reply_to_message(token: str, args: Dict) -> str:
+    attachments = await _attachments_to_send(args)
     # Look up thread id + original headers so the reply threads properly
     meta = await _api(
         token, "GET", f"users/me/messages/{_path_segment(args['message_id'])}",
@@ -849,22 +971,21 @@ async def _reply_to_message(token: str, args: Dict) -> str:
     if subject and not subject.lower().startswith("re:"):
         subject = f"Re: {subject}"
 
-    reply_to = hmap.get("from", "")
     orig_msgid = hmap.get("message-id", "")
-
-    msg = MIMEText(args["body"])
-    msg["to"] = reply_to
-    msg["subject"] = subject
+    refs = hmap.get("references", "")
+    references = None
     if orig_msgid:
-        msg["In-Reply-To"] = orig_msgid
-        refs = hmap.get("references", "")
-        msg["References"] = (refs + " " + orig_msgid).strip() if refs else orig_msgid
-
-    body = {
-        "raw": base64.urlsafe_b64encode(msg.as_bytes()).decode(),
-        "threadId": thread_id,
-    }
-    return await _api(token, "POST", "users/me/messages/send", body=body)
+        references = (refs + " " + orig_msgid).strip() if refs else orig_msgid
+    msg = _mime_message(args["body"], attachments, [
+        ("to", hmap.get("from", "")),
+        ("subject", subject),
+        ("In-Reply-To", orig_msgid or None),
+        ("References", references),
+    ])
+    return await _submit(
+        token, "POST", "users/me/messages/send", msg,
+        has_attachments=bool(attachments), thread_id=thread_id,
+    )
 
 
 async def _resolve_label_ids(
@@ -1005,15 +1126,14 @@ async def _batch_modify(token: str, args: Dict) -> str:
 
 # ── Drafts ──────────────────────────────────────────────────────────────────
 
-def _build_raw_message(args: Dict) -> str:
-    msg = MIMEText(args["body"])
-    msg["to"] = args["to"]
-    msg["subject"] = args["subject"]
-    if args.get("cc"):
-        msg["cc"] = args["cc"]
-    if args.get("bcc"):
-        msg["bcc"] = args["bcc"]
-    return base64.urlsafe_b64encode(msg.as_bytes()).decode()
+async def _draft_message(args: Dict) -> tuple[Any, bool]:
+    attachments = await _attachments_to_send(args)
+    return _mime_message(args["body"], attachments, [
+        ("to", args["to"]),
+        ("subject", args["subject"]),
+        ("cc", args.get("cc") or None),
+        ("bcc", args.get("bcc") or None),
+    ]), bool(attachments)
 
 
 async def _list_drafts(token: str, args: Dict) -> str:
@@ -1042,27 +1162,21 @@ async def _get_draft(token: str, args: Dict) -> str:
 
 
 async def _create_draft(token: str, args: Dict) -> str:
-    raw = _build_raw_message(args)
-    body: Dict[str, Any] = {"message": {"raw": raw}}
+    msg, has_attachments = await _draft_message(args)
+    thread_id = None
     if args.get("thread_message_id"):
-        meta = await _api(
-            token, "GET", f"users/me/messages/{_path_segment(args['thread_message_id'])}",
-            params={"format": "metadata"},
-        )
-        try:
-            tid = json.loads(meta).get("threadId")
-            if tid:
-                body["message"]["threadId"] = tid
-        except Exception:
-            pass
-    return await _api(token, "POST", "users/me/drafts", body=body)
+        thread_id = await _thread_id_of(token, args["thread_message_id"])
+    return await _submit(
+        token, "POST", "users/me/drafts", msg,
+        has_attachments=has_attachments, thread_id=thread_id, draft=True,
+    )
 
 
 async def _update_draft(token: str, args: Dict) -> str:
-    raw = _build_raw_message(args)
-    body: Dict[str, Any] = {"message": {"raw": raw}}
-    return await _api(
-        token, "PUT", f"users/me/drafts/{_path_segment(args['draft_id'])}", body=body,
+    msg, has_attachments = await _draft_message(args)
+    return await _submit(
+        token, "PUT", f"users/me/drafts/{_path_segment(args['draft_id'])}", msg,
+        has_attachments=has_attachments, draft=True,
     )
 
 
