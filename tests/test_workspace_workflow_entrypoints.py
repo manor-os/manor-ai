@@ -6809,7 +6809,7 @@ async def test_scheduled_run_waiting_for_review_posts_its_card_in_workspace_chat
     messages = (await client.get(f"/api/v1/workspaces/{workspace['id']}/chat/messages", headers=headers)).json()
     card = next(m for m in cards(messages) if m["pending_action"].get("workflow_run_id") == run_id)
     assert card["pending_action"]["kind"] == "workflow_approval"
-    assert card["pending_action"]["options"] == ["approve", "request_changes"]
+    assert card["pending_action"]["options"] == ["approve", "request_changes", "reject"]
     resolved = await client.post(
         f"/api/v1/workspaces/{workspace['id']}/chat/messages/{card['id']}/resolve",
         headers=headers, json={"choice": "approve"},
@@ -7081,7 +7081,7 @@ async def test_internal_stage_approval_card_uses_wait_operation_contract(
     approval = next(message for message in messages if message["pending_action"])
     assert approval["pending_action"]["step_id"] == "review"
     assert approval["pending_action"]["response_variable"] == "plan_decision"
-    assert approval["pending_action"]["options"] == ["approve", "revise"]
+    assert approval["pending_action"]["options"] == ["approve", "revise", "reject"]
     assert approval["pending_action"]["review_location"] == "workflow_history"
     assert "review" not in approval["pending_action"]
     paused = (await client.get(

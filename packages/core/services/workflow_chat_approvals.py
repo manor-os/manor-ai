@@ -252,10 +252,13 @@ async def resolve_chat_workflow_wait(
         return "This Workflow is no longer waiting for that response."
 
     normalized_choice = str(action or "").strip().lower()
-    options = [str(item).strip().lower() for item in pending.get("options") or []]
+    from packages.core.services.workflow_contracts import WORKFLOW_DECLINE_CHOICES, with_workflow_decline
+
+    # Cards stored before every approval offered a decline still take one.
+    options = [str(item).strip().lower() for item in with_workflow_decline(list(pending.get("options") or []))]
     if options and normalized_choice not in options:
         return None
-    cancel_choices = {"cancel", "reject", "rejected", "decline", "deny", "no", "skip"}
+    cancel_choices = WORKFLOW_DECLINE_CHOICES
     workflow = (await db.execute(
         select(WorkflowDefinition).where(
             WorkflowDefinition.id == run.workflow_id,

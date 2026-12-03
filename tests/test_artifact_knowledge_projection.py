@@ -189,7 +189,7 @@ def test_projection_is_attached_as_the_canonical_result_handle():
 
 
 @pytest.mark.asyncio
-async def test_generate_document_cannot_disable_knowledge_sync(tmp_path, monkeypatch):
+async def test_generate_document_cannot_disable_knowledge_sync(tmp_path, monkeypatch, db_session):
     import json
 
     from packages.core.config import get_settings

@@ -19,12 +19,13 @@ from packages.core.models.task import Conversation, Message
 from packages.core.models.user import User
 from packages.core.models.workflow import WorkflowDefinition, WorkflowRun
 from packages.core.services.hitl_options import APPROVAL_CHOICE_ALWAYS_APPROVE
+from packages.core.services.workflow_contracts import WORKFLOW_DECLINE_CHOICES
 from packages.core.services.workflow_run_control import cancel_run
 from packages.core.services.workspace_access import user_can_control_workspace_run
 from packages.core.workspace_chat import service as chat_service
 
 
-_CANCEL_CHOICES = {"cancel", "reject", "rejected", "decline", "deny", "no", "skip"}
+_CANCEL_CHOICES = WORKFLOW_DECLINE_CHOICES
 _WORKFLOW_WAIT_KINDS = {
     PendingActionKind.WORKFLOW_APPROVAL.value,
     PendingActionKind.WORKFLOW_INPUT.value,

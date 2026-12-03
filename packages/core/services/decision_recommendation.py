@@ -84,6 +84,7 @@ _DEFAULT_PRIORITY: tuple[tuple[str, str], ...] = (
     ("review", "review_first"),
 )
 _REVIEW_KINDS = frozenset({"task_approval", "workspace_operation_review"})
+_WORKFLOW_APPROVAL_KIND = "workflow_approval"
 
 
 def reason_text(code: str, **params: Any) -> str:
@@ -175,6 +176,11 @@ def ensure_recommendation(action: dict[str, Any] | None) -> dict[str, Any] | Non
     if not isinstance(action, dict):
         return action
     result = dict(action)
+    if str(result.get("kind") or "") == _WORKFLOW_APPROVAL_KIND and isinstance(result.get("options"), list):
+        from packages.core.services.workflow_contracts import with_workflow_decline
+
+        # Every Workflow approval can be turned down, on new and stored cards alike.
+        result["options"] = with_workflow_decline(list(result["options"]))
     if result.get(RECOMMENDATION_KEY) is None:
         default = default_recommendation(result)
         if default is not None:

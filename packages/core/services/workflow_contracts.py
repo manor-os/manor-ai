@@ -62,6 +62,40 @@ def workflow_wait_is_confirmation(config: Any) -> bool:
     return bool(_CONFIRMATION_ASK_RE.search(message)) and not _REVIEW_ASK_RE.search(message)
 
 
+#: Answers that turn down a Workflow approval. The person said no, so the run
+#: stops there (it is cancelled) instead of carrying on with the next step.
+WORKFLOW_DECLINE_CHOICES = frozenset({"cancel", "reject", "rejected", "decline", "deny", "no", "skip"})
+#: The decline every approval card offers when its Flow names none of its own.
+WORKFLOW_DECLINE_CHOICE = "reject"
+
+
+def workflow_choice_declines(choice: Any, config: Any = None) -> bool:
+    """Whether an approval answer turns the request down and stops the run.
+
+    A choice the wait itself counts as approving (``approval_values``) is
+    never a decline, whatever it is called.
+    """
+    normalized = str(choice or "").strip().lower()
+    if normalized not in WORKFLOW_DECLINE_CHOICES:
+        return False
+    approving = config.get("approval_values") if isinstance(config, dict) else None
+    return not (isinstance(approving, list) and normalized in {
+        str(value).strip().lower() for value in approving
+    })
+
+
+def with_workflow_decline(options: list[str]) -> list[str]:
+    """An approval's choices with a way to say no.
+
+    Every Workflow approval can be turned down, whether or not its Flow
+    listed a reject: a person who does not want the work must not be left
+    with only "approve" and "revise". Cards stored before this get it too.
+    """
+    if not options or any(str(option).strip().lower() in WORKFLOW_DECLINE_CHOICES for option in options):
+        return options
+    return [*options, WORKFLOW_DECLINE_CHOICE]
+
+
 def workflow_wait_options(config: Any) -> list[str] | None:
     """The choices a person is offered at an approval wait, if it names them."""
     if workflow_wait_is_confirmation(config):

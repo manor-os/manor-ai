@@ -46,6 +46,19 @@ def test_option_details_may_only_describe_offered_options():
         })
 
 
+def test_every_workflow_approval_can_be_turned_down():
+    # A Flow that listed only accept/revise still offers a decline, stored cards too.
+    card = project_recommendation({"kind": "workflow_approval", "options": ["accept", "revise"]})
+    assert card["options"] == ["accept", "revise", "reject"]
+    assert card["recommendation"]["option"] == "accept"
+    # A Flow that names its own decline keeps it, without a second one.
+    own = ensure_recommendation({"kind": "workflow_approval", "options": ["approve", "revise", "cancel"]})
+    assert own["options"] == ["approve", "revise", "cancel"]
+    # Other cards keep exactly their options.
+    assert ensure_recommendation({"kind": "task_approval", "options": ["approve", "request_changes"]})[
+        "options"] == ["approve", "request_changes"]
+
+
 def test_a_stored_card_with_a_broken_recommendation_still_reads():
     stored = {"kind": "workflow_approval", "options": ["approve", "cancel"],
               "recommendation": {"option": "gone", "reason": "old"}}
