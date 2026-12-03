@@ -276,6 +276,47 @@ async def test_admission_bounds_queue_timeout_and_cancel():
 
 
 @pytest.mark.asyncio
+async def test_admission_demand_average_tracks_sustained_load_not_bursts(monkeypatch):
+    """The API scales on this average: sustained queueing must read high while
+    a page's one-second burst barely moves it (instant counts sampled every few
+    seconds are mostly zero, which left the autoscaler blind to admission)."""
+    from packages.core import database_runtime
+
+    clock = [1000.0]
+    monkeypatch.setattr(database_runtime, "_demand_clock", lambda: clock[0])
+    gate = DatabaseAdmission(AdmissionPolicy(4, 64, 60))
+
+    # A page burst: 20 reads wanted for one second, then nothing.
+    for _ in range(4):
+        await gate.acquire()
+    waiters = [asyncio.create_task(gate.acquire()) for _ in range(16)]
+    await asyncio.sleep(0)
+    clock[0] += 1
+    for _ in range(20):
+        gate.release()
+        await asyncio.sleep(0)
+    await asyncio.gather(*waiters)
+    assert gate.active == 0 and gate.waiting == 0
+    assert gate.demand_average() < 1.0
+
+    # Sustained: all 4 permits held and 4 more waiting for a minute.
+    for _ in range(4):
+        await gate.acquire()
+    waiters = [asyncio.create_task(gate.acquire()) for _ in range(4)]
+    await asyncio.sleep(0)
+    clock[0] += 60
+    assert gate.demand_average() > 6.5
+    for _ in range(8):
+        gate.release()
+        await asyncio.sleep(0)
+    await asyncio.gather(*waiters)
+
+    # Idle again: the average falls back.
+    clock[0] += 120
+    assert gate.demand_average() < 0.2
+
+
+@pytest.mark.asyncio
 async def test_thousand_waiting_clients_do_not_pin_connections_and_burst_is_bounded(_test_database_guard):
     from conftest import TEST_DATABASE_URL
 
