@@ -1657,6 +1657,22 @@ async def _resolve_nango_runtime_credentials(
         return leased_creds or {}
 
 
+def _credential_service_unavailable() -> HealthResult:
+    """The saved credentials could not be read right now: an outage, not this connection.
+
+    Not persisted and never a credential failure, so the last check stays and
+    no one is asked to reconnect.
+    """
+
+    return {
+        "ok": False,
+        "detail": "Saved sign-in details can't be read right now. Nothing needs reconnecting; try again in a few minutes.",
+        "reason_code": "credential_service_unavailable",
+        "latency_ms": 0.0,
+        "checked_at": _now_iso(),
+    }
+
+
 def _changed_during_health_check() -> HealthResult:
     return {
         "ok": False,
@@ -1680,6 +1696,7 @@ async def run_and_persist_integration(db, integration_id: str) -> HealthResult:
     from packages.core.models.document import Integration
     from packages.core.credentials import (
         CredentialDecryptError,
+        CredentialProviderUnavailable,
         get_credential_service,
         Requester,
     )
@@ -1708,6 +1725,11 @@ async def run_and_persist_integration(db, integration_id: str) -> HealthResult:
             requester=Requester(kind="system", id=f"health_check:{integration_id}"),
             reason="integration_health.run_and_persist_integration",
         )
+    except CredentialProviderUnavailable as exc:
+        # Says nothing about this connection: keep its last check, open no
+        # incident, and check again on the next tick.
+        logger.warning("Health check %s: saved credentials could not be read right now (%s)", integration_id, exc)
+        return _credential_service_unavailable()
     except CredentialDecryptError as exc:
         # Expected, operator-actionable state: the stored ciphertext can no
         # longer be decrypted (e.g. the credential predates a Vault transit
@@ -2002,7 +2024,7 @@ async def run_and_persist_oauth(db, oauth_account_id: str) -> HealthResult:
     its ``profile.last_health_check``."""
     from sqlalchemy import select
     from packages.core.models.user import OAuthAccount
-    from packages.core.credentials import CredentialDecryptError
+    from packages.core.credentials import CredentialDecryptError, CredentialProviderUnavailable
     from packages.core.services.oauth_account_credentials import (
         lease_oauth_account_tokens,
         mark_oauth_account_credential_reconnect_required,
@@ -2059,6 +2081,9 @@ async def run_and_persist_oauth(db, oauth_account_id: str) -> HealthResult:
             requester_id="integration_health",
             reason="oauth.integration_health",
         )
+    except CredentialProviderUnavailable as exc:
+        logger.warning("OAuth health check %s: saved tokens could not be read right now (%s)", oauth_account_id, exc)
+        return _credential_service_unavailable()
     except CredentialDecryptError:
         if released:
             row = (await db.execute(

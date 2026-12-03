@@ -33,7 +33,7 @@ import httpx
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from packages.core.credentials import CredentialDecryptError
+from packages.core.credentials import CredentialDecryptError, CredentialProviderUnavailable
 from packages.core.models.document import Integration
 from packages.core.models.user import OAuthAccount
 from packages.core.services.account_incidents import open_incident
@@ -422,6 +422,11 @@ async def _refresh_oauth_accounts(db: AsyncSession) -> int:
                 requester_id="oauth_refresh_task",
                 reason="oauth.token.refresh",
             )
+        except CredentialProviderUnavailable as exc:
+            # Every other account would fail the same way. Mark nothing; the
+            # next tick tries again once the key provider is back.
+            logger.warning("oauth_refresh: saved tokens cannot be read right now (%s); tick stopped", exc)
+            break
         except CredentialDecryptError:
             # A ciphertext rejected by the credential backend cannot be
             # refreshed. Mark just this account for reconnect and remove it

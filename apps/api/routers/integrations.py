@@ -5722,6 +5722,7 @@ async def update_one_integration(
         from packages.core.services.integration_service import get_integration as _get_int
         from packages.core.credentials import (
             CredentialError,
+            CredentialProviderUnavailable,
             Requester,
             get_credential_service,
         )
@@ -5744,6 +5745,9 @@ async def update_one_integration(
                 requester=Requester(kind="user", id=user.id),
                 reason="integration_update_preserve_existing_credentials",
             )
+        except CredentialProviderUnavailable as exc:
+            # The saved credentials may be fine; re-entering them would not help.
+            await _raise_credential_backend_unavailable(db, exc, action="update_integration_read")
         except CredentialError as exc:
             logger.warning(
                 "Could not lease credentials while updating integration %s: %s",

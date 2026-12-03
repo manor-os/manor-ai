@@ -566,6 +566,47 @@ async def test_permanent_user_refresh_error_marks_reauth_required(
 
 
 @pytest.mark.asyncio
+async def test_a_key_provider_outage_marks_no_account_for_reconnect(client: AsyncClient, monkeypatch):
+    """A sealed Vault fails every lease; it says nothing about any account."""
+    from packages.core.credentials import CredentialProviderUnavailable
+
+    _, user_id, _ = await _register(client, "oauth_usr_vault_down")
+
+    import packages.core.database as dbmod
+
+    account_id = generate_ulid()
+    expires_at = datetime.now(timezone.utc) + timedelta(minutes=1)
+    async with dbmod.async_session() as db:
+        db.add(OAuthAccount(
+            id=account_id, user_id=user_id, provider="gmail", provider_user_id="g-vault-down",
+            credential_ref="vault:v1:test-fine", credential_scheme="vault_transit", token_expires_at=expires_at,
+        ))
+        await db.commit()
+
+    def vault_down(row, **kwargs):
+        raise CredentialProviderUnavailable("vault is unavailable (VaultDown)")
+
+    async def no_refresh(*args, **kwargs):
+        raise AssertionError("nothing is refreshed without its tokens")
+
+    monkeypatch.setattr(oauth_refresh_task, "lease_oauth_account_tokens", vault_down)
+    monkeypatch.setattr(oauth_refresh_task, "refresh_token_via_provider", no_refresh)
+
+    async with dbmod.async_session() as db:
+        assert await _refresh_oauth_accounts(db) == 0
+        await db.commit()
+
+    async with dbmod.async_session() as db:
+        row = await db.get(OAuthAccount, account_id)
+        usable = set((await db.execute(
+            select(OAuthAccount.id).where(oauth_account_is_runtime_usable_clause())
+        )).scalars().all())
+    assert row.token_expires_at == expires_at
+    assert "oauth_refresh" not in (row.profile or {})
+    assert account_id in usable
+
+
+@pytest.mark.asyncio
 async def test_credential_decrypt_failure_marks_only_bad_account_for_reconnect(
     client: AsyncClient,
     monkeypatch,

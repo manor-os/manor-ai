@@ -23,6 +23,7 @@ from packages.core.credentials.base import (
     CredentialError,
     CredentialNotFound,
     CredentialDecryptError,
+    CredentialProviderUnavailable,
 )
 from packages.core.credentials.service import CredentialService
 from packages.core.credentials.factory import (
@@ -37,6 +38,7 @@ __all__ = [
     "CredentialError",
     "CredentialNotFound",
     "CredentialDecryptError",
+    "CredentialProviderUnavailable",
     "CredentialService",
     "build_key_provider",
     "get_credential_service",

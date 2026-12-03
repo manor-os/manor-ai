@@ -265,6 +265,45 @@ async def test_decrypt_failure_marks_integration_needs_reconnect(monkeypatch, ca
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["integration", "oauth"])
+async def test_a_key_provider_outage_is_temporary_and_asks_no_one_to_reconnect(monkeypatch, caplog, kind):
+    from packages.core.credentials import CredentialProviderUnavailable
+
+    service_factory = _service_raising(CredentialProviderUnavailable("vault is unavailable (VaultDown)"))
+    monkeypatch.setattr(credentials_mod, "get_credential_service", service_factory)
+    monkeypatch.setattr(oauth_credentials_mod, "get_credential_service", service_factory)
+    last_good = {"ok": True, "checked_at": "2026-10-07T04:15:00+00:00"}
+    if kind == "integration":
+        row = _FakeIntegration()
+        row.config = {"last_health_check": dict(last_good)}
+        before = row.config
+    else:
+        row = _FakeOAuthAccount()
+        row.profile = {"last_health_check": dict(last_good)}
+        before = row.profile
+    expires_at = row.token_expires_at = object()
+    db = _FakeDB(row)
+
+    with caplog.at_level(logging.ERROR):
+        if kind == "integration":
+            result = await run_and_persist_integration(db, row.id)
+        else:
+            result = await run_and_persist_oauth(db, row.id)
+
+    assert result["ok"] is False
+    assert result["reason_code"] == "credential_service_unavailable"
+    assert not health_mod.is_credential_failure(result)
+    assert "reconnecting" in result["detail"] and "try again" in result["detail"]
+    assert "vault" not in result["detail"].lower()
+    # The connection is not touched: its last check stays, no incident opens,
+    # nothing is marked for reconnect.
+    assert (row.config if kind == "integration" else row.profile) == before == {"last_health_check": last_good}
+    assert row.token_expires_at is expires_at
+    assert db.flush_count == 0
+    assert not _own_errors(caplog)
+
+
+@pytest.mark.asyncio
 async def test_unexpected_lease_error_stays_generic(monkeypatch):
     monkeypatch.setattr(
         credentials_mod,

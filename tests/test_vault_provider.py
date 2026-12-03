@@ -104,6 +104,50 @@ def test_decrypt_does_not_expose_vault_error_material(monkeypatch) -> None:
     assert "TEST_ONLY_PROVIDER_MATERIAL" not in str(raised.value)
 
 
+def _vault_answers(status: int):
+    from hvac.exceptions import VaultError
+
+    def answer(**_kwargs):
+        # hvac's own status mapping, as its adapter raises it for a response.
+        raise VaultError.from_status(status, f"status {status}", method="POST", url="http://vault.internal:8200/v1/x")
+
+    return answer
+
+
+# 400 is Transit's answer about the ciphertext (wrong context, tampered, key
+# version too old, key gone). Everything else is Vault or Manor's identity:
+# 401/403 token or policy, 404 mount missing, 412 standby consistency,
+# 429 rate limited, 5xx including 503 sealed.
+@pytest.mark.parametrize(
+    ("status", "outage"),
+    [(400, False), (401, True), (403, True), (404, True), (412, True), (429, True),
+     (500, True), (502, True), (503, True)],
+)
+def test_decrypt_tells_an_outage_from_a_ciphertext_that_never_opens(monkeypatch, status, outage) -> None:
+    from packages.core.credentials import CredentialProviderUnavailable
+
+    client = _FakeClient(authenticated=True)
+    monkeypatch.setattr(client.secrets.transit, "decrypt_data", _vault_answers(status), raising=False)
+    provider = _provider_with_client(client)
+    expected = CredentialProviderUnavailable if outage else CredentialDecryptError
+    with pytest.raises(expected) as raised:
+        provider.decrypt("vault:v1:test-only", {"entity_id": "fixture"}, reason="test", requester=Requester(kind="test", id="test"))
+    assert isinstance(raised.value, CredentialDecryptError) is not outage
+    assert "vault.internal" not in str(raised.value)
+
+
+def test_a_sealed_vault_during_the_key_check_is_an_outage(monkeypatch) -> None:
+    from packages.core.credentials import CredentialProviderUnavailable
+
+    client = _FakeClient(authenticated=True)
+    monkeypatch.setattr(client.secrets.transit, "read_key", _vault_answers(503))
+    provider = _provider_with_client(client)
+    with pytest.raises(CredentialProviderUnavailable):
+        provider.decrypt("vault:v1:test-only", {"entity_id": "fixture"}, reason="test", requester=Requester(kind="test", id="test"))
+    with pytest.raises(CredentialProviderUnavailable):
+        provider.encrypt(b"secret", {"entity_id": "fixture"})
+
+
 def test_decrypt_decodes_valid_vault_response(monkeypatch) -> None:
     client = _FakeClient(authenticated=True)
     monkeypatch.setattr(client.secrets.transit, "decrypt_data", lambda **_kwargs: {"data": {"plaintext": "Zml4dHVyZQ=="}}, raising=False)
@@ -111,3 +155,32 @@ def test_decrypt_decodes_valid_vault_response(monkeypatch) -> None:
     assert provider.decrypt(
         "vault:v1:test-only", {"entity_id": "fixture"}, reason="test", requester=Requester(kind="test", id="test")
     ) == b"fixture"
+
+
+def _closed_port() -> int:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@pytest.mark.parametrize("operation", ["encrypt", "decrypt", "rotate"])
+def test_unreachable_vault_is_an_outage(operation) -> None:
+    from packages.core.credentials import CredentialProviderUnavailable
+
+    address = f"http://127.0.0.1:{_closed_port()}"
+    provider = VaultKeyProvider(address, "token", allow_bootstrap=False)
+    calls = {
+        "encrypt": lambda: provider.encrypt(b"secret", {"entity_id": "fixture"}),
+        "decrypt": lambda: provider.decrypt(
+            "vault:v1:test-only", {"entity_id": "fixture"}, reason="test", requester=Requester(kind="test", id="test"),
+        ),
+        "rotate": provider.rotate,
+    }
+    with pytest.raises(CredentialProviderUnavailable) as raised:
+        calls[operation]()
+    # An outage is not a bad credential, and the Vault address stays internal.
+    assert not isinstance(raised.value, CredentialDecryptError)
+    assert str(raised.value) == "vault is unavailable"
+    assert address not in str(raised.value)

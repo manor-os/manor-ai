@@ -16,11 +16,27 @@ Operational notes:
   * The transit key is created on first use with derived=True. Existing
     deployments without derived keys will fail decrypt — by design — and
     must be migrated.
+
+How a Vault failure is reported:
+  * Only a 400 from Vault (hvac ``InvalidRequest``) is about the ciphertext.
+    Transit answers 400 for a wrong context, a tampered or malformed
+    ciphertext, a key version below ``min_decryption_version`` and a key that
+    no longer exists. That ciphertext will never open:
+    ``CredentialDecryptError``.
+  * Everything else says nothing about the data and becomes
+    ``CredentialProviderUnavailable``: an unreachable Vault, 503 (sealed or
+    standby), other 5xx, 429 (rate limited), 412/473 (standby consistency),
+    404 (the transit mount is not there) and 401/403. Vault answers 403
+    "permission denied" for an expired, revoked or unknown token and for a
+    policy that does not allow the call; both are Manor's own Vault identity
+    and an operator fixes them. Asking the owner to reconnect would not help,
+    since storing the new credential needs the same identity.
 """
 from __future__ import annotations
 
 import base64
 import binascii
+import functools
 import hashlib
 import json
 import logging
@@ -31,12 +47,58 @@ from packages.core.credentials.base import (
     CredentialError,
     CredentialDecryptError,
     CredentialNotFound,
+    CredentialProviderUnavailable,
     HealthResult,
     KeyProvider,
     Requester,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _is_transport_error(exc: BaseException) -> bool:
+    try:
+        from requests.exceptions import RequestException
+    except ImportError:  # pragma: no cover - hvac always brings requests
+        return False
+    return isinstance(exc, RequestException)
+
+
+def _vault_reachable(method):
+    """Report an unreachable Vault as ``CredentialProviderUnavailable``.
+
+    hvac raises the HTTP library's own exceptions when Vault cannot be
+    reached. They escape callers that handle CredentialError and carry the
+    internal Vault address, so map them here. This is not a decrypt error:
+    the credential itself may be fine.
+    """
+
+    @functools.wraps(method)
+    def wrapper(self, *args, **kwargs):
+        try:
+            return method(self, *args, **kwargs)
+        except Exception as exc:
+            if not _is_transport_error(exc):
+                raise
+            logger.warning("Vault request failed (%s)", type(exc).__name__)
+            raise CredentialProviderUnavailable("vault is unavailable") from None
+
+    return wrapper
+
+
+def _rejects_the_request(exc: BaseException) -> bool:
+    """True for a Vault answer about what was sent (400), not about Vault itself."""
+
+    from hvac.exceptions import InvalidRequest, ParamValidationError
+
+    return isinstance(exc, (InvalidRequest, ParamValidationError))
+
+
+def _unavailable(exc: BaseException, what: str = "vault is unavailable") -> CredentialProviderUnavailable:
+    """The typed outage for a Vault answer; its text keeps Vault's address out."""
+
+    logger.warning("Vault could not serve the request: %s (%s)", what, type(exc).__name__)
+    return CredentialProviderUnavailable(f"{what} ({type(exc).__name__})")
 
 
 def _ctx_b64(context: dict[str, str]) -> str:
@@ -98,6 +160,7 @@ class VaultKeyProvider:
 
     # ── Setup ──
 
+    @_vault_reachable
     def _ensure_transit_key(self) -> None:
         if self._key_ensured:
             return
@@ -112,11 +175,14 @@ class VaultKeyProvider:
             return
         except self._hvac_exceptions["InvalidPath"]:
             if not self._allow_bootstrap:
-                raise CredentialError(
+                # A deployment fault: nothing can be stored or opened until
+                # an operator restores the key, so it is not one row's data.
+                raise CredentialProviderUnavailable(
                     "vault transit key is unavailable and bootstrap is disabled"
                 ) from None
         except self._hvac_exceptions["VaultError"] as exc:
-            raise CredentialError(f"vault transit key check failed: {exc}") from exc
+            # None of these is about a ciphertext: no ciphertext was sent.
+            raise _unavailable(exc, "vault transit key check failed") from None
 
         # The transit secret engine itself must be enabled. In dev mode we
         # enable it on demand; in production this belongs to deploy-time Vault
@@ -129,7 +195,7 @@ class VaultKeyProvider:
             # Already mounted — fine.
             pass
         except self._hvac_exceptions["VaultError"] as exc:
-            raise CredentialError(f"vault transit mount unavailable: {exc}") from exc
+            raise _unavailable(exc, "vault transit mount unavailable") from None
 
         try:
             self._client.secrets.transit.read_key(
@@ -145,9 +211,9 @@ class VaultKeyProvider:
                     mount_point=self._mount,
                 )
             except self._hvac_exceptions["VaultError"] as exc:
-                raise CredentialError(f"vault transit key create failed: {exc}") from exc
+                raise _unavailable(exc, "vault transit key create failed") from None
         except self._hvac_exceptions["VaultError"] as exc:
-            raise CredentialError(f"vault transit key check failed: {exc}") from exc
+            raise _unavailable(exc, "vault transit key check failed") from None
         self._key_ensured = True
 
     # ── KeyProvider API ──
@@ -197,6 +263,7 @@ class VaultKeyProvider:
         except Exception as exc:  # noqa: BLE001
             raise CredentialError("vault cluster identity is unavailable") from exc
 
+    @_vault_reachable
     def encrypt(self, plaintext: bytes, context: dict[str, str]) -> str:
         self._ensure_transit_key()
         if not plaintext:
@@ -211,7 +278,9 @@ class VaultKeyProvider:
                 mount_point=self._mount,
             )
         except self._hvac_exceptions["VaultError"] as exc:
-            raise CredentialError(f"vault transit encrypt failed: {exc}") from exc
+            if not _rejects_the_request(exc):
+                raise _unavailable(exc, "vault transit encrypt failed") from None
+            raise CredentialError("vault transit encrypt failed") from None
         ref = resp["data"]["ciphertext"]
         self._audit.log(AuditEvent(
             credential_ref=ref,
@@ -223,6 +292,7 @@ class VaultKeyProvider:
         ))
         return ref
 
+    @_vault_reachable
     def decrypt(
         self,
         ref: str,
@@ -254,9 +324,11 @@ class VaultKeyProvider:
                 context=_ctx_b64(context),
                 mount_point=self._mount,
             )
-        except self._hvac_exceptions["VaultError"]:
+        except self._hvac_exceptions["VaultError"] as exc:
             # Provider diagnostics may contain submitted material. Keep the
             # public failure typed and generic instead of returning that text.
+            if not _rejects_the_request(exc):
+                raise _unavailable(exc) from None
             raise CredentialDecryptError("vault transit decryption failed") from None
         try:
             plaintext = resp["data"]["plaintext"]
@@ -266,11 +338,17 @@ class VaultKeyProvider:
         except (KeyError, TypeError, ValueError, binascii.Error):
             raise CredentialDecryptError("vault returned an invalid decryption response") from None
 
+    @_vault_reachable
     def rotate(self) -> None:
         self._ensure_transit_key()
-        self._client.secrets.transit.rotate_key(
-            name=self._key, mount_point=self._mount,
-        )
+        try:
+            self._client.secrets.transit.rotate_key(
+                name=self._key, mount_point=self._mount,
+            )
+        except self._hvac_exceptions["VaultError"] as exc:
+            if not _rejects_the_request(exc):
+                raise _unavailable(exc, "vault transit rotate failed") from None
+            raise CredentialError("vault transit rotate failed") from None
         self._audit.log(AuditEvent(
             credential_ref=None,
             action="rotate",
