@@ -342,9 +342,11 @@ async def _resolve_wait(
         workflow_review_matches_original,
         workflow_review_revision_field,
         workflow_review_revision_note,
+        workflow_review_written_record,
     )
 
     review_edited = False
+    review_written: dict[str, Any] = {}
     revising = kind == PendingActionKind.WORKFLOW_APPROVAL.value and workflow_review_is_revision_choice(choice)
     submitted_review = (
         payload.get("review")
@@ -402,6 +404,7 @@ async def _resolve_wait(
         }
         _replace_projected_review(message, submitted_review)
         review_edited = submitted_review != original_review
+        review_written = workflow_review_written_record(current_config, submitted_review)
 
     response_variable = str(
         pending_action.get("response_variable")
@@ -505,6 +508,7 @@ async def _resolve_wait(
                     if submitted_review is not None
                     else {}
                 ),
+                **review_written,
                 **approval_metadata,
             },
         )
@@ -520,6 +524,7 @@ async def _resolve_wait(
                 if submitted_review is not None
                 else {}
             ),
+            **review_written,
             "resumed_at": datetime.now(timezone.utc).isoformat(),
             **approval_metadata,
         })

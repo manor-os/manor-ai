@@ -89,6 +89,21 @@ def _review_variable(config: dict[str, Any]) -> str | None:
     return match.group(1) if match else None
 
 
+WORKFLOW_REVIEW_WRITTEN_KEY = "review_written"
+
+
+def workflow_review_written_record(config: dict[str, Any], submitted_review: Any) -> dict[str, Any]:
+    """The review value an answered wait wrote into its review variable.
+
+    Kept on the wait's step result so a retry from a later step restores the
+    reviewed value after it rehydrates the step that first made the review.
+    """
+    variable = _review_variable(config)
+    if not variable or submitted_review is None:
+        return {}
+    return {WORKFLOW_REVIEW_WRITTEN_KEY: {"variable": variable, "value": deepcopy(submitted_review)}}
+
+
 def workflow_review_is_editable(config: dict[str, Any]) -> bool:
     """Edits apply only to a review that is exactly one Workflow variable."""
     return _review_variable(config) is not None
@@ -443,6 +458,7 @@ async def resolve_chat_workflow_wait(
                     if submitted_review is not None
                     else {}
                 ),
+                **workflow_review_written_record(config, submitted_review),
                 **approval_metadata,
             },
         )
@@ -457,6 +473,7 @@ async def resolve_chat_workflow_wait(
                 if submitted_review is not None
                 else {}
             ),
+            **workflow_review_written_record(config, submitted_review),
             "resumed_at": datetime.now(timezone.utc).isoformat(),
             **approval_metadata,
         })

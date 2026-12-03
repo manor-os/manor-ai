@@ -2912,14 +2912,18 @@ def _retry_structured_wait_input(step: dict, result: dict) -> tuple[str, dict] |
         or schema.get("type") != "object"
     ):
         return None
+    response_variable = str(config.get("response_variable") or "inputs").strip() or "inputs"
     response = result.get("workflow_response")
     payload = response.get("payload") if isinstance(response, dict) else None
-    if not isinstance(payload, dict):
+    if isinstance(payload, dict):
+        value = payload.get(response_variable)
+        if not isinstance(value, dict):
+            value = payload.get("inputs")
+    elif response is None and result.get("resumed") is True:
+        # A wait answered through the run's own resume keeps the answer as its output.
+        value = result.get("output")
+    else:
         return None
-    response_variable = str(config.get("response_variable") or "inputs").strip() or "inputs"
-    value = payload.get(response_variable)
-    if not isinstance(value, dict):
-        value = payload.get("inputs")
     properties = schema.get("properties")
     if not isinstance(value, dict) or not isinstance(properties, dict):
         return None
@@ -2927,6 +2931,55 @@ def _retry_structured_wait_input(step: dict, result: dict) -> tuple[str, dict] |
     if list(SchemaContractValidatorFactory.build(schema).iter_errors(value)):
         return None
     return response_variable, value
+
+
+def _retry_written_review(
+    step: dict,
+    result: dict,
+    prior_variables: dict,
+    current: dict,
+) -> tuple[str, object] | None:
+    """The reviewed value an inherited approval wrote over the review it showed.
+
+    The review variable is usually made by an earlier step, so rehydrating
+    that step restores the review as it was shown; the person's approved
+    edits have to be applied again after it.
+    """
+    from packages.core.services.workflow_chat_approvals import (
+        WORKFLOW_REVIEW_WRITTEN_KEY,
+        _review_variable,
+        workflow_review_matches_original,
+    )
+
+    if step.get("type") != "wait" or not isinstance(result, dict) or result.get("status") != "completed":
+        return None
+    config = step.get("config") if isinstance(step.get("config"), dict) else {}
+    if str(config.get("wait_type") or "approval") != "approval":
+        return None
+    variable = _review_variable(config)
+    if not variable:
+        return None
+    missing = object()
+    value: object = missing
+    record = result.get(WORKFLOW_REVIEW_WRITTEN_KEY)
+    response = result.get("workflow_response")
+    if isinstance(record, dict):
+        if record.get("variable") == variable and "value" in record:
+            value = record["value"]
+    elif isinstance(response, dict):
+        # Chat approvals recorded before ``review_written``: an edited review
+        # replaced the shown one on the result.
+        if response.get("review_edited") is True and "review" in result:
+            value = result["review"]
+    else:
+        # Resumes recorded before ``review_written`` kept the edit only in the
+        # decision they stored.
+        answer = prior_variables.get(str(config.get("response_variable") or "decision").strip())
+        if isinstance(answer, dict) and "review" in answer:
+            value = answer["review"]
+    if value is missing or not workflow_review_matches_original(current.get(variable), value, config):
+        return None
+    return variable, deepcopy(value)
 
 
 def _retry_variables(
@@ -3203,6 +3256,9 @@ def _retry_variables(
                 )
                 if value is not missing_output:
                     updated[key] = deepcopy(value)
+        written_review = _retry_written_review(step, result, prior_variables, updated)
+        if written_review is not None:
+            updated[written_review[0]] = written_review[1]
         if step.get("type") != "stage":
             continue
         inherited_stage_state = stage_execution.get(step_id)
@@ -3228,6 +3284,9 @@ def _retry_variables(
             )
             if not operation_completed:
                 continue
+            written_review = _retry_written_review(operation, operation_result, prior_variables, updated)
+            if written_review is not None:
+                updated[written_review[0]] = written_review[1]
             operation_config = (
                 operation.get("config")
                 if isinstance(operation.get("config"), dict)
