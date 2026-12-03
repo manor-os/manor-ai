@@ -104,6 +104,28 @@ async def test_middleware_counts_crash_500s_and_reraises(captured_increments):
 
 
 @pytest.mark.asyncio
+async def test_what_a_request_sets_in_context_ends_with_it(captured_increments):
+    """The API's middleware is plain ASGI; the outermost layer still gives each
+    request its own context, so an in-process caller never inherits what one
+    request set (a locale, an admitted actor) into the next."""
+    import contextvars
+
+    seen = contextvars.ContextVar("seen", default="unset")
+    app = _tiny_app()
+
+    @app.get("/set")
+    async def set_value():
+        before = seen.get()
+        seen.set("set by a request")
+        return {"before": before}
+
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://t") as c:
+        assert (await c.get("/set")).json() == {"before": "unset"}
+        assert (await c.get("/set")).json() == {"before": "unset"}
+    assert seen.get() == "unset"
+
+
+@pytest.mark.asyncio
 async def test_middleware_is_fail_open_when_redis_is_down(monkeypatch):
     """A broken Redis (client factory raising) must not fail the request —
     goes through the REAL _schedule_increment/_increment pair so the
