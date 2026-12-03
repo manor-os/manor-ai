@@ -43,6 +43,7 @@ from packages.core.ai.runtime.manor_actions import (
     runtime_manor_list_conversations,
     runtime_manor_read_conversation_messages,
     runtime_manor_read_memory,
+    runtime_manor_recall,
     runtime_manor_search_conversation_messages,
     runtime_manor_list_integrations,
     runtime_manor_list_notifications,
@@ -77,6 +78,7 @@ from packages.core.ai.runtime.manor_actions import (
     runtime_manor_continue_workspace_draft,
     runtime_manor_start_workspace_draft,
     runtime_manor_toggle_scheduled_job,
+    runtime_manor_update_scheduled_job,
     runtime_manor_unbind_channel,
     runtime_manor_update_order,
     runtime_manor_update_task,
@@ -203,6 +205,13 @@ _ACTIONS: dict[str, list[tuple[str, str]]] = {
             "In a Workspace chat only that Workspace is searched.",
         ),
         (
+            "recall",
+            "Search everything this conversation may read for earlier records in one call: memory "
+            "files, chat history, Knowledge files and recorded decisions, ranked together. Use it "
+            "before saying there is no record. Params: query (2-500 chars), sources? (memory, chat, "
+            "knowledge, decisions), after?, before?, limit? (max 20). Each hit says how to open its source.",
+        ),
+        (
             "read_conversation_messages",
             "Read one conversation's messages. Params: kind, conversation_id, then one of "
             "around_message_id (from a search hit), before, after; limit?.",
@@ -310,7 +319,8 @@ _ACTIONS: dict[str, list[tuple[str, str]]] = {
     "Automations": [
         (
             "create_scheduled_job",
-            "Create a background automation (cron/interval/one-time). Omit params.agent_id to use the calling Agent; to select another Agent, first call list_agents and copy an exact active returned id. Missing, stale, inactive, or unavailable selections fall back to the calling Agent, and a custom Agent cannot select Manor. When enabled, queue an execution Skill; use Agent Initiative instead for proactive Chat delivery",
+            "Create a Workspace automation (cron/interval/one-time); in private Agent/Manor Chat use create_agent_initiative instead. "
+            "Params: name, schedule_kind (cron|every|at), cron_expr or every_seconds or run_at, timezone, payload_message (what each run does). Omit params.agent_id to use the calling Agent; to select another Agent, first call list_agents and copy an exact active returned id. Missing, stale, inactive, or unavailable selections fall back to the calling Agent, and a custom Agent cannot select Manor. When enabled, queue an execution Skill. params.deliver_to says where each run's result goes: here (this conversation), workspace_chat, or a connected channel such as email or telegram; omitted, nobody is messaged. Tell the person only the returned delivery.statement",
         ),
         (
             "list_scheduled_jobs",
@@ -320,6 +330,11 @@ _ACTIONS: dict[str, list[tuple[str, str]]] = {
         ),
         ("cancel_scheduled_job", "Delete a scheduled job"),
         ("toggle_scheduled_job", "Enable or disable a scheduled job"),
+        (
+            "update_scheduled_job",
+            "Change a scheduled job's frequency or instructions, keeping its history. "
+            "Params: job_id, and every_seconds or cron_expr, name, payload_message, timezone.",
+        ),
         ("run_scheduled_job_now", "Force-run a scheduled job immediately"),
     ],
 }
@@ -473,7 +488,9 @@ async def _dispatch_action(
         return await runtime_workspace_composite_action(
             entity_id=entity_id,
             user_id=user_id or "",
-            workspace_id=workspace_id or "",
+            # A user-less run acts only in its envelope's Workspace; a
+            # model-supplied id is never its scope.
+            workspace_id=authorization_workspace_id or "",
             conversation_id=conversation_id or "",
             action=workspace_action,
             params=workspace_params,
@@ -524,6 +541,7 @@ async def _dispatch_action(
                     workspace_id=workspace_id or "",
                     task_id=task_id,
                     runtime_tool_kwargs=runtime_tool_kwargs,
+                    authorization_workspace_id=authorization_workspace_id,
                 )
 
             if action == "assign_task":
@@ -535,6 +553,7 @@ async def _dispatch_action(
                     task_id=task_id,
                     user_id=user_id,
                     runtime_tool_kwargs=runtime_tool_kwargs,
+                    authorization_workspace_id=authorization_workspace_id,
                 )
 
             if action == "add_task_comment":
@@ -544,6 +563,7 @@ async def _dispatch_action(
                     params=params,
                     actor_agent_id=getattr(runtime_envelope, "agent_id", None),
                     user_id=user_id,
+                    authorization_workspace_id=authorization_workspace_id,
                 )
 
             # Documents
@@ -855,6 +875,7 @@ async def _dispatch_action(
                 return await runtime_get_goal_status_action(
                     entity_id=entity_id,
                     params=params,
+                    user_id=user_id,
                 )
 
             if action in {"get_stat_status", "record_stat_assessment", "add_assessed_metrics"}:
@@ -868,6 +889,7 @@ async def _dispatch_action(
                 return await runtime_update_goal_value_action(
                     entity_id=entity_id,
                     params=params,
+                    user_id=user_id,
                 )
 
             if action == "update_workspace_goals":
@@ -972,7 +994,7 @@ async def _dispatch_action(
                     return json.dumps(
                         runtime_skill_descriptor_detail_payload(
                             descriptors or (),
-                            skill_key=skill_key,
+                            skill_id=skill_key,
                         ),
                         default=str,
                     )
@@ -1009,6 +1031,7 @@ async def _dispatch_action(
                     db,
                     skill_id=params.get("skill_id", ""),
                     entity_id=entity_id,
+                    user_id=user_id or None,
                 )
                 return json.dumps({"deleted": deleted})
 
@@ -1073,6 +1096,14 @@ async def _dispatch_action(
                     runtime_kwargs=runtime_tool_kwargs,
                 )
 
+            if action == "update_scheduled_job":
+                return await runtime_manor_update_scheduled_job(
+                    entity_id=entity_id,
+                    user_id=user_id,
+                    workspace_id=authorization_workspace_id,
+                    params=params,
+                    runtime_kwargs=runtime_tool_kwargs,
+                )
             if action == "toggle_scheduled_job":
                 return await runtime_manor_toggle_scheduled_job(
                     entity_id=entity_id,
@@ -1123,6 +1154,17 @@ async def _dispatch_action(
                 return await runtime_manor_read_memory(
                     db, entity_id=entity_id, user_id=user_id, params=params,
                     runtime_envelope=runtime_envelope,
+                )
+
+            if action == "recall":
+                shared_run = bool(task_id or workflow_run_id)
+                return await runtime_manor_recall(
+                    db, entity_id=entity_id, user_id=user_id, params=params,
+                    runtime_envelope=runtime_envelope,
+                    workspace_ids=(getattr(runtime_envelope, "workspace_id", None),) if shared_run else (
+                        workspace_id, authorization_workspace_id, getattr(runtime_envelope, "workspace_id", None),
+                    ),
+                    conversation_id=conversation_id, shared_run=shared_run,
                 )
 
             # Conversations
@@ -1310,10 +1352,10 @@ MANOR_SCHEMA = {
             "App targets/Workflow attachments use configuration drafts; author/run Workflows via dedicated actions. "
             "CRM uses company-scoped client/contact/activity/deal/followup actions. Followups/email activities are records; Ledger links stay in the current Workspace. "
             "Use dedicated actions for ScheduledJobs/Agent Initiatives, never action='workspace'. "
-            "search_documents finds documents by name/text; search_conversation_messages finds chat text; "
+            "search_documents finds documents by name/text; recall searches chat, memory, files, decisions; "
             "generate_file creates artifacts. "
-            "create_agent_initiative is only for private Agent/Manor Chat. "
-            "Workspace recurrence uses create_scheduled_job; ScheduledJobs lack conversational delivery, mute, quiet-hours and Initiative history. "
+            "create_agent_initiative is only for private Agent/Manor Chat and schedules everything there, never ScheduledJobs. "
+            "Workspace recurrence uses create_scheduled_job; results go only to params.deliver_to. "
             "Use exact active params.agent_id from action='list_agents'; omit for the calling Agent."
         ),
         "parameters": {
@@ -1416,7 +1458,7 @@ async def _manor_handler(entity_id: str = "", **kwargs: Any) -> str:
         return _unsupported_action_response(action)
 
     params = _merge_action_params(kwargs)
-    if action == "search_conversation_messages" and kwargs.get("query"):
+    if action in {"search_conversation_messages", "recall"} and kwargs.get("query"):
         params.setdefault("query", kwargs["query"])
     if legacy_create_workspace and not params.get("initial_brief"):
         brief_parts = []

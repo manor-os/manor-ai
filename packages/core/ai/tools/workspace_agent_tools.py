@@ -345,16 +345,6 @@ WORKSPACE_CREATE_TASK_SCHEMA = {
                     "type": "string",
                     "description": "Natural-language description of knowledge the worker should consult.",
                 },
-                "required_capabilities": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": (
-                        "Optional Manor Runtime BusinessCapability ids needed by this task, "
-                        "such as workspace.search, web.safe_search, file.write, "
-                        "sandbox.execute, or automation.manage. Use capability ids, "
-                        "not tool names."
-                    ),
-                },
                 "owner_service_key": {
                     "type": "string",
                     "description": (
@@ -431,14 +421,6 @@ WORKSPACE_UPDATE_TASK_RUNTIME_SCHEMA = {
                 "knowledge_query": {
                     "type": "string",
                     "description": "Knowledge the task should consult.",
-                },
-                "required_capabilities": {
-                    "type": "array",
-                    "items": {"type": "string"},
-                    "description": (
-                        "Additional Manor Runtime BusinessCapability ids needed by this task. "
-                        "Use capability ids, not tool names."
-                    ),
                 },
                 "replace": {
                     "type": "boolean",
@@ -881,6 +863,7 @@ async def _workspace_agent_handler(
         WorkspaceToolAction.ANSWER_TASK_BLOCKER: _answer_task_blocker_handler,
         WorkspaceToolAction.VISUALIZE_LEDGERS: _workspace_visualize_ledgers_handler,
         WorkspaceToolAction.LIST_ATTENTION: _workspace_list_attention_handler,
+        WorkspaceToolAction.LIST_TRACKING: _workspace_list_tracking_handler,
     }
     handler = handlers.get(action)
     if not handler:
@@ -1224,6 +1207,32 @@ async def _workspace_request_strategist_review_handler(
     )
 
 
+async def _workspace_list_tracking_handler(
+    entity_id: str = "",
+    workspace_id: str = "",
+    **kwargs: Any,
+) -> str:
+    """What this Workspace keeps an eye on, how often, and how much it says."""
+    from sqlalchemy import select
+
+    from packages.core.database import async_session
+    from packages.core.models.workspace import Workspace
+    from packages.core.services.workspace_tracking import workspace_tracking
+
+    target = workspace_id or str(kwargs.get("workspace_id") or "")
+    if not target:
+        return _dumps({"error": "workspace_id is required"})
+    async with async_session() as db:
+        workspace = (await db.execute(
+            select(Workspace).where(
+                Workspace.id == target, Workspace.entity_id == entity_id, Workspace.deleted_at.is_(None),
+            )
+        )).scalar_one_or_none()
+        if workspace is None:
+            return _dumps({"error": "workspace not found"})
+        return _dumps(await workspace_tracking(db, workspace))
+
+
 async def _workspace_list_attention_handler(
     entity_id: str = "",
     user_id: str = "",
@@ -1273,6 +1282,7 @@ async def _workspace_get_goal_status_handler(
     return await runtime_get_goal_status_action(
         entity_id=entity_id,
         params=params,
+        user_id=user_id or None,
     )
 
 
@@ -1289,6 +1299,7 @@ async def _workspace_update_goal_value_handler(
     return await runtime_update_goal_value_action(
         entity_id=entity_id,
         params=params,
+        user_id=user_id or None,
     )
 
 

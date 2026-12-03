@@ -111,8 +111,8 @@ CORE_CAPABILITIES: dict[str, BusinessCapability] = {
     "memory.write": BusinessCapability(
         id="memory.write",
         name="Remember",
-        description="Save what the person said to their memory, this Workspace's memory or the organization's.",
-        tool_names=("remember",),
+        description="Save what the person said to memory, and record their verdict on a file.",
+        tool_names=("remember", "review_file"),
         profiles=(
             RuntimeProfile.OWNER_COPILOT,
             RuntimeProfile.AGENT_DELEGATE,
@@ -404,6 +404,7 @@ CORE_CAPABILITIES: dict[str, BusinessCapability] = {
             "query_scheduled_jobs",
             "cancel_scheduled_job",
             "toggle_scheduled_job",
+            "update_scheduled_job",
             "run_scheduled_job_now",
         ),
         profiles=(
@@ -440,6 +441,7 @@ CORE_CAPABILITIES: dict[str, BusinessCapability] = {
             "cancel_workflow_run",
             "resume_workflow_run",
             "retry_workflow_run",
+            "revise_workflow_result",
         ),
         profiles=(
             RuntimeProfile.OWNER_COPILOT,
@@ -473,6 +475,7 @@ CORE_CAPABILITIES: dict[str, BusinessCapability] = {
             "cancel_workflow_run",
             "resume_workflow_run",
             "retry_workflow_run",
+            "revise_workflow_result",
             "import_workflow",
         ),
         profiles=(
@@ -532,6 +535,7 @@ CORE_CAPABILITIES: dict[str, BusinessCapability] = {
             "ws_propose_rule",
             "ws_propose_automation",
             "ws_set_evaluation",
+            "ws_set_planning_policy",
             "ws_set_budget",
             "ws_search_entity_agents",
             "ws_search_blueprints",

@@ -307,7 +307,21 @@ async def _create_post(token: str, args: Dict) -> str:
                 "images": [{"id": u, "altText": alt} for u in urns],
             }
         }
-    return await _api(token, "POST", "posts", body)
+    result = await _api(token, "POST", "posts", body)
+    try:
+        payload = json.loads(result)
+    except (TypeError, json.JSONDecodeError):
+        return result
+    if not isinstance(payload, dict) or not payload.get("created"):
+        return result
+
+    # A 201 receipt confirms LinkedIn accepted the create request, but this
+    # connector does not have an exact-post public readback at this point.
+    # Keep that distinction explicit for publication consumers.
+    payload["provider_receipt"] = True
+    payload["visibility_verified"] = False
+    payload["publish_state"] = "accepted"
+    return json.dumps(payload, ensure_ascii=False)
 
 
 # ── Media upload (image / video / document) ──────────────────────────────
@@ -429,6 +443,15 @@ def _resolve_local_source(src: str) -> tuple[Path, str]:
         raise RuntimeError("Local media requires an Entity filesystem context")
     from packages.core.services.entity_fs import get_entity_root
     from packages.core.services.knowledge_visibility import is_user_visible_path
+
+    from packages.core.services.file_refs import parse_file_reference
+
+    # The platform hands out media as /api/v1/fs/{entity}/{path} URLs; read the same file by its path.
+    reference = parse_file_reference(src)
+    if reference is not None and reference.fs_path and not reference.document_id:
+        if reference.entity_id and reference.entity_id != entity_id:
+            raise RuntimeError("Local media must be a user-visible file inside the Entity filesystem")
+        src = reference.fs_path
 
     root = Path(get_entity_root(entity_id)).resolve()
     candidate = Path(src)

@@ -650,6 +650,20 @@
    "list my ai employees"
   ]
  },
+ "manor_action:list_always_allow": {
+  "terms": [
+   "always allow",
+   "saved always allow",
+   "runs without asking",
+   "standing permission"
+  ],
+  "examples": [
+   "what did I always allow",
+   "show my always allow choices",
+   "which actions run without asking me",
+   "list my always allow permissions"
+  ]
+ },
  "manor_action:list_channel_bindings": {
   "terms": [
    "chat channels",
@@ -1111,6 +1125,49 @@
    "prepare customer workspace delivery"
   ]
  },
+ "manor_action:read_conversation_messages": {
+  "terms": [
+   "chat transcript",
+   "conversation messages",
+   "chat record",
+   "message history"
+  ],
+  "examples": [
+   "read the messages of a conversation",
+   "show the chat transcript",
+   "read messages around a search hit"
+  ]
+ },
+ "manor_action:read_memory": {
+  "terms": [
+   "memory",
+   "remember",
+   "profile card",
+   "preferences",
+   "what you know about me"
+  ],
+  "examples": [
+   "what do you remember about me",
+   "read this Workspace's memory",
+   "show my profile card"
+  ]
+ },
+ "manor_action:recall": {
+  "terms": [
+   "recall",
+   "earlier records",
+   "what we decided",
+   "already decided",
+   "did we decide",
+   "did we discuss",
+   "search everything"
+  ],
+  "examples": [
+   "did we already decide which file to use",
+   "search everything for what we said about the brochure",
+   "find earlier records about this client"
+  ]
+ },
  "manor_action:record_stat_assessment": {
   "terms": [
    "metric value",
@@ -1139,33 +1196,6 @@
    "delete a workspace service",
    "drop service offering",
    "take service out of workspace"
-  ]
- },
- "manor_action:read_conversation_messages": {
-  "terms": [
-   "chat transcript",
-   "conversation messages",
-   "chat record",
-   "message history"
-  ],
-  "examples": [
-   "read the messages of a conversation",
-   "show the chat transcript",
-   "read messages around a search hit"
-  ]
- },
- "manor_action:read_memory": {
-  "terms": [
-   "memory",
-   "remember",
-   "profile card",
-   "preferences",
-   "what you know about me"
-  ],
-  "examples": [
-   "what do you remember about me",
-   "read this Workspace's memory",
-   "show my profile card"
   ]
  },
  "manor_action:rename_document_folder": {
@@ -1283,6 +1313,20 @@
    "start workspace draft in chat",
    "set up workspace for my business",
    "build a workspace from scratch"
+  ]
+ },
+ "manor_action:stop_always_allow": {
+  "terms": [
+   "ask me again",
+   "revoke always allow",
+   "undo always allow",
+   "stop always allowing"
+  ],
+  "examples": [
+   "ask me before sending again",
+   "stop always allowing this action",
+   "undo always allow",
+   "revoke my always allow permission"
   ]
  },
  "manor_action:toggle_scheduled_job": {
@@ -1450,6 +1494,22 @@
    "mark order as shipped",
    "change order fields",
    "edit order details"
+  ]
+ },
+ "manor_action:update_scheduled_job": {
+  "terms": [
+   "change frequency",
+   "more often",
+   "less often",
+   "reschedule job",
+   "change schedule",
+   "check hourly"
+  ],
+  "examples": [
+   "run this scheduled job hourly instead of daily",
+   "run the daily report less often",
+   "change how often this automation runs",
+   "reschedule the recurring job to 9am"
   ]
  },
  "manor_action:update_skill": {
@@ -2223,6 +2283,7 @@
    "internet",
    "google",
    "research",
+   "online research",
    "scrape",
    "crawl",
    "news",
@@ -2384,7 +2445,9 @@
    "qr login",
    "group chat",
    "chinese messaging",
-   "contacts"
+   "contacts",
+   "wechat",
+   "chat message"
   ],
   "examples": [
    "send wechat message to group",
@@ -2448,6 +2511,7 @@
   ]
  },
  "tool:ai_edit_workflow": {
+  "category": "workflows",
   "terms": [
    "modify workflow",
    "change flow",
@@ -2464,6 +2528,7 @@
   ]
  },
  "tool:align_subtitles": {
+  "category": "media",
   "terms": [
    "captions",
    "srt",
@@ -2481,6 +2546,7 @@
   ]
  },
  "tool:analyze_audio": {
+  "category": "media",
   "terms": [
    "loudness",
    "lufs",
@@ -2499,6 +2565,7 @@
   ]
  },
  "tool:analyze_music_structure": {
+  "category": "media",
   "terms": [
    "tempo",
    "bpm",
@@ -2516,25 +2583,8 @@
    "find the best 30 second window of the song"
   ]
  },
- "tool:listen_to_audio": {
-  "terms": [
-   "listen to song",
-   "singer gender",
-   "instruments",
-   "genre",
-   "mood",
-   "emotion",
-   "vocals",
-   "describe audio"
-  ],
-  "examples": [
-   "listen to this song and tell me who is singing",
-   "what instruments and mood does this track have",
-   "describe the voices and tone in this recording",
-   "understand a song before planning its music video"
-  ]
- },
  "tool:archive_file_collection": {
+  "category": "files",
   "terms": [
    "backup media",
    "archive videos",
@@ -2550,6 +2600,7 @@
   ]
  },
  "tool:bash": {
+  "category": "code",
   "terms": [
    "terminal",
    "shell",
@@ -2569,6 +2620,7 @@
   ]
  },
  "tool:browse_web": {
+  "category": "web",
   "terms": [
    "scrape",
    "website",
@@ -2587,6 +2639,7 @@
   ]
  },
  "tool:build_narration_timeline": {
+  "category": "media",
   "terms": [
    "voiceover",
    "subtitles",
@@ -2604,6 +2657,7 @@
   ]
  },
  "tool:call_tool": {
+  "category": "platform",
   "terms": [
    "invoke",
    "execute loaded tool",
@@ -2618,6 +2672,7 @@
   ]
  },
  "tool:cancel_scheduled_job": {
+  "category": "schedules",
   "terms": [
    "stop job",
    "remove schedule",
@@ -2632,6 +2687,7 @@
   ]
  },
  "tool:cancel_workflow_run": {
+  "category": "workflows",
   "terms": [
    "stop workflow",
    "abort run",
@@ -2646,6 +2702,7 @@
   ]
  },
  "tool:code": {
+  "category": "code",
   "terms": [
    "dashboard module",
    "widget code",
@@ -2659,6 +2716,7 @@
   ]
  },
  "tool:code_project": {
+  "category": "code",
   "terms": [
    "website",
    "web app",
@@ -2678,41 +2736,23 @@
    "write files to my app project"
   ]
  },
- "tool:compose_creative_dub": {
+ "tool:collect_workspace_stats": {
+  "category": "records",
   "terms": [
-   "dubbing",
-   "translate video",
-   "voiceover translation",
-   "localize video",
-   "foreign language narration",
-   "burn subtitles"
+   "collect metrics",
+   "refresh workspace statistics",
+   "run stat collectors",
+   "gather current measurements"
   ],
   "examples": [
-   "dub video into another language",
-   "replace video audio with translated narration",
-   "localize video with subtitles",
-   "translate video voice to spanish"
-  ]
- },
- "tool:compose_creative_publication": {
-  "terms": [
-   "slides",
-   "presentation",
-   "deck",
-   "pptx",
-   "pdf",
-   "brochure",
-   "ebook",
-   "illustrated"
-  ],
-  "examples": [
-   "create illustrated presentation with pdf",
-   "make slide deck with speaker notes",
-   "compose pptx and pdf from pages",
-   "build illustrated booklet from content"
+   "collect the configured workspace metrics",
+   "refresh all current statistics",
+   "run the native collectors for these stats",
+   "gather latest measurements for this workspace"
   ]
  },
  "tool:compose_creative_deck": {
+  "category": "media",
   "terms": [
    "slides",
    "presentation",
@@ -2732,7 +2772,60 @@
    "compose slides with charts timeline and process"
   ]
  },
+ "tool:compose_creative_dub": {
+  "category": "media",
+  "terms": [
+   "dubbing",
+   "translate video",
+   "voiceover translation",
+   "localize video",
+   "foreign language narration",
+   "burn subtitles"
+  ],
+  "examples": [
+   "dub video into another language",
+   "replace video audio with translated narration",
+   "localize video with subtitles",
+   "translate video voice to spanish"
+  ]
+ },
+ "tool:compose_creative_publication": {
+  "category": "media",
+  "terms": [
+   "slides",
+   "presentation",
+   "deck",
+   "pptx",
+   "pdf",
+   "brochure",
+   "ebook",
+   "illustrated"
+  ],
+  "examples": [
+   "create illustrated presentation with pdf",
+   "make slide deck with speaker notes",
+   "compose pptx and pdf from pages",
+   "build illustrated booklet from content"
+  ]
+ },
+ "tool:compose_creative_video": {
+  "category": "media",
+  "terms": [
+   "narrated video",
+   "episode video",
+   "video series",
+   "slideshow video",
+   "explainer video",
+   "scene pictures to video"
+  ],
+  "examples": [
+   "make a narrated video from scene images",
+   "compose an episode video with narration and subtitles",
+   "turn pictures and voiceover into an mp4"
+  ]
+ },
  "tool:compose_video_timeline": {
+  "category": "media",
   "terms": [
    "render video",
    "mix audio",
@@ -2749,7 +2842,23 @@
    "compose video from timeline json"
   ]
  },
+ "tool:configure_workspace_stat": {
+  "category": "records",
+  "terms": [
+   "create metric",
+   "configure statistic",
+   "metric collector",
+   "reporting measure"
+  ],
+  "examples": [
+   "create a workspace metric for post views",
+   "configure a statistic collector",
+   "add a reporting measure with a collection cadence",
+   "define a metric that tracks public post likes"
+  ]
+ },
  "tool:create_agent_initiative": {
+  "category": "schedules",
   "terms": [
    "reminder",
    "notify me",
@@ -2772,13 +2881,16 @@
   ]
  },
  "tool:create_goal": {
+  "category": "tasks",
   "terms": [
    "objective",
    "okr",
    "kpi",
    "target",
    "long term goal",
-   "metric tracking"
+   "metric tracking",
+   "quarterly goal",
+   "q4 goal"
   ],
   "examples": [
    "create goal 10k followers by october",
@@ -2788,6 +2900,7 @@
   ]
  },
  "tool:create_scheduled_job": {
+  "category": "schedules",
   "terms": [
    "cron",
    "recurring",
@@ -2813,6 +2926,7 @@
   ]
  },
  "tool:create_skill": {
+  "category": "skills_agents",
   "terms": [
    "new skill",
    "make skill",
@@ -2828,6 +2942,7 @@
   ]
  },
  "tool:create_task": {
+  "category": "tasks",
   "terms": [
    "todo",
    "to-do",
@@ -2847,6 +2962,7 @@
   ]
  },
  "tool:create_workflow": {
+  "category": "workflows",
   "terms": [
    "automation",
    "flow",
@@ -2868,6 +2984,7 @@
   ]
  },
  "tool:dashboard_submit_module": {
+  "category": "platform",
   "terms": [
    "dashboard widgets",
    "custom dashboard",
@@ -2883,6 +3000,7 @@
   ]
  },
  "tool:delegate_to_agent": {
+  "category": "skills_agents",
   "terms": [
    "subagent",
    "assign task",
@@ -2902,6 +3020,7 @@
   ]
  },
  "tool:delete_agent_initiative": {
+  "category": "schedules",
   "terms": [
    "remove reminder",
    "cancel alert",
@@ -2919,6 +3038,7 @@
   ]
  },
  "tool:delete_file": {
+  "category": "files",
   "terms": [
    "remove file",
    "rm",
@@ -2935,6 +3055,7 @@
   ]
  },
  "tool:delete_skill": {
+  "category": "skills_agents",
   "terms": [
    "remove skill",
    "uninstall skill",
@@ -2948,6 +3069,7 @@
   ]
  },
  "tool:delete_workflow": {
+  "category": "workflows",
   "terms": [
    "remove workflow",
    "drop flow",
@@ -2962,7 +3084,23 @@
    "delete workflow and its deployments"
   ]
  },
+ "tool:delete_workspace_stats": {
+  "category": "records",
+  "terms": [
+   "delete metrics",
+   "remove statistics",
+   "wipe tracking data",
+   "clear recorded counts"
+  ],
+  "examples": [
+   "delete the stats of a removed project",
+   "remove every statistic for this campaign",
+   "wipe the tracking data under this key prefix",
+   "clear all counts recorded for a deleted project"
+  ]
+ },
  "tool:deploy_workflow": {
+  "category": "workflows",
   "terms": [
    "publish",
    "activate",
@@ -2979,7 +3117,23 @@
    "activate workflow for workspace"
   ]
  },
+ "tool:derive_image_aspect": {
+  "category": "media",
+  "terms": [
+   "centre crop",
+   "change aspect ratio",
+   "16:9 thumbnail",
+   "landscape thumbnail"
+  ],
+  "examples": [
+   "crop a portrait cover to 16:9",
+   "make a 9:16 cover into a landscape thumbnail",
+   "derive another aspect ratio from a cover",
+   "centre crop to 4:5"
+  ]
+ },
  "tool:draft_skill": {
+  "category": "skills_agents",
   "terms": [
    "skill questions",
    "skill planning",
@@ -2993,7 +3147,23 @@
    "what do I need to create skill"
   ]
  },
+ "tool:expand_schedule_occurrences": {
+  "category": "schedules",
+  "terms": [
+   "cron preview",
+   "recurrence dates",
+   "schedule instances",
+   "recurrence occurrences"
+  ],
+  "examples": [
+   "preview the next cron occurrences",
+   "expand this recurring schedule into dates",
+   "show the dates this recurrence falls on",
+   "expand cron occurrences between two dates"
+  ]
+ },
  "tool:extract_data": {
+  "category": "files",
   "terms": [
    "parse text",
    "json extraction",
@@ -3010,6 +3180,7 @@
   ]
  },
  "tool:find_team_members": {
+  "category": "skills_agents",
   "terms": [
    "colleague",
    "teammate",
@@ -3020,7 +3191,10 @@
    "directory",
    "people",
    "last login",
-   "logged in"
+   "logged in",
+   "team",
+   "who is responsible",
+   "owner"
   ],
   "examples": [
    "find teammate by name or email",
@@ -3030,6 +3204,7 @@
   ]
  },
  "tool:generate_file": {
+  "category": "files",
   "terms": [
    "create image",
    "create video",
@@ -3051,6 +3226,7 @@
   ]
  },
  "tool:generate_image": {
+  "category": "media",
   "terms": [
    "picture",
    "illustration",
@@ -3060,7 +3236,10 @@
    "dall-e",
    "midjourney",
    "draw",
-   "photo"
+   "photo",
+   "cover image",
+   "article image",
+   "banner"
   ],
   "examples": [
    "generate image from prompt",
@@ -3070,6 +3249,7 @@
   ]
  },
  "tool:generate_video": {
+  "category": "media",
   "terms": [
    "text to video",
    "ai video",
@@ -3090,6 +3270,7 @@
   ]
  },
  "tool:get_agent_initiative": {
+  "category": "schedules",
   "terms": [
    "proactive rule",
    "agent rule",
@@ -3106,6 +3287,7 @@
   ]
  },
  "tool:get_current_time": {
+  "category": "platform",
   "terms": [
    "now",
    "today's date",
@@ -3124,6 +3306,7 @@
   ]
  },
  "tool:get_entity_info": {
+  "category": "platform",
   "terms": [
    "company info",
    "organization name",
@@ -3139,6 +3322,7 @@
   ]
  },
  "tool:get_goal_status": {
+  "category": "tasks",
   "terms": [
    "kpi",
    "progress",
@@ -3156,6 +3340,7 @@
   ]
  },
  "tool:get_skill_details": {
+  "category": "skills_agents",
   "terms": [
    "skill info",
    "skill description",
@@ -3169,6 +3354,7 @@
   ]
  },
  "tool:get_task_details": {
+  "category": "tasks",
   "terms": [
    "task status",
    "task logs",
@@ -3183,6 +3369,7 @@
   ]
  },
  "tool:get_workflow": {
+  "category": "workflows",
   "terms": [
    "flow definition",
    "automation graph",
@@ -3200,6 +3387,7 @@
   ]
  },
  "tool:get_workflow_run": {
+  "category": "workflows",
   "terms": [
    "run details",
    "flow result",
@@ -3216,6 +3404,7 @@
   ]
  },
  "tool:glob_files": {
+  "category": "files",
   "terms": [
    "find files",
    "list files",
@@ -3231,6 +3420,7 @@
   ]
  },
  "tool:grep_files": {
+  "category": "files",
   "terms": [
    "regex",
    "find text in files",
@@ -3247,6 +3437,7 @@
   ]
  },
  "tool:import_free_music": {
+  "category": "media",
   "terms": [
    "royalty free",
    "background music",
@@ -3263,6 +3454,7 @@
   ]
  },
  "tool:import_workflow": {
+  "category": "workflows",
   "terms": [
    "n8n",
    "dify",
@@ -3280,6 +3472,7 @@
   ]
  },
  "tool:inspect_file_engine": {
+  "category": "files",
   "terms": [
    "supported formats",
    "docx pptx xlsx",
@@ -3295,6 +3488,7 @@
   ]
  },
  "tool:inspect_narration_recovery": {
+  "category": "media",
   "terms": [
    "tts retry",
    "voiceover segments",
@@ -3310,6 +3504,7 @@
   ]
  },
  "tool:interact_with_page": {
+  "category": "web",
   "terms": [
    "click button",
    "type into field",
@@ -3326,6 +3521,7 @@
   ]
  },
  "tool:invoke_skill": {
+  "category": "skills_agents",
   "terms": [
    "execute skill",
    "use skill",
@@ -3340,6 +3536,7 @@
   ]
  },
  "tool:list_agent_files": {
+  "category": "files",
   "terms": [
    "agent instructions",
    "agent definition",
@@ -3355,6 +3552,7 @@
   ]
  },
  "tool:list_agent_initiative_runs": {
+  "category": "schedules",
   "terms": [
    "initiative history",
    "check log",
@@ -3371,6 +3569,7 @@
   ]
  },
  "tool:list_agent_initiatives": {
+  "category": "schedules",
   "terms": [
    "proactive",
    "autonomous rules",
@@ -3390,6 +3589,7 @@
   ]
  },
  "tool:list_documents": {
+  "category": "files",
   "terms": [
    "files",
    "uploads",
@@ -3407,6 +3607,7 @@
   ]
  },
  "tool:list_files": {
+  "category": "files",
   "terms": [
    "directory",
    "folder contents",
@@ -3423,6 +3624,7 @@
   ]
  },
  "tool:list_scheduled_jobs": {
+  "category": "schedules",
   "terms": [
    "cron",
    "recurring automation",
@@ -3437,6 +3639,7 @@
   ]
  },
  "tool:list_skills": {
+  "category": "skills_agents",
   "terms": [
    "playbooks",
    "abilities",
@@ -3452,6 +3655,7 @@
   ]
  },
  "tool:list_workflow_definitions": {
+  "category": "workflows",
   "terms": [
    "automations",
    "workflow drafts",
@@ -3467,6 +3671,7 @@
   ]
  },
  "tool:list_workflow_runs": {
+  "category": "workflows",
   "terms": [
    "run history",
    "executions",
@@ -3484,6 +3689,7 @@
   ]
  },
  "tool:list_workflows": {
+  "category": "workflows",
   "terms": [
    "automations",
    "flows",
@@ -3500,6 +3706,7 @@
   ]
  },
  "tool:list_workspace_flows": {
+  "category": "workflows",
   "terms": [
    "workflows installed",
    "user flows",
@@ -3514,7 +3721,27 @@
    "find flow by name"
   ]
  },
+ "tool:listen_to_audio": {
+  "category": "media",
+  "terms": [
+   "listen to song",
+   "singer gender",
+   "instruments",
+   "genre",
+   "mood",
+   "emotion",
+   "vocals",
+   "describe audio"
+  ],
+  "examples": [
+   "listen to this song and tell me who is singing",
+   "what instruments and mood does this track have",
+   "describe the voices and tone in this recording",
+   "understand a song before planning its music video"
+  ]
+ },
  "tool:manor": {
+  "category": "platform",
   "terms": [
    "manor platform",
    "platform actions",
@@ -3530,7 +3757,23 @@
    "search manor platform actions"
   ]
  },
+ "tool:measure_media_audio_alignment": {
+  "category": "media",
+  "terms": [
+   "audio offset",
+   "soundtrack sync",
+   "align audio tracks",
+   "subtitle timing offset"
+  ],
+  "examples": [
+   "measure the audio offset between two media documents",
+   "find the soundtrack sync difference for subtitle timing",
+   "align the reference audio with the edited video",
+   "calculate a local audio timing offset"
+  ]
+ },
  "tool:merge_videos": {
+  "category": "media",
   "terms": [
    "concatenate videos",
    "combine clips",
@@ -3547,6 +3790,7 @@
   ]
  },
  "tool:mute_agent_initiative": {
+  "category": "schedules",
   "terms": [
    "silence",
    "quiet",
@@ -3563,6 +3807,7 @@
   ]
  },
  "tool:normalize_audio_loudness": {
+  "category": "media",
   "terms": [
    "lufs",
    "volume",
@@ -3581,6 +3826,7 @@
   ]
  },
  "tool:notify_user": {
+  "category": "tasks",
   "terms": [
    "alert",
    "ping",
@@ -3597,6 +3843,7 @@
   ]
  },
  "tool:patch_file": {
+  "category": "files",
   "terms": [
    "edit file",
    "modify document",
@@ -3612,6 +3859,7 @@
   ]
  },
  "tool:pause_agent_initiative": {
+  "category": "schedules",
   "terms": [
    "stop proactive",
    "disable rule",
@@ -3627,6 +3875,7 @@
   ]
  },
  "tool:plan_video_segments": {
+  "category": "media",
   "terms": [
    "clip length",
    "video length",
@@ -3642,6 +3891,7 @@
   ]
  },
  "tool:prepare_creative_studio": {
+  "category": "media",
   "terms": [
    "creative brief",
    "production run",
@@ -3657,6 +3907,7 @@
   ]
  },
  "tool:prepare_narration_timeline": {
+  "category": "media",
   "terms": [
    "voiceover",
    "tts timing",
@@ -3673,6 +3924,7 @@
   ]
  },
  "tool:prepare_recording": {
+  "category": "media",
   "terms": [
    "narrated video",
    "transcript snapshot",
@@ -3689,6 +3941,7 @@
   ]
  },
  "tool:probe_media": {
+  "category": "media",
   "terms": [
    "ffprobe",
    "video duration",
@@ -3706,6 +3959,7 @@
   ]
  },
  "tool:provision_agent": {
+  "category": "skills_agents",
   "terms": [
    "create agent",
    "new agent",
@@ -3722,6 +3976,7 @@
   ]
  },
  "tool:publish_site": {
+  "category": "platform",
   "terms": [
    "deploy website",
    "host site",
@@ -3739,6 +3994,7 @@
   ]
  },
  "tool:query_agent_capabilities": {
+  "category": "skills_agents",
   "terms": [
    "what can you do",
    "available tools",
@@ -3755,6 +4011,7 @@
   ]
  },
  "tool:query_entity_agents": {
+  "category": "skills_agents",
   "terms": [
    "list agents",
    "find agents",
@@ -3771,6 +4028,7 @@
   ]
  },
  "tool:query_ledger": {
+  "category": "records",
   "terms": [
    "revenue",
    "expenses",
@@ -3789,6 +4047,7 @@
   ]
  },
  "tool:query_scheduled_jobs": {
+  "category": "schedules",
   "terms": [
    "cron",
    "recurring job",
@@ -3805,7 +4064,38 @@
    "which scheduled jobs failed last run"
   ]
  },
+ "tool:query_workflow_projects": {
+  "category": "workflows",
+  "terms": [
+   "workflow project list",
+   "project execution status",
+   "workflow run receipts",
+   "project state"
+  ],
+  "examples": [
+   "list workflow projects in this workspace",
+   "show the execution status of workflow projects",
+   "find workflow project receipts and current state",
+   "query projects of this workflow type"
+  ]
+ },
+ "tool:query_workspace_stat_observations": {
+  "category": "records",
+  "terms": [
+   "metric observations",
+   "statistics report",
+   "compare measurements",
+   "reporting window"
+  ],
+  "examples": [
+   "compare workspace metric observations this week",
+   "show statistics for a reporting window",
+   "query the measurements collected for these stats",
+   "report how the configured metrics changed"
+  ]
+ },
  "tool:read_agent_file": {
+  "category": "files",
   "terms": [
    "persona",
    "instructions",
@@ -3823,6 +4113,7 @@
   ]
  },
  "tool:read_content_ledger": {
+  "category": "records",
   "terms": [
    "content history",
    "published posts log",
@@ -3833,10 +4124,11 @@
    "read content ledger history",
    "show past published content records",
    "read append only content history",
-   "content calendar history log"
+   "editorial history log"
   ]
  },
  "tool:read_file": {
+  "category": "files",
   "terms": [
    "open file",
    "view file",
@@ -3853,6 +4145,7 @@
   ]
  },
  "tool:read_finance_ledger": {
+  "category": "records",
   "terms": [
    "accounting entries",
    "bookkeeping",
@@ -3868,6 +4161,7 @@
   ]
  },
  "tool:read_recruiting_ledger": {
+  "category": "records",
   "terms": [
    "hiring",
    "candidates",
@@ -3884,6 +4178,7 @@
   ]
  },
  "tool:read_relationship_ledger": {
+  "category": "records",
   "terms": [
    "crm interactions",
    "contact history",
@@ -3898,6 +4193,7 @@
   ]
  },
  "tool:read_youtube_public_metrics": {
+  "category": "records",
   "terms": [
    "views",
    "likes",
@@ -3915,8 +4211,9 @@
   ]
  },
  "tool:record_content_ledger": {
+  "category": "records",
   "terms": [
-   "content calendar",
+   "editorial schedule",
    "dedupe content",
    "published content log",
    "avoid duplicate posts",
@@ -3931,6 +4228,7 @@
   ]
  },
  "tool:record_finance_ledger": {
+  "category": "records",
   "terms": [
    "accounting",
    "bookkeeping",
@@ -3949,6 +4247,7 @@
   ]
  },
  "tool:record_recruiting_ledger": {
+  "category": "records",
   "terms": [
    "hiring",
    "applicant",
@@ -3968,6 +4267,7 @@
   ]
  },
  "tool:record_relationship_ledger": {
+  "category": "records",
   "terms": [
    "crm",
    "contact",
@@ -3984,7 +4284,23 @@
    "add relationship event for vendor"
   ]
  },
+ "tool:record_workspace_stat_observations": {
+  "category": "records",
+  "terms": [
+   "record metric values",
+   "write measured counts",
+   "save statistic readings",
+   "store api metrics"
+  ],
+  "examples": [
+   "record the view counts a workflow just measured",
+   "write these measured values to workspace stats",
+   "save readings from an API on manual statistics",
+   "store measured counts without an agent assessment"
+  ]
+ },
  "tool:record_youtube_publication": {
+  "category": "records",
   "terms": [
    "youtube upload",
    "published video",
@@ -4000,6 +4316,7 @@
   ]
  },
  "tool:render_frame_samples": {
+  "category": "media",
   "terms": [
    "screenshots",
    "thumbnails",
@@ -4016,6 +4333,7 @@
   ]
  },
  "tool:render_recording": {
+  "category": "media",
   "terms": [
    "screen recording",
    "shorts",
@@ -4033,6 +4351,7 @@
   ]
  },
  "tool:render_response_surface": {
+  "category": "platform",
   "terms": [
    "interactive widget",
    "chart",
@@ -4053,6 +4372,7 @@
   ]
  },
  "tool:replace_file": {
+  "category": "files",
   "terms": [
    "overwrite",
    "swap file",
@@ -4067,13 +4387,16 @@
   ]
  },
  "tool:remember": {
+  "category": "tasks",
   "terms": [
    "remember",
    "save to memory",
    "note this",
    "from now on",
    "keep in mind",
-   "forget that"
+   "forget that",
+   "always show me drafts first",
+   "check with me before sending"
   ],
   "examples": [
    "remember that I prefer replies in Chinese",
@@ -4081,7 +4404,23 @@
    "don't remember that"
   ]
  },
+ "tool:review_file": {
+  "category": "files",
+  "terms": [
+   "approve this file",
+   "reject this file",
+   "failed review",
+   "this is the final",
+   "use this version"
+  ],
+  "examples": [
+   "this cut failed QA, the logo is wrong",
+   "the browser-compatible version is the final one",
+   "reject that draft, the numbers are wrong"
+  ]
+ },
  "tool:request_input": {
+  "category": "tasks",
   "terms": [
    "ask user",
    "clarifying question",
@@ -4098,7 +4437,23 @@
    "ask human to review file"
   ]
  },
+ "tool:resolve_platform_routes": {
+  "category": "platform",
+  "terms": [
+   "integration or chrome",
+   "publishing route",
+   "connected integration",
+   "platform connection",
+   "prefer api"
+  ],
+  "examples": [
+   "should this post use the youtube integration or chrome",
+   "is the instagram integration connected before publishing",
+   "pick the publishing route for tiktok"
+  ]
+ },
  "tool:resume_agent_initiative": {
+  "category": "schedules",
   "terms": [
    "unpause rule",
    "restart proactive check",
@@ -4113,6 +4468,7 @@
   ]
  },
  "tool:resume_workflow_run": {
+  "category": "workflows",
   "terms": [
    "continue",
    "unpause",
@@ -4129,6 +4485,7 @@
   ]
  },
  "tool:retry_workflow_run": {
+  "category": "workflows",
   "terms": [
    "retry failed run",
    "continue failed workflow",
@@ -4142,7 +4499,23 @@
    "continue a failed run with a file that already exists"
   ]
  },
+ "tool:revise_workflow_result": {
+  "category": "workflows",
+  "terms": [
+   "request changes",
+   "change the finished video",
+   "new version of the result",
+   "revise result",
+   "make another version"
+  ],
+  "examples": [
+   "change the finished video so the intro is shorter",
+   "make a new version of this result with my notes",
+   "request changes to the finished run's output"
+  ]
+ },
  "tool:run_agent_initiative_now": {
+  "category": "schedules",
   "terms": [
    "trigger",
    "fire",
@@ -4158,6 +4531,7 @@
   ]
  },
  "tool:run_scheduled_job_now": {
+  "category": "schedules",
   "terms": [
    "trigger",
    "execute now",
@@ -4173,6 +4547,7 @@
   ]
  },
  "tool:run_workflow": {
+  "category": "workflows",
   "terms": [
    "execute workflow",
    "trigger workflow",
@@ -4188,6 +4563,7 @@
   ]
  },
  "tool:sandbox": {
+  "category": "code",
   "terms": [
    "code execution",
    "run python",
@@ -4205,6 +4581,7 @@
   ]
  },
  "tool:search_documents": {
+  "category": "files",
   "terms": [
    "files",
    "knowledge base",
@@ -4212,7 +4589,10 @@
    "my files",
    "find file",
    "pdf",
-   "spreadsheet"
+   "spreadsheet",
+   "export",
+   "uploaded file",
+   "csv"
   ],
   "examples": [
    "find uploaded pdf files in knowledge",
@@ -4222,6 +4602,7 @@
   ]
  },
  "tool:search_free_music": {
+  "category": "media",
   "terms": [
    "background music",
    "royalty free",
@@ -4241,6 +4622,7 @@
   ]
  },
  "tool:search_tasks": {
+  "category": "tasks",
   "terms": [
    "todo",
    "to-do",
@@ -4257,6 +4639,7 @@
   ]
  },
  "tool:search_tools": {
+  "category": "platform",
   "terms": [
    "find tool",
    "discover",
@@ -4274,6 +4657,7 @@
   ]
  },
  "tool:start_workspace_flow": {
+  "category": "workflows",
   "terms": [
    "run flow",
    "launch flow",
@@ -4289,6 +4673,7 @@
   ]
  },
  "tool:still_to_video": {
+  "category": "media",
   "terms": [
    "image to video",
    "ken burns",
@@ -4304,21 +4689,25 @@
    "image to mp4 with duration"
   ]
  },
- "tool:derive_image_aspect": {
+ "tool:apply_demo_effects": {
+  "category": "media",
   "terms": [
-   "centre crop",
-   "change aspect ratio",
-   "16:9 thumbnail",
-   "landscape thumbnail"
+   "demo recording",
+   "screen recording",
+   "auto zoom",
+   "click sound",
+   "callout box",
+   "speed up idle"
   ],
   "examples": [
-   "crop a portrait cover to 16:9",
-   "make a 9:16 cover into a landscape thumbnail",
-   "derive another aspect ratio from a cover",
-   "centre crop to 4:5"
+   "zoom into the clicks of a screen recording",
+   "add click sounds to a demo video",
+   "speed up the idle parts of a browser recording",
+   "add callout boxes to a demo recording"
   ]
  },
  "tool:take_screenshot": {
+  "category": "web",
   "terms": [
    "capture page",
    "screen capture",
@@ -4335,6 +4724,7 @@
   ]
  },
  "tool:test_workflow": {
+  "category": "workflows",
   "terms": [
    "dry run",
    "try workflow",
@@ -4350,6 +4740,7 @@
   ]
  },
  "tool:test_workflow_node": {
+  "category": "workflows",
   "terms": [
    "debug step",
    "try node",
@@ -4365,6 +4756,7 @@
   ]
  },
  "tool:toggle_scheduled_job": {
+  "category": "schedules",
   "terms": [
    "pause",
    "turn off",
@@ -4381,6 +4773,7 @@
   ]
  },
  "tool:transcribe_audio": {
+  "category": "media",
   "terms": [
    "speech to text",
    "whisper",
@@ -4399,6 +4792,7 @@
   ]
  },
  "tool:transcribe_video": {
+  "category": "media",
   "terms": [
    "speech to text",
    "stt",
@@ -4416,6 +4810,7 @@
   ]
  },
  "tool:unmute_agent_initiative": {
+  "category": "schedules",
   "terms": [
    "resume",
    "unpause",
@@ -4431,6 +4826,7 @@
   ]
  },
  "tool:update_agent_initiative": {
+  "category": "schedules",
   "terms": [
    "edit proactive rule",
    "change reminder",
@@ -4446,6 +4842,7 @@
   ]
  },
  "tool:update_goal_value": {
+  "category": "tasks",
   "terms": [
    "kpi",
    "okr",
@@ -4462,7 +4859,25 @@
    "set current value of okr"
   ]
  },
+ "tool:update_scheduled_job": {
+  "category": "schedules",
+  "terms": [
+   "change frequency",
+   "more often",
+   "less often",
+   "reschedule job",
+   "change schedule",
+   "check hourly"
+  ],
+  "examples": [
+   "run this scheduled job hourly instead of daily",
+   "run the daily report less often",
+   "change how often this automation runs",
+   "reschedule the recurring job to 9am"
+  ]
+ },
  "tool:update_skill": {
+  "category": "skills_agents",
   "terms": [
    "edit skill",
    "modify skill",
@@ -4478,6 +4893,7 @@
   ]
  },
  "tool:update_task": {
+  "category": "tasks",
   "terms": [
    "edit task",
    "change task",
@@ -4494,6 +4910,7 @@
   ]
  },
  "tool:update_workflow": {
+  "category": "workflows",
   "terms": [
    "edit workflow",
    "modify automation",
@@ -4509,6 +4926,7 @@
   ]
  },
  "tool:validate_subtitles": {
+  "category": "media",
   "terms": [
    "srt",
    "vtt",
@@ -4525,6 +4943,7 @@
   ]
  },
  "tool:validate_workflow": {
+  "category": "workflows",
   "terms": [
    "lint",
    "check graph",
@@ -4540,6 +4959,7 @@
   ]
  },
  "tool:verify_creative_studio": {
+  "category": "media",
   "terms": [
    "qa",
    "quality check",
@@ -4557,6 +4977,7 @@
   ]
  },
  "tool:verify_file_collection": {
+  "category": "files",
   "terms": [
    "deliverables",
    "delivery check",
@@ -4572,7 +4993,23 @@
    "validate output file set"
   ]
  },
+ "tool:verify_media_sources": {
+  "category": "media",
+  "terms": [
+   "source audio verification",
+   "video soundtrack proof",
+   "media provenance",
+   "audio source match"
+  ],
+  "examples": [
+   "verify that the final video soundtrack matches its source audio",
+   "check media provenance for the completed video",
+   "prove the video audio comes from the declared source span",
+   "validate the final video hash and source audio alignment"
+  ]
+ },
  "tool:video_edit": {
+  "category": "media",
   "terms": [
    "video editor",
    "promo",
@@ -4592,6 +5029,7 @@
   ]
  },
  "tool:wait_media_jobs": {
+  "category": "media",
   "terms": [
    "video status",
    "generation progress",
@@ -4608,6 +5046,7 @@
   ]
  },
  "tool:weather_search": {
+  "category": "web",
   "terms": [
    "forecast",
    "temperature",
@@ -4624,6 +5063,7 @@
   ]
  },
  "tool:web_event_search": {
+  "category": "web",
   "terms": [
    "conferences",
    "meetups",
@@ -4640,6 +5080,7 @@
   ]
  },
  "tool:web_fetch": {
+  "category": "web",
   "terms": [
    "scrape",
    "download page",
@@ -4658,6 +5099,7 @@
   ]
  },
  "tool:web_search": {
+  "category": "web",
   "terms": [
    "google",
    "internet search",
@@ -4675,6 +5117,7 @@
   ]
  },
  "tool:workspace_create_task": {
+  "category": "tasks",
   "terms": [
    "ticket",
    "support ticket",
@@ -4693,6 +5136,7 @@
   ]
  },
  "tool:workspace_search": {
+  "category": "platform",
   "terms": [
    "find in workspace",
    "goals",
@@ -4709,6 +5153,7 @@
   ]
  },
  "tool:write_agent_file": {
+  "category": "files",
   "terms": [
    "agent memory",
    "persona",
@@ -4726,7 +5171,62 @@
    "change how my agent behaves"
   ]
  },
+ "tool:ws_accept_app_view": {
+  "category": "workspace_builder",
+  "terms": [
+   "accept app design",
+   "app page candidate",
+   "approve app page design"
+  ],
+  "examples": [
+   "accept the app page candidate",
+   "accept the designed workspace app page",
+   "approve the app designer candidate page"
+  ]
+ },
+ "tool:ws_accept_parts": {
+  "category": "workspace_builder",
+  "terms": [
+   "accept part designs",
+   "accept designer candidates",
+   "accept workspace parts"
+  ],
+  "examples": [
+   "accept the app candidate",
+   "accept the designed workspace parts",
+   "accept the part designers' candidates"
+  ]
+ },
+ "tool:ws_apply_blueprint": {
+  "category": "workspace_builder",
+  "terms": [
+   "use template",
+   "install blueprint into draft",
+   "start from blueprint",
+   "customize template"
+  ],
+  "examples": [
+   "apply blueprint to workspace draft",
+   "fill the draft from the chosen template",
+   "start the workspace draft from a blueprint"
+  ]
+ },
+ "tool:ws_ask_user": {
+  "category": "workspace_builder",
+  "terms": [
+   "follow-up question",
+   "suggested answers",
+   "recommended answer",
+   "clarifying question"
+  ],
+  "examples": [
+   "ask a follow-up question while drafting a workspace",
+   "offer suggested answers in workspace setup",
+   "clarifying question with recommended answer for new workspace"
+  ]
+ },
  "tool:ws_assign_staff": {
+  "category": "workspace_builder",
   "terms": [
    "add team member",
    "assign employee",
@@ -4742,6 +5242,7 @@
   ]
  },
  "tool:ws_attach_knowledge": {
+  "category": "workspace_builder",
   "terms": [
    "knowledge base",
    "rag",
@@ -4759,6 +5260,7 @@
   ]
  },
  "tool:ws_commit_basics": {
+  "category": "workspace_builder",
   "terms": [
    "workspace setup",
    "onboarding",
@@ -4773,7 +5275,22 @@
    "workspace setup basics"
   ]
  },
+ "tool:ws_commit_build_spec": {
+  "category": "workspace_builder",
+  "terms": [
+   "build spec",
+   "workspace build plan",
+   "part briefs",
+   "shared names and references"
+  ],
+  "examples": [
+   "commit the build spec for this draft",
+   "plan the agents workflows and automations before designing them",
+   "decide whether this workspace is built solo or by part designers"
+  ]
+ },
  "tool:ws_confirm_creation_preferences": {
+  "category": "workspace_builder",
   "terms": [
    "autopilot",
    "autonomy",
@@ -4789,7 +5306,84 @@
    "set autonomy cadence for new workspace"
   ]
  },
+ "tool:ws_design_app_view": {
+  "category": "workspace_builder",
+  "terms": [
+   "workspace app page",
+   "app page design",
+   "app designer",
+   "page layout",
+   "home panel layout",
+   "app entries"
+  ],
+  "examples": [
+   "design the workspace app page layout",
+   "command the app designer to lay out the home panel",
+   "design app page entries for a series workspace"
+  ]
+ },
+ "tool:ws_design_parts": {
+  "category": "workspace_builder",
+  "terms": [
+   "part designers",
+   "design workspace parts",
+   "parallel design wave",
+   "agents knowledge automations design"
+  ],
+  "examples": [
+   "run the next wave of part designers",
+   "send the agents design back with feedback",
+   "design the automations and app after the workflows are accepted"
+  ]
+ },
+ "tool:ws_design_workflows": {
+  "category": "workspace_builder",
+  "terms": [
+   "workflow design",
+   "workflows designer",
+   "content calendar workflow",
+   "publishing workflow",
+   "report workflow"
+  ],
+  "examples": [
+   "command the workflows designer for this draft",
+   "design a content calendar with scheduled publishing",
+   "design a weekly report workflow that records numbers"
+  ]
+ },
+ "tool:ws_draft_page": {
+  "category": "workspace_builder",
+  "terms": [
+   "plan page preview",
+   "design the page for the plan",
+   "preview the workspace app page",
+   "redesign the planned page"
+  ],
+  "examples": [
+   "design the workflows and app page for this workspace plan",
+   "show the real app page beside the plan before create workspace",
+   "change the planned workspace page with the person's feedback"
+  ]
+ },
+ "tool:ws_flag_missing_integration": {
+  "category": "workspace_builder",
+  "terms": [
+   "integration not connected",
+   "connect later",
+   "pending connection",
+   "needs setup",
+   "missing integration",
+   "waiting for connection"
+  ],
+  "examples": [
+   "record an integration the user has not connected yet",
+   "mark gmail as waiting for connection",
+   "flag analytics platform the workspace needs",
+   "keep a not yet connected integration on the draft"
+  ]
+ },
  "tool:ws_get_draft": {
+  "category": "workspace_builder",
   "terms": [
    "draft state",
    "current setup",
@@ -4805,6 +5399,7 @@
   ]
  },
  "tool:ws_lint_draft": {
+  "category": "workspace_builder",
   "terms": [
    "validate workspace",
    "check draft",
@@ -4820,6 +5415,7 @@
   ]
  },
  "tool:ws_mark_ready": {
+  "category": "workspace_builder",
   "terms": [
    "finish draft",
    "finalize",
@@ -4836,6 +5432,7 @@
   ]
  },
  "tool:ws_propose_agent_mapping": {
+  "category": "workspace_builder",
   "terms": [
    "assign agent",
    "marketplace agent",
@@ -4850,6 +5447,7 @@
   ]
  },
  "tool:ws_propose_automation": {
+  "category": "workspace_builder",
   "terms": [
    "schedule",
    "trigger",
@@ -4868,6 +5466,7 @@
   ]
  },
  "tool:ws_propose_channel": {
+  "category": "workspace_builder",
   "terms": [
    "messaging channel",
    "slack",
@@ -4886,6 +5485,7 @@
   ]
  },
  "tool:ws_propose_goal": {
+  "category": "workspace_builder",
   "terms": [
    "kpi",
    "target",
@@ -4903,6 +5503,7 @@
   ]
  },
  "tool:ws_propose_rule": {
+  "category": "workspace_builder",
   "terms": [
    "policy",
    "guardrail",
@@ -4919,6 +5520,7 @@
   ]
  },
  "tool:ws_propose_service": {
+  "category": "workspace_builder",
   "terms": [
    "service offering",
    "workspace setup",
@@ -4934,133 +5536,8 @@
    "replace service in workspace plan"
   ]
  },
- "tool:collect_workspace_stats": {
-  "terms": [
-   "collect metrics",
-   "refresh workspace statistics",
-   "run stat collectors",
-   "gather current measurements"
-  ],
-  "examples": [
-   "collect the configured workspace metrics",
-   "refresh all current statistics",
-   "run the native collectors for these stats",
-   "gather latest measurements for this workspace"
-  ]
- },
- "tool:record_workspace_stat_observations": {
-  "terms": [
-   "record metric values",
-   "write measured counts",
-   "save statistic readings",
-   "store api metrics"
-  ],
-  "examples": [
-   "record the view counts a workflow just measured",
-   "write these measured values to workspace stats",
-   "save readings from an API on manual statistics",
-   "store measured counts without an agent assessment"
-  ]
- },
- "tool:delete_workspace_stats": {
-  "terms": [
-   "delete metrics",
-   "remove statistics",
-   "wipe tracking data",
-   "clear recorded counts"
-  ],
-  "examples": [
-   "delete the stats of a removed project",
-   "remove every statistic for this campaign",
-   "wipe the tracking data under this key prefix",
-   "clear all counts recorded for a deleted project"
-  ]
- },
- "tool:configure_workspace_stat": {
-  "terms": [
-   "create metric",
-   "configure statistic",
-   "metric collector",
-   "reporting measure"
-  ],
-  "examples": [
-   "create a workspace metric for post views",
-   "configure a statistic collector",
-   "add a reporting measure with a collection cadence",
-   "define a metric that tracks public post likes"
-  ]
- },
- "tool:expand_schedule_occurrences": {
-  "terms": [
-   "cron preview",
-   "recurrence dates",
-   "schedule instances",
-   "calendar occurrences"
-  ],
-  "examples": [
-   "preview the next cron occurrences",
-   "expand this recurring schedule into dates",
-   "show the calendar instances for this recurrence",
-   "expand cron occurrences between two dates"
-  ]
- },
- "tool:measure_media_audio_alignment": {
-  "terms": [
-   "audio offset",
-   "soundtrack sync",
-   "align audio tracks",
-   "subtitle timing offset"
-  ],
-  "examples": [
-   "measure the audio offset between two media documents",
-   "find the soundtrack sync difference for subtitle timing",
-   "align the reference audio with the edited video",
-   "calculate a local audio timing offset"
-  ]
- },
- "tool:query_workflow_projects": {
-  "terms": [
-   "workflow project list",
-   "project execution status",
-   "workflow run receipts",
-   "project state"
-  ],
-  "examples": [
-   "list workflow projects in this workspace",
-   "show the execution status of workflow projects",
-   "find workflow project receipts and current state",
-   "query projects of this workflow type"
-  ]
- },
- "tool:query_workspace_stat_observations": {
-  "terms": [
-   "metric observations",
-   "statistics report",
-   "compare measurements",
-   "reporting window"
-  ],
-  "examples": [
-   "compare workspace metric observations this week",
-   "show statistics for a reporting window",
-   "query the measurements collected for these stats",
-   "report how the configured metrics changed"
-  ]
- },
- "tool:verify_media_sources": {
-  "terms": [
-   "source audio verification",
-   "video soundtrack proof",
-   "media provenance",
-   "audio source match"
-  ],
-  "examples": [
-   "verify that the final video soundtrack matches its source audio",
-   "check media provenance for the completed video",
-   "prove the video audio comes from the declared source span",
-   "validate the final video hash and source audio alignment"
-  ]
- },
  "tool:ws_propose_stat": {
+  "category": "workspace_builder",
   "terms": [
    "draft metric",
    "stat definition",
@@ -5075,6 +5552,7 @@
   ]
  },
  "tool:ws_propose_workflow": {
+  "category": "workspace_builder",
   "terms": [
    "draft workflow",
    "workflow definition",
@@ -5089,6 +5567,7 @@
   ]
  },
  "tool:ws_propose_record_collection": {
+  "category": "workspace_builder",
   "terms": [
    "kept by hand",
    "menu items",
@@ -5102,6 +5581,7 @@
   ]
  },
  "tool:ws_propose_source_watch": {
+  "category": "workspace_builder",
   "terms": [
    "new messages",
    "customer dms",
@@ -5116,6 +5596,7 @@
   ]
  },
  "tool:ws_read_source": {
+  "category": "workspace_builder",
   "terms": [
    "uploaded file",
    "attached document",
@@ -5133,6 +5614,7 @@
   ]
  },
  "tool:ws_remove": {
+  "category": "workspace_builder",
   "terms": [
    "delete from draft",
    "undo",
@@ -5148,6 +5630,7 @@
   ]
  },
  "tool:ws_request_custom_agent": {
+  "category": "workspace_builder",
   "terms": [
    "new agent",
    "build agent",
@@ -5163,6 +5646,7 @@
   ]
  },
  "tool:ws_search_blueprints": {
+  "category": "workspace_builder",
   "terms": [
    "templates",
    "marketplace",
@@ -5180,6 +5664,7 @@
   ]
  },
  "tool:ws_search_capabilities": {
+  "category": "workspace_builder",
   "terms": [
    "least privilege",
    "tools plan",
@@ -5195,6 +5680,7 @@
   ]
  },
  "tool:ws_search_entity_agents": {
+  "category": "workspace_builder",
   "terms": [
    "available agents",
    "agent catalog",
@@ -5213,6 +5699,7 @@
   ]
  },
  "tool:ws_set_autonomy": {
+  "category": "workspace_builder",
   "terms": [
    "auto pilot",
    "manual mode",
@@ -5228,6 +5715,7 @@
   ]
  },
  "tool:ws_set_budget": {
+  "category": "workspace_builder",
   "terms": [
    "spending limit",
    "credit cap",
@@ -5244,6 +5732,7 @@
   ]
  },
  "tool:ws_set_evaluation": {
+  "category": "workspace_builder",
   "terms": [
    "scorecard",
    "review cadence",
@@ -5258,20 +5747,23 @@
    "set warning score threshold"
   ]
  },
- "tool:ws_apply_blueprint": {
+ "tool:ws_set_planning_policy": {
+  "category": "workspace_builder",
   "terms": [
-   "use template",
-   "install blueprint into draft",
-   "start from blueprint",
-   "customize template"
+   "planning policy",
+   "business model",
+   "review priorities",
+   "do not propose",
+   "strategist policy"
   ],
   "examples": [
-   "apply blueprint to workspace draft",
-   "fill the draft from the chosen template",
-   "start the workspace draft from a blueprint"
+   "tell the reviews what the business cares about",
+   "set what the Workspace should watch for and propose",
+   "list what never to propose"
   ]
  },
  "tool:ws_suggest_blueprint": {
+  "category": "workspace_builder",
   "terms": [
    "template",
    "preset",
@@ -5413,6 +5905,33 @@
    "goal status this month"
   ]
  },
+ "workspace_action:get_stat_status": {
+  "terms": [
+   "stats",
+   "tracked stats",
+   "metrics status",
+   "assessments"
+  ],
+  "examples": [
+   "show workspace stats",
+   "how are the tracked stats",
+   "check stat assessments",
+   "latest workspace metrics status"
+  ]
+ },
+ "workspace_action:hold_for_approval": {
+  "terms": [
+   "hold for approval",
+   "stop at approval card",
+   "this conversation",
+   "this chat"
+  ],
+  "examples": [
+   "any write to Knowledge needs my approval first",
+   "stop at the approval card before saving",
+   "ask me before publishing anything in this chat"
+  ]
+ },
  "workspace_action:list_attention": {
   "terms": [
    "needs attention",
@@ -5429,20 +5948,6 @@
    "what are you watching right now"
   ]
  },
- "workspace_action:get_stat_status": {
-  "terms": [
-   "stats",
-   "tracked stats",
-   "metrics status",
-   "assessments"
-  ],
-  "examples": [
-   "show workspace stats",
-   "how are the tracked stats",
-   "check stat assessments",
-   "latest workspace metrics status"
-  ]
- },
  "workspace_action:list_knowledge": {
   "terms": [
    "knowledge nets",
@@ -5455,6 +5960,21 @@
    "which documents are attached to this workspace",
    "show workspace knowledge documents",
    "what knowledge does this workspace have"
+  ]
+ },
+ "workspace_action:list_tracking": {
+  "terms": [
+   "what are you tracking",
+   "what are you monitoring",
+   "how often do you check",
+   "tracking list",
+   "monitoring frequency"
+  ],
+  "examples": [
+   "what are you keeping an eye on and how often",
+   "list everything you monitor in this workspace",
+   "how often do you check reviews",
+   "show what this workspace tracks"
   ]
  },
  "workspace_action:read_delegation_result": {
@@ -5545,6 +6065,19 @@
    "look up past decisions in this workspace"
   ]
  },
+ "workspace_action:start_task": {
+  "terms": [
+   "start task",
+   "run task",
+   "execute task",
+   "begin drafted task"
+  ],
+  "examples": [
+   "start the task I drafted earlier",
+   "run this pending task now",
+   "execute the existing workspace task"
+  ]
+ },
  "workspace_action:update_goal_value": {
   "terms": [
    "goal value",
@@ -5587,32 +6120,6 @@
    "give the running task extra guardrails",
    "attach reference document to task",
    "update task runtime instructions"
-  ]
- },
- "workspace_action:start_task": {
-  "terms": [
-   "start task",
-   "run task",
-   "execute task",
-   "begin drafted task"
-  ],
-  "examples": [
-   "start the task I drafted earlier",
-   "run this pending task now",
-   "execute the existing workspace task"
-  ]
- },
- "workspace_action:hold_for_approval": {
-  "terms": [
-   "hold for approval",
-   "stop at approval card",
-   "this conversation",
-   "this chat"
-  ],
-  "examples": [
-   "any write to Knowledge needs my approval first",
-   "stop at the approval card before saving",
-   "ask me before publishing anything in this chat"
   ]
  },
  "workspace_action:visualize_ledgers": {
@@ -5821,13 +6328,18 @@
    "every hours",
    "periodic report",
    "report status",
-   "status report"
+   "status report",
+   "proactivity",
+   "bother",
+   "unprompted messages"
   ],
   "examples": [
    "agents check in every 2 hours",
    "set heartbeat cadence",
    "turn off the workspace heartbeat",
-   "make agents report status every morning"
+   "make agents report status every morning",
+   "stop bothering me unless it matters",
+   "send me fewer unprompted messages"
   ]
  },
  "workspace_operation:integration.enable": {
@@ -6068,169 +6580,88 @@
    "set workflow as app entry"
   ]
  },
- "tool:resolve_platform_routes": {
+ "tool:workspace_data_read": {
+  "category": "records",
   "terms": [
-   "integration or chrome",
-   "publishing route",
-   "connected integration",
-   "platform connection",
-   "prefer api"
+   "database",
+   "tables",
+   "rows",
+   "sql",
+   "select",
+   "query",
+   "records"
   ],
   "examples": [
-   "should this post use the youtube integration or chrome",
-   "is the instagram integration connected before publishing",
-   "pick the publishing route for tiktok"
+   "list the tables in this workspace's database",
+   "query the workspace database for sign-ups per course",
+   "select rows from the orders table",
+   "read rows from the workspace database"
   ]
  },
- "tool:compose_creative_video": {
+ "tool:workspace_data_write": {
+  "category": "records",
   "terms": [
-   "narrated video",
-   "episode video",
-   "video series",
-   "slideshow video",
-   "explainer video",
-   "scene pictures to video"
+   "database",
+   "insert",
+   "update",
+   "delete",
+   "rows",
+   "sql",
+   "records"
   ],
   "examples": [
-   "make a narrated video from scene images",
-   "compose an episode video with narration and subtitles",
-   "turn pictures and voiceover into an mp4"
+   "insert a row into the workspace database",
+   "update rows in the orders table of the database",
+   "delete a row from the workspace database",
+   "save a new record to the workspace database table"
   ]
  },
- "tool:ws_design_app_view": {
+ "tool:workspace_service_read": {
+  "category": "records",
   "terms": [
-   "workspace app page",
-   "app page design",
-   "app designer",
-   "page layout",
-   "home panel layout",
-   "app entries"
+   "service",
+   "endpoint",
+   "endpoints",
+   "backend",
+   "business software",
+   "api"
   ],
   "examples": [
-   "design the workspace app page layout",
-   "command the app designer to lay out the home panel",
-   "design app page entries for a series workspace"
+   "list the endpoints of this workspace's service",
+   "call the workspace service endpoint that reads",
+   "ask the workspace's own backend service"
   ]
  },
- "tool:ws_design_workflows": {
+ "tool:workspace_service_write": {
+  "category": "records",
   "terms": [
-   "workflow design",
-   "workflows designer",
-   "content calendar workflow",
-   "publishing workflow",
-   "report workflow"
+   "service",
+   "endpoint",
+   "backend",
+   "write",
+   "business software",
+   "api"
   ],
   "examples": [
-   "command the workflows designer for this draft",
-   "design a content calendar with scheduled publishing",
-   "design a weekly report workflow that records numbers"
+   "call the workspace service endpoint that writes",
+   "change data through the workspace's own backend service",
+   "sign someone up through the workspace service endpoint"
   ]
  },
- "tool:ws_commit_build_spec": {
+ "tool:workspace_service_external": {
+  "category": "records",
   "terms": [
-   "build spec",
-   "workspace build plan",
-   "part briefs",
-   "shared names and references"
+   "service",
+   "endpoint",
+   "backend",
+   "external",
+   "business software",
+   "api"
   ],
   "examples": [
-   "commit the build spec for this draft",
-   "plan the agents workflows and automations before designing them",
-   "decide whether this workspace is built solo or by part designers"
-  ]
- },
- "tool:ws_design_parts": {
-  "terms": [
-   "part designers",
-   "design workspace parts",
-   "parallel design wave",
-   "agents knowledge automations design"
-  ],
-  "examples": [
-   "run the next wave of part designers",
-   "send the agents design back with feedback",
-   "design the automations and app after the workflows are accepted"
-  ]
- },
- "tool:ws_accept_app_view": {
-  "terms": [
-   "accept app design",
-   "app page candidate",
-   "approve app page design"
-  ],
-  "examples": [
-   "accept the app page candidate",
-   "accept the designed workspace app page",
-   "approve the app designer candidate page"
-  ]
- },
- "tool:ws_accept_parts": {
-  "terms": [
-   "accept part designs",
-   "accept designer candidates",
-   "accept workspace parts"
-  ],
-  "examples": [
-   "accept the app candidate",
-   "accept the designed workspace parts",
-   "accept the part designers' candidates"
-  ]
- },
- "manor_action:list_always_allow": {
-  "terms": [
-   "always allow",
-   "saved always allow",
-   "runs without asking",
-   "standing permission"
-  ],
-  "examples": [
-   "what did I always allow",
-   "show my always allow choices",
-   "which actions run without asking me",
-   "list my always allow permissions"
-  ]
- },
- "manor_action:stop_always_allow": {
-  "terms": [
-   "ask me again",
-   "revoke always allow",
-   "undo always allow",
-   "stop always allowing"
-  ],
-  "examples": [
-   "ask me before sending again",
-   "stop always allowing this action",
-   "undo always allow",
-   "revoke my always allow permission"
-  ]
- },
- "tool:ws_ask_user": {
-  "terms": [
-   "follow-up question",
-   "suggested answers",
-   "recommended answer",
-   "clarifying question"
-  ],
-  "examples": [
-   "ask a follow-up question while drafting a workspace",
-   "offer suggested answers in workspace setup",
-   "clarifying question with recommended answer for new workspace"
-  ]
- },
- "tool:ws_flag_missing_integration": {
-  "terms": [
-   "integration not connected",
-   "connect later",
-   "pending connection",
-   "needs setup",
-   "missing integration",
-   "waiting for connection"
-  ],
-  "examples": [
-   "record an integration the user has not connected yet",
-   "mark gmail as waiting for connection",
-   "flag analytics platform the workspace needs",
-   "keep a not yet connected integration on the draft"
+   "call the workspace service endpoint that acts outside",
+   "run an external action through the workspace's own backend service",
+   "send through the workspace service endpoint that acts outside manor"
   ]
  }
 }

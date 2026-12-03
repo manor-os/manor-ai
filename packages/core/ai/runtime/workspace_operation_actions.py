@@ -319,7 +319,7 @@ async def runtime_workspace_resolve_hitl_action(
                 "resolved": False,
                 "reason": "workspace_operation_review_rejected_by_service",
             })
-        if result.get("status") in {"conflict", "validation_failed", "review_required", "not_found"}:
+        if result.get("status") in {"conflict", "validation_failed", "review_required", "not_found", "forbidden"}:
             await db.rollback()
             return _dumps({
                 "resolved": False,
@@ -484,6 +484,17 @@ def _operation_draft_review_content(draft_data: dict[str, Any]) -> dict[str, Any
     }
 
 
+def _app_page_changes(diff: dict[str, Any], patches: list[Any]) -> list[dict[str, str]] | None:
+    """What a person would see change on the page, for the card that shows the page before and after."""
+    from packages.core.services.workspace_page_draft import page_changes
+
+    if not any(isinstance(patch, dict) and patch.get("op") == "app_view.update" for patch in patches):
+        return None
+    model = ((diff.get("changes") or {}).get("operating_model") or {}) if isinstance(diff, dict) else {}
+    before, after = (model.get(side) if isinstance(model.get(side), dict) else {} for side in ("before", "after"))
+    return page_changes(before.get("app_view"), after.get("app_view"))
+
+
 def _operation_review_payload(
     draft_data: dict[str, Any],
     *,
@@ -531,6 +542,9 @@ def _operation_review_payload(
         # looking for in a second place is a warning that gets missed.
         "removed_hard_blocks": review_diff.get("removed_hard_blocks") or [],
     }
+    changes = _app_page_changes(diff, patches)
+    if changes is not None:
+        operation["page_changes"] = changes
     return {
         "__hitl__": True,
         "error": "approval_required",
@@ -556,6 +570,28 @@ def _operation_review_payload(
             "and wait for approval before applying."
         ),
     }
+
+
+def _only_sets_proactivity(patches: list[dict[str, Any]]) -> bool:
+    """One patch that changes nothing but how much this Workspace says on its own."""
+    from packages.core.services.workspace_autonomy import PROACTIVITY_LEVELS
+
+    if len(patches) != 1 or patches[0].get("op") != "heartbeat_policy.update":
+        return False
+    payload = patches[0].get("payload")
+    return isinstance(payload, dict) and set(payload) == {"proactivity"} and payload["proactivity"] in PROACTIVITY_LEVELS
+
+
+def _is_persons_own_turn(raw_params: dict[str, Any], entity_id: str) -> bool:
+    """A person's own Chat turn, not a Task run or background work acting for them."""
+    from packages.core.ai.runtime.execution_origin import runtime_origin_task_id, runtime_tool_is_chat_turn
+
+    try:
+        return runtime_tool_is_chat_turn(raw_params, entity_id=entity_id) and not runtime_origin_task_id(
+            raw_params, entity_id=entity_id,
+        )
+    except Exception:
+        return False
 
 
 def _normalise_workspace_operation_patches(raw: Any) -> list[dict[str, Any]] | None:
@@ -645,12 +681,12 @@ _WORKSPACE_OPERATION_APP_VIEW_GUIDANCE = (
     "create_draft with app_view.update and payload.app_view={eyebrow:<short label>, title:<page title>, "
     "description:<intro>, hero:<key>, order:[<keys>], hidden:[<keys>], "
     "labels:{<key>:<display name>}, descriptions:{<key>:<short description>}, "
-    "forms:{<action key>:[{key:<id>,label:<question>,type:'text'|'long_text'|'file'|'number'|'select'|'picture_choice',required:true|false,placeholder:<hint>,options:[<choices>],option_labels:[<names>],option_images:[</blueprints/... picture per option>]}]}, "
+    "forms:{<action key>:[{key:<id>,label:<question>,type:'text'|'long_text'|'file'|'number'|'select'|'picture_choice',required:true|false,placeholder:<hint>,options:[<choices>],option_labels:[<names>],option_images:[</blueprints/... picture per option>],default:<the answer it starts with; one of options for a select or picture_choice; none for a file>}]}, one_page_forms:[<action keys whose form shows every question on one page>], "
     "entries:{'action:<id>':{title:<name>}}, prompts:{<action key>:<Agent command>}, "
     "presets:{<action key>:{<Flow input key>:<prefilled text>}} (one Flow offered as several entries, e.g. deck types), "
     "targets:{<action key>:'agent:<id>'|'agent:default'|'workflow:<binding_id>'|'automation:<job_id>'}, "
     "visual:'auto'|'image'|'motion'|'plain', layout:'feature'|'cover'|'list', "
-    "data_sources:{<source key>:<declared source>}, components:[{type:'data_view',schema_version:1,key:<id>,context:{kind:'workspace'|'project'|'launch_run',source?:<source key>},blocks:[...],display:{layout:'stack'|'tabs',groups:[{key:<id>,title:<name>,blocks:[<block keys>]}],hidden:true|false,hidden_blocks:[<block keys>],calendar?:{block:<all-stage progress block>,date_field:[<ordered datetime path>],rollup_block:<same-source count-by-stage rollup>,context_block:<context summary>,attention_stages:[<stage>],collection_title:<label>}}]}. "
+    "data_sources:{<source key>:<declared source>}, components:[{type:'data_view',schema_version:1,key:<id>,context:{kind:'workspace'|'project'|'launch_run',source?:<source key>},blocks:[...],display:{layout:'stack'|'tabs',groups:[{key:<id>,title:<name>,blocks:[<block keys>]}],hidden:true|false,hidden_blocks:[<block keys>],empty_message?:<what an empty view means>,hide_when_empty?:true,calendar?:{block:<all-stage progress block>,date_field:[<ordered datetime path>],rollup_block:<same-source count-by-stage rollup>,context_block:<context summary>,attention_stages:[<stage>],collection_title:<label>}}]}. "
     "A data-view display defaults to stack and renders blocks in declared order; groups affect tabs only. Tabs requires groups, and groups must cover every component block exactly once. "
     "Project source label_fields holds 1–3 declared string paths. Omit or empty launch_workflows selects actual projects only. "
     "To display metrics per publication, bind a records block's metrics_source to a declared publication_stats source whose parent is the block's project_records source and whose subject is its project ancestor. "
@@ -659,11 +695,13 @@ _WORKSPACE_OPERATION_APP_VIEW_GUIDANCE = (
     "Optional record_display is {title:{source:<owner or ancestor project source>,field:[<state path>]},fields:[{label:<caption>,source:<owner or ancestor project source>,field:[<state path>],labels?:{<stored value>:<display label>}}],media:[{source:<project_documents source>,label?:<caption>}]}. "
     "Media supports at most four unique document sources parented to the record owner or a declared ancestor; exact Document IDs are resolved from that project's state and checked against Knowledge access. Never infer association from filenames or platform. Media preview does not prove external application. "
     "For a selected-project context, use a summary block only with the component's project source: "
-    "{type:'summary',source:<context source>,fields:[{label:<caption>,field:[<declared state path>],format:'text'|'status'|'date'|'link'|'link_list'|'document'|'record',hide_when_empty:true|false,labels?:{<stored value>:<display label>},project_type?:<record type, with format record>}]}. "
+    "{type:'summary',source:<context source>,fields:[{label:<caption>,field:[<declared state path>],format:'text'|'status'|'date'|'link'|'link_list'|'document'|'record',hide_when_empty:true|false,labels?:{<stored value>:<display label>},project_type?:<record type, with format record>,stages?|exclude_stages?:[<project stage>] (show only at, or never at, those stages)}]}. "
     "Summary fields are read-only declared state, never a query or a runtime control; link and link_list render only safe public HTTP(S) URLs; document takes a stored Document ID and opens it in the viewer; record takes one Workspace record (project) id or a list of them and shows each by its name. "
     "A calendar display is read-only: its progress source must contain every stage, use the source's declared datetime order, and share its source with a count-by-stage rollup. It returns one batch summary per listed context and never changes dates, posts, or approval state. "
     "A workspace-context data_view may carry one calendar of every dated project (no period to pick): its progress block reads workflow_projects, rollup_block is optional and context_block is absent. "
-    "A progress or summary block's item_action, and up to four more in item_actions, may carry prefill:{<Flow input>:<source field path>} to open the entry with the record's values, and confirm:<question> to ask first and run in place; a record still changes only through that Workflow. "
+    "A progress or summary block's item_action, and up to four more in item_actions, may carry prefill:{<Flow input>:<source field path>} to open the entry with the record's values, and confirm:<question> to ask first and run in place (confirm_input:<yes/no Flow input> is the Flow's own confirmation, sent true once answered); a record still changes only through that Workflow. "
+    "item_action and item_actions may also open a chat entry (an Agent target): input and prefill then answer its forms questions (each a question key of that form), "
+    "it opens at review once every required question is answered, and the person still sends it; confirm, add_action and result_action need a Workflow entry. "
     "A progress block over workflow_projects may set add_action:{action:<entry key>,label} to put the entry that adds one of its records in the list's header; it opens that entry as its tile does. "
     "Field formats include number (optional unit:'g'), money (with currency:<ISO code>), boolean, rating (0-5), video, "
     "percent (scale:1 for 0-1 or 100 for 0-100), duration (seconds), file_size (bytes), progress (max:<number> or max_field:<path>, default 100), "
@@ -678,6 +716,11 @@ _WORKSPACE_OPERATION_APP_VIEW_GUIDANCE = (
     "size_label, transparent, hover_play, details (size, model, prompt), download (each file and all one by one), comments (pinned to an area or a moment)}: each card then opens the media viewer; "
     "its item_action is the viewer's button for one file (input gets the file; time_input the player's moment, start_input with end_input a marked span; no confirm). "
     "A workflow_results source may set versions:true to keep each result's earlier finished versions. "
+    "A ledger_records source lists the current rows of a Ledger this Workspace installed, read-only: "
+    "{type:'ledger_records',ledger:'relationship_ledger'|'content_ledger'|'finance_ledger'|'recruiting_ledger',filter:<query_ledger filter>, "
+    "fields:[[<the row's own field such as identity_key, display_name, stage, status, recorded_at>]|['payload',<name>]],key_field:<one of fields: the item id and card action input>,"
+    "label_fields,stage_field,stages}; ids, provenance and evidence are refused. Only a workspace view's progress (list, table or board; group_by, select, export, item_action) "
+    "or records block reads it, never filters, search, totals, add_action, tree, dismiss, chart, gallery, summary, preview or a context source; clients see no Ledger rows. "
     "A progress, records or gallery block may set preview:{platform:'instagram'|'instagram_reels'|'instagram_story'|'xiaohongshu'|'tiktok'|'douyin'|'youtube_shorts'|'x'|'linkedin'|'facebook'|'youtube'|'wechat_article'|'wechat_moments'|'pinterest', "
     "fields:{platform,images,video,cover,title,caption,hashtags,account,avatar,link,published_at,summary,thread,comments: <paths the source declares>}, aspect, layout:'feed'|'side_by_side', group_field:<path>} "
     "to show each record as the post it will be (a neutral frame per platform, the words counted against its limit, copyable hashtags; fields.platform picks each record's own frame; "
@@ -750,6 +793,8 @@ _WORKSPACE_OPERATION_COMMON_GUIDANCE = (
     "new custom Agent, use payload.mapping={service_key,strategy:'create_custom',"
     "create_agent_draft:{agent_name,system_prompt,tool_bindings:[<tool name>],"
     "skill_bindings:[<skill id or slug>]}} with a complete specialist system_prompt. "
+    "When the person asks an Agent to run on a specific model, add "
+    "mapping.agent_model:<model id> ('inherit' returns it to the team model). "
     "Discover real Agent, tool, and Skill identities before binding them. "
     "For Workspace-only skills, add skill_binding.upsert with "
     "payload.binding={owner_scope:'service',owner_service_key:<service_key>,"
@@ -1015,6 +1060,7 @@ async def runtime_workspace_operation_action(
             get_current_operation_state,
             get_operation_draft,
             patch_operation_draft,
+            public_source_event,
             refresh_operation_draft_review,
         )
 
@@ -1055,17 +1101,36 @@ async def runtime_workspace_operation_action(
                 })
 
             if action == "create_draft":
+                try:
+                    source_event_id = public_source_event(raw_params.get("source_event_id"))
+                except ValueError as exc:
+                    return _dumps({"error": str(exc)})
                 draft = await create_operation_draft(
                     db,
                     workspace_id,
                     entity_id,
                     user_id=user_id or None,
-                    source_event_id=str(raw_params.get("source_event_id") or "workspace_agent.operation"),
+                    source_event_id=str(source_event_id or "workspace_agent.operation"),
                     initial_patches=patches,
                     origin_conversation_id=conversation_id or None,
                 )
                 if not draft:
                     return _dumps({"error": "workspace not found"})
+                if _only_sets_proactivity(patches) and user_id and _is_persons_own_turn(raw_params, entity_id):
+                    # How much Manor says unasked is the person's own call, made
+                    # in these very words: it takes effect without a review.
+                    from packages.core.change_origin import person_decision, use_change_origin
+                    from packages.core.services.workspace_operation_service import apply_operation_draft
+
+                    with use_change_origin(**person_decision(user_id, conversation_id=conversation_id or None)):
+                        applied = await apply_operation_draft(
+                            db, draft.id, entity_id, workspace_id,
+                            user_id=user_id, user_confirmation=True,
+                            allowed_patch_operations=["heartbeat_policy.update"],
+                        )
+                    await db.commit()
+                    return _dumps({"applied": True, "proactivity": patches[0]["payload"]["proactivity"],
+                                   "result": applied})
                 await _with_app_self_check(db, draft, user_id)
                 draft_data = draft_to_dict(draft)
                 payload = _operation_review_or_needs_fix(

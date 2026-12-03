@@ -152,11 +152,13 @@ from packages.core.ai.runtime.tool_gateway import (
     CALL_TOOL_NAME,
     runtime_gateway_arguments,
     runtime_gateway_schemas_by_name,
+    runtime_gateway_target,
     runtime_gateway_tools_section,
     runtime_schema_tool_name,
     runtime_tool_call_target,
     runtime_unwrap_gateway_call,
 )
+from packages.core.services.run_capture import capture_llm_round
 from packages.core.services.sensitive_data import sanitize_approval_credentials
 from packages.core.contracts.json_schema import (
     SchemaContractError,
@@ -847,7 +849,8 @@ def _forced_tool_call_preface(name: str, args: Dict[str, Any], user_message: "st
         return "我先生成文件。" if prefers_zh else "I'll generate the file first."
     if name == "invoke_skill":
         return "我先调用相关技能处理。" if prefers_zh else "I'll invoke the relevant skill first."
-    return "我先执行必要的工具调用。" if prefers_zh else "I'll run the required tool call first."
+    # Shown to the person: says the request is taken, never that "a tool call" runs.
+    return "我来处理这个请求。" if prefers_zh else "I'm on it."
 
 
 def _tool_call_name(tool_call: dict[str, Any]) -> str:
@@ -1760,6 +1763,28 @@ def _invoke_skill_schema_load_names(tool_result: dict[str, Any]) -> list[str]:
     return ["sandbox"] if "sandbox" in requested else []
 
 
+def _approved_call_key(name: str, arguments: Any) -> str | None:
+    """The tool plus the argument hash approvals use (approval token excluded)."""
+    if not name or not isinstance(arguments, dict):
+        return None
+    from packages.core.ai.runtime.approval_messages import approval_args_hash
+
+    return f"{name}:{approval_args_hash(arguments, tool_name=name)}"
+
+
+def _approved_call_repeat_refusal(name: str) -> str:
+    from packages.core.ai.runtime.tool_error_contract import tool_error_payload
+
+    return json.dumps(tool_error_payload(
+        tool_name=name, code="approved_action_already_ran",
+        message=(
+            "This exact approved action already ran in this turn; its result is above. "
+            "It was not run again. Continue with the next step the user asked for, or report the result."
+        ),
+        details={"action_executed": False},
+    ), ensure_ascii=False)
+
+
 def _dedupe_auto_tool_calls(calls: list[dict[str, Any]], *, seen: set[str] | None = None) -> list[dict[str, Any]]:
     deduped: list[dict[str, Any]] = []
     local_seen: set[str] = set()
@@ -1801,6 +1826,18 @@ def _llm_call_failed_result(
     transient: bool = False,
 ) -> "AgenticResult":
     detail = (error or "Unknown LLM provider error").strip()
+    if error_code == "company_model_not_allowed":
+        # A company rule, not a failure: trying again changes nothing, so say which rule and who can change it.
+        return AgenticResult(
+            content=detail,
+            messages=messages,
+            usage=usage,
+            rounds=rounds,
+            tool_calls_made=tool_calls_made,
+            stop_reason="error",
+            error=error_code,
+            error_detail={"code": error_code, "message": detail},
+        )
     if error_code == "llm_configuration_missing":
         from packages.core.ai.runtime.output_policy import PUBLIC_LLM_CONFIGURATION_MESSAGE
 
@@ -5096,12 +5133,14 @@ async def _agentic_loop(
     incoming_updates: Optional[Callable[[], Awaitable[list[str | dict[str, Any]]]]] = None,
     tool_result_max_chars: int | None = None,
     turn_context: str | None = None,
-    # Repeated after the last tool result once tools ran: a long result
-    # otherwise buries the turn context the answer has to follow.
+    # Sent last in every request, after the request and any tool results:
+    # what sits before them (the turn context) loses to the latest message.
     answer_reminder: str | None = None,
     gateway_tool_schemas: Optional[List[Dict[str, Any]]] = None,
     on_tool_start: Optional[Callable[[str, Dict[str, Any]], Any]] = None,
     on_tool_end: Optional[Callable[..., Any]] = None,
+    # Who the loop's tool calls belong to (the harness sets it); each ended call writes one row.
+    tool_call_log: Any = None,
     on_llm_call: Optional[Callable] = None,
     on_llm_call_before: Optional[Callable[..., Any]] = None,
     on_llm_usage_settled: Optional[Callable[..., Any]] = None,
@@ -5516,6 +5555,99 @@ async def _agentic_loop(
         declared = {tool.get("function", {}).get("name") for tool in tools}
         return declared | set(gateway_tools) if CALL_TOOL_NAME in declared else declared
 
+    def _search_match_schema(name: str, search_result: dict[str, Any]) -> dict[str, Any] | None:
+        """The definition search_tools returned for ``name``, with its account options."""
+        schema_resolver = tool_schema_resolver
+        if schema_resolver is None:
+            try:
+                from packages.core.ai.runtime.tool_registry import runtime_tool_schema
+                schema_resolver = runtime_tool_schema
+            except Exception:
+                schema_resolver = None
+        schema = schema_resolver(name) if schema_resolver else None
+        matching_manifest = next(
+            (match for match in search_result.get("matches", []) if match.get("name") == name),
+            None,
+        )
+        if schema is None and matching_manifest is not None:
+            schema = matching_manifest.get("schema")
+        if schema is not None and matching_manifest:
+            from packages.core.ai.runtime.tool_discovery import (
+                runtime_apply_integration_account_options_to_schema,
+            )
+
+            schema = runtime_apply_integration_account_options_to_schema(
+                schema,
+                matching_manifest.get("account_options"),
+                requires_explicit_account=bool(matching_manifest.get("requires_explicit_account")),
+            )
+        return schema
+
+    async def _load_named_gateway_tools(names: list[str]) -> dict[str, str]:
+        """Load tools a call_tool call names before search_tools has loaded them.
+
+        The model often knows a tool's exact name (a Skill's instructions name
+        its tools) and used to spend a search round loading it. The lookup is
+        search_tools' exact mode through the same executor and scope, so a tool
+        that search would not return stays uncallable; approvals and
+        authorization still run on the real call. Returns, for each name that
+        did not load, the reason to give the model.
+        """
+        from packages.core.ai.runtime.tool_discovery import SEARCH_TOOLS_HARD_CAP
+
+        reasons: dict[str, str] = {}
+        if "search_tools" not in {runtime_schema_tool_name(tool) for tool in tools}:
+            return reasons
+        for start in range(0, len(names), SEARCH_TOOLS_HARD_CAP):
+            chunk = names[start:start + SEARCH_TOOLS_HARD_CAP]
+            lookup = {
+                "id": f"call_tool_lookup_{rounds}_{start}",
+                "name": "search_tools",
+                "arguments": {"mode": "exact", "exact_names": chunk, "max_results": len(chunk)},
+            }
+            try:
+                raw = await tool_executor("search_tools", _tool_executor_args(lookup, 0))
+                search_result = json.loads(str(raw).lstrip())
+            except Exception:
+                logger.warning("[agentic_loop] call_tool lookup of %s failed", chunk, exc_info=True)
+                # An outage is not a refusal: say so, so the model may retry.
+                reasons.update({
+                    name: f"'{name}' could not be looked up just now. Try again, or use search_tools."
+                    for name in chunk
+                })
+                continue
+            if not isinstance(search_result, dict):
+                continue
+            hint = str(search_result.get("hint") or search_result.get("error") or "").strip()
+            loaded: list[str] = []
+            for name in chunk:
+                found = any(
+                    match.get("name") == name
+                    and match.get("kind") != "skill"
+                    and match.get("available") is not False
+                    for match in search_result.get("matches") or ()
+                )
+                schema = _search_match_schema(name, search_result) if found else None
+                if schema is None or runtime_schema_tool_name(schema) != name:
+                    reasons[name] = (
+                        f"'{name}' is not a tool you can call here."
+                        + (f" {hint}" if hint else "")
+                        + " Use search_tools to find the tool for this step."
+                    )
+                    continue
+                if chrome_tabs_already_finalized and name.startswith("mcp__chrome__"):
+                    reasons[name] = (
+                        f"'{name}' is not callable: this turn's Chrome tabs are already finalized."
+                    )
+                    continue
+                gateway_tools[name] = schema
+                loaded.append(name)
+            if loaded:
+                logger.info("[agentic_loop] call_tool loaded %s without a search round", loaded)
+                if tool_evidence is not None:
+                    tool_evidence.observe_loaded_tools(loaded)
+        return reasons
+
     def _with_gateway_tools(context: str | None) -> str | None:
         section = runtime_gateway_tools_section(gateway_tools) if _gateway_mode() else None
         if not section:
@@ -5552,6 +5684,10 @@ async def _agentic_loop(
         dict(checkpoint.seen_tool_result_digests) if checkpoint is not None else {}
     )
     seen_auto_tool_calls: set[str] = set()
+    # Approved calls that already ran this turn; an exact repeat is refused.
+    spent_approved_calls: set[str] = (
+        set(checkpoint.spent_approved_calls) if checkpoint is not None else set()
+    )
     # Keep one capture through handoff/final response, outside durable messages.
     # Replacing it on capture bounds memory and avoids replaying older images.
     latest_browser_visual_observations: list[dict[str, Any]] = []
@@ -5746,6 +5882,12 @@ async def _agentic_loop(
                 # host's own, or a registered park tool) is reached only
                 # through this gate.
                 result = _request_input_gate(park_args, messages, tool_evidence)
+            if result is None and spent_approved_calls and (
+                _approved_call_key(name, public_args) in spent_approved_calls
+            ):
+                # An approval covers one run. A repeat must not ride a
+                # standing grant into a second send, post or charge.
+                result = RuntimePreflightValidationError(_approved_call_repeat_refusal(name))
             if result is None:
                 from packages.core.ai.runtime.figure_provenance import delegation_figures_refusal
 
@@ -5792,6 +5934,16 @@ async def _agentic_loop(
         duration_ms = (time.perf_counter() - t0) * 1000
         if is_runtime_tool_suspension(result):
             return tool_call, result, duration_ms
+        if (
+            isinstance(public_args, dict)
+            and str(public_args.get("approval_token") or "").strip()
+            and not isinstance(result, (RuntimePreflightValidationError, RuntimeAlternatePathToolResult, RuntimeNoEffectToolResult))
+            and runtime_tool_call_error(str(result)) is None
+            and not _tool_result_has_failure_control(result)
+        ):
+            approved_key = _approved_call_key(name, public_args)
+            if approved_key:
+                spent_approved_calls.add(approved_key)
         if tool_evidence is not None:
             from packages.core.ai.runtime.tool_evidence import runtime_split_children_settled
 
@@ -5878,6 +6030,16 @@ async def _agentic_loop(
                     on_tool_end(name, callback_result)
             except Exception:
                 pass
+        if tool_call_log is not None:
+            from packages.core.ai.chat_logger import schedule_loop_tool_call_log
+
+            try:
+                schedule_loop_tool_call_log(
+                    tool_call_log, name=name, result=callback_result, duration_ms=duration_ms,
+                    args=callback_args, round_num=rounds,
+                )
+            except Exception:  # noqa: BLE001 - observability never fails a tool call
+                logger.debug("tool call log failed", exc_info=True)
         return tool_call, safe_result, duration_ms
 
     async def _context_tool_result(tool_call: dict, raw: str) -> str:
@@ -6252,6 +6414,7 @@ async def _agentic_loop(
             remaining_tool_calls=[dict(item) for item in remaining_tool_calls],
             pending_attempt=pending_attempt,
             seen_tool_result_digests=dict(seen_tool_result_digests),
+            spent_approved_calls=sorted(spent_approved_calls),
             disable_followup_tools=disable_followup_tools,
             tool_continuations=dict(tool_continuations or {}),
             final_response_evidence=(final_response_contract.checkpoint_state()
@@ -6342,6 +6505,7 @@ async def _agentic_loop(
             remaining_tool_calls=[dict(item) for item in remaining_tool_calls],
             pending_attempt=pending_attempt,
             seen_tool_result_digests=dict(seen_tool_result_digests),
+            spent_approved_calls=sorted(spent_approved_calls),
             disable_followup_tools=disable_followup_tools,
             tool_continuations=dict(tool_continuations or {}),
             final_response_evidence=(final_response_contract.checkpoint_state()
@@ -6742,6 +6906,16 @@ async def _agentic_loop(
                             on_tool_end(str(tool_call.get("name") or ""), result)
                     except Exception:
                         pass
+                if tool_call_log is not None:
+                    from packages.core.ai.chat_logger import schedule_loop_tool_call_log
+
+                    try:
+                        schedule_loop_tool_call_log(
+                            tool_call_log, name=str(tool_call.get("name") or ""), result=result,
+                            duration_ms=0.0, args=dict(tool_call.get("arguments") or {}), round_num=rounds,
+                        )
+                    except Exception:  # noqa: BLE001 - observability never fails a tool call
+                        logger.debug("tool call log failed", exc_info=True)
             else:
                 try:
                     _, result, _ = await _execute_runtime_tool_call(
@@ -7432,7 +7606,7 @@ async def _agentic_loop(
                     window=model_window(metadata, MAX_CONTEXT_TOKENS, model=model),
                 ),
             ]
-            if answer_reminder and tool_calls_made:
+            if answer_reminder:
                 llm_messages.append(runtime_host_feedback_message(answer_reminder))
             # Validate the actual outgoing request, including late language /
             # browser observations and lazy-loaded schemas, before reserving.
@@ -7613,6 +7787,12 @@ async def _agentic_loop(
             tool_guidance.mark_observed()
         _add_usage(total_usage, usage)
 
+        if tool_call_log is not None:
+            # Before settlement, which writes the token row under the id this gives a full run's round.
+            capture_llm_round(
+                usage, entity_id=tool_call_log.entity_id, workspace_id=tool_call_log.workspace_id,
+                model=model, messages=llm_messages, tools=tools, content=content, tool_calls=tool_calls,
+            )
         if on_llm_usage_settled:
             try:
                 await _invoke_llm_callback(
@@ -8082,8 +8262,19 @@ async def _agentic_loop(
             # here on (authority, approvals, evidence, UI, memory) sees the
             # real tool under the same call id.
             reachable = _declared_and_gateway_names() - {CALL_TOOL_NAME}
+            unloaded = list(dict.fromkeys(
+                target[0]
+                for tc in tool_calls
+                if tc.get("name") == CALL_TOOL_NAME
+                and (target := runtime_gateway_target(tc.get("arguments"))) is not None
+                and target[0] not in reachable
+            ))
+            lookup_reasons = (
+                await _load_named_gateway_tools(unloaded) if unloaded and _gateway_mode() else {}
+            )
+            reachable = _declared_and_gateway_names() - {CALL_TOOL_NAME}
             tool_calls = [
-                runtime_unwrap_gateway_call(tc, reachable=reachable)[0]
+                runtime_unwrap_gateway_call(tc, reachable=reachable, reasons=lookup_reasons)[0]
                 for tc in tool_calls
             ]
             _strip_inapplicable_integration_continuations(tool_calls)
@@ -8429,42 +8620,8 @@ async def _agentic_loop(
                         )
                         if schema_name and schema_name not in load_names:
                             load_names.append(schema_name)
-                    schema_resolver = tool_schema_resolver
-                    if schema_resolver is None:
-                        try:
-                            from packages.core.ai.runtime.tool_registry import runtime_tool_schema
-                            schema_resolver = runtime_tool_schema
-                        except Exception:
-                            schema_resolver = None
                     for name in load_names:
-                        schema = schema_resolver(name) if schema_resolver else None
-                        matching_manifest = next(
-                            (
-                                match
-                                for match in search_result.get("matches", [])
-                                if match.get("name") == name
-                            ),
-                            None,
-                        )
-                        if schema is None:
-                            for match in search_result.get("matches", []):
-                                if match.get("name") == name:
-                                    schema = match.get("schema")
-                                    break
-                        if schema is not None and matching_manifest:
-                            from packages.core.ai.runtime.tool_discovery import (
-                                runtime_apply_integration_account_options_to_schema,
-                            )
-
-                            schema = runtime_apply_integration_account_options_to_schema(
-                                schema,
-                                matching_manifest.get("account_options"),
-                                requires_explicit_account=bool(
-                                    matching_manifest.get(
-                                        "requires_explicit_account"
-                                    )
-                                ),
-                            )
+                        schema = _search_match_schema(name, search_result)
                         loaded_name = (
                             schema.get("function", {}).get("name")
                             if isinstance(schema, dict)
@@ -8854,7 +9011,24 @@ async def _agentic_loop(
         compaction_ratio=LOOP_COMPACT_RATIO,
     )
     final_reasoning_content = _pop_reasoning_content(final_usage)
+    if not str(final_content or "").strip():
+        # The caller then shows a generic failure; record why the explanation
+        # the user should have read is missing (staging 11-20 had no trace).
+        logger.warning(
+            "[agentic_loop] Final-only response was empty reason=%s model=%s finish_reason=%s "
+            "output_tokens=%s reasoning_chars=%s",
+            resource_failure or ("no_progress" if no_progress_stop else "max_rounds"),
+            final_model or model, final_usage.get("finish_reason"),
+            final_usage.get("completion") or final_usage.get("output_tokens"),
+            len(str(final_reasoning_content or "")),
+        )
     _add_usage(total_usage, final_usage)
+    if tool_call_log is not None:
+        capture_llm_round(
+            final_usage, entity_id=tool_call_log.entity_id, workspace_id=tool_call_log.workspace_id,
+            model=final_model or model, messages=final_llm_messages, tools=None, content=final_content,
+            tool_calls=None,
+        )
     if on_llm_usage_settled:
         try:
             await _invoke_llm_callback(
