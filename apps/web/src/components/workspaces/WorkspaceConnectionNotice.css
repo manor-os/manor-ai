@@ -105,6 +105,10 @@
 }
 
 .workspace-connection-popover-refresh.btn-manor-ghost:focus-visible,
+.workspace-connection-popover-setup:focus-visible {
+  outline: none;
+  box-shadow: 0 0 0 3px var(--accent-ring);
+}
 
 .workspace-connection-popover-refresh:disabled svg {
   animation: workspace-connection-refresh-spin 800ms linear infinite;
@@ -117,6 +121,11 @@
   padding: 0 4px;
   overflow-y: auto;
   list-style: none;
+}
+
+/* The popover is narrow: setup steps use the row's full width instead of the text column's indent. */
+.workspace-connection-popover-list .integration-connect-row__steps {
+  padding-left: 0;
 }
 
 
