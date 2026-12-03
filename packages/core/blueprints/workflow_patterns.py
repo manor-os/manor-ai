@@ -1171,6 +1171,11 @@ def _record_schema(record: RecordField) -> dict[str, Any]:
     return {**_RECORD_KINDS[record.kind], "x-record-kind": record.kind}
 
 
+def a_or_an(word: str) -> str:
+    """``word`` with its indefinite article: an offer, a dish."""
+    return f"{'an' if word[:1].lower() in 'aeiou' else 'a'} {word}"
+
+
 def record_collection_flows(*, slug: str, item_type: str, item_word: str, fields: list[RecordField], title_field: str,
                             live_stage: str = "active", off_stage: str = "retired", live_words: str = "Active",
                             off_words: str = "Taken off", then_workflow: str = "",
@@ -1212,7 +1217,7 @@ def record_collection_flows(*, slug: str, item_type: str, item_word: str, fields
     changes = {"type": "object", "properties": {
         record.key: {**_record_schema(record), "title": record.label, "default": "{{item.state.%s}}" % record.key}
         for record in fields}}
-    add = _flow(f"{slug}_add", f"Add a {item_word}", f"Add a {item_word} with its details.", [
+    add = _flow(f"{slug}_add", f"Add {a_or_an(item_word)}", f"Add {a_or_an(item_word)} with its details.", [
         _start("save", rows()),
         {"id": "save", "type": "workflow_project", "name": f"Save the {item_word}", "next": ["then" if then_workflow else "done"],
          "config": {"operation": "create", "project_type": item_type, "schema_version": 1, "state_schema": schema,
@@ -1226,7 +1231,7 @@ def record_collection_flows(*, slug: str, item_type: str, item_word: str, fields
     picker = _picker("item_id", item, item_type)
     picker["required"] = True
     picker.pop("default", None)
-    edit = _flow(f"{slug}_edit", f"Change a {item_word}", f"Change a {item_word}'s details.", [
+    edit = _flow(f"{slug}_edit", f"Change {a_or_an(item_word)}", f"Change {a_or_an(item_word)}'s details.", [
         _start("item", [picker]),
         {"id": "item", "type": "workflow_project", "name": f"Open the {item_word}", "next": ["changes"],
          "config": {"operation": "get", "project_type": item_type, "project_id": "{{item_id}}",
@@ -1240,7 +1245,7 @@ def record_collection_flows(*, slug: str, item_type: str, item_word: str, fields
                       "display": display(None, "changes.")}, nxt="done"),
         _end(),
     ])
-    take_off = _flow(f"{slug}_take_off", f"Take a {item_word} off", f"Take a {item_word} off; it keeps its details.", [
+    take_off = _flow(f"{slug}_take_off", f"Take {a_or_an(item_word)} off", f"Take {a_or_an(item_word)} off; it keeps its details.", [
         _start("item", [picker]),
         {"id": "item", "type": "workflow_project", "name": f"Open the {item_word}", "next": ["save"],
          "config": {"operation": "get", "project_type": item_type, "project_id": "{{item_id}}",

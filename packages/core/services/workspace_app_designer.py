@@ -26,6 +26,7 @@ from typing import Any, Awaitable, Callable
 
 from packages.core.ai.runtime.profiles import RuntimeProfile
 from packages.core.ai.runtime.subagents import WORKSPACE_APP_DESIGNER_SUBAGENT, SubAgentSpec
+from packages.core.blueprints.workflow_patterns import a_or_an
 from packages.core.contracts.project_display import PROJECT_DISPLAY_KEY
 from packages.core.services.workspace_part_designers import PartDesigner, run_part_designer
 from packages.core.services.workspace_app_view import (
@@ -38,7 +39,7 @@ logger = logging.getLogger(__name__)
 _APP_MAP_FIELDS = ("labels", "descriptions", "forms", "targets", "entries", "prompts", "presets", "asks",
                    "icons", "data_sources")
 _APP_PAGE_FIELDS = ("eyebrow", "title", "description", "hero", "order", "hidden", "visual", "layout",
-                    "components", "sections", "theme")
+                    "components", "sections", "theme", "one_page_forms")
 # A candidate sets these but never clears them: a page with an uploaded cover
 # is not portable, so it reaches the designer without its current page. ``visual: plain`` hides them.
 # A project field that holds a date by its name (post_at, due_date, publish_on, date, when);
@@ -1052,6 +1053,12 @@ class AppDesignContext:
             workflow = self._workflow(slug) if slug else None
             return {row["key"] for row in _workflow_inputs(workflow)} if workflow else None
 
+        def chat_form_of(key: str) -> set[str] | None:
+            """A chat entry's inputs: the questions its form asks (``forms``), which a card may fill."""
+            if app_target_kind_and_id(key, config["targets"].get(key) or "")[0] != "chat":
+                return None
+            return {field["key"] for field in config["forms"].get(key) or []}
+
         for name in ("asks", "presets"):
             for key, fields in config[name].items():
                 inputs = inputs_of(key)
@@ -1071,8 +1078,16 @@ class AppDesignContext:
                         card_actions.add(key)
                     where = f"{component['key']}.{block['key']}.{option}"
                     inputs = inputs_of(key)
+                    chat_form = chat_form_of(key) if inputs is None else None
+                    if chat_form is not None:
+                        # A chat entry opens its form with the card's values; only a Workflow runs in place or adds records.
+                        if option in {"add_action", "result_action"} or action.get("confirm"):
+                            errors.append(f"{where} opens chat entry {key}, which only opens its form: "
+                                          f"{'drop confirm' if action.get('confirm') else f'{option} needs a Workflow entry'}")
+                            continue
+                        inputs = chat_form
                     if inputs is None:
-                        errors.append(f"{where} opens {key}, which is not an entry that runs a Workflow")
+                        errors.append(f"{where} opens {key}, which is not an entry that runs a Workflow or asks a chat form")
                         continue
                     if option == "add_action":
                         # A list's Add button opens its entry as the tile does, so the entry may stay a tile too.
@@ -1089,7 +1104,9 @@ class AppDesignContext:
                         *(action[moment] for moment in ("time_input", "start_input", "end_input") if moment in action)}
                     missing = sorted(wanted - inputs)
                     if missing:
-                        errors.append(f"{where} fills inputs {key}'s Workflow does not take: {', '.join(missing)}")
+                        errors.append(f"{where} fills inputs {key}'s "
+                                      f"{'form does not ask' if chat_form is not None else 'Workflow does not take'}: "
+                                      f"{', '.join(missing)}")
                     # One that asks first runs without its form, so the record must fill every required input.
                     slug = flow_of(key)
                     workflow = self._workflow(slug) if slug and action.get("confirm") else None
@@ -1413,7 +1430,7 @@ def project_tree_pattern(context: AppDesignContext, args: dict[str, Any]) -> dic
         about=about, child_fields=child_fields, stages=stages, done=done, references=references,
         remake=(remake_key, remake["input"], str(remake.get("label") or "Remake")) if remake else None,
         make=(make_key, str(make.get("label") or "Make this one"), make_inputs) if make else None,
-        plan_path=plan_path,
+        plan_path=plan_path, empty_message=str(args.get("empty_message") or "").strip()[:300] or None,
     )
     entries: dict[str, Any] = {}
     asks: dict[str, list[str]] = {}
@@ -1541,7 +1558,7 @@ def content_calendar_pattern(context: AppDesignContext, args: dict[str, Any]) ->
 
 # How a record field a collection Flow declares (its ``x-record-kind``) shows on the page.
 _RECORD_FORMATS = {"text": "text", "long_text": "text", "number": "number", "money": "money", "boolean": "boolean",
-                   "date": "date", "picture": "image", "choice": "text"}
+                   "date": "date", "picture": "image", "choice": "text", "records": "record"}
 
 
 def record_collection_pattern(context: AppDesignContext, args: dict[str, Any]) -> dict[str, Any]:
@@ -1586,6 +1603,8 @@ def record_collection_pattern(context: AppDesignContext, args: dict[str, Any]) -
             row["currency"] = currency
         if kinds[name] == "choice" and isinstance(spec.get("x-enum-labels"), dict):
             row["labels"] = {str(key): str(value) for key, value in spec["x-enum-labels"].items()}
+        if kinds[name] == "records" and (picked := str((spec.get("x-ui") or {}).get("project_type") or "")):
+            row["project_type"] = picked  # a promotion's dishes show by their names
         return row
 
     shown = [name for name in kinds if name != title_field]
@@ -1597,7 +1616,7 @@ def record_collection_pattern(context: AppDesignContext, args: dict[str, Any]) -
         "stage_labels": {live: str(args.get("live_words") or live.capitalize()),
                          off: str(args.get("off_words") or off.capitalize())},
         # Adding one starts from the list itself, as the Add entry's tile does.
-        "add_action": {"action": f"workflow:{slugs['add']}", "label": str(args.get("add_label") or f"Add a {item_word}")},
+        "add_action": {"action": f"workflow:{slugs['add']}", "label": str(args.get("add_label") or f"Add {a_or_an(item_word)}")},
         # The pattern's Change Flow opens a form holding the record's values; one asking for them as
         # run inputs (an older or hand-written one) has them filled from the card instead.
         "item_action": {"action": f"workflow:{slugs['edit']}", "input": "item_id",
@@ -1607,7 +1626,7 @@ def record_collection_pattern(context: AppDesignContext, args: dict[str, Any]) -
                           "label": str(args.get("take_off_label") or "Take off"), "stages": [live],
                           "confirm": str(args.get("take_off_question") or f"Take this {item_word} off? It keeps its details.")}],
         "filters": [*({"field": [name], "label": field(name)["label"]} for name in choices[:2]), {"by": "stage", "label": "Status"}],
-        "search": {"fields": [[name] for name in texts[:4]], "label": str(args.get("search_label") or f"Find a {item_word}")},
+        "search": {"fields": [[name] for name in texts[:4]], "label": str(args.get("search_label") or f"Find {a_or_an(item_word)}")},
     }
     title = str(args.get("title") or f"{item_word.capitalize()}s")
     return {"ok": True, "fragment": {
@@ -1666,6 +1685,8 @@ APP_DESIGNER_TOOL_SCHEMAS = [
               "make": {"type": "object", "description": "{inputs:{<input>:'parent'|'code'}, label:'Make this episode', title}",
                        "properties": {"inputs": {"type": "object"}, "label": {"type": "string"},
                                       "title": {"type": "string"}}},
+              "empty_message": {"type": "string", "description": "What the cards say before the first parent exists, "
+                                "e.g. 'No series yet. Make an episode to start one.' (instead of Awaiting data)"},
           },
           ["workflow", "parent_project_type", "child_project_type", "plan_path", "stages", "done_stage"]),
     _tool("app_pattern_content_calendar",

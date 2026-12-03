@@ -138,6 +138,10 @@ export default function WorkspaceAppViewSettings({ workspaceId, canManage }: { w
       next.icons = { ...config.icons };
       delete next.icons[key];
     }
+    // Its form is gone, so it no longer asks anything on one page.
+    if (config.one_page_forms?.includes(key)) {
+      (next as WorkspaceAppViewConfig).one_page_forms = config.one_page_forms.filter((item) => item !== key);
+    }
     next.order = config.order.filter((item) => item !== key);
     next.hidden = config.hidden.filter((item) => item !== key);
     if (next.hero === key) next.hero = null;

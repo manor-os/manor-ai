@@ -991,7 +991,7 @@ def _op_app_view_update(state, payload, raw_patch):
     update = payload.get("app_view", payload)
     if not isinstance(update, dict):
         raise ValueError("app_view.update requires an app_view object")
-    unknown = set(update) - {"eyebrow", "title", "description", "hero", "order", "hidden", "labels", "descriptions", "forms", "targets", "entries", "prompts", "presets", "asks", "choices", "icons", "visual", "layout", "cover_image_url", "motion_cover_url", "motion_cover_source_url", "data_sources", "components", "sections", "open_as", "i18n", "theme"}
+    unknown = set(update) - {"eyebrow", "title", "description", "hero", "order", "hidden", "labels", "descriptions", "forms", "targets", "entries", "prompts", "presets", "asks", "choices", "icons", "visual", "layout", "cover_image_url", "motion_cover_url", "motion_cover_source_url", "data_sources", "components", "sections", "open_as", "i18n", "theme", "one_page_forms"}
     if unknown:
         raise ValueError(f"unsupported app_view update fields: {', '.join(sorted(unknown))}")
     model = _as_dict(state.get("operating_model"))
@@ -1011,6 +1011,12 @@ def _op_app_view_update(state, payload, raw_patch):
             config["cover_image_url"] = update["cover_image_url"]
         else:
             config.pop("cover_image_url", None)
+    if "one_page_forms" in update:
+        # The whole list is replaced; null or [] asks every chat form one question per step again.
+        if update["one_page_forms"]:
+            config["one_page_forms"] = update["one_page_forms"]
+        else:
+            config.pop("one_page_forms", None)
     if "open_as" in update:
         # null clears it, so the Workspace opens the way each viewer last left it.
         if update["open_as"] is None:
@@ -1057,6 +1063,11 @@ def _op_app_view_update(state, payload, raw_patch):
             else:
                 forms[key] = fields
         config["forms"] = forms
+        # An entry whose form is removed no longer asks anything on one page.
+        if config.get("one_page_forms"):
+            config["one_page_forms"] = [key for key in config["one_page_forms"] if key in forms] or None
+            if not config["one_page_forms"]:
+                config.pop("one_page_forms")
     if "targets" in update:
         if not isinstance(update["targets"], dict):
             raise ValueError("app_view.targets must be an object")

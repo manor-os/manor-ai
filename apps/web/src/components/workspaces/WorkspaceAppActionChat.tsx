@@ -42,6 +42,7 @@ function PictureChoiceField({ field, value, disabled, invalid, onChange }: {
   const labelId = `app-action-${field.key}-label`;
   return <div className="workflow-starter-input-field workflow-starter-input-field--suggested">
     <span id={labelId} className="workspace-app-flow__request">{field.label}{field.required ? " *" : ""}</span>
+    {field.placeholder && <small className="workspace-app-flow__hint">{field.placeholder}</small>}
     <div className="workflow-starter-input-suggestions" data-pictured role="radiogroup" aria-labelledby={labelId}
       aria-required={field.required} aria-invalid={invalid}>
       {field.options.map((option, index) => <button
@@ -60,22 +61,60 @@ function PictureChoiceField({ field, value, disabled, invalid, onChange }: {
   </div>;
 }
 
+type FormValues = Record<string, string | WorkflowDocumentRef[]>;
+
+/** A card's values (a record's key, its name, the files it keeps) as answers to this entry's form questions. */
+function seededValues(fields: WorkspaceAppFormField[], initial?: Record<string, unknown>): FormValues {
+  const seeded: FormValues = {};
+  for (const field of fields) {
+    const value = initial?.[field.key];
+    if (typeof value === "string" || typeof value === "number" || typeof value === "boolean") {
+      seeded[field.key] = String(value);
+    } else if (Array.isArray(value) && field.type === "file") {
+      const documents = value.filter((item): item is WorkflowDocumentRef =>
+        Boolean(item) && typeof item === "object" && typeof (item as WorkflowDocumentRef).document_id === "string");
+      if (documents.length) seeded[field.key] = documents;
+    } else if (Array.isArray(value) && value.every((item) => typeof item === "string" || typeof item === "number")) {
+      seeded[field.key] = value.join(", ");
+    }
+  }
+  return seeded;
+}
+
+function answered(value: string | WorkflowDocumentRef[] | undefined): boolean {
+  return Array.isArray(value) ? value.length > 0 : Boolean(String(value || "").trim());
+}
+
 export default function WorkspaceAppActionChat({
-  action, workspaceId, canStart, onBack, onRun, live,
+  action, workspaceId, canStart, initialValues, onBack, onRun, live,
 }: {
   action: WorkspaceAppAction;
   workspaceId: string;
   canStart: boolean;
+  /** Opened from a card: its values fill the form, and with every required question answered it opens
+   *  at the review step. The person still presses run. */
+  initialValues?: Record<string, unknown>;
   onBack: () => void;
   onRun: (request: string, documents: WorkflowDocumentRef[]) => Promise<WorkspaceAppChatResult>;
   live?: WorkspaceAppLiveReply | null;
 }) {
   const configured = (action.inputs || []) as WorkspaceAppFormField[];
   const fields: WorkspaceAppFormField[] = configured.length ? configured : [{ key: "request", label: t("component.workspace_app_view.tell_us"), type: "long_text", required: false, placeholder: action.description || action.title, options: [] }];
-  // A file field holds Knowledge documents, picked or uploaded like every other App form.
-  const [values, setValues] = useState<Record<string, string | WorkflowDocumentRef[]>>({});
-  const [step, setStep] = useState(0);
-  const [stage, setStage] = useState<"input" | "review" | "running" | "result">("input");
+  // From a card, the form opens at its first unanswered required question, or at review when none is left.
+  const [opening] = useState(() => {
+    const seeded = seededValues(fields, initialValues);
+    const unanswered = fields.findIndex((field) => field.required && !answered(seeded[field.key]));
+    return { seeded, step: initialValues ? Math.max(0, unanswered) : 0,
+      review: Object.keys(seeded).length > 0 && unanswered < 0 };
+  });
+  // A file field holds Knowledge documents, picked or uploaded like every other App form. A question with a
+  // default starts answered with it; a card's own value wins.
+  const [values, setValues] = useState<FormValues>(() => ({
+    ...Object.fromEntries(fields.flatMap((field) => field.default ? [[field.key, field.default]] : [])),
+    ...opening.seeded,
+  }));
+  const [step, setStep] = useState(opening.step);
+  const [stage, setStage] = useState<"input" | "review" | "running" | "result">(opening.review ? "review" : "input");
   const [result, setResult] = useState<WorkspaceAppChatResult | null>(null);
   const [error, setError] = useState("");
   // The finished reply, kept as it was when the request completed.
@@ -98,7 +137,42 @@ export default function WorkspaceAppActionChat({
     const text = String(item || "").trim();
     return field.type === "picture_choice" ? pictureChoiceLabel(field, text) : text;
   };
+  // One question per step, or every question on one page when the page lists this entry in one_page_forms.
+  const onePage = Boolean(action.one_page) && fields.length > 1;
+  const control = (field: WorkspaceAppFormField) => {
+    const fieldValue = values[field.key];
+    return field.type === "picture_choice" ? <PictureChoiceField
+        field={field}
+        value={typeof fieldValue === "string" ? fieldValue : ""}
+        disabled={!canStart}
+        invalid={Boolean(error)}
+        onChange={(nextValue) => { setValues((previous) => ({ ...previous, [field.key]: nextValue })); setError(""); }}
+      /> : <label className="workspace-app-flow__request">{field.label}{field.required ? " *" : ""}
+        {/* A file or select question has no box to hold its placeholder, so it reads as a hint under the question. */}
+        {(field.type === "file" || field.type === "select") && field.placeholder && <small className="workspace-app-flow__hint">{field.placeholder}</small>}
+        {field.type === "file" ? <WorkflowWaitDocumentField id={`app-action-${field.key}`} value={fieldValue} workspaceId={workspaceId} disabled={!canStart} onChange={(documents) => { setValues((previous) => ({ ...previous, [field.key]: documents })); setError(""); }} />
+          : field.type === "long_text" ? <textarea className="manor-input" value={typeof fieldValue === "string" ? fieldValue : ""} onKeyDown={(event) => fillSuggestionOnTab(event, typeof fieldValue === "string" ? fieldValue : "", suggestion, (text) => setValues((previous) => ({ ...previous, [field.key]: text })))} onChange={(event) => setValues((previous) => ({ ...previous, [field.key]: event.target.value }))} rows={5} placeholder={field.placeholder} disabled={!canStart} />
+          : field.type === "select" ? <Select
+            role="combobox"
+            value={typeof fieldValue === "string" ? fieldValue : ""}
+            onChange={(nextValue) => { setValues((previous) => ({ ...previous, [field.key]: nextValue })); setError(""); }}
+            disabled={!canStart}
+            ariaLabel={`${field.label}${field.required ? " *" : ""}`}
+            ariaRequired={field.required}
+            ariaInvalid={Boolean(error)}
+            placeholder={t("component.workspace_app_view.select_one")}
+            options={[...(!field.required ? [{ value: "", label: t("component.workspace_app_view.select_one") }] : []), ...field.options.map((option) => ({ value: option, label: option }))]}
+          />
+          : <input className="manor-input" type={field.type === "number" ? "number" : "text"} value={typeof fieldValue === "string" ? fieldValue : ""} onChange={(event) => setValues((previous) => ({ ...previous, [field.key]: event.target.value }))} placeholder={field.placeholder} disabled={!canStart} />}
+      </label>;
+  };
   const next = () => {
+    if (onePage) {
+      if (fields.some((field) => field.required && !display(field))) { setError(t("component.workspace_app_view.required_hint")); return; }
+      setError("");
+      setStage("review");
+      return;
+    }
     if (current.required && !display(current)) { setError(t("component.workspace_app_view.required_hint")); return; }
     setError("");
     if (step + 1 < fields.length) setStep(step + 1);
@@ -134,33 +208,13 @@ export default function WorkspaceAppActionChat({
       <span className={stage === "running" || stage === "result" ? "is-current" : ""}>{t("component.workspace_app_view.step_result")}</span>
     </div>
     {stage === "input" && <div className="workspace-app-flow__panel">
-      <span className="workspace-app-flow__kicker">{step + 1} / {fields.length}</span>
-      {current.type === "picture_choice" ? <PictureChoiceField
-        field={current}
-        value={typeof value === "string" ? value : ""}
-        disabled={!canStart}
-        invalid={Boolean(error)}
-        onChange={(nextValue) => { setValues((previous) => ({ ...previous, [current.key]: nextValue })); setError(""); }}
-      /> : <label className="workspace-app-flow__request">{current.label}{current.required ? " *" : ""}
-        {current.type === "file" ? <WorkflowWaitDocumentField id={`app-action-${current.key}`} value={value} workspaceId={workspaceId} disabled={!canStart} onChange={(documents) => { setValues((previous) => ({ ...previous, [current.key]: documents })); setError(""); }} />
-          : current.type === "long_text" ? <textarea className="manor-input" value={typeof value === "string" ? value : ""} onKeyDown={(event) => fillSuggestionOnTab(event, typeof value === "string" ? value : "", suggestion, (text) => setValues((previous) => ({ ...previous, [current.key]: text })))} onChange={(event) => setValues((previous) => ({ ...previous, [current.key]: event.target.value }))} rows={5} placeholder={current.placeholder} disabled={!canStart} />
-          : current.type === "select" ? <Select
-            role="combobox"
-            value={typeof value === "string" ? value : ""}
-            onChange={(nextValue) => { setValues((previous) => ({ ...previous, [current.key]: nextValue })); setError(""); }}
-            disabled={!canStart}
-            ariaLabel={`${current.label}${current.required ? " *" : ""}`}
-            ariaRequired={current.required}
-            ariaInvalid={Boolean(error)}
-            placeholder={t("component.workspace_app_view.select_one")}
-            options={[...(!current.required ? [{ value: "", label: t("component.workspace_app_view.select_one") }] : []), ...current.options.map((option) => ({ value: option, label: option }))]}
-          />
-          : <input className="manor-input" type={current.type === "number" ? "number" : "text"} value={typeof value === "string" ? value : ""} onChange={(event) => setValues((previous) => ({ ...previous, [current.key]: event.target.value }))} placeholder={current.placeholder} disabled={!canStart} />}
-      </label>}
+      {!onePage && <span className="workspace-app-flow__kicker">{step + 1} / {fields.length}</span>}
+      {onePage ? <div className="workspace-app-flow__questions">{fields.map((field) => <div key={field.key}>{control(field)}</div>)}</div>
+        : control(current)}
       {suggestion && !value && <p className="workspace-app-flow__tab-hint">{t("component.workspace_app_view.tab_to_fill")}</p>}
       {error && <p role="alert" className="workspace-app-flow__error">{error}</p>}
       <div className="workspace-app-flow__buttons">
-        {step > 0 && <Button variant="ghost" onClick={() => { setStep(step - 1); setError(""); }}>{t("component.workspace_app_view.back")}</Button>}
+        {!onePage && step > 0 && <Button variant="ghost" onClick={() => { setStep(step - 1); setError(""); }}>{t("component.workspace_app_view.back")}</Button>}
         <Button variant="primary" onClick={next} disabled={!canStart}>{t("component.workspace_app_view.next")} <IconArrowRight size={15} /></Button>
       </div>
     </div>}

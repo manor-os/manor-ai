@@ -227,7 +227,9 @@ function WorkspaceAppPage({
     setSelectedActionKey(action.key);
   };
   const openAction: WorkspaceAppActionOpener = {
-    has: (key) => openable.some((action) => action.key === key && action.kind === "workflow" && !blocked(action)),
+    // A card opens a Workflow entry or a chat entry (continue this ad's plan) with its values filled in.
+    has: (key) => openable.some((action) => action.key === key && (action.kind === "workflow" || action.kind === "chat")
+      && !blocked(action)),
     open: (key, values) => {
       const action = openable.find((item) => item.key === key);
       if (action) selectAction(action, values);
@@ -351,7 +353,7 @@ function WorkspaceAppPage({
             onFollowProgress={onClose}
           />
         ) : view && selectedAction?.kind === "chat" ? (
-          <WorkspaceAppActionChat key={`${view.workspace_id}:${selectedAction.key}:${selectedAction.agent_id || "default"}`} action={selectedAction} workspaceId={view.workspace_id} canStart={!blocked(selectedAction)} onBack={closeAction} onRun={(request, documents) => onAction(selectedAction, request, documents)} live={liveReply} />
+          <WorkspaceAppActionChat key={`${view.workspace_id}:${selectedAction.key}:${selectedAction.agent_id || "default"}:${JSON.stringify(actionValues || {})}`} action={selectedAction} workspaceId={view.workspace_id} canStart={!blocked(selectedAction)} initialValues={actionValues} onBack={closeAction} onRun={(request, documents) => onAction(selectedAction, request, documents)} live={liveReply} />
         ) : view && selectedAction?.kind === "automation" ? (
           <WorkspaceAppActionAutomation key={`${view.workspace_id}:${selectedAction.key}:${selectedAction.job_id}`} action={selectedAction} canStart={!blocked(selectedAction)} onBack={closeAction} />
         ) : view && (

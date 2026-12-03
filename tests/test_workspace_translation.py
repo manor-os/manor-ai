@@ -113,6 +113,126 @@ async def test_changed_text_is_translated_again_but_a_persons_translation_is_kep
     assert binding.config["i18n"]["en"] == {"name": "One episode", "chat_entrypoint": {"title": "One episode"}}
 
 
+def test_every_page_field_is_translated_or_says_why_not():
+    """Section titles stayed in the author's language for weeks because nobody had to decide (2026-11-19).
+    A new App page field fails here until it is put on one side."""
+    from packages.core.services.workspace_app_view import APP_VIEW_FIELDS
+
+    not_text = {
+        "version": "a number", "hero": "an entry key", "order": "entry keys", "hidden": "entry keys",
+        "one_page_forms": "entry keys",
+        "targets": "what an entry opens", "asks": "which inputs an entry asks", "icons": "glyph names",
+        "visual": "a choice of look", "layout": "a choice of layout", "open_as": "a choice of opening",
+        "theme": "a colour and two choices", "cover_image_url": "a link", "motion_cover_url": "a link",
+        "motion_cover_source_url": "a link", "data_sources": "what the views read: types, keys and field paths",
+        "prompts": "what an Agent receives", "presets": "what a run receives",
+        "i18n": "the translations themselves",
+    }
+    assert set(wt.APP_VIEW_TEXT_FIELDS) | set(not_text) == set(APP_VIEW_FIELDS)
+    assert not set(wt.APP_VIEW_TEXT_FIELDS) & set(not_text)
+
+
+def test_an_entrys_own_choices_read_in_the_viewers_language_and_run_as_written():
+    from types import SimpleNamespace
+
+    from packages.core.services.viewer_language import localized
+    from packages.core.services.workspace_app_view import normalize_app_view_config
+
+    choices = {"workflow:write": {"style": [
+        {"value": "温暖、口语化，不用感叹号", "label": "门店口吻", "description": "给熟客看的", "presets": {"length": "短"}}]}}
+    workspace = SimpleNamespace(id="workspace", operating_model={"app_view": {"title": "Bakery", "choices": choices}})
+    [page] = wt.workspace_anchors(workspace, [], [])
+    assert {text for _, text in page.wanted()["en"]} == {"门店口吻", "给熟客看的"}
+    translated = normalize_app_view_config(
+        page.with_translations("en", {path: f"EN:{text}" for path, text in page.wanted()["en"]}))
+    [choice] = localized(translated, "en")["choices"]["workflow:write"]["style"]
+    assert (choice["label"], choice["description"]) == ("EN:门店口吻", "EN:给熟客看的")
+    # What the run receives stays as written.
+    assert (choice["value"], choice["presets"]) == ("温暖、口语化，不用感叹号", {"length": "短"})
+
+
+def test_section_titles_are_translated_where_the_page_keeps_their_order():
+    from types import SimpleNamespace
+
+    from packages.core.services.viewer_language import localized
+    from packages.core.services.workspace_app_view import normalize_app_view_config
+
+    sections = [{"id": "queue", "block": "queue", "title": "等我确认"}, {"id": "actions", "block": "actions"},
+                {"id": "reports", "block": "outputs", "source": "workspace", "title": "最新日报"}]
+    workspace = SimpleNamespace(id="workspace", operating_model={"app_view": {"title": "烘焙店", "sections": sections}})
+    [page] = wt.workspace_anchors(workspace, [], [])
+    assert {text for _, text in page.wanted()["en"]} == {"烘焙店", "等我确认", "最新日报"}
+    translated = normalize_app_view_config(
+        page.with_translations("en", {path: f"EN:{text}" for path, text in page.wanted()["en"]}))
+    shown = localized(translated, "en")["sections"]
+    assert [(section["id"], section.get("title")) for section in shown] == [
+        ("queue", "EN:等我确认"), ("actions", None), ("reports", "EN:最新日报")]
+    # Which block a section is and what it reads are never translated.
+    assert [(section["block"], section.get("source")) for section in shown][2] == ("outputs", "workspace")
+
+    # Stored in another order than the page shows them: positions would not match, so they stay as written.
+    workspace.operating_model = {"app_view": {"title": "烘焙店", "sections": sections[::-1]}}
+    [page] = wt.workspace_anchors(workspace, [], [])
+    assert {text for _, text in page.wanted()["en"]} == {"烘焙店"}
+
+
+def test_a_page_whose_words_changed_is_not_read_in_its_old_translation():
+    """Local 2026-11-24: a page change's After read "Review daily operations…", the old title's translation."""
+    from types import SimpleNamespace
+
+    from packages.core.services.viewer_language import localized
+
+    workspace = SimpleNamespace(id="workspace", operating_model={"app_view": {"title": "看清每日经营"}})
+    [page] = wt.workspace_anchors(workspace, [], [])
+    translated = page.with_translations("en", {("title",): "Review daily operations"})
+    assert localized(wt.app_view_with_current_translations(translated), "en")["title"] == "Review daily operations"
+    changed = {**translated, "title": "看清三店销售与库存"}
+    assert localized(wt.app_view_with_current_translations(changed), "en")["title"] == "看清三店销售与库存"
+    # A translation a person wrote is theirs to change.
+    written = {**changed, "i18n": {"en": {"title": "Our three bakeries"}}}
+    assert localized(wt.app_view_with_current_translations(written), "en")["title"] == "Our three bakeries"
+
+
+async def test_a_staged_page_is_read_in_the_viewers_language_and_translated_once(fake_translator, monkeypatch):
+    """Local 2026-11-25: a page change's Before read in English beside its After in Chinese."""
+    from packages.core.services.viewer_language import localized
+
+    stored: dict[str, str] = {}
+
+    class Redis:
+        async def get(self, key):
+            return stored.get(key)
+
+        async def set(self, key, value, ex=None):
+            stored[key] = value
+
+    async def redis():
+        return Redis()
+
+    monkeypatch.setattr("packages.core.cache._get_redis", redis)
+    staged = {"title": "看清三店销售与库存", "description": "早上先看销售", "hero": "workflow:report",
+              "i18n": {"en": {"_auto": "stale", "title": "Review daily operations"}}}
+    for _ in range(2):
+        page = await wt.staged_app_view_translated(staged, "en-US", entity_id="e", workspace_id="w")
+        assert localized(page, "en")["title"] == "EN:看清三店销售与库存"
+        assert localized(page, "en")["description"] == "EN:早上先看销售"
+    # Read twice, translated once; the change itself is never written.
+    assert fake_translator == [("en", ["早上先看销售", "看清三店销售与库存"])]
+    assert staged["i18n"]["en"]["title"] == "Review daily operations"
+    # A Chinese viewer reads the words as written, and nothing is translated for them.
+    assert localized(await wt.staged_app_view_translated(staged, "zh", entity_id="e", workspace_id="w"),
+                     "zh")["title"] == "看清三店销售与库存"
+    assert len(fake_translator) == 1
+
+    async def broken(texts, language, *, entity_id, workspace_id):
+        raise RuntimeError("provider down")
+
+    monkeypatch.setattr(wt, "_translate", broken)
+    other = {**staged, "title": "另一个标题"}
+    assert localized(await wt.staged_app_view_translated(other, "en", entity_id="e", workspace_id="w"),
+                     "en")["title"] == "另一个标题"
+
+
 def test_flow_descriptions_and_data_view_headings_are_translated_too():
     from types import SimpleNamespace
 

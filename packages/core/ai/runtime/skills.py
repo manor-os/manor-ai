@@ -2578,8 +2578,12 @@ def render_runtime_available_skills_section(
     available_tool_names: Iterable[str] | None = None,
     include_ordinary: bool = True,
     use_integration_intent_routing: bool = True,
+    skill_routing: Mapping[str, str | None] | None = None,
 ) -> str | None:
     """Render bounded Skill descriptors without loading their instructions.
+
+    ``skill_routing`` is the Workspace's routing of built-in required
+    policies (see ``workspace_skill_routing``).
 
     Runtime prompt assembly passes ``include_ordinary=False`` because ordinary
     Skills are discovered through ``search_tools``. The default remains useful
@@ -2624,12 +2628,22 @@ def render_runtime_available_skills_section(
             "Call `search_tools` for `invoke_skill` first if needed, then run one of these skills:"
         )
     invocation_policy_lines = []
+    routed_ids: set[int] = set()
     if not manual_skill_selected:
         for skill in filtered:
             policy = trusted_skill_invocation_policy(skill)
             if policy is None:
                 continue
             skill_id = str(getattr(skill, "id", "") or "")
+            slug, _name = skill_slug_and_name(skill)
+            if skill_routing and slug in skill_routing:
+                # The Workspace hands this built-in's job to its own built-in
+                # Skill (or drops the policy); the generic Skill is not listed.
+                routed_ids.add(id(skill))
+                target = skill_routing[slug]
+                if target is None:
+                    continue
+                skill_id = target
             invocation_policy_lines.append(
                 render_skill_invocation_policy(
                     skill_id=skill_id,
@@ -2640,6 +2654,8 @@ def render_runtime_available_skills_section(
         lines.append("### Required Skill Invocation Policies")
         lines.extend(invocation_policy_lines)
     for skill in filtered:
+        if id(skill) in routed_ids:
+            continue
         slug, _name = skill_slug_and_name(skill)
         desc = str(getattr(skill, "description", "") or "")
         short = desc.split(".")[0].strip()

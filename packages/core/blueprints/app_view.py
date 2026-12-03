@@ -158,10 +158,14 @@ def validate_portable_app_view(payload: dict[str, Any]) -> None:
     stat_keys = {s["key"] for s in recipe.get("stats") or [] if s.get("key")}
     config = remap_app_view(value, workflows=workflows, agents=agents, automations=jobs,
                            workflow_definitions=definitions, stat_keys=stat_keys)
+    from packages.core.services.ledger_query_service import workspace_queryable_ledger_configs
     from packages.core.services.workspace_app_view import validate_app_view_data_contract
+    # The Ledgers the Blueprint installs: a page lists rows of those only.
+    settings = (recipe.get("operating_model") or {}).get("settings")
     validate_app_view_data_contract(config.get("data_sources", {}), config.get("components", []), catalog={
         "workflow_definitions": definitions, "workflow_bindings": workflows, "stat_keys": stat_keys,
         "workflows": recipe.get("workflows") or [],
+        "ledgers": set(workspace_queryable_ledger_configs(settings if isinstance(settings, dict) else {})),
     })
 
 

@@ -106,8 +106,14 @@ async def verify_file_collection(
     summary: Any,
     pending_items: Any = None,
     verification_scope: str = "delivery",
+    requires_source_receipts: bool = True,
 ) -> dict[str, Any]:
-    """Verify explicit documents and return only canonical receipt metadata."""
+    """Verify explicit documents and return only canonical receipt metadata.
+
+    A delivery checks the run's fixed source receipts (an original track and cover) unless the
+    caller says the collection has none (``requires_source_receipts`` false, ``expected_sources``
+    empty): an ad or a report is delivered from files the run made, with no original to bind.
+    """
     if not entity_id or not workspace_id:
         raise FileCollectionError("missing_workspace_context", "Entity and Workspace context are required.")
     if not isinstance(files, list) or not files:
@@ -120,9 +126,15 @@ async def verify_file_collection(
     if verification_scope not in {"preparation", "delivery"}:
         raise FileCollectionError("verification_scope_invalid", "verification_scope must be preparation or delivery.")
     required = _roles(required_roles)
+    if requires_source_receipts is not True and requires_source_receipts is not False:
+        raise FileCollectionError("requires_source_receipts_invalid", "requires_source_receipts must be true or false.")
     if verification_scope == "preparation":
         if expected_sources != []:
             raise FileCollectionError("expected_sources_invalid", "Preparation checks require empty expected_sources; use delivery to verify source bindings.")
+        expected = {}
+    elif not requires_source_receipts:
+        if expected_sources != []:
+            raise FileCollectionError("expected_sources_invalid", "A delivery without source receipts takes empty expected_sources.")
         expected = {}
     else:
         expected = _expected_sources(expected_sources)

@@ -51,3 +51,15 @@ references. The selected 1672 × 941 PNG was encoded at WebP quality 85 without
 resizing, cropping, compositing or added text. Its prompt, model, Document
 reference and source/final hashes are recorded in `docs/blueprint-cover-prompts.json`.
 The cover is a static concept illustration, not evidence of a generated GIF.
+
+## Ad Video Studio
+
+`ad-video-studio-v1.webp` is an AI-generated concept cover (GPT Image 2 through
+Manor's image generation, with the Podcast and Video Series covers as style-only
+references): a small food-commercial set with a plated brunch dish, a camera on
+a slider and three empty frames in the ad formats it delivers (9:16, 4:5, 1:1).
+The 1672 × 941 PNG was encoded at WebP quality 85 without resizing, cropping,
+compositing or added text. Its prompt, model and source/final hashes are
+recorded in `docs/blueprint-cover-prompts.json`. It is a static concept
+illustration, not a generated ad or evidence of an output; the Blueprint is a
+cloud-only catalogue listing.

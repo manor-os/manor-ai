@@ -259,6 +259,7 @@ _PORTABLE_WORKSPACE_SETTING_KEYS = frozenset({
     "install_expectation",
     "ledger_contracts",
     "publication_setup",
+    "skill_routing",
     "stickman_studio_profile",
     "stickman_topic_policy",
     "stickman_visual_continuity_profile",

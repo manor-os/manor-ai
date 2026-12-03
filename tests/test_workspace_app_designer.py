@@ -917,6 +917,25 @@ def test_a_menu_kept_by_hand_gets_its_list_with_change_take_off_filters_and_sear
     assert context.look(config) == ([], [])
 
 
+def test_offers_that_pick_dishes_list_with_the_dishes_by_name():
+    """A promotion's dishes are other records: its list shows them by their names, and it reads "an offer"."""
+    from packages.core.blueprints.workflow_patterns import RecordField, record_collection_flows
+    from packages.core.services.workspace_app_designer import record_collection_pattern
+
+    flows = record_collection_flows(slug="offer", item_type="offer", item_word="offer", title_field="title", fields=[
+        RecordField("title", "Offer", required=True), RecordField("dishes", "Dishes", "records", project_type="dish")])
+    assert [flow["name"] for flow in flows["workflows"]] == ["Add an offer", "Change an offer", "Take an offer off"]
+    context = AppDesignContext.from_draft_fields({"workflows": flows["workflows"]})
+    fragment = record_collection_pattern(context, {"add_workflow": "offer_add", "edit_workflow": "offer_edit",
+                                                   "take_off_workflow": "offer_take_off", "item_word": "offer"})["fragment"]
+    block = fragment["components"][0]["blocks"][0]
+    assert block["fields"] == [{"field": ["dishes"], "label": "Dishes", "format": "record", "hide_when_empty": True,
+                                "project_type": "dish"}]
+    assert block["add_action"]["label"] == "Add an offer"
+    assert context.check({"hidden": fragment["hidden"], "data_sources": fragment["data_sources"],
+                          "components": fragment["components"]})[1] == []
+
+
 _CANDLE_SCHEMA = {"type": "object", "properties": {
     "name": {"type": "string"}, "scent": {"type": "string"},
     "stock_status": {"type": "string", "enum": ["in_stock", "sold_out", "discontinued"]}}}
@@ -1084,6 +1103,25 @@ def test_a_card_action_must_fill_inputs_its_flow_takes():
     page["hidden"] = []
     _, errors, warnings = context.check(page)
     assert errors == [] and any("add it to hidden" in message for message in warnings)
+
+
+def test_a_card_opens_a_chat_entry_with_the_questions_its_form_asks():
+    """An ad's card continues its plan in chat: the card fills the chat form, never runs it in place."""
+    context = AppDesignContext.from_draft_fields({"workflows": [ADD_DISH_FLOW, EDIT_DISH_FLOW]})
+    page = _menu_page({"field": ["name"], "label": "Dish"})
+    page.update(entries={"action:rework": {"title": "Rework a dish"}}, targets={"action:rework": "agent:default"},
+                forms={"action:rework": [{"key": "dish", "label": "Dish", "type": "text", "required": True},
+                                         {"key": "dish_name", "label": "Name", "type": "text"}]})
+    page["hidden"].append("action:rework")
+    menu = page["components"][0]["blocks"][0]
+    menu["item_action"] = {"action": "action:rework", "input": "dish", "label": "Rework",
+                           "prefill": {"dish_name": ["name"]}}
+    assert context.check(page)[1] == []
+    menu["item_action"]["prefill"] = {"price": ["price"]}
+    assert context.check(page)[1] == ["menu.menu_list.item_action fills inputs action:rework's form does not ask: price"]
+    menu["item_action"] = {"action": "action:rework", "input": "dish", "label": "Rework", "confirm": "Rework it?"}
+    assert context.check(page)[1] == ["menu.menu_list.item_action opens chat entry action:rework, which only opens "
+                                      "its form: drop confirm"]
 
 
 def _split_series(*, linked: bool) -> list[dict]:

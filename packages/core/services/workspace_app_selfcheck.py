@@ -123,6 +123,14 @@ def _entry_rules(key: str, config: dict[str, Any], context: Any) -> list[str]:
     filled = [*(config["asks"].get(key) or []), *(config["presets"].get(key) or {})]
     if slug and filled:
         must.append(f"the inputs it fills ({', '.join(filled)}) exist on {slug}")
+    # A chat entry a card opens takes the card's values as answers to its form (``forms``).
+    if target.startswith("agent:") or (not slug and not target.startswith("automation:")):
+        carded = sorted({name for component in config["components"] for block in component["blocks"]
+                         for _, action in block_card_actions(block) if action["action"] == key
+                         for name in (action.get("inputs") or [action.get("input"), *(action.get("prefill") or {})])
+                         if name})
+        if carded:
+            must.append(f"the inputs its cards fill ({', '.join(carded)}) are questions of its form")
     waits = [name for name, project in (context.projects() if context else {}).items() if slug in project["waits_in"]]
     if waits:
         must.append(f"each {' and '.join(waits)} waiting on a person shows on the front page")

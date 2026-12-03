@@ -598,6 +598,29 @@ async def agent_memories(ctx: Any) -> str | None:
     )
 
 
+async def _workspace_skill_routing(ctx: Any) -> dict[str, str | None]:
+    """The Workspace's routing of built-in required Skill policies."""
+
+    db = getattr(ctx, "db", None)
+    entity_id = getattr(ctx, "entity_id", None)
+    workspace_id = getattr(ctx, "workspace_id", None)
+    if db is None or not entity_id or not workspace_id:
+        return {}
+    from sqlalchemy import select
+
+    from packages.core.ai.runtime.workspace_skill_routing import workspace_skill_routing
+    from packages.core.models.workspace import Workspace
+
+    settings = (await db.execute(
+        select(Workspace.settings).where(
+            Workspace.id == workspace_id,
+            Workspace.entity_id == entity_id,
+            Workspace.deleted_at.is_(None),
+        )
+    )).scalar_one_or_none()
+    return workspace_skill_routing(settings)
+
+
 async def available_skills_section(ctx: Any) -> str | None:
     db = getattr(ctx, "db", None)
     entity_id = getattr(ctx, "entity_id", None)
@@ -652,6 +675,7 @@ async def available_skills_section(ctx: Any) -> str | None:
             # than by filtering this catalog against the user message.
             include_ordinary=not bool(runtime_skill_descriptors),
             use_integration_intent_routing=False,
+            skill_routing=await _workspace_skill_routing(ctx),
         )
     except Exception:
         logger.debug("Failed to load skills for prompt", exc_info=True)

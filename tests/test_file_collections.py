@@ -213,6 +213,14 @@ async def test_preparation_stage_verifies_real_documents_without_release_sources
     # Final delivery still requires the two fixed original source receipts.
     with pytest.raises(FileCollectionError, match="source_audio and source_cover"):
         await verify_file_collection(db_session, **context, **{**args, "verification_scope": "delivery"})
+    # A collection with no original sources (an ad's videos, copy and checklist) says so explicitly.
+    delivered = await verify_file_collection(db_session, **context, **{
+        **args, "verification_scope": "delivery", "requires_source_receipts": False})
+    assert delivered["delivery_verified"] is True and delivered["preparation_completed"] is True
+    with pytest.raises(FileCollectionError, match="empty expected_sources"):
+        await verify_file_collection(db_session, **context, **{
+            **args, "verification_scope": "delivery", "requires_source_receipts": False,
+            "expected_sources": _source_receipts(ids)})
     missing = await verify_file_collection(db_session, **context, **{**args, "required_roles": ["release_plan", "credits_rights"]})
     assert missing["preparation_completed"] is False
     assert missing["missing_roles"] == ["credits_rights"]

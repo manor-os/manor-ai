@@ -50,6 +50,10 @@ VERIFY_FILE_COLLECTION_SCHEMA = {
                         "required": ["document_id", "role"],
                     },
                 },
+                "requires_source_receipts": {
+                    "type": "boolean", "default": True,
+                    "description": "Delivery only. False when the collection has no fixed original sources (an ad, a report): expected_sources is then empty and the delivery is verified from its files alone.",
+                },
                 "confirmed_version": {"type": "string", "description": "Fixed approved release or workflow version."},
                 "title": {"type": "string"},
                 "summary": {"type": "string"},
@@ -90,6 +94,7 @@ async def _verify_file_collection(entity_id: str = "", user_id: str = "", **kwar
             summary=kwargs.get("summary"),
             pending_items=kwargs.get("pending_items"),
             verification_scope=kwargs.get("verification_scope", "delivery"),
+            requires_source_receipts=kwargs.get("requires_source_receipts", True),
         )
     return json.dumps(payload, ensure_ascii=False)
 

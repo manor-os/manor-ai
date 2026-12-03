@@ -440,7 +440,8 @@
               "layout": "stack",
               "groups": [],
               "hidden": false,
-              "hidden_blocks": []
+              "hidden_blocks": [],
+              "empty_message": "No series yet. Make an episode as the start of a new series and it appears here."
             }
           }
         ],

@@ -26,7 +26,7 @@ def test_video_tool_schema_exposes_duration_choices():
 
     props = GENERATE_VIDEO_SCHEMA["function"]["parameters"]["properties"]
     duration = GENERATE_VIDEO_SCHEMA["function"]["parameters"]["properties"]["duration"]
-    assert duration["minimum"] == 4
+    assert duration["minimum"] == 3  # Gemini Omni's declared floor
     assert duration["maximum"] == 30
     assert duration["default"] == 5
     assert "audio_reference_url" in props
@@ -43,7 +43,7 @@ def test_generate_file_schema_exposes_video_parameter_choices():
     from packages.core.ai.tools.generate_file_tool import GENERATE_FILE_SCHEMA
 
     props = GENERATE_FILE_SCHEMA["function"]["parameters"]["properties"]
-    assert props["duration"]["enum"] == list(range(4, 31))
+    assert props["duration"]["enum"] == list(range(3, 31))
     assert props["params"]["properties"]["duration"]["enum"] == props["duration"]["enum"]
     assert "Single clip seconds" in props["duration"]["description"]
     assert "videos/mp4" in GENERATE_FILE_SCHEMA["function"]["description"]
@@ -71,6 +71,21 @@ def test_seedance_25_catalog_limits_and_duration_normalization():
     assert caps["generation_schema"]["duration"]["text_to_video"]["maximum"] == 30
     assert normalize_video_duration(30, "bytedance/seedance-2.5") == 30
     assert normalize_video_duration(30, "bytedance/seedance-2.0") == 15
+
+
+def test_a_length_the_selected_model_declares_is_never_refused_by_the_tools():
+    # Gemini Omni declares 3-10 s; plan_video_segments plans 3 s takes from that,
+    # so neither tool schema nor the clamp may refuse or stretch them.
+    from packages.core.ai.tools.extended_tools import GENERATE_VIDEO_SCHEMA
+    from packages.core.ai.tools.generate_file.schema import VIDEO_DURATION_CHOICES
+    from packages.core.tasks.media_tasks import normalize_video_duration
+
+    assert GENERATE_VIDEO_SCHEMA["function"]["parameters"]["properties"]["duration"]["minimum"] == 3
+    assert 3 in VIDEO_DURATION_CHOICES
+    assert normalize_video_duration(3, "google/gemini-omni-1.2-flash") == 3
+    # Models without that range, or no known model, keep the 4 s floor.
+    assert normalize_video_duration(3, "bytedance/seedance-2.0") == 4
+    assert normalize_video_duration(3) == 4
 
 
 def test_seedance_25_snapshot_keeps_all_allowed_references():
@@ -1761,3 +1776,12 @@ def test_the_handler_downgrades_before_it_validates():
     assert downgrade_at != -1, "the handler no longer consults the downgrade"
     assert validate_at != -1
     assert downgrade_at < validate_at
+
+
+def test_a_model_that_renders_720p_is_never_asked_for_1080p():
+    # Gemini Omni returns 720 x 1280 for a 1080p request and was held at the 1080p price.
+    from packages.core.tasks.media_tasks import normalize_video_resolution
+
+    assert normalize_video_resolution("google/gemini-omni-1.2-flash", "1080p") == "720p"
+    assert normalize_video_resolution("bytedance/seedance-2.0", "1080p") == "1080p"
+    assert normalize_video_resolution(None, "1080p") == "1080p"
