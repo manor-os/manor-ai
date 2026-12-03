@@ -3630,6 +3630,35 @@ async def test_latest_chat_page_recovers_old_actionable_workflow_rows(
         "Z",
     )
 
+    # The Flow runs again: the failed run needs nothing now (its Retry card is
+    # closed as superseded), so its card stays in history, off the latest page.
+    old_run = await db_session.get(WorkflowRun, run_id)
+    db_session.add(WorkflowRun(
+        id=generate_ulid(),
+        workflow_id=old_run.workflow_id,
+        entity_id=registration["entity_id"],
+        workspace_id=workspace["id"],
+        status="running",
+        variables={},
+        step_results={},
+        trigger_data={},
+        definition_snapshot={},
+        execution_trace=[],
+        started_by=registration["user_id"],
+        created_at=old_run.created_at + timedelta(minutes=1),
+    ))
+    action = await db_session.get(Message, action.id)
+    action.resolved_at = datetime.now(UTC)
+    action.resolution = {"choice": "superseded"}
+    await db_session.commit()
+
+    page = (await client.get(
+        f"/api/v1/workspaces/{workspace['id']}/chat/messages/page?limit=2",
+        headers=headers,
+    )).json()
+    assert [item["id"] for item in page["items"]] == [ordinary_messages[3].id, ordinary_messages[4].id]
+    assert page["next_cursor"].endswith(f"|{ordinary_messages[3].id}")
+
 
 @pytest.mark.asyncio
 async def test_workspace_chat_lists_configured_entrypoints(client: AsyncClient) -> None:
