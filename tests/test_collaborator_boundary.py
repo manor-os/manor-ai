@@ -696,6 +696,28 @@ async def test_collaborator_cannot_take_over_an_ownerless_customer_webchat(db_se
 
 
 @pytest.mark.asyncio
+async def test_a_run_resolves_to_its_own_workspace_and_an_entity_level_run_to_none(db_session):
+    # Catches: a Workspace-limited token reaching an entity-level run, or another
+    # company's run resolving at all.
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.services.collaborator_scope import workflow_run_workspace_ids_batch
+
+    entity, other, workspace = generate_ulid(), generate_ulid(), generate_ulid()
+    in_workspace, entity_level, elsewhere = (
+        WorkflowRun(workflow_id=generate_ulid(), entity_id=entity, workspace_id=workspace, status="failed"),
+        WorkflowRun(workflow_id=generate_ulid(), entity_id=entity, workspace_id=None, status="failed"),
+        WorkflowRun(workflow_id=generate_ulid(), entity_id=other, workspace_id=workspace, status="failed"),
+    )
+    db_session.add_all([in_workspace, entity_level, elsewhere])
+    await db_session.commit()
+    resolved = await workflow_run_workspace_ids_batch(
+        db_session, [in_workspace.id, entity_level.id, elsewhere.id, None], entity_id=entity,
+    )
+    assert resolved == {in_workspace.id: {workspace}, entity_level.id: set(), elsewhere.id: set()}
+
+
+@pytest.mark.asyncio
 async def test_collaborator_writes_name_only_their_workspace_resources(client, db_session):
     # Catches: a collaborator scheduling a company Workflow or posting into the
     # owner's private conversation from their Workspace; owning a Workspace

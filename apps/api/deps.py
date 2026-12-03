@@ -426,6 +426,23 @@ def require_permission(permission: Permission):
     return _check
 
 
+def request_mfa_authenticated(request: Request) -> bool:
+    """Whether the bearer token that authenticated this request carries ``amr: ["mfa"]``.
+
+    A route that mints a replacement token for the same session (company
+    switch, invite accept) passes this on, so switching never downgrades an
+    MFA-verified session (the same rule ``/auth/renew`` follows).
+    """
+    claims = getattr(request.state, "auth_claims", None) or {}
+    return "mfa" in {str(method).strip().lower() for method in claims.get("amr", []) or []}
+
+
+def request_from_mcp_client(request: Request) -> bool:
+    """Whether the caller is an agent on Manor's MCP tools (its token's ``act`` claim)."""
+    claims = getattr(request.state, "auth_claims", None) or {}
+    return str((claims.get("act") or {}).get("sub") or "").startswith("mcp:")
+
+
 # Convenience shortcuts
 require_admin = require_permission(Permission.ADMIN_SETTINGS)
 require_owner = require_permission(Permission.USERS_MANAGE)

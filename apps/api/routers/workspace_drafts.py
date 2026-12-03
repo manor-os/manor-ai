@@ -36,7 +36,7 @@ from packages.core.services.marketplace_resource_links import (
 from packages.core.services.plan_gate import WorkspacePlanLimitError
 from packages.core.services.sse_events import format_sse
 from packages.core.services.workspace_draft_sources import strip_source_text
-from apps.api.deps import enforce_plan_resource, get_current_user, require_plan
+from apps.api.deps import enforce_plan_resource, get_current_user, request_from_mcp_client, require_plan
 from apps.api.streaming_concurrency import LeasedStreamingResponse, acquire_chat_stream_lease
 
 logger = logging.getLogger(__name__)
@@ -235,12 +235,6 @@ def _draft_busy(exc: Exception) -> HTTPException:
     )
 
 
-def _is_mcp_client(request: Request) -> bool:
-    """The caller is an agent on Manor's MCP tools (its token's ``act`` claim)."""
-    claims = getattr(request.state, "auth_claims", None) or {}
-    return str((claims.get("act") or {}).get("sub") or "").startswith("mcp:")
-
-
 async def _hydrate_response(
     db: AsyncSession, draft: WorkspaceDraft,
     *, blueprints: dict[str, WorkspaceBlueprint] | None = None,
@@ -384,7 +378,7 @@ async def create_draft(
             user_message=opening_message,
             dedupe_opening=True,
             claim_wait_seconds=0,
-            mcp_client=_is_mcp_client(request),
+            mcp_client=request_from_mcp_client(request),
         )
     except draft_service.WorkspaceDraftBusyError as exc:
         raise _draft_busy(exc) from exc
@@ -854,7 +848,7 @@ async def post_draft_message(
             # A synchronous caller is told the draft is busy instead of
             # waiting out another turn before running its own.
             claim_wait_seconds=0,
-            mcp_client=_is_mcp_client(request),
+            mcp_client=request_from_mcp_client(request),
         )
     except draft_service.WorkspaceDraftBusyError as exc:
         raise _draft_busy(exc) from exc
