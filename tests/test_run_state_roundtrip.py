@@ -296,6 +296,7 @@ def _task_loop_samples() -> dict:
         "unconfirmed_refusal": ["call-1"],
         "posted_work_digest": "digest-1",
         "non_submit_retries": 2,
+        "role_handoff": {"delegation_attempted": True, "refused": False, "self_assigned": True},
         "delegation_mode": "durable",
         # Cloud-only slot; absent from the OSS build's registry.
         "capability_acquisitions": {"req-1": {"state": "applied"}},

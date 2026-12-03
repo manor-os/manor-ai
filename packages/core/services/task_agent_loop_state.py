@@ -30,6 +30,10 @@ UNCONFIRMED_REFUSAL_KEY = "unconfirmed_refusal"
 # and retries so a re-block with no new work posts nothing.
 POSTED_WORK_KEY = "posted_work_digest"
 NON_SUBMIT_RETRIES_KEY = "non_submit_retries"
+# Whether this attempt handed work to another agent, whether an out-of-role
+# block was already sent back to delegate, and whether it was sent back to do
+# the work itself (each shown at most once).
+ROLE_HANDOFF_KEY = "role_handoff"
 # How this run's delegate_to_agent runs its agents: "durable" (each one its
 # own child run; services.task_agent_delegation) or "inline" (nested in this
 # worker). Frozen at the first wake that offers delegation.
@@ -75,6 +79,7 @@ def task_loop_initial_state(version: int) -> dict[str, Any]:
         "unconfirmed_refusal": None,
         "posted_work_digest": None,
         "non_submit_retries": 0,
+        ROLE_HANDOFF_KEY: {"delegation_attempted": False, "refused": False, "self_assigned": False},
         DELEGATION_MODE_KEY: None,
     }
     return state
@@ -95,6 +100,11 @@ def _inspection_tracker(raw: Any) -> Any:
     from packages.core.workers.task_agent_loop_completion import InspectionTracker
 
     return InspectionTracker(raw)
+
+
+def _role_handoff(raw: Any) -> dict[str, bool]:
+    raw = raw if isinstance(raw, dict) else {}
+    return {key: raw.get(key) is True for key in ("delegation_attempted", "refused", "self_assigned")}
 
 
 def task_loop_run_state_slots(state: dict[str, Any]) -> RuntimeRunStateSlots:
@@ -130,6 +140,12 @@ def task_loop_run_state_slots(state: dict[str, Any]) -> RuntimeRunStateSlots:
         ),
         # A retry gets a fresh continuation budget.
         RuntimeRunStateSlot(
+            ROLE_HANDOFF_KEY, RETRY_RESET,
+            encode=lambda value: dict(value) if value else None,
+            decode=_role_handoff,
+            default=lambda: {"delegation_attempted": False, "refused": False, "self_assigned": False},
+        ),
+        RuntimeRunStateSlot(
             NON_SUBMIT_RETRIES_KEY, RETRY_RESET,
             encode=_non_negative_int,
             decode=_non_negative_int,
@@ -154,6 +170,7 @@ __all__ = [
     "INSPECTION_KEY",
     "NON_SUBMIT_RETRIES_KEY",
     "POSTED_WORK_KEY",
+    "ROLE_HANDOFF_KEY",
     "ROUND_JOURNAL_KEY",
     "TASK_COMPLETION_KEY",
     "TASK_LOOP_EPHEMERAL_STATE_KEYS",
