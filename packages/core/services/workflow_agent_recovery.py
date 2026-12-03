@@ -149,6 +149,9 @@ def workflow_effect_review(run: Any) -> dict[str, Any] | None:
         and step.get("type") == "agent"
         and result.get("status") == "failed"
         and result.get("effect_state") == "unconfirmed"
+        # Only an effect that may have reached outside the Workspace has a
+        # destination to check; Workspace-only work is simply run again.
+        and result.get("effect_scope") != "workspace"
         and result.get("producer_completed") is not True
         and not isinstance(result.get("chrome_outcome"), dict)
         and not has_confirmed_effect(result)

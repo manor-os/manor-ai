@@ -102,6 +102,72 @@ def _is_file_receipt(receipt: dict) -> bool:
     return bool(receipt.get("document_id") or receipt.get("fs_path"))
 
 
+#: Where a ledger's effects can be: only inside the Workspace, or (possibly) outside it.
+EFFECT_SCOPE_WORKSPACE = "workspace"
+EFFECT_SCOPE_OUTSIDE = "outside"
+# Declared impacts a repeat can only duplicate inside the Workspace (another
+# file version, another draft), never send, publish, pay or delete twice.
+_WORKSPACE_IMPACTS = frozenset({"read", "reversible"})
+
+
+def _call_stays_in_workspace(observation: dict, call_ids: Iterable[str] = ()) -> bool:
+    if observation.get("effect_source") == _CHILD_LEDGER_SOURCE:
+        # A Skill changed what its child calls changed. Those merged into this
+        # ledger are judged one by one; without them nothing proves where.
+        prefix = f"{observation.get('call_id')}/"
+        return any(str(call_id).startswith(prefix) for call_id in call_ids)
+    from packages.core.governance.action_effects import declared_action_effect
+
+    effect = declared_action_effect(observation.get("action_key"))
+    return effect is not None and effect.impact in _WORKSPACE_IMPACTS
+
+
+def runtime_effect_scope(state: Any) -> str | None:
+    """Where this ledger's effects can be, from host facts only.
+
+    ``workspace``: every call that changed (or may have changed) something is
+    a declared read or reversible Workspace action, and every receipt is a
+    Workspace file, so running the work again can only add Workspace versions.
+    ``outside``: anything else, including a call nobody classified and calls
+    past the ledger's list cap. ``None``: nothing changed at all.
+    """
+    if not isinstance(state, dict):
+        return None
+    if _known_effect_state(state.get("unlisted_floor", EffectState.NONE.value)) == EffectState.UNCONFIRMED.value:
+        return EFFECT_SCOPE_OUTSIDE
+    observations = {
+        str(item.get("call_id")): item for item in state.get("observations") or ()
+        if isinstance(item, dict) and item.get("call_id")
+    }
+    effectful = False
+    for observation in observations.values():
+        if _known_effect_state(observation.get("effect_state")) == EffectState.NONE.value:
+            continue
+        effectful = True
+        if not _call_stays_in_workspace(observation, observations):
+            return EFFECT_SCOPE_OUTSIDE
+    for call in state.get("unconfirmed_calls") or ():
+        effectful = True
+        observation = observations.get(str(call.get("call_id"))) if isinstance(call, dict) else None
+        if observation is None or not _call_stays_in_workspace(observation, observations):
+            return EFFECT_SCOPE_OUTSIDE
+    for receipt in state.get("receipts") or ():
+        if not isinstance(receipt, dict):
+            continue
+        effectful = True
+        if not _is_file_receipt(receipt):
+            observation = observations.get(str(receipt.get("call_id")))
+            if observation is None or not _call_stays_in_workspace(observation, observations):
+                return EFFECT_SCOPE_OUTSIDE
+    if state.get("effects_omitted"):
+        return EFFECT_SCOPE_OUTSIDE
+    for effect in state.get("effects") or ():
+        effectful = True
+        if not isinstance(effect, dict) or not _call_stays_in_workspace(effect):
+            return EFFECT_SCOPE_OUTSIDE
+    return EFFECT_SCOPE_WORKSPACE if effectful else None
+
+
 def _listed_effect(observation: dict, receipts: list[dict]) -> dict | None:
     """The effect one observed call adds to the effects ledger, or None.
 

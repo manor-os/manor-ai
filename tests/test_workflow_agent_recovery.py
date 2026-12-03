@@ -215,3 +215,18 @@ async def test_retried_agent_step_reads_its_complete_evidence(monkeypatch):
     history = json.loads(await read({"section": "agent_recovery"}))
     assert history["total_chars"] > 32_000
     assert "error" in json.loads(await read({"section": "unknown"}))
+
+
+@pytest.mark.parametrize("scope, review", [("workspace", False), ("outside", True), (None, True)])
+def test_only_an_effect_that_may_have_left_the_workspace_asks_for_verification(scope, review):
+    # Prod 2026-11-19: a failed generate_video step (Workspace files only) asked the
+    # customer to check "the external service" before it could run again.
+    from packages.core.services.workflow_agent_recovery import workflow_effect_review
+
+    result = {"status": "failed", "effect_state": "unconfirmed", **({"effect_scope": scope} if scope else {})}
+    run = WorkflowRun(
+        id="run", entity_id="entity", workspace_id="workspace", status="failed", current_step_id="produce",
+        execution_snapshot={"steps": [{"id": "produce", "type": "agent"}]},
+        step_results={"produce": result}, trigger_data={},
+    )
+    assert (workflow_effect_review(run) is not None) is review

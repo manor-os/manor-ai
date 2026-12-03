@@ -73,11 +73,13 @@ def test_replay_fields_from_result_reads_an_unconfirmed_ledger_without_control()
         stop_reason="max_rounds", control=None,
         tool_evidence={"effect_state": "unconfirmed", "unconfirmed_calls": [{"call_id": "c1", "tool": "send"}]},
     )
-    assert replay_fields_from_result(max_rounds) == {"do_not_replay": True, "effect_state": "unconfirmed"}
+    # A call nobody classified may have reached anywhere.
+    outside = {"do_not_replay": True, "effect_state": "unconfirmed", "effect_scope": "outside"}
+    assert replay_fields_from_result(max_rounds) == outside
 
     # Unconfirmed calls alone are enough, whatever the aggregate says.
     calls_only = SimpleNamespace(control=None, tool_evidence={"effect_state": "none", "unconfirmed_calls": [{"call_id": "c1"}]})
-    assert replay_fields_from_result(calls_only) == {"do_not_replay": True, "effect_state": "unconfirmed"}
+    assert replay_fields_from_result(calls_only) == outside
 
     # A valid host ledger state remains available to retry callers.
     clean = SimpleNamespace(control={"retryable": True}, tool_evidence={"effect_state": "confirmed", "unconfirmed_calls": []})
@@ -89,6 +91,50 @@ def test_replay_fields_from_result_reads_an_unconfirmed_ledger_without_control()
         tool_evidence={"effect_state": "none", "unconfirmed_calls": []},
     )
     assert replay_fields_from_result(nested_effect) == {"effect_state": "confirmed"}
+
+
+def _ledger(*calls):
+    """One unconfirmed call per (call_id, action_key), as the host classified it."""
+    return {
+        "effect_state": "unconfirmed",
+        "observations": [{"call_id": cid, "tool": "t", "effect_state": "unconfirmed", "effect": "action",
+                          "action_key": key} for cid, key in calls],
+        "unconfirmed_calls": [{"call_id": cid, "tool": "t"} for cid, _key in calls],
+    }
+
+
+def test_work_that_stayed_in_the_workspace_is_safe_to_run_again():
+    # Prod 2026-11-19: a failed generate_video (a Workspace file) blocked every
+    # retry and asked the customer to verify an external service.
+    from types import SimpleNamespace
+
+    from packages.core.ai.runtime.outcome import attempt_forbids_replay, decide_outcome, Disposition, replay_fields_from_result
+    from packages.core.ai.runtime.receipts import EffectState
+
+    outcome = decide_outcome(EffectState.UNCONFIRMED, Disposition.UNDECLARED).as_control()
+    files_only = SimpleNamespace(control=outcome, tool_evidence=_ledger(("c1", "workspace.file.create")))
+    fields = replay_fields_from_result(files_only)
+    assert fields["effect_scope"] == "workspace" and fields["effect_state"] == "unconfirmed"
+    assert "do_not_replay" not in fields and attempt_forbids_replay(fields) is False
+
+    # One outward call among them keeps the whole attempt unreplayable.
+    sent = SimpleNamespace(control=outcome, tool_evidence=_ledger(
+        ("c1", "workspace.file.create"), ("c2", "email.send")))
+    fields = replay_fields_from_result(sent)
+    assert fields["effect_scope"] == "outside" and fields["do_not_replay"] is True
+    assert attempt_forbids_replay(fields) is True
+
+    # A Skill is judged by its merged child calls; without them nothing says where it acted.
+    from packages.core.ai.runtime.tool_evidence import runtime_effect_scope
+
+    skill = {"call_id": "s1", "tool": "invoke_skill", "effect_state": "unconfirmed", "effect_source": "child_ledger"}
+    child = {"call_id": "s1/c1", "tool": "t", "effect_state": "unconfirmed", "action_key": "workspace.file.create"}
+    assert runtime_effect_scope({"observations": [skill, child]}) == "workspace"
+    assert runtime_effect_scope({"observations": [skill]}) == "outside"
+
+    # A tool's own refusal to be replayed is never lowered.
+    pinned = SimpleNamespace(control={"do_not_replay": True}, tool_evidence=_ledger(("c1", "workspace.file.create")))
+    assert replay_fields_from_result(pinned)["do_not_replay"] is True
     assert replay_fields_from_result(SimpleNamespace(control=None, tool_evidence={})) == {}
     assert replay_fields_from_result(None) == {}
 
