@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+from collections import OrderedDict
 from typing import Any
 
 from packages.core.services.sensitive_data import (
@@ -607,6 +609,38 @@ def _runtime_known_tool_result_envelope(value: Any) -> tuple[str | None, Any]:
     return None, parsed
 
 
+# A tool result's JSON text -> its declared state. The privacy checks ask this
+# of the same stored result several times per projection, and chat history
+# projects the same messages on every load: parsing was most of their cost.
+# Keys are the texts themselves (str caches its hash); the total is bounded.
+_TEXT_RESULT_STATES: OrderedDict[str, str | None] = OrderedDict()
+_TEXT_RESULT_STATE_CHARS = [0]
+_TEXT_RESULT_STATE_BUDGET = 16 * 1024 * 1024
+_TEXT_RESULT_STATE_MIN = 1024
+_TEXT_RESULT_STATE_LOCK = threading.Lock()
+
+
+def _runtime_known_tool_result_state(value: Any) -> str | None:
+    """``_runtime_known_tool_result_envelope(value)[0]``, remembered for long JSON text."""
+
+    if not isinstance(value, str) or len(value) < _TEXT_RESULT_STATE_MIN:
+        return _runtime_known_tool_result_envelope(value)[0]
+    with _TEXT_RESULT_STATE_LOCK:
+        if value in _TEXT_RESULT_STATES:
+            _TEXT_RESULT_STATES.move_to_end(value)
+            return _TEXT_RESULT_STATES[value]
+    state = _runtime_known_tool_result_envelope(value)[0]
+    if len(value) <= _TEXT_RESULT_STATE_BUDGET // 8:
+        with _TEXT_RESULT_STATE_LOCK:
+            if value not in _TEXT_RESULT_STATES:
+                _TEXT_RESULT_STATES[value] = state
+                _TEXT_RESULT_STATE_CHARS[0] += len(value)
+                while _TEXT_RESULT_STATE_CHARS[0] > _TEXT_RESULT_STATE_BUDGET:
+                    evicted, _ = _TEXT_RESULT_STATES.popitem(last=False)
+                    _TEXT_RESULT_STATE_CHARS[0] -= len(evicted)
+    return state
+
+
 def _runtime_redact_signed_urls(value: Any) -> Any:
     if isinstance(value, str):
         return "<redacted>" if _SIGNED_URL_QUERY_RE.search(value) else value
@@ -991,14 +1025,14 @@ def _runtime_tool_call_contains_private_failure(
         "rawResult",
     }
     if any(
-        _runtime_known_tool_result_envelope(value[key])[0] == "failure"
+        _runtime_known_tool_result_state(value[key]) == "failure"
         for key in result_keys
         if key in value
     ):
         return True
     if any(
         key in value
-        and _runtime_known_tool_result_envelope(value[key])[0] != "success"
+        and _runtime_known_tool_result_state(value[key]) != "success"
         and _runtime_value_contains_explicit_private_failure(value[key])
         for key in result_keys
     ):
