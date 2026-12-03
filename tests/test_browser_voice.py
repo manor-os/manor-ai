@@ -2456,7 +2456,7 @@ async def test_usage_is_server_authoritative_scoped_and_deduplicated(monkeypatch
 
     record = AsyncMock()
     monkeypatch.setattr("packages.core.database.async_session", database)
-    monkeypatch.setattr("packages.core.services.usage_service.record_llm_usage", record)
+    monkeypatch.setattr("packages.core.services.metering.meter_usage", record)
     event = done(
         usage={
             "input_tokens": 50,
@@ -2469,13 +2469,14 @@ async def test_usage_is_server_authoritative_scoped_and_deduplicated(monkeypatch
     await call.settle_response(event)
     await call.settle_response(event)
     record.assert_awaited_once()
-    fields = record.await_args.kwargs
-    assert all(fields[key] == value for key, value in call.usage_scope.items())
-    assert fields["operation_id"] == "browser-realtime:response"
-    assert fields["usage"]["audio_input_tokens"] == 30
-    assert fields["usage"]["provider"] == "vercel"
-    assert fields["usage"]["pricing_source"] == "vercel"
-    assert fields["strict"] is True
+    _, metered = record.await_args.args
+    scope, strict = record.await_args.kwargs["scope"], record.await_args.kwargs["strict"]
+    assert all(getattr(scope, key) == value for key, value in call.usage_scope.items())
+    assert scope.operation_id == "browser-realtime:response"
+    assert metered.audio_input_tokens == 30
+    assert metered.provider == "vercel"
+    assert metered.route_pricing_source == "vercel"
+    assert strict is True
 
 
 async def test_duplicate_response_done_logs_usage_settlement_once(caplog):
@@ -2517,7 +2518,7 @@ async def test_duplicate_response_done_can_repair_missing_authoritative_usage(mo
 
     record = AsyncMock()
     monkeypatch.setattr("packages.core.database.async_session", database)
-    monkeypatch.setattr("packages.core.services.usage_service.record_llm_usage", record)
+    monkeypatch.setattr("packages.core.services.metering.meter_usage", record)
 
     await call.handle_provider(done("retry-usage", usage=None))
     assert call.billing_failed is True
@@ -2549,7 +2550,7 @@ async def test_transcription_usage_is_scoped_strict_and_deduplicated(monkeypatch
 
     record = AsyncMock()
     monkeypatch.setattr("packages.core.database.async_session", database)
-    monkeypatch.setattr("packages.core.services.usage_service.record_llm_usage", record)
+    monkeypatch.setattr("packages.core.services.metering.meter_usage", record)
     event = transcription(
         usage={
             "type": "tokens",
@@ -2564,13 +2565,14 @@ async def test_transcription_usage_is_scoped_strict_and_deduplicated(monkeypatch
     await call.settle_input_transcription(event)
 
     record.assert_awaited_once()
-    fields = record.await_args.kwargs
-    assert all(fields[key] == value for key, value in call.usage_scope.items())
-    assert fields["operation_id"] == "browser-transcription:transcription-input-item"
-    assert fields["usage"]["audio_input_tokens"] == 40
-    assert fields["usage"]["provider"] == "vercel"
-    assert fields["usage"]["pricing_source"] == "vercel"
-    assert fields["strict"] is True
+    _, metered = record.await_args.args
+    scope = record.await_args.kwargs["scope"]
+    assert all(getattr(scope, key) == value for key, value in call.usage_scope.items())
+    assert scope.operation_id == "browser-transcription:transcription-input-item"
+    assert metered.audio_input_tokens == 40
+    assert metered.provider == "vercel"
+    assert metered.route_pricing_source == "vercel"
+    assert record.await_args.kwargs["strict"] is True
 
 
 @pytest.mark.parametrize(
@@ -2752,7 +2754,7 @@ async def test_provider_start_failure_releases_browser_reservation(monkeypatch):
 
 async def test_managed_usage_persistence_failure_preserves_browser_reservation(monkeypatch):
     import packages.core.database as database_module
-    from packages.core.services import usage_service
+    from packages.core.services import metering
     from packages.core.services.voice import billing
 
     call, _, provider = session()
@@ -2766,7 +2768,7 @@ async def test_managed_usage_persistence_failure_preserves_browser_reservation(m
 
     reserve, settle = AsyncMock(), AsyncMock()
     monkeypatch.setattr(database_module, "async_session", database)
-    monkeypatch.setattr(usage_service, "record_llm_usage", AsyncMock(side_effect=RuntimeError("ledger unavailable")))
+    monkeypatch.setattr(metering, "meter_usage", AsyncMock(side_effect=RuntimeError("ledger unavailable")))
     monkeypatch.setattr(billing, "reserve_voice_call_credits", reserve)
     monkeypatch.setattr(billing, "settle_voice_call_credits", settle)
 

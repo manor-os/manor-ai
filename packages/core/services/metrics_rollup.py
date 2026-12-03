@@ -79,7 +79,7 @@ async def run_daily_rollup(
 
     for row in usage_rows:
         # metrics_daily_usage.source is NOT NULL, unlike the raw log's
-        # Optional[str] — record_llm_usage's source param is genuinely
+        # Optional[str] — the source metering.meter_usage writes is genuinely
         # optional at the call site, so bucket NULLs into "unknown" rather
         # than fail the upsert.
         source = row.source or "unknown"

@@ -1436,24 +1436,29 @@ class RealtimeVoiceEngine:
         operation_id: str,
         conversation_id: str | None,
     ) -> None:
-        from packages.core.ai.runtime.billing import runtime_bound_billing_payer
+        from packages.core.ai.runtime.billing import (
+            runtime_bound_billing_payer,
+            runtime_current_billing_task_id,
+        )
         from packages.core.database import async_session
-        from packages.core.services.usage_service import record_llm_usage
+        from packages.core.services.metering import UsageScope, meter_usage
+        from packages.core.services.usage_service import llm_usage_event
 
-        scope = dict(self.usage_scope)
-        if conversation_id is not None or "conversation_id" not in scope:
-            scope["conversation_id"] = conversation_id
+        fields = dict(self.usage_scope)
+        if conversation_id is not None or "conversation_id" not in fields:
+            fields["conversation_id"] = conversation_id
+        event = llm_usage_event(usage, source=self.source)
+        if event is None:
+            return
+        entity_id, workspace_id = fields.get("entity_id"), fields.get("workspace_id")
+        scope = UsageScope(
+            **fields,
+            operation_id=operation_id,
+            # The call session's pinned payer; None resolves it now.
+            payer_entity_id=runtime_bound_billing_payer(entity_id, workspace_id),
+            # A call inside a Task's billing context belongs to that Task.
+            task_id=runtime_current_billing_task_id(entity_id),
+        )
         async with async_session() as db:
-            await record_llm_usage(
-                db,
-                **scope,
-                usage=usage,
-                source=self.source,
-                operation_id=operation_id,
-                strict=True,
-                # The call session's pinned payer; None resolves it now.
-                payer_entity_id=runtime_bound_billing_payer(
-                    scope.get("entity_id"), scope.get("workspace_id"),
-                ),
-            )
+            await meter_usage(db, event, scope=scope, strict=True)
             await db.commit()

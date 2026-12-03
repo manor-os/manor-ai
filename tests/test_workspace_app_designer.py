@@ -1069,11 +1069,11 @@ async def test_architect_sub_agents_log_usage_apart_from_the_architect(monkeypat
         async def commit(self):
             return None
 
-    async def record(db, **kwargs):
-        recorded.append((kwargs["source"], kwargs["payer_entity_id"]))
+    async def record(db, event, **kwargs):
+        recorded.append((event.source, kwargs["scope"].payer_entity_id))
 
     monkeypatch.setattr("packages.core.database.async_session", lambda: Session())
-    monkeypatch.setattr("packages.core.services.usage_service.record_llm_usage", record)
+    monkeypatch.setattr("packages.core.services.metering.meter_usage", record)
     monkeypatch.setattr(llm_client, "fire_and_forget", lambda factory, **_kwargs: scheduled.append(factory) or True)
 
     def provider_call():

@@ -375,6 +375,12 @@ def undeclared_effects_allowed(monkeypatch):
     monkeypatch.delenv("MANOR_STRICT_EFFECT_CONTRACT", raising=False)
 
 
+@pytest.fixture
+def cloud(monkeypatch):
+    """Run as Manor Cloud: the credit ledger is Cloud-only, so tests that assert credit rows need it."""
+    monkeypatch.setenv("DEPLOYMENT_MODE", "cloud")
+
+
 @pytest.fixture(autouse=True)
 def _reset_builtin_skill_seed_verification() -> None:
     """Built-in Skill seeding is verified once per process; each test gets a

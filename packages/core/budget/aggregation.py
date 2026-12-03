@@ -66,7 +66,7 @@ async def accumulate_step_cost(
     plan_raw = cost.get("usd")
     # Legacy/non-LLM workers only reported ``usd``. New Runtime-backed LLM
     # steps also report ``budget_usd=0`` because their provider calls already
-    # enter the Workspace budget through record_llm_usage. Keeping the fallback
+    # enter the Workspace budget through metering.meter_usage. Keeping the fallback
     # preserves the old contract for API, code, and external workers.
     budget_raw = cost.get("budget_usd", plan_raw)
     counter_keys = ("llm_tokens_input", "llm_tokens_output", "api_calls")

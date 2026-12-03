@@ -1340,7 +1340,7 @@ async def test_shared_realtime_engine_settles_vercel_usage_once(monkeypatch):
 
     record = AsyncMock()
     monkeypatch.setattr("packages.core.database.async_session", database)
-    monkeypatch.setattr("packages.core.services.usage_service.record_llm_usage", record)
+    monkeypatch.setattr("packages.core.services.metering.meter_usage", record)
     engine = RealtimeVoiceEngine(
         route=RealtimeRoute(
             "managed",
@@ -1366,12 +1366,13 @@ async def test_shared_realtime_engine_settles_vercel_usage_once(monkeypatch):
     await engine.settle_response(event, conversation_id="conversation")
 
     record.assert_awaited_once()
-    fields = record.await_args.kwargs
-    assert fields["operation_id"] == "voice-test-response:response-1"
-    assert fields["usage"]["provider"] == "vercel"
-    assert fields["usage"]["pricing_source"] == "vercel"
-    assert fields["conversation_id"] == "conversation"
-    assert fields["strict"] is True
+    _, metered = record.await_args.args
+    scope = record.await_args.kwargs["scope"]
+    assert scope.operation_id == "voice-test-response:response-1"
+    assert metered.provider == "vercel"
+    assert metered.route_pricing_source == "vercel"
+    assert scope.conversation_id == "conversation"
+    assert record.await_args.kwargs["strict"] is True
 
 
 def test_completed_input_transcription_creates_one_agent_turn():
@@ -3200,8 +3201,8 @@ async def test_voice_session_strictly_settles_every_realtime_response(monkeypatc
         async def commit(self):
             recorded.append({"committed": True})
 
-    async def record_llm_usage(_db, **kwargs):
-        recorded.append(kwargs)
+    async def meter_usage(_db, event, **kwargs):
+        recorded.append({"event": event, "scope": kwargs["scope"], "strict": kwargs["strict"]})
 
     class RealtimeConnection:
         async def send(self, _event):
@@ -3219,8 +3220,8 @@ async def test_voice_session_strictly_settles_every_realtime_response(monkeypatc
         lambda: DatabaseSession(),
     )
     monkeypatch.setattr(
-        "packages.core.services.usage_service.record_llm_usage",
-        record_llm_usage,
+        "packages.core.services.metering.meter_usage",
+        meter_usage,
     )
     session = TwilioVoiceSession(
         TwilioSocket(),
@@ -3260,20 +3261,21 @@ async def test_voice_session_strictly_settles_every_realtime_response(monkeypatc
     await session._handle_realtime_event(event)
     await session._handle_realtime_event(event)
 
-    assert recorded[0]["entity_id"] == "entity-1"
-    assert recorded[0]["user_id"] == "user-1"
-    assert recorded[0]["workspace_id"] == "workspace-1"
-    assert recorded[0]["agent_id"] == "agent-1"
-    assert recorded[0]["conversation_id"] == "conversation-1"
-    assert recorded[0]["source"] == "twilio_voice"
-    assert recorded[0]["operation_id"] == (
+    scope, metered = recorded[0]["scope"], recorded[0]["event"]
+    assert scope.entity_id == "entity-1"
+    assert scope.user_id == "user-1"
+    assert scope.workspace_id == "workspace-1"
+    assert scope.agent_id == "agent-1"
+    assert scope.conversation_id == "conversation-1"
+    assert metered.source == "twilio_voice"
+    assert scope.operation_id == (
         "twilio-realtime:provider-response-1"
     )
     assert recorded[0]["strict"] is True
-    assert recorded[0]["usage"]["audio_input_tokens"] == 100
-    assert recorded[0]["usage"]["audio_output_tokens"] == 40
-    assert recorded[0]["usage"]["cache_read_input_tokens"] == 30
-    assert recorded[0]["usage"]["cached_audio_input_tokens"] == 25
+    assert metered.audio_input_tokens == 100
+    assert metered.audio_output_tokens == 40
+    assert metered.cache_read_tokens == 30
+    assert metered.cached_audio_input_tokens == 25
     assert recorded[1] == {"committed": True}
     assert len(recorded) == 2
 
@@ -3295,8 +3297,8 @@ async def test_voice_session_strictly_settles_input_transcription(monkeypatch):
         async def commit(self):
             recorded.append({"committed": True})
 
-    async def record_llm_usage(_db, **kwargs):
-        recorded.append(kwargs)
+    async def meter_usage(_db, event, **kwargs):
+        recorded.append({"event": event, "scope": kwargs["scope"], "strict": kwargs["strict"]})
 
     async def agent_callable(**_kwargs):
         return VoiceAgentOutcome(status="no_reply", spoken_reply="")
@@ -3306,8 +3308,8 @@ async def test_voice_session_strictly_settles_input_transcription(monkeypatch):
         lambda: DatabaseSession(),
     )
     monkeypatch.setattr(
-        "packages.core.services.usage_service.record_llm_usage",
-        record_llm_usage,
+        "packages.core.services.metering.meter_usage",
+        meter_usage,
     )
     session = TwilioVoiceSession(
         SimpleNamespace(),
@@ -3343,16 +3345,17 @@ async def test_voice_session_strictly_settles_input_transcription(monkeypatch):
 
     await session._handle_realtime_event(event)
 
-    assert recorded[0]["entity_id"] == "entity-1"
-    assert recorded[0]["user_id"] == "user-1"
-    assert recorded[0]["workspace_id"] == "workspace-1"
-    assert recorded[0]["agent_id"] == "agent-1"
-    assert recorded[0]["conversation_id"] is None
-    assert recorded[0]["source"] == "twilio_voice"
-    assert recorded[0]["operation_id"] == ("twilio-transcription:transcription-event-1")
+    scope, metered = recorded[0]["scope"], recorded[0]["event"]
+    assert scope.entity_id == "entity-1"
+    assert scope.user_id == "user-1"
+    assert scope.workspace_id == "workspace-1"
+    assert scope.agent_id == "agent-1"
+    assert scope.conversation_id is None
+    assert metered.source == "twilio_voice"
+    assert scope.operation_id == ("twilio-transcription:transcription-event-1")
     assert recorded[0]["strict"] is True
-    assert recorded[0]["usage"]["model"] == ("openai/gpt-4o-mini-transcribe")
-    assert recorded[0]["usage"]["audio_input_tokens"] == 8
+    assert metered.model == ("openai/gpt-4o-mini-transcribe")
+    assert metered.audio_input_tokens == 8
     assert recorded[1] == {"committed": True}
 
 
@@ -3370,7 +3373,7 @@ async def test_voice_session_strict_settlement_failure_marks_session_failed(
         async def __aexit__(self, *_args):
             return False
 
-    async def fail_recording(_db, **_kwargs):
+    async def fail_recording(_db, _event, **_kwargs):
         raise RuntimeError("strict Realtime settlement failed")
 
     async def agent_callable(**_kwargs):
@@ -3381,7 +3384,7 @@ async def test_voice_session_strict_settlement_failure_marks_session_failed(
         lambda: DatabaseSession(),
     )
     monkeypatch.setattr(
-        "packages.core.services.usage_service.record_llm_usage",
+        "packages.core.services.metering.meter_usage",
         fail_recording,
     )
     session = TwilioVoiceSession(
@@ -3427,7 +3430,7 @@ async def test_voice_session_retries_response_after_settlement_failure(monkeypat
             nonlocal commits
             commits += 1
 
-    async def record_llm_usage(_db, **_kwargs):
+    async def meter_usage(_db, _event, **_kwargs):
         nonlocal attempts
         attempts += 1
         if attempts == 1:
@@ -3441,8 +3444,8 @@ async def test_voice_session_retries_response_after_settlement_failure(monkeypat
         lambda: DatabaseSession(),
     )
     monkeypatch.setattr(
-        "packages.core.services.usage_service.record_llm_usage",
-        record_llm_usage,
+        "packages.core.services.metering.meter_usage",
+        meter_usage,
     )
     session = TwilioVoiceSession(
         SimpleNamespace(),
