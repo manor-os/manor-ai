@@ -4861,6 +4861,9 @@ async def _transfer_retry_project_leases(
         handoff_revision = project.revision
         _set_state_value(state, lease_path, {
             **(expected if released_review or released_failure else lease), "run_id": retry.id,
+            # A held project goes back on hold if this retry fails too, not to the
+            # stage it was first leased from, where it would be taken up again.
+            **({"pending_stage": project.current_stage} if held_by_owner else {}),
             "expires_at": (datetime.now(timezone.utc) + timedelta(
                 seconds=int(config.get("lease_seconds") or 900),
             )).isoformat(),
