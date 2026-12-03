@@ -31,7 +31,7 @@ import logging
 import re
 from typing import Any, Mapping
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -617,27 +617,29 @@ async def release_ranges(
     """For each ``key -> (package_ref, installed_version)``: the latest version,
     how many listed releases the install is behind, and their changelogs.
 
-    Two queries for any number of installs. Keys whose package has no
-    ``latest`` release are left out.
+    One query for any number of installs: each package's ``latest`` tag with
+    its listed releases. Keys whose package has no ``latest`` release are left
+    out.
     """
     refs = {ref for ref, _version in installs.values() if ref}
     if not refs:
         return {}
-    latest = dict((await db.execute(select(
-        BlueprintDistTag.package_ref, BlueprintDistTag.version,
-    ).where(
-        BlueprintDistTag.package_ref.in_(refs), BlueprintDistTag.tag == LATEST_TAG,
-    ))).all())
-    if not latest:
-        return {}
+    latest: dict[str, str] = {}
     listed: dict[str, list[Any]] = {}
     for row in (await db.execute(select(
-        BlueprintVersion.package_ref, BlueprintVersion.version,
-        BlueprintVersion.changelog, BlueprintVersion.published_at,
-    ).where(
-        BlueprintVersion.package_ref.in_(latest), BlueprintVersion.visibility == VISIBILITY_LISTED,
+        BlueprintDistTag.package_ref, BlueprintDistTag.version.label("latest_version"),
+        BlueprintVersion.version, BlueprintVersion.changelog, BlueprintVersion.published_at,
+    ).outerjoin(BlueprintVersion, and_(
+        BlueprintVersion.package_ref == BlueprintDistTag.package_ref,
+        BlueprintVersion.visibility == VISIBILITY_LISTED,
+    )).where(
+        BlueprintDistTag.package_ref.in_(refs), BlueprintDistTag.tag == LATEST_TAG,
     ))).all():
-        listed.setdefault(row.package_ref, []).append(row)
+        latest[row.package_ref] = row.latest_version
+        if row.version is not None:
+            listed.setdefault(row.package_ref, []).append(row)
+    if not latest:
+        return {}
 
     out: dict[str, dict[str, Any]] = {}
     for key, (ref, installed) in installs.items():

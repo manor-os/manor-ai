@@ -188,6 +188,20 @@ async def test_each_published_update_is_a_release_the_customer_can_name(client, 
     assert [(entry["version"], entry["changelog"]) for entry in update["changelog"]] == [
         ("1.0.1", "Clearer last step"), ("1.0.2", None),
     ]
+    # The sidebar list reads only part of each install record; it badges the
+    # same update, and names the same creator, as the full list. The requests
+    # share this session, which would otherwise hand the list its whole row.
+    db_session.expunge(workspace)
+    views = {
+        view: {row["id"]: row for row in (await client.get(
+            "/api/v1/workspaces", headers=rh, params={"view": view},
+        )).json()}
+        for view in ("summary", "full")
+    }
+    assert views["summary"][target]["blueprint_update"] == update
+    for key in ("blueprint_update", "created_by_user_id", "created_by_name"):
+        assert views["summary"][target][key] == views["full"][target][key]
+    workspace = await db_session.get(Workspace, target)
     # Any listed release can be the target, not only the latest.
     middle = (await client.get(
         f"/api/v1/workspaces/{target}/blueprint/upgrade/v3", headers=rh, params={"target_version": "1.0.1"},
