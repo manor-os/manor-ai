@@ -20,6 +20,7 @@ from packages.core.constants.approvals import (
     HitlType,
 )
 from packages.core.constants.pending_actions import PendingActionKind
+from packages.core.services.attention_display import attention_display_context
 from packages.core.constants.task import (
     TaskApprovalChoice,
     TaskRecoveryChoice,
@@ -209,6 +210,10 @@ async def ensure_task_approval_hitl(
         refs=[{"type": "task", "id": task.id, "title": task.title}],
         pending_action={
             "kind": PendingActionKind.TASK_APPROVAL.value,
+            "display_context": attention_display_context(
+                {"attention_context": {"subject_title": task.title}, "title": payload["action_description"]},
+                requested_at=request.created_at,
+            ),
             "task_id": task.id,
             "approval_request_id": request.id,
             "hitl_type": HitlType.REVIEW.value,
@@ -372,6 +377,10 @@ async def ensure_task_recovery_hitl(
         ],
         pending_action={
             "kind": PendingActionKind.TASK_RECOVERY.value,
+            "display_context": attention_display_context(
+                {"attention_context": {"subject_title": task.title}, "title": what_happened},
+                requested_at=request.created_at,
+            ),
             "task_id": task.id,
             "plan_id": plan_id,
             "approval_request_id": request.id,
@@ -495,6 +504,10 @@ async def ensure_task_input_hitl(
         body_lines.append("Options: " + " / ".join(str(item) for item in options))
     pending_action = {
         "kind": PendingActionKind.HUMAN_INPUT.value,
+        "display_context": attention_display_context(
+            {"attention_context": {"subject_title": task.title}, "title": text},
+            requested_at=request.created_at,
+        ),
         "task_id": task.id,
         "approval_request_id": request.id,
         "hitl_type": HitlType.INPUT.value,

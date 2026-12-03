@@ -144,7 +144,7 @@ test("default App page shows pending decisions and recent outputs after its acti
   const queue = app(page).getByRole("region", { name: "Needs you" });
   const tracking = app(page).getByRole("region", { name: "Key metrics" });
   const outputs = app(page).getByRole("region", { name: "Recent outputs" });
-  await expect(queue.getByText("Send Weekly W41 to 3 recipients")).toBeVisible();
+  await expect(queue.getByRole("button", { name: /Send Weekly W41 to 3 recipients/ })).toBeVisible();
   await expect(tracking.getByRole("button", { name: /Orders today\s*128/ })).toBeVisible();
   await expect(tracking.locator(".workspace-app-metric__spark")).toHaveCount(3);
   const refunds = tracking.getByRole("button", { name: /Refund rate/ });
@@ -180,6 +180,32 @@ test("default App page shows pending decisions and recent outputs after its acti
   await expect(page.getByRole("dialog", { name: "Send Weekly W41 to 3 recipients" })).toBeVisible();
   await expect(app(page)).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test("attention rows preserve object identity, action, and absolute request time", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 900 });
+  await mockApp(page, {
+    sections: [section("queue", "queue", "approvals:pending")], outputs: [], metrics: [],
+    queue: [
+      { key: "decision-a", message_id: "message-a", source_id: "message-a", kind: "workflow_approval", summary: "Legacy summary", created_at: "2026-10-10T09:05:00Z",
+        display_context: { subject_title: "Make to Spark", subject_subtitle: "Gary", action_label: "Review final cut", requested_at: "2026-10-10T09:05:01Z", time_source: "request" } },
+      { key: "decision-b", message_id: "message-b", source_id: "message-b", kind: "workflow_approval", summary: "Another legacy summary", created_at: "2026-10-10T09:05:00Z",
+        display_context: { subject_title: "Make to Spark", subject_subtitle: "Gary", action_label: "Review final cut", requested_at: "2026-10-10T09:05:09Z", time_source: "request" } },
+      { key: "decision-c", message_id: "message-c", source_id: "message-c", kind: "workflow_approval", summary: "Run summary", created_at: "2026-10-10T09:05:00Z",
+        display_context: { subject_title: "Campaign run", action_label: "Continue", requested_at: "2026-10-10T09:05:00Z", time_source: "run_start" } },
+    ],
+  });
+  await page.goto("/e2e/fixtures/workspace-app-pane.html");
+
+  const rows = app(page).getByRole("region", { name: "Needs you" }).locator(".workspace-app-notices__row");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(0)).toContainText("Make to Spark · Gary");
+  await expect(rows.nth(0)).toContainText("Review final cut · Requested");
+  await expect(rows.nth(0).locator("time")).toContainText(":01");
+  await expect(rows.nth(0).locator(".workspace-attention-context > strong")).toHaveCSS("white-space", "nowrap");
+  await expect(rows.nth(0).getByRole("button", { name: /Make to Spark/ })).toBeEnabled();
+  await expect(rows.nth(2)).toContainText("Continue · Started");
+  await app(page).screenshot({ path: testInfo.outputPath("attention-context-390.png"), animations: "disabled" });
 });
 
 test("a tracking tile opens its readings and evidence, and can start an assessment", async ({ page }) => {

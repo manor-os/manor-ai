@@ -12,7 +12,11 @@ for (const width of [1440, 390]) {
       id: `pending-${n}`, conversation_id: "fixture-conversation",
       created_at: `2026-10-19T12:0${n}:00Z`, body: `Review request ${n}`,
       author_kind: "system", message_kind: "hitl_request", refs: [], attachments: [], meta: {},
-      pending_action: { kind: "human_input", title: `Question ${n}`, step_id: `step-${n}` },
+      pending_action: { kind: "human_input", title: `Question ${n}`, step_id: `step-${n}`,
+        display_context: n === 0 ? {
+          subject_title: "Make to Spark", subject_subtitle: "Gary", action_label: "Choose a direction",
+          requested_at: "2026-10-19T12:00:00Z", time_source: "request",
+        } : undefined },
       resolved_at: null as string | null, resolution: null,
     }));
     const unexpectedWrites: string[] = [];
@@ -68,6 +72,8 @@ for (const width of [1440, 390]) {
     const chatHistory = page.locator(".workspace-chat-history-stage");
     await expect(chatHistory).toBeVisible();
     await expect(page.locator("#workspace-chat-message-pending-0")).toBeVisible();
+    await expect(page.locator("#workspace-chat-message-pending-0")).toContainText("Make to Spark · Gary");
+    await expect(page.locator("#workspace-chat-message-pending-0")).toContainText("Choose a direction · Requested");
     await expect(page.locator(".workspace-pending-actions-banner")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Go to oldest", exact: true })).toHaveCount(0);
     await page.screenshot({ animations: "disabled", path: testInfo.outputPath(`chat-without-pending-banner-${width}.png`) });

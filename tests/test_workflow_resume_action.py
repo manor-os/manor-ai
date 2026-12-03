@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from datetime import datetime, timezone
 
 from packages.core.services.workflow_run_control import run_resume_action
 from packages.core.services.workflow_run_trace import build_execution_snapshot
@@ -12,6 +13,8 @@ def paused_run(wait_type="approval", step_type="wait"):
     return SimpleNamespace(
         id="run", workflow_id="flow", status="paused", current_step_id="confirm",
         execution_snapshot=build_execution_snapshot(workflow), trigger_data={},
+        started_at=datetime(2026, 11, 16, tzinfo=timezone.utc),
+        definition_snapshot={"name": "Campaign planning"},
         step_results={"confirm": {"status": "paused", "output": "Exact saved scheme", "review": {"revision": 3}}},
     )
 
@@ -34,10 +37,19 @@ def test_timer_child_barrier_and_missing_snapshot_have_no_human_response():
 
 
 def test_manual_and_event_waits_do_not_fabricate_approval():
-    assert run_resume_action(paused_run("event"))["kind"] == "workflow_resume"
+    event = run_resume_action(paused_run("event"))
+    assert event["kind"] == "workflow_resume"
+    assert "display_context" not in event
     run = paused_run()
     run.trigger_data = {"_workflow_run_control": {"state": "manual_paused"}}
     assert run_resume_action(run)["kind"] == "workflow_resume"
+    assert "display_context" not in run_resume_action(run)
+    connection = paused_run(step_type="agent")
+    connection.step_results["confirm"] = {
+        "status": "paused", "wait_type": "connection", "connection_provider": "youtube",
+    }
+    assert run_resume_action(connection)["connection_provider"] == "youtube"
+    assert "display_context" not in run_resume_action(connection)
 
 
 def test_chat_wait_keeps_its_existing_message_approval_path():
@@ -80,6 +92,12 @@ def test_input_wait_projects_its_frozen_schema_and_response_variable():
 
     assert action == {
         "kind": "workflow_input",
+        "attention_context": {},
+        "display_context": {
+            "subject_title": "Campaign planning", "subject_subtitle": None,
+            "action_label": "Confirm scheme", "requested_at": "2026-11-16T00:00:00+00:00",
+            "time_source": "run_start",
+        },
         "workflow_run_id": "run",
         "step_id": "confirm",
         "title": "Confirm scheme",
@@ -108,6 +126,12 @@ def test_collection_input_wait_projects_only_the_current_round():
 
     assert run_resume_action(run) == {
         "kind": "workflow_input",
+        "attention_context": {},
+        "display_context": {
+            "subject_title": "Campaign planning", "subject_subtitle": None,
+            "action_label": "Collect settings", "requested_at": "2026-11-16T00:00:00+00:00",
+            "time_source": "run_start",
+        },
         "workflow_run_id": "run",
         "step_id": "confirm",
         "title": "Collect settings",

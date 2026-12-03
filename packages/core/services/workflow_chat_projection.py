@@ -632,7 +632,13 @@ def _workflow_final_output_attachments(
     def collect_links(text: str) -> None:
         for label, ref in reply_file_links(text, entity_id=entity_id):
             if ref.document_id:
-                linked.append({"kind": "document", "value": ref.document_id, "name": label})
+                # A bare viewer URL uses its ID as a fallback label. Leave it
+                # unnamed until deduplication can merge the structured file's
+                # real name; otherwise the first nonempty label wins.
+                linked.append({
+                    "kind": "document", "value": ref.document_id,
+                    "name": label if label != ref.document_id else None,
+                })
             elif ref.fs_path and (not ref.entity_id or ref.entity_id == entity_id):
                 linked.append({"kind": "file", "value": ref.fs_path, "name": label})
 
@@ -1463,6 +1469,13 @@ async def _project_wait_action(
     workflow_name = workflow_run_display_name(run)
     workflow_url = _workflow_run_url(run)
     node_name = workflow_step_label(step) or step_id
+    from packages.core.services.attention_display import attention_display_context, normalize_attention_context
+
+    pending_action["attention_context"] = normalize_attention_context(result.get("attention_context"))
+    pending_action["display_context"] = attention_display_context(
+        {"title": node_name, **pending_action}, result=result,
+        workflow_name=workflow_name, requested_at=datetime.now(timezone.utc),
+    )
     hitl_message = await add_message(
         db,
         str(context["conversation_id"]),
@@ -1485,6 +1498,8 @@ async def _project_wait_action(
     # the same message so the run always returns to its actual origin surface.
     hitl_request = {
         "id": hitl_message.id,
+        "attention_context": pending_action["attention_context"],
+        "display_context": pending_action["display_context"],
         "type": "approval" if wait_type == "approval" else "human_input",
         "prompt": message,
         "action": str(config.get("approval_action_key") or "workflow.review"),

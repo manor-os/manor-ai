@@ -71,6 +71,19 @@ def workflow_wait_options(config: Any) -> list[str] | None:
     return [str(option) for option in options] if isinstance(options, list) and options else None
 
 
+def validate_attention_context(config: dict[str, Any]) -> None:
+    """Display bindings are optional text; request time and authority are host-owned."""
+    if "attention_context" not in config:
+        return
+    context = config["attention_context"]
+    if (not isinstance(context, dict)
+            or set(context) - {"subject_title", "subject_subtitle"}
+            or not isinstance(context.get("subject_title"), str)
+            or not context["subject_title"].strip()
+            or ("subject_subtitle" in context and not isinstance(context["subject_subtitle"], str))):
+        raise ValueError("attention_context requires a text subject_title and optional text subject_subtitle")
+
+
 _TEMPLATE_REFERENCE_RE = re.compile(
     r"\{\{\s*([A-Za-z_][\w-]*(?:\.[\w-]+)*)[^}]*\}\}"
 )

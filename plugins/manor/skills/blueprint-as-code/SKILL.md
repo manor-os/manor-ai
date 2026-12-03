@@ -9,6 +9,12 @@ A Blueprint is the portable, validated export of a Workspace's configuration
 (manifest, contract, embedded agents/skills, recipe, policy). Keep it in git so
 every customer release is versioned, reviewable and reproducible.
 
+Wait `config.attention_context` is portable configuration: bind a text
+`subject_title` and optional `subject_subtitle` to the review object. Keep
+`review_title` as the action. Request-time snapshots and timestamps are runtime
+data and must not be exported. Export, validate and install preserve these
+bindings through the existing Workflow graph; no separate tool is needed.
+
 ## Repository layout
 
 ```text

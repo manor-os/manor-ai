@@ -170,7 +170,7 @@ CREATE_WORKFLOW_SCHEMA = _schema(
     {
         "name": {"type": "string", "description": "Workflow name. Optional when prompt is provided."},
         "prompt": {"type": "string", "description": "Natural-language workflow design request. Uses the same AI engine as canvas AI Edit."},
-        "steps": {"type": "array", "items": {"type": "object"}, "description": "Exact canonical node graph; use instead of prompt for deterministic authoring."},
+        "steps": {"type": "array", "items": {"type": "object"}, "description": "Exact canonical node graph; use instead of prompt for deterministic authoring. Wait config.attention_context accepts subject_title and optional subject_subtitle text/templates to identify the reviewed object; review_title names the action. The host supplies request time."},
         "description": {"type": "string"},
         "icon": {"type": "string", "default": "flow"},
         "variables": {"type": "object"},

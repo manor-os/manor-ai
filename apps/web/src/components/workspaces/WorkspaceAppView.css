@@ -925,6 +925,11 @@ button.workspace-app-gallery__card:hover { box-shadow: var(--shadow-md); transfo
 .workspace-app-group__text { display: grid; flex: 1 1 0; min-width: 0; gap: 2px; }
 .workspace-app-group__text strong { overflow: hidden; color: var(--text-strong); font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .workspace-app-group__text small { overflow: hidden; color: var(--text-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-attention-context { display: grid; min-width: 0; gap: 2px; }
+.workspace-attention-context > strong { overflow: hidden; color: var(--text-strong); font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-attention-context > small { display: flex; min-width: 0; column-gap: 3px; color: var(--text-muted); font-size: 12px; white-space: nowrap; }
+.workspace-attention-context__action { overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-attention-context time { flex: none; font-variant-numeric: tabular-nums; }
 .workspace-app-group__row > button { flex: none; }
 
 /* Entries: every layout lists them the same way; layout only shapes the top. */
@@ -1024,6 +1029,13 @@ button.workspace-app-gallery__card:hover { box-shadow: var(--shadow-md); transfo
 .workspace-app-notices__previews { display: flex; flex: none; gap: 4px; }
 .workspace-app-notices__preview { position: relative; width: 28px; height: 44px; overflow: hidden; border-radius: calc(6px * var(--app-radius-scale, 1)); background: var(--surface-muted); }
 .workspace-app-notices__actions { display: inline-flex; flex: none; gap: 6px; }
+@container (max-width: 420px) {
+  .workspace-app-notices__row > button { align-items: flex-start; }
+  .workspace-app-notices__row .workspace-attention-context > small { font-size: 11.5px; }
+  .workspace-app-notices__row .workspace-attention-context[data-attention-time-source="request"] .workspace-attention-context__time-prefix { display: none; }
+  .workspace-app-notices__open { font-size: 0; }
+  .workspace-app-notices__open svg { width: 14px; height: 14px; }
+}
 @container (max-width: 420px) { .workspace-app-notices__row--review { flex-wrap: wrap; } .workspace-app-notices__actions { padding: 0 0 8px 14px; } }
 
 /* ② Functions: the main one, then the rest as tiles with a glyph at the top

@@ -84,6 +84,7 @@ async def list_workspace_attention(db, *, user: User, workspace_id: str, unread_
         )).all()
     ]
     items = []
+    actions = []
     for decision in visible:
         message = next((m for m in messages if m.id in decision['messages']), None)
         if message is None:
@@ -106,6 +107,7 @@ async def list_workspace_attention(db, *, user: User, workspace_id: str, unread_
             if isinstance(structured, dict):
                 summary = next((value for field in ('summary', 'message', 'title')
                                 if isinstance(value := structured.get(field), str) and value.strip()), '')
+        actions.append({**action, 'prompt': action.get('prompt') or summary})
         items.append({
             'key': decision['key'], 'message_id': message.id, 'source_id': source_id,
             'kind': str(action.get('kind') or action.get('type') or 'input'),
@@ -120,5 +122,8 @@ async def list_workspace_attention(db, *, user: User, workspace_id: str, unread_
             'workflow_run_id': str(action.get('workflow_run_id') or '') or None,
             'workflow_host_run_id': str(action.get('workflow_chat_host_run_id') or '') or None,
         })
+    from packages.core.services.attention_display import attach_attention_display
+
+    await attach_attention_display(db, items, actions, entity_id=user.entity_id, workspace_id=workspace_id)
     items.sort(key=lambda item: (item['created_at'], item['message_id']), reverse=True)
     return {'items': items}

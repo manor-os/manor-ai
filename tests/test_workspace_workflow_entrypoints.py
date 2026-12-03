@@ -5616,6 +5616,7 @@ async def test_workflow_final_output_projection_attaches_nested_durable_artifact
                         "filename": "final.mp4",
                         "fs_path": fs_path,
                         "document_id": document_id,
+                        "viewer_url": f"/viewer/{document_id}",
                     },
                 },
                 "receipt": {
@@ -5642,6 +5643,17 @@ async def test_workflow_final_output_projection_attaches_nested_durable_artifact
 
         # Re-observing a completed run must also repair older Result-card
         # projections that were persisted before Workflow attachments existed.
+        await project_workflow_run_status(db, run=workflow_run)
+        await db.commit()
+
+        # Older projections also stored a bare viewer link's ID as the name.
+        projected_message.attachments = [{
+            "name": document_id,
+            "type": "knowledge",
+            "document_id": document_id,
+            "openUrl": f"/viewer/{document_id}",
+        }]
+        await db.commit()
         await project_workflow_run_status(db, run=workflow_run)
         await db.commit()
 
@@ -5833,6 +5845,33 @@ def test_completed_message_speaks_the_results_language_and_attaches_linked_files
     attachments = _workflow_final_output_attachments(result, entity_id="entity-1")
     assert [(item["name"], item["document_id"], item["fileType"]) for item in attachments] == [
         ("EP.04.mp4", "01M5R4RNCAW2MEACMBNBE35EYZ", "mp4"),
+    ]
+
+
+def test_completed_file_collection_keeps_names_when_viewer_urls_repeat_the_ids():
+    from packages.core.services.workflow_chat_projection import workflow_result_files
+
+    overview_id = "01M7BZVB5Y73Z8N8VZM6D02QCG"
+    report_id = "01M7BZD2Z6M8TM30ZPY3MC2F1G"
+    unnamed_id = "01M7BZCZMJ6K8NS7MY4N25W2Q2"
+    attachments = workflow_result_files({
+        "files": [
+            {"name": "release-overview.md", "document_id": overview_id,
+             "viewer_url": f"/viewer/{overview_id}"},
+            {"filename": "quarterly-report.csv", "document_id": report_id,
+             "open_url": f"/viewer/{report_id}"},
+        ],
+        "summary": f"Files: /viewer/{overview_id} and /viewer/{report_id}.",
+        "other_link": f"/viewer/{unnamed_id}",
+    }, entity_id="entity-1")
+
+    assert [(item["document_id"], item["name"], item.get("fileType")) for item in attachments] == [
+        (overview_id, "release-overview.md", "md"),
+        (report_id, "quarterly-report.csv", "csv"),
+        (unnamed_id, unnamed_id, None),
+    ]
+    assert [item["openUrl"] for item in attachments] == [
+        f"/viewer/{overview_id}", f"/viewer/{report_id}", f"/viewer/{unnamed_id}",
     ]
 
 
@@ -6453,6 +6492,7 @@ async def test_workflow_approval_card_resumes_same_run(
                 "wait_type": "approval",
                 "message": "Review and approve the plan.",
                 "review_title": "Product video plan",
+                "attention_context": {"subject_title": "{{plan.product_promise}}"},
                 "review": "{{plan}}",
                 "options": ["approve", "cancel"],
                 "response_variable": "plan_decision",
@@ -6499,6 +6539,14 @@ async def test_workflow_approval_card_resumes_same_run(
     approval = next(message for message in messages if message["pending_action"])
     assert approval["pending_action"]["kind"] == "workflow_approval"
     assert approval["pending_action"]["review_title"] == "Product video plan"
+    display = approval["pending_action"]["display_context"]
+    assert display["subject_title"] == "Keep one operating context"
+    assert display["action_label"] == "Product video plan"
+    assert display["time_source"] == "request"
+    listed = (await client.get(
+        f"/api/v1/workspaces/{workspace['id']}/chat/attention?scope=open", headers=headers,
+    )).json()["items"]
+    assert next(item for item in listed if item["message_id"] == approval["id"])["display_context"] == display
     assert approval["pending_action"]["review"] == {
         "product_promise": "Keep one operating context",
         "scene_ids": ["overview", "workflows"],
