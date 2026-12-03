@@ -30,6 +30,8 @@ type Props = {
   renderItemMetrics: (item: WorkspaceAppDataItem, records: WorkspaceAppDataItem[]) => ReactNode;
   /** What the person can answer on a post right now (a review waiting on them), shown on its row. */
   renderItemResponse?: (item: WorkspaceAppDataItem) => ReactNode;
+  /** The open project's own buttons (delete this campaign), shown in its header: its context block's card actions. */
+  renderContextActions?: (item: WorkspaceAppDataItem) => ReactNode;
   onFocusChange?: (componentKey: string, focused: boolean) => void;
   /** Opens a run where its progress shows. */
   openRun?: WorkspaceAppRunOpener;
@@ -67,7 +69,7 @@ function ContextFields({ fields, secondary = false }: { fields?: WorkspaceAppDat
   </span>)}</span>;
 }
 
-export default function WorkspaceAppCalendarView({ workspaceId, component, preview = false, renderBlock, renderItemDetails, renderItemMetrics, renderItemResponse, onFocusChange, openRun }: Props) {
+export default function WorkspaceAppCalendarView({ workspaceId, component, preview = false, renderBlock, renderItemDetails, renderItemMetrics, renderItemResponse, renderContextActions, onFocusChange, openRun }: Props) {
   const visible = usePageVisible();
   const calendar = component.display!.calendar!;
   // One calendar of every dated project in the Workspace: it opens at once, with no period to pick or go back to.
@@ -357,6 +359,11 @@ export default function WorkspaceAppCalendarView({ workspaceId, component, previ
   // Documents grouped with the rollup are the configured plan references.
   const rollupKey = calendar.rollup_block;
   const overviewGroup = rollupKey ? component.display?.groups?.find((group) => group.blocks.includes(rollupKey)) : undefined;
+  // The open project's header acts on that project: its context block's record, at the project's own stage.
+  const contextRecord = firstBlocks?.find((block) => block.key === calendar.context_block)?.items[0];
+  const contextActions = !wholeWorkspace && context && renderContextActions
+    ? renderContextActions({ ...(contextRecord || {}), id: context.id, status: context.status || null })
+    : null;
   const headerDocuments = (firstBlocks || []).filter((block) => block.type === "documents" && overviewGroup?.blocks.includes(block.key)
     && !hiddenBlocks.has(block.key) && (block.items.length > 0 || block.error));
   for (const block of headerDocuments) consumedBlocks.add(block.key);
@@ -455,7 +462,10 @@ export default function WorkspaceAppCalendarView({ workspaceId, component, previ
         });
       }}><IconChevronLeft size={16} aria-hidden="true" />{t("component.workspace_app_view.all_actions")}</button>}
       <header className="workspace-app-calendar__heading" style={coverStyle(context?.label || "")}><div className="workspace-app-calendar__heading-copy"><h3>{context?.label || t("component.workspace_app_view.data_untitled")}</h3><div className="workspace-app-calendar__metadata"><ContextFields fields={contextFields?.slice(0, 2)} /></div></div>
-        {headerDocuments.length > 0 && <div className="workspace-app-calendar__plan-links">{headerDocuments.map((block) => <div key={block.key}>{renderBlock(block, component.blocks.find((item) => item.key === block.key), loadMore, loadingBlock === block.key)}</div>)}</div>}
+        {(headerDocuments.length > 0 || contextActions) && <div className="workspace-app-calendar__plan-links">
+          {headerDocuments.map((block) => <div key={block.key}>{renderBlock(block, component.blocks.find((item) => item.key === block.key), loadMore, loadingBlock === block.key)}</div>)}
+          {contextActions && <div className="workspace-app-calendar__context-actions" data-testid="calendar-context-actions">{contextActions}</div>}
+        </div>}
         <div className="workspace-app-calendar__summary">{showSummary(summary || context?.summary || (wholeWorkspace && scheduleReady ? scheduleSummary : undefined), scheduleReady ? schedule.items : undefined)}</div>
       </header>
       {!context && !contextsQuery.isPending && <p className="workspace-app-calendar__error">{copy("context_unavailable")}</p>}

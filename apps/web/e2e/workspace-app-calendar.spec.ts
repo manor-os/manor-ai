@@ -61,8 +61,10 @@ for (const [name, width, suffix] of [["desktop", 1440, ""], ["mobile", 320, ""],
     const back = page.getByRole("button", { name: "All actions", exact: true });
     await expect(back).toBeInViewport();
     await expect(back).toBeFocused();
+    // The whole campaign is deleted from its header only, never from a details panel or one of its days.
     const campaignAction = calendar.getByRole("button", { name: "End campaign", exact: true });
-    await expect(campaignAction).toHaveCount(0);
+    await expect(campaignAction).toHaveCount(1);
+    await expect(calendar.getByTestId("calendar-context-actions").getByRole("button", { name: "End campaign", exact: true })).toBeVisible();
     await expect(calendar.getByText("Details", { exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /^Launch a Music Marketing Campaign/ })).toHaveCount(0);
     await expect(calendar.locator("summary").filter({ hasText: /^(Published content|Publishing progress)$/ })).toHaveCount(0);
@@ -288,6 +290,35 @@ test("a campaign is ended from its header and a post cancelled from its row, not
   await page.getByTestId("calendar-collection").getByRole("button", { name: "Midnight Drive · v1", exact: true }).click();
   await page.getByTestId("campaign-calendar").getByRole("button", { name: "End campaign", exact: true }).click();
   await expect(page.getByRole("heading", { name: "End a Campaign" })).toBeVisible();
+});
+
+test("a post standing in for its publish time offers its own buttons, and only a publish time is rescheduled", async ({ page }) => {
+  // 2026-11-12: a post blocked after its window offered Reschedule, which the server refuses for posts,
+  // and the publish time's buttons instead of its own.
+  await page.setViewportSize({ width: 1440, height: 950 });
+  await page.goto(`${fixture}?periods`);
+  await page.getByTestId("calendar-collection").getByRole("button", { name: "Raise That Flag · v2", exact: true }).click();
+  await page.getByTestId("campaign-calendar").getByTestId("calendar-day-2026-10-22").click();
+  const blocked = page.getByTestId("calendar-entry-behind-the-song");
+  await blocked.locator(".workspace-app-calendar__item-heading").click();
+  await expect(blocked.getByRole("button", { name: "Pick a new time", exact: true })).toBeVisible();
+  await expect(blocked.getByRole("button", { name: "Cancel this post", exact: true })).toBeVisible();
+  await expect(blocked.getByRole("button", { name: "Reschedule", exact: true })).toHaveCount(0);
+  await expect(blocked.getByRole("button", { name: /End campaign|Delete campaign/ })).toHaveCount(0);
+  await page.screenshot({ path: test.info().outputPath("blocked-post-own-buttons.png"), animations: "disabled" });
+  // A post that is not blocked is not offered a new time.
+  const waiting = page.getByTestId("calendar-entry-night-teaser");
+  await waiting.locator(".workspace-app-calendar__item-heading").click();
+  await expect(waiting.getByRole("button", { name: "Pick a new time", exact: true })).toHaveCount(0);
+
+  await page.getByTestId("campaign-calendar").getByTestId("calendar-day-2026-10-23").click();
+  const period = page.getByTestId("calendar-entry-period-next");
+  await period.locator(".workspace-app-calendar__item-heading").click();
+  await expect(period.getByRole("button", { name: "Reschedule", exact: true })).toBeVisible();
+  // A publish time deletes only itself; the whole campaign is deleted from its header, not from its days.
+  await expect(period.getByRole("button", { name: "Delete", exact: true })).toBeVisible();
+  await expect(period.getByRole("button", { name: /End campaign|Delete campaign/ })).toHaveCount(0);
+  await expect(page.getByTestId("calendar-context-actions").getByRole("button", { name: "End campaign", exact: true })).toBeVisible();
 });
 
 test("campaign calendar exposes a failed calendar load without presenting it as an empty plan", async ({ page }) => {

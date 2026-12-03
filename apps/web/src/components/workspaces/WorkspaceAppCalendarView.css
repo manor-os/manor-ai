@@ -120,6 +120,12 @@ html[data-theme="dark"] .workspace-app-calendar { --calendar-attention: #e8bd62;
 .workspace-app-calendar__plan-links .workspace-app-data__item { min-height: 36px; gap: 8px; padding: 0 16px; border-radius: 999px; background: white; color: #1d1d1f; }
 .workspace-app-calendar__plan-links .workspace-app-data__item :is(strong, svg) { color: inherit; }
 .workspace-app-calendar__plan-links .workspace-app-data__item strong { font-weight: 500; }
+/* The open project's own buttons (delete this campaign) sit under its plan, quiet on the dark header. */
+.workspace-app-calendar__plan-links { display: grid; gap: 10px; align-content: start; }
+.workspace-app-calendar__context-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; }
+.workspace-app-calendar__context-actions .workspace-app-data__item-action { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+.workspace-app-calendar__context-actions button { min-height: 36px; padding: 0 16px; border: 0; border-radius: 999px; background: rgb(255 255 255 / 14%); color: white; box-shadow: none; }
+.workspace-app-calendar__context-actions button:hover:not(:disabled) { background: rgb(255 255 255 / 22%); color: white; }
 .workspace-app-calendar__summary { grid-column: 1; display: flex; flex-wrap: wrap; align-items: center; gap: 8px 6px; padding-bottom: 4px; }
 .workspace-app-calendar__summary > .workspace-app-calendar__completion { margin-right: 8px; }
 .workspace-app-calendar__summary .workspace-app-calendar__completion { font-size: 14px; }
@@ -287,6 +293,7 @@ html[data-theme="dark"] .workspace-app-calendar__date-dots svg:not([data-integra
   .workspace-app-calendar__metadata .workspace-app-calendar__context-fields { gap: 4px 14px; font-size: 12px; }
   .workspace-app-calendar__plan-links { grid-column: 1; grid-row: 3; justify-self: start; max-width: none; min-width: 0; }
   .workspace-app-calendar__plan-links .workspace-app-data__item { min-height: 28px; }
+  .workspace-app-calendar__context-actions, .workspace-app-calendar__context-actions .workspace-app-data__item-action { justify-content: flex-start; }
   .workspace-app-calendar__summary { grid-row: 2; gap: 8px 12px; padding-bottom: 0; }
   .workspace-app-calendar__summary .workspace-app-calendar__completion { order: 0; }
   .workspace-app-calendar__summary .workspace-app-calendar__attention { order: 1; }
