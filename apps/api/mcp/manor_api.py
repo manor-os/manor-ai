@@ -10,10 +10,13 @@ from __future__ import annotations
 
 import json
 from typing import Any, Optional
+from urllib.parse import unquote
 
 import httpx
+from starlette.routing import Match
 from starlette.types import ASGIApp
 
+from apps.api.mcp.registry import RoutePath, ToolError
 from packages.core.services.auth_service import create_access_token
 from packages.core.services.oauth_provider_service import mcp_token_scopes
 
@@ -54,16 +57,34 @@ class ManorApi:
             authorized_party=claims.get("azp"),
         )
 
+    def _matched(self, method: str, path: str) -> Any:
+        scope = {"type": "http", "method": method, "path": unquote(path), "root_path": "", "headers": []}
+        return next((r for r in getattr(self._app, "routes", ()) if r.matches(scope)[0] is Match.FULL), None)
+
+    def check_path(self, method: str, path: RoutePath) -> None:
+        """Refuse a path whose arguments could choose the route it reaches.
+
+        The caller chooses ids, never routes: a tool's annotations, scopes and
+        checks hold only for the route it names.
+        """
+        if not isinstance(path, RoutePath):
+            raise TypeError("a Manor API path is built with registry.route()")
+        if path.names and self._matched(method, path) is not self._matched(method, path.shape):
+            # One clean segment that is also another route's literal, as "browse"
+            # is beside /documents/{id}.
+            raise ToolError(f"{' or '.join(path.names)} is not an id a Manor tool returned")
+
     async def _send(
         self,
         method: str,
-        path: str,
+        path: RoutePath,
         *,
         json_body: Any = None,
         params: Optional[dict] = None,
         files: Optional[dict] = None,
         headers: Optional[dict] = None,
     ) -> httpx.Response:
+        self.check_path(method, path)
         transport = httpx.ASGITransport(app=self._app, client=self._client)
         async with httpx.AsyncClient(
             transport=transport, base_url="http://manor-mcp.internal", timeout=_TIMEOUT_SECONDS,

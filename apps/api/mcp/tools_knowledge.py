@@ -12,10 +12,10 @@ import os
 from typing import Any
 
 from apps.api.mcp import transfers
-from apps.api.mcp.registry import Tool, ToolContext, ToolError, boolean, require, string
+from apps.api.mcp.registry import Tool, ToolContext, ToolError, boolean, require, route, string
 from apps.api.mcp.tools_workspace import _shell_quote
 
-_DOCS = "/api/v1/documents"
+_DOCS = route("/api/v1/documents")
 
 DEFAULT_INLINE_BYTES = 100_000
 MAX_INLINE_BYTES = 500_000
@@ -30,7 +30,7 @@ _TEXT_FILE_TYPES = frozenset({
     "toml", "ini", "xml", "html", "htm", "log", "sql", "py", "js", "ts", "sh", "css", "rst",
 })
 _DOCUMENT_KEYS = ("id", "name", "display_path", "folder_id", "file_type", "mime_type",
-                  "file_size", "source", "vector_status", "updated_at")
+                  "file_size", "source", "vector_status", "updated_at", "review")
 _GROUP_KEYS = ("id", "name", "kind", "purpose", "is_default_collection", "document_count",
                "folders", "documents")
 
@@ -50,8 +50,7 @@ def is_text_document(document: dict) -> bool:
 
 
 async def list_knowledge(ctx: ToolContext, args: dict) -> Any:
-    ws_id = require(args, "workspace_id")
-    groups = await ctx.api.get(f"/api/v1/workspaces/{ws_id}/documents", initialize=False)
+    groups = await ctx.api.get(route("/api/v1/workspaces/{workspace_id}/documents", args), initialize=False)
     return {"collections": [{key: group.get(key) for key in _GROUP_KEYS} for group in groups or []]}
 
 
@@ -73,7 +72,7 @@ async def search_knowledge_content(ctx: ToolContext, args: dict) -> Any:
     query = str(require(args, "query")).strip()
     limit = min(max(int(args.get("limit") or 10), 1), 50)
     result = await ctx.api.get(
-        f"{_DOCS}/content-search", q=query, workspace_id=args.get("workspace_id"),
+        route(_DOCS + "/content-search"), q=query, workspace_id=args.get("workspace_id"),
         folder_id=args.get("folder_id"), limit=limit,
     )
     return {
@@ -105,9 +104,8 @@ async def _download_slot(ctx: ToolContext, document: dict, data: bytes, content_
 
 
 async def read_knowledge_document(ctx: ToolContext, args: dict) -> Any:
-    doc_id = require(args, "document_id")
     inline_limit = min(int(args.get("max_inline_bytes") or DEFAULT_INLINE_BYTES), MAX_INLINE_BYTES)
-    document = await ctx.api.get(f"{_DOCS}/{doc_id}")
+    document = await ctx.api.get(route(_DOCS + "/{document_id}", args))
     size = document.get("file_size")
     if isinstance(size, int) and size > transfers.MAX_TRANSFER_BYTES:
         raise ToolError(
@@ -116,13 +114,20 @@ async def read_knowledge_document(ctx: ToolContext, args: dict) -> Any:
         )
     as_file = bool(args.get("as_file"))
     if is_text_document(document) and not (as_file or (isinstance(size, int) and size > inline_limit)):
-        content = (await ctx.api.get(f"{_DOCS}/{doc_id}/content")).get("content") or ""
+        content = (await ctx.api.get(route(_DOCS + "/{document_id}/content", args))).get("content") or ""
         data = content.encode("utf-8")
         if len(data) <= inline_limit:
             return {"document": _document(document), "content": content, "bytes": len(data)}
         return await _download_slot(ctx, document, data, "text/plain; charset=utf-8")
-    data, content_type = await ctx.api.download(f"{_DOCS}/{doc_id}/download")
+    data, content_type = await ctx.api.download(route(_DOCS + "/{document_id}/download", args))
     return await _download_slot(ctx, document, data, document.get("mime_type") or content_type)
+
+
+async def review_knowledge_document(ctx: ToolContext, args: dict) -> Any:
+    supersedes = args.get("supersedes") or []
+    body = {"status": require(args, "status"), "reason": args.get("reason") or "",
+            "supersedes": [supersedes] if isinstance(supersedes, str) else list(supersedes)}
+    return {"document": _document(await ctx.api.post(route(_DOCS + "/{document_id}/review", args), body))}
 
 
 _WORKSPACE_ID = string("Workspace id (from list_workspaces).")
@@ -165,7 +170,9 @@ TOOLS = [
     Tool("read_knowledge_document", "Read Knowledge document",
          "Read one Knowledge document. Text up to max_inline_bytes comes back as 'content'; "
          "larger text and binary files (PDF, Office, images) return a 30-minute download URL "
-         "and a curl command that saves the file under its name.",
+         "and a curl command that saves the file under its name. When a person has given a "
+         "verdict on the document, 'review' carries it in one line (accepted or rejected, date, "
+         "reason, and the file that replaced it).",
          read_knowledge_document,
          properties={"document_id": string("Document id (from list_knowledge or a search)."),
                      "max_inline_bytes": {"type": "integer", "minimum": 1, "maximum": MAX_INLINE_BYTES,
@@ -173,4 +180,15 @@ TOOLS = [
                                           "description": "Largest text returned inline."},
                      "as_file": boolean("Always return a download, even for small text.", False)},
          required=("document_id",), read_only=True, idempotent=True),
+    Tool("review_knowledge_document", "Record a verdict on a Knowledge document",
+         "Record a person's verdict on one document: accepted, or rejected with their reason. "
+         "supersedes lists document ids the accepted one replaces. Read and search results then "
+         "show the verdict and the replacement. Record only a verdict the person gave.",
+         review_knowledge_document,
+         properties={"document_id": string("Document id (from list_knowledge or a search)."),
+                     "status": {"type": "string", "enum": ["accepted", "rejected"]},
+                     "reason": string("Why it was rejected, in the person's words. Required for rejected."),
+                     "supersedes": {"type": "array", "items": {"type": "string"},
+                                    "description": "Document ids this one replaces."}},
+         required=("document_id", "status"), read_only=False, idempotent=False),
 ]

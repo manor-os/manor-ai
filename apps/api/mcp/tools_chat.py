@@ -5,10 +5,10 @@ import asyncio
 import time
 from typing import Any
 
-from apps.api.mcp.registry import Tool, ToolContext, require, string
+from apps.api.mcp.registry import Tool, ToolContext, require, route, string
 
-_WS = "/api/v1/workspaces"
-_HISTORY = "/api/v1/chat/history"
+_WS = route("/api/v1/workspaces")
+_HISTORY = route("/api/v1/chat/history")
 _BODY_CHARS = 4000
 _DEFAULT_WAIT_SECONDS = 30
 _MAX_WAIT_SECONDS = 90
@@ -38,8 +38,8 @@ def _message(message: dict) -> dict:
     return result
 
 
-async def _page(ctx: ToolContext, workspace_id: str, args: dict, limit: int) -> dict:
-    return await ctx.api.get(f"{_WS}/{workspace_id}/chat/messages/page", limit=limit,
+async def _page(ctx: ToolContext, args: dict, limit: int) -> dict:
+    return await ctx.api.get(route(_WS + "/{workspace_id}/chat/messages/page", args), limit=limit,
                              thread_ref_kind=args.get("thread_ref_kind"),
                              thread_ref_id=args.get("thread_ref_id")) or {}
 
@@ -68,10 +68,9 @@ def _transcript(page: dict, messages: list[dict]) -> dict:
 
 
 async def send_workspace_chat_message(ctx: ToolContext, args: dict) -> Any:
-    ws_id = require(args, "workspace_id")
     body = {"body": require(args, "message"), "audience": "ai",
             **{key: args[key] for key in ("thread_ref_kind", "thread_ref_id") if args.get(key)}}
-    sent = await ctx.api.post(f"{_WS}/{ws_id}/chat/messages", body)
+    sent = await ctx.api.post(route(_WS + "/{workspace_id}/chat/messages", args), body)
     message_id = sent.get("id")
     wait = min(max(float(args.get("wait_seconds", _DEFAULT_WAIT_SECONDS) or 0), 0), _MAX_WAIT_SECONDS)
     deadline = time.monotonic() + wait
@@ -81,7 +80,7 @@ async def send_workspace_chat_message(ctx: ToolContext, args: dict) -> Any:
     # its first reply, then hand back the message id to read the rest with.
     while time.monotonic() < deadline:
         await asyncio.sleep(min(_POLL_SECONDS, max(deadline - time.monotonic(), 0)))
-        page = await _page(ctx, ws_id, args, 50)
+        page = await _page(ctx, args, 50)
         items = page.get("items") or []
         if message_id in [item.get("id") for item in items]:
             replies = [item for item in _after(items, message_id) if item.get("author_kind") != "user" and _written(item)]
@@ -97,9 +96,8 @@ async def send_workspace_chat_message(ctx: ToolContext, args: dict) -> Any:
 
 
 async def read_workspace_chat(ctx: ToolContext, args: dict) -> Any:
-    ws_id = require(args, "workspace_id")
     limit = min(max(int(args.get("limit") or 30), 1), 200)
-    page = await _page(ctx, ws_id, args, limit)
+    page = await _page(ctx, args, limit)
     return _transcript(page, _after(page.get("items") or [], args.get("after_message_id")))
 
 
@@ -114,17 +112,16 @@ def _given(args: dict, names: tuple[str, ...]) -> dict:
 
 
 async def list_conversations(ctx: ToolContext, args: dict) -> Any:
-    return await ctx.api.get(f"{_HISTORY}/conversations", **_given(args, _LIST_ARGS))
+    return await ctx.api.get(route(_HISTORY + "/conversations"), **_given(args, _LIST_ARGS))
 
 
 async def search_conversation_messages(ctx: ToolContext, args: dict) -> Any:
     require(args, "query")
-    return await ctx.api.get(f"{_HISTORY}/search", **_given(args, _SEARCH_ARGS))
+    return await ctx.api.get(route(_HISTORY + "/search"), **_given(args, _SEARCH_ARGS))
 
 
 async def read_conversation_messages(ctx: ToolContext, args: dict) -> Any:
-    kind, conversation_id = require(args, "kind"), require(args, "conversation_id")
-    return await ctx.api.get(f"{_HISTORY}/{kind}/{conversation_id}/messages", **_given(args, _READ_ARGS))
+    return await ctx.api.get(route(_HISTORY + "/{kind}/{conversation_id}/messages", args), **_given(args, _READ_ARGS))
 
 
 _KIND = {"type": "string", "enum": ["personal", "room", "workspace", "channel"],
