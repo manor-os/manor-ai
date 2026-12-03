@@ -569,7 +569,7 @@ async def test_edited_review_preserves_types_and_is_granted_and_consumed_once(db
     assert request.context["tiktok_publish_consent"]["schema_version"] == 1
     assert request.context["tiktok_publish_consent"]["submitted_review"] == submitted
     forced = approved.runtime_metadata["forced_tool_calls"]
-    assert len(forced) == 1 and forced[0]["disable_followup_tools"] is True
+    assert len(forced) == 1 and forced[0]["disable_followup_tools"] is False
     final = forced[0]["arguments"]
     assert final["title"] == "Operator edited caption"
     assert final["disable_comment"] is True and final["disable_duet"] is False

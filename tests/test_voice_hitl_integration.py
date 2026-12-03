@@ -214,7 +214,7 @@ async def test_voice_exact_approve_runs_frozen_call_once_and_leaves_other_card_p
     assert forced["arguments"] == {
         "text": "Exact second post", "approval_token": actions[1].id,
     }
-    assert forced["disable_followup_tools"] is True
+    assert forced["disable_followup_tools"] is False
     assert (await db_session.get(HitlRequest, actions[1].id)).status == "granted"
     assert (await _execute(db_session, ids, forced))["ok"] is True
     decided = await db_session.get(HitlRequest, actions[1].id)

@@ -847,6 +847,7 @@ def runtime_approval_runtime_metadata(
             **({"chrome_basic_approval_policy_v1": dict(item["chrome_basic_approval_policy_v1"])}
                if isinstance(item.get("chrome_basic_approval_policy_v1"), dict) else {}),
         }
+    continues_turn = approved_call_continues_turn(tool_name)
     return {
         "extra_tool_names": [tool_name],
         **({"chrome_basic_approval_policy_v1": dict(item["chrome_basic_approval_policy_v1"])}
@@ -855,18 +856,37 @@ def runtime_approval_runtime_metadata(
             {
                 "name": tool_name,
                 "arguments": retry_args,
-                # The approved action gets one deterministic attempt. After
-                # it returns, the model may summarize the result but cannot
-                # improvise another side-effecting tool call in this turn.
-                "disable_followup_tools": True,
+                # The approved action gets one deterministic attempt; the loop
+                # refuses an exact repeat of it for the rest of the turn. An
+                # ordinary action then lets the turn finish what the user
+                # asked, each later action under its own approval. Browser
+                # and tool-surface approvals grant that one call only.
+                "disable_followup_tools": not continues_turn,
             }
         ],
         "approval_resume_guidance": (
             "Execute the supplied approved tool call exactly once. Do not "
             "rediscover, rewrite, or issue a second copy of the action. After "
+            "the call returns, continue with the rest of the user's request "
+            "from its actual result; later actions follow the usual approval "
+            "rules. If nothing else was asked, report the result."
+            if continues_turn else
+            "Execute the supplied approved tool call exactly once. Do not "
+            "rediscover, rewrite, or issue a second copy of the action. After "
             "the call returns, report its actual result without retrying it."
         ),
     }
+
+
+# Approving one of these grants that single call: continuing would hand the
+# model browser authority or a widened tool list the approval did not cover.
+_SINGLE_CALL_APPROVAL_TOOLS = frozenset({"search_tools", "acquire_capabilities", "call_tool"})
+
+
+def approved_call_continues_turn(tool_name: str) -> bool:
+    """Whether the turn keeps its tools after this approved call succeeds."""
+    name = str(tool_name or "").strip()
+    return bool(name) and not name.startswith("mcp__chrome__") and name not in _SINGLE_CALL_APPROVAL_TOOLS
 
 
 def _chrome_basic_resume_guidance() -> str:

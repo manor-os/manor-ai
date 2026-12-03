@@ -392,7 +392,8 @@ def test_approval_continuation_preserves_typed_nested_arguments():
     assert forced["arguments"]["approval_token"] == "approval-1"
     assert forced["arguments"]["confirm"] == "false"
     assert "_user_id_from_context" not in forced["arguments"]
-    assert forced["disable_followup_tools"] is True
+    # An approved send lets the turn finish the rest of the request.
+    assert forced["disable_followup_tools"] is False
     assert arguments.get("approval_token") is None
 
 
@@ -1115,6 +1116,97 @@ async def test_failed_approved_call_returns_to_model_in_every_loop_entry(
     assert result.content == "The approved send did not run; I found the draft."
     assert summary_calls == 0
     assert model_calls == (3 if entry == "normal" else 2)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("entry", ["forced", "resume", "parked_after_run"])
+async def test_approved_call_continues_the_turn_and_never_runs_twice(monkeypatch, entry):
+    # A user asks for a draft and a send; approving the first must not end
+    # the turn. A repeat of the approved call is refused, even after a park,
+    # so a standing grant cannot turn it into a second send.
+    from packages.core.ai.agentic_loop import _approved_call_key
+    from packages.core.ai.runtime.control import RuntimeAgentCheckpoint
+
+    approved_call = {
+        "id": "approved_send",
+        "name": "mcp__email__send_email",
+        "arguments": {**_email_arguments([]), "approval_token": "grant-1"},
+    }
+    repeat_call = {"id": "repeat", "name": approved_call["name"], "arguments": _email_arguments([])}
+    next_call = {"id": "next", "name": "workspace_create_task", "arguments": {"title": "Follow up"}}
+    executed: list[str] = []
+    model_calls = 0
+
+    async def execute(name, _arguments):
+        executed.append(name)
+        return json.dumps({"success": True})
+
+    async def model(messages, tools, **_kwargs):
+        nonlocal model_calls
+        model_calls += 1
+        # The approved call returned, and the model still has its tools.
+        assert {tool["function"]["name"] for tool in tools} >= {"workspace_create_task"}
+        if model_calls == 1:
+            return "", [repeat_call], {}
+        refusals = [
+            item for item in messages
+            if item.get("role") == "tool" and "approved_action_already_ran" in str(item.get("content"))
+        ]
+        assert len(refusals) == 1
+        if model_calls == 2:
+            return "", [next_call], {}
+        return "Sent, and the follow-up task is created.", [], {}
+
+    monkeypatch.setattr(
+        "packages.core.ai.agentic_loop.runtime_execute_agentic_round_tool_completion",
+        model,
+    )
+    kwargs = {}
+    if entry == "forced":
+        kwargs["forced_tool_calls"] = [{**approved_call, "disable_followup_tools": False}]
+    else:
+        ran_before_park = entry == "parked_after_run"
+        lookup_call = {"id": "lookup", "name": "workspace_search", "arguments": {"query": "draft"}}
+
+        def assistant(call):
+            return {"role": "assistant", "content": "", "tool_calls": [{
+                "id": call["id"], "type": "function",
+                "function": {"name": call["name"], "arguments": json.dumps(call["arguments"])},
+            }]}
+
+        kwargs["resume_checkpoint"] = RuntimeAgentCheckpoint(
+            messages=(
+                [
+                    assistant(approved_call),
+                    {"role": "tool", "tool_call_id": approved_call["id"], "content": '{"success": true}'},
+                    assistant(lookup_call),
+                ]
+                if ran_before_park else [assistant(approved_call)]
+            ),
+            usage={},
+            rounds=1,
+            tool_calls_made=[],
+            # Parked later on another call, after the approved one ran.
+            pending_tool_call=lookup_call if ran_before_park else approved_call,
+            spent_approved_calls=(
+                [_approved_call_key(approved_call["name"], approved_call["arguments"])]
+                if ran_before_park else []
+            ),
+        ).to_dict()
+
+    result = await agentic_loop(
+        system_prompt="Continue the approved email request.",
+        user_message="Approved the requested action.",
+        tools=[EMAIL_SCHEMA, _make_schema("workspace_search"), _make_schema("workspace_create_task")],
+        tool_executor=execute,
+        max_rounds=5,
+        **kwargs,
+    )
+
+    first = "workspace_search" if entry == "parked_after_run" else approved_call["name"]
+    assert executed == [first, "workspace_create_task"]
+    assert result.stop_reason == "completed"
+    assert result.content == "Sent, and the follow-up task is created."
 
 
 @pytest.mark.asyncio

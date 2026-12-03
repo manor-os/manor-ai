@@ -887,6 +887,7 @@ def _populated_checkpoint() -> RuntimeAgentCheckpoint:
         max_rounds=9,
         sandbox_budget_extended_for=["code"],
         tool_narrowing=[{"mode": "allowlist", "names": ["look"]}],
+        spent_approved_calls=["send:abc123"],
     )
 
 

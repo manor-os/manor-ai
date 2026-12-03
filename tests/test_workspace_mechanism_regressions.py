@@ -7750,7 +7750,7 @@ async def test_workspace_agent_delegated_file_approval_resumes_same_service_call
                 **direct_arguments,
                 "approval_token": direct_hitl["approval_token"],
             },
-            "disable_followup_tools": True,
+            "disable_followup_tools": False,
         }
     ]
     direct_retry_arguments = dict(

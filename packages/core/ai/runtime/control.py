@@ -299,6 +299,9 @@ class RuntimeAgentCheckpoint:
     #: Tools discovery loaded before the park (names only); the resume
     #: re-authorizes them by exact discovery (RuntimeRunState).
     loaded_gateway_tools: list[str] = field(default_factory=list)
+    #: Keys of approved calls that already ran this turn (tool name + approval
+    #: args hash). The loop refuses an exact repeat, across parks as well.
+    spent_approved_calls: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -330,6 +333,7 @@ class RuntimeAgentCheckpoint:
             "tool_narrowing": [dict(step) for step in self.tool_narrowing],
             "web_source_slices": [dict(item) for item in self.web_source_slices],
             "loaded_gateway_tools": [str(name) for name in self.loaded_gateway_tools],
+            "spent_approved_calls": [str(key) for key in self.spent_approved_calls],
         }
 
     @classmethod
@@ -405,6 +409,9 @@ class RuntimeAgentCheckpoint:
             # A checkpoint parked before the field existed: its discovery
             # loads from the ledger (RuntimeRunState.restore does the same).
             loaded_gateway_tools=_runtime_checkpoint_loaded_tools(value),
+            spent_approved_calls=[
+                str(key) for key in value.get("spent_approved_calls") or [] if isinstance(key, str) and key
+            ],
         )
 
 

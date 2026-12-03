@@ -577,7 +577,7 @@ async def test_approved_create_forced_replay_uses_fresh_runtime_envelope(
     assert resolution.runtime_metadata is not None
     forced_call = resolution.runtime_metadata["forced_tool_calls"][0]
     assert forced_call["name"] == "create_agent_initiative"
-    assert forced_call["disable_followup_tools"] is True
+    assert forced_call["disable_followup_tools"] is False
     assert forced_call["arguments"]["approval_token"] == "approval-1"
     assert "_runtime_envelope_from_context" not in forced_call["arguments"]
     assert [kind for kind, _value in approval_calls] == [
