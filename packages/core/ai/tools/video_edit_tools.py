@@ -603,6 +603,7 @@ def _video_authoring_contract() -> dict[str, Any]:
             "forbidden_kinds": ["exists"],
             "example": _MINIMAL_MOTION_SPEC,
         },
+        "media_volume": _MEDIA_VOLUME_REQUIREMENT,
         "determinism": (
             "Use composition time only: no live clocks, unseeded randomness, infinite repeats, "
             "network requests, or forward-only event callbacks."
@@ -1586,8 +1587,91 @@ def _unregistered_sub_compositions(project_dir: Path) -> list[dict[str, Any]]:
     return unregistered
 
 
+_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_DATA_VOLUME = re.compile(r"\bdata-volume\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>]+))", re.IGNORECASE)
+# A literal volume a script tweens or assigns: tl.to("#music", {volume: 1.76}),
+# gsap.set(el, {volume: "1.2"}) or audio.volume = 1.5. Relative ("+=0.2") and
+# computed values are not literals and are left to the browser.
+_SCRIPT_VOLUME = re.compile(
+    rf"(?:(?<![\w$])[\"']?volume[\"']?\s*:|\.volume\s*=(?!=))\s*([\"'`]?)({_NUMBER})\1(?![\w.$])",
+)
+_SCRIPT_BLOCK = re.compile(r"<script\b[^>]*>(.*?)</script\s*>", re.IGNORECASE | re.DOTALL)
+_MEDIA_VOLUME_REQUIREMENT = (
+    "Media volume (data-volume and any GSAP volume tween or .volume assignment) is a number "
+    "from 0 to 1: the browser rejects anything louder and the render fails. To make a track "
+    "louder, run normalize_audio_loudness on it instead of raising its volume above 1."
+)
+
+
+def _media_volume_violations(project_dir: Path) -> list[dict[str, Any]]:
+    """Media volumes the render's browser would reject.
+
+    HTMLMediaElement.volume accepts only 0..1. A composition with
+    data-volume="1.61" and a tween to volume 1.76 passed review, then every
+    render failed with IndexSizeError (Ad Video Studio, 2026-11-28).
+    """
+    root = project_dir.resolve()
+    violations: list[dict[str, Any]] = []
+
+    def report(rel: str, text: str, offset: int, written: str, pointer: str) -> None:
+        line = text.count("\n", 0, offset) + 1
+        violations.append({
+            "file": rel,
+            "rule": "media_volume_range",
+            "message": (
+                f"{rel}:{line}: {written} is outside 0-1; the browser rejects it and the render fails. "
+                "Keep media volume within 0-1 and make the track louder with normalize_audio_loudness."
+            ),
+            "expected": _MEDIA_VOLUME_REQUIREMENT,
+            "pointer": pointer or f"line {line}",
+        })
+
+    def out_of_range(value: str) -> bool:
+        try:
+            number = float(value)
+        except ValueError:
+            return False  # a template variable or computed value is not a literal
+        return not math.isfinite(number) or not 0 <= number <= 1
+
+    def scan_script(rel: str, text: str, start: int, end: int) -> None:
+        for match in _SCRIPT_VOLUME.finditer(text, start, end):
+            if out_of_range(match.group(2)):
+                report(rel, text, match.start(), match.group(0).strip(), "")
+
+    for path in sorted(root.rglob("*")):
+        rel_path = path.relative_to(root)
+        rel = rel_path.as_posix()
+        suffix = path.suffix.lower()
+        if (
+            not path.is_file()
+            or suffix not in {".html", ".js", ".mjs"}
+            or any(part in _HASH_EXCLUDED_DIRS for part in rel_path.parts)
+            or rel.startswith("assets/vendor/")
+        ):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if suffix != ".html":
+            scan_script(rel, text, 0, len(text))
+            continue
+        for match in _DATA_VOLUME.finditer(text):
+            value = next(group for group in match.groups() if group is not None)
+            if out_of_range(value.strip()):
+                tag_start = text.rfind("<", 0, match.start())
+                tag_end = text.find(">", match.end())
+                tag = text[tag_start:tag_end if tag_end >= 0 else len(text)]
+                ident = re.search(r"\bid\s*=\s*[\"']([^\"']+)[\"']", tag)
+                report(rel, text, match.start(), match.group(0), f"#{ident.group(1)}" if ident else "")
+        for block in _SCRIPT_BLOCK.finditer(text):
+            scan_script(rel, text, block.start(1), block.end(1))
+    return violations
+
+
 def _video_project_feedback(project_dir: Path) -> dict[str, Any]:
     violations = _project_contract_violations(project_dir)
+    violations.extend(_media_volume_violations(project_dir))
     violations.extend(
         {
             "file": item["file"],

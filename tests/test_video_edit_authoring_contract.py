@@ -167,6 +167,53 @@ async def test_review_contract_failure_is_a_completed_validation_with_diagnostic
     run.assert_not_awaited()
 
 
+_MUSIC = '<audio id="music" class="clip" src="./assets/music.wav" data-start="0" data-duration="4" data-track-index="1"{volume}></audio>'
+
+
+@pytest.mark.parametrize("audio,script,rejected", [
+    # Ad Video Studio, 2026-11-28: review passed this and every render failed (IndexSizeError).
+    (' data-volume="1.61"', "tl.to('#music',{volume:1.76,duration:2},0);", ["#music", "line"]),
+    (' data-volume="-0.2"', "", ["#music"]),
+    ("", "tl.to('#music',{\"volume\":\"1.2\"},0);", ["line"]),
+    ("", "document.querySelector('#music').volume = 1.5;", ["line"]),
+    (' data-volume="0"', "tl.to('#music',{volume:1,duration:2},0);", []),
+    (' data-volume="0.8"', "tl.to('#music',{volume:'+=0.2'},0); tl.set('#music',{volume:level*2},0);", []),
+])
+def test_review_rejects_media_volume_outside_zero_to_one(tmp_path, audio, script, rejected):
+    contract = _valid_project(tmp_path)
+    html = contract["minimal_example"]["index.html"].replace(
+        "</main>", _MUSIC.format(volume=audio) + "</main>",
+    ).replace("window.__timelines['demo'] = tl;", script + "\nwindow.__timelines['demo'] = tl;")
+    (tmp_path / "index.html").write_text(html, encoding="utf-8")
+    issues = [
+        item for item in video._video_project_feedback(tmp_path)["contract_violations"]
+        if item["rule"] == "media_volume_range"
+    ]
+    assert [item["pointer"].split()[0] for item in issues] == rejected
+    for issue in issues:
+        assert issue["file"] == "index.html"
+        assert "normalize_audio_loudness" in issue["message"]
+
+
+@pytest.mark.asyncio
+async def test_out_of_range_volume_in_a_sub_composition_fails_review_before_the_sandbox(tmp_path, monkeypatch):
+    _valid_project(tmp_path)
+    (tmp_path / "compositions").mkdir()
+    (tmp_path / "compositions" / "outro.html").write_text(
+        "<template><script>tl.to('#music',{volume:1.76},0)</script></template>", encoding="utf-8",
+    )
+    run = AsyncMock()
+    monkeypatch.setattr(video, "_run_video_sandbox", run)
+    result = json.loads(await video._review_project(
+        project_dir=tmp_path, project_rel="Videos/test", entity_root=tmp_path,
+        entity_id="entity", context=None, snapshot_times=None,
+    ))
+    assert result["review_passed"] is False
+    assert [item["file"] for item in result["contract_violations"]] == ["compositions/outro.html"]
+    assert "review_sha256" not in result
+    run.assert_not_awaited()
+
+
 @pytest.mark.asyncio
 async def test_valid_static_contract_does_not_bypass_strict_review(tmp_path, monkeypatch):
     _valid_project(tmp_path)

@@ -534,18 +534,19 @@ def test_timeout_keeps_output_and_restores_cancellation_handler(runner, monkeypa
     assert signal.getsignal(signal.SIGTERM) == before
 
 
-def test_outer_cancellation_cleans_cli_before_restoring_handler(runner, monkeypatch):
+@pytest.mark.parametrize("command", ["check", "render"])
+def test_outer_cancellation_cleans_cli_before_restoring_handler(runner, monkeypatch, command):
     before = signal.getsignal(signal.SIGTERM)
     stopped = []
 
-    def communicate(**_kwargs):
+    def cancel(**_kwargs):
         signal.getsignal(signal.SIGTERM)(signal.SIGTERM, None)
 
-    proc = SimpleNamespace(communicate=communicate)
+    proc = SimpleNamespace(communicate=cancel, wait=cancel)
     monkeypatch.setattr(subprocess, "Popen", lambda *_args, **_kwargs: proc)
     monkeypatch.setattr(runner, "_stop_process", lambda child: stopped.append(child))
     with pytest.raises(SystemExit) as cancelled:
-        runner._run(["hyperframes", "render"], timeout=30)
+        runner._run(["hyperframes", command], timeout=30)
     assert cancelled.value.code == 128 + signal.SIGTERM
     assert stopped == [proc]
     assert signal.getsignal(signal.SIGTERM) == before
@@ -572,7 +573,7 @@ def test_render_separates_capture_from_encoding_without_changing_other_commands(
 
     def process(_args, **kwargs):
         environments.append(kwargs["env"])
-        return SimpleNamespace(returncode=0, communicate=lambda **_kwargs: ("ok", ""))
+        return SimpleNamespace(returncode=0, wait=lambda **_kwargs: 0, communicate=lambda **_kwargs: ("ok", ""))
 
     monkeypatch.delenv("PRODUCER_ENABLE_STREAMING_ENCODE", raising=False)
     monkeypatch.setattr(subprocess, "Popen", process)
@@ -613,7 +614,7 @@ def test_render_temp_dir_is_the_roomier_filesystem(runner, monkeypatch, tmp_path
 
     def process(_args, **kwargs):
         environments.append(kwargs["env"])
-        return SimpleNamespace(returncode=0, communicate=lambda **_kwargs: ("ok", ""))
+        return SimpleNamespace(returncode=0, wait=lambda **_kwargs: 0, communicate=lambda **_kwargs: ("ok", ""))
 
     monkeypatch.setattr(subprocess, "Popen", process)
     runner._run(["hyperframes", "render", ".", "--quality", "high"], timeout=30)
@@ -676,7 +677,7 @@ def test_browser_timeouts_are_sized_for_the_sandbox_and_reach_every_hyperframes_
 
     def process(_args, **kwargs):
         environments.append(kwargs["env"])
-        return SimpleNamespace(returncode=0, communicate=lambda **_kwargs: ("ok", ""))
+        return SimpleNamespace(returncode=0, wait=lambda **_kwargs: 0, communicate=lambda **_kwargs: ("ok", ""))
 
     monkeypatch.setattr(subprocess, "Popen", process)
     for command in ("snapshot", "check", "render"):
@@ -970,6 +971,40 @@ def test_a_watched_render_past_its_deadline_is_stopped(runner, monkeypatch, tmp_
 
     assert time.monotonic() - started < 20
     assert "starting" in raised.value.stdout
+
+
+# Ad Video Studio on local dev (2026-11-28): HyperFrames reported the failure,
+# then its Chromium stayed up and the CLI never exited until the 30-minute
+# exec timeout. Killing it makes the browser log "Target closed".
+_HUNG_RENDERER = r'''
+import signal, sys, time
+def stopped(*_):
+    print("Error: Protocol error: Target closed", file=sys.stderr, flush=True)
+    sys.exit(143)
+signal.signal(signal.SIGTERM, stopped)
+print("  42%  Capturing frame 120/300", flush=True)
+print('[INFO] [Render] Failure summary {"failedStage":"Capturing frames","error":"IndexSizeError: '
+      'Failed to set the \'volume\' property on \'HTMLMediaElement\'"}', file=sys.stderr, flush=True)
+print("✗  Render failed", file=sys.stderr, flush=True)
+time.sleep(60)
+'''
+
+
+def test_a_render_that_reported_its_failure_but_hangs_is_stopped_promptly(runner, monkeypatch):
+    monkeypatch.setattr(runner, "PROGRESS_READ_SECONDS", 0.02)
+    monkeypatch.setattr(runner, "RENDER_FAILURE_EXIT_GRACE_SECONDS", 0.3)
+    monkeypatch.setattr(runner, "TERMINATE_GRACE_SECONDS", 1)
+
+    started = time.monotonic()
+    result = runner._run_reporting_progress([sys.executable, "-c", _HUNG_RENDERER], env=dict(os.environ), timeout=60)
+
+    assert time.monotonic() - started < 15
+    assert result.returncode == 1 and result.stopped_after_reported_failure is True
+    # The renderer's own error, not the "Target closed" its cleanup printed.
+    assert "IndexSizeError" in result.stderr and "Target closed" not in result.stderr
+    failure = runner._command_failure("render_failed", result, step="render")
+    assert failure["reason"] == "unknown" and "IndexSizeError" in failure["error"]
+    assert runner._diagnostics(result)["stopped_after_reported_failure"] is True
 
 
 def test_the_render_reports_where_its_memory_went_at_the_peak(runner):

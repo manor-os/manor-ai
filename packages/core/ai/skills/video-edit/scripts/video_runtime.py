@@ -172,6 +172,14 @@ ACTIVITY_PERCENT_STEP = 10
 ACTIVITY_HEARTBEAT_SECONDS = 20
 # How often the render's output is read for progress; the latest update per read is reported.
 PROGRESS_READ_SECONDS = 2.0
+# HyperFrames logs its failure summary and prints "✗  Render failed" before it
+# exits, but after a page error (an out-of-range media volume, 2026-11-28) its
+# Chromium stayed up and the CLI never exited, so the render waited out the
+# whole 30-minute exec budget. Once it has reported a failure it gets this long
+# to exit on its own before the runtime stops it.
+RENDER_FAILED = re.compile(r"^\s*✗\s+Render failed\b|\[Render\] Failure summary ", re.MULTILINE)
+RENDER_FAILURE_EXIT_GRACE_SECONDS = 15
+RENDER_FAILED_TAIL_CHARS = 4000
 _activity_sent = 0
 # The renderer's stage codes, as the phases every long-running tool shares.
 RENDER_STAGE_CODES = {"capture": "rendering_frames", "encode": "encoding", "assemble": "encoding"}
@@ -431,6 +439,10 @@ def _diagnostics(result=None, *, stage: str | None = None) -> dict:
         "signal": number,
         "signal_name": _signal_name(number),
         "duration_seconds": getattr(result, "duration_seconds", None),
+        **(
+            {"stopped_after_reported_failure": True}
+            if getattr(result, "stopped_after_reported_failure", False) else {}
+        ),
         "elapsed_seconds": round(time.monotonic() - _STARTED, 1),
         "stage": stage,
         "failed_stage": summary.get("failedStage") or (_failed_step(text) if result is not None else None),
@@ -586,8 +598,7 @@ def _run(args: list[str], *, timeout: int) -> subprocess.CompletedProcess[str]:
         temp_dir = Path(env["TMPDIR"])
         capture_first = _free_bytes(temp_dir) >= CAPTURE_FIRST_MIN_FREE_BYTES
         env["PRODUCER_ENABLE_STREAMING_ENCODE"] = "false" if capture_first else "true"
-        if os.environ.get("MANOR_SANDBOX_EVENT_FILE"):
-            return _run_reporting_progress(args, env=env, timeout=timeout)
+        return _run_reporting_progress(args, env=env, timeout=timeout)
     proc = subprocess.Popen(
         args,
         cwd=PROJECT,
@@ -1855,7 +1866,11 @@ def _review(snapshot_times: str, dense: bool = False) -> None:
 def _run_reporting_progress(
     args: list[str], *, env: dict[str, str], timeout: int,
 ) -> subprocess.CompletedProcess[str]:
-    """``_run`` for the render: its output goes to files read as they grow, so progress reaches the host."""
+    """``_run`` for the render: its output goes to files read as they grow.
+
+    Progress reaches the host as it happens, and a renderer that reported its
+    failure but does not exit is stopped instead of holding the exec budget.
+    """
 
     with tempfile.TemporaryDirectory(prefix="manor-render-output-") as output_dir:
         out_path = Path(output_dir) / "stdout"
@@ -1864,6 +1879,7 @@ def _run_reporting_progress(
             proc = subprocess.Popen(
                 args, cwd=PROJECT, env=env, text=True, stdout=out, stderr=err, start_new_session=True,
             )
+        started = time.monotonic()
         previous = signal.getsignal(signal.SIGTERM)
 
         def cancelled(signum: int, _frame: object) -> None:
@@ -1871,16 +1887,36 @@ def _run_reporting_progress(
 
         signal.signal(signal.SIGTERM, cancelled)
         progress = _RenderProgress()
-        deadline = time.monotonic() + timeout
+        deadline = started + timeout
+        failed_at: float | None = None
+        tails = ["", ""]
+        reported: tuple[str, str] | None = None
         try:
-            with out_path.open("r", errors="replace") as reader:
+            with out_path.open("r", errors="replace") as reader, err_path.open("r", errors="replace") as err_reader:
                 while True:
+                    until = deadline if failed_at is None else min(deadline, failed_at + RENDER_FAILURE_EXIT_GRACE_SECONDS)
                     try:
-                        proc.wait(timeout=max(0.01, min(PROGRESS_READ_SECONDS, deadline - time.monotonic())))
+                        proc.wait(timeout=max(0.01, min(PROGRESS_READ_SECONDS, until - time.monotonic())))
                         progress.feed(reader.read())
                         break
                     except subprocess.TimeoutExpired:
-                        progress.feed(reader.read())
+                        chunk = reader.read()
+                        progress.feed(chunk)
+                        if failed_at is None:
+                            for index, text in enumerate((chunk, err_reader.read())):
+                                window = tails[index] + text
+                                if RENDER_FAILED.search(window):
+                                    failed_at = time.monotonic()
+                                tails[index] = window[-RENDER_FAILED_TAIL_CHARS:]
+                        elif time.monotonic() >= failed_at + RENDER_FAILURE_EXIT_GRACE_SECONDS:
+                            # Keep what it said up to here: killing Chromium adds
+                            # "Target closed" lines that read like a browser crash.
+                            reported = (
+                                out_path.read_text(errors="replace"), err_path.read_text(errors="replace"),
+                            )
+                            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+                            _stop_process(proc)
+                            break
                         if time.monotonic() < deadline:
                             continue
                         signal.signal(signal.SIGTERM, signal.SIG_IGN)
@@ -1898,15 +1934,25 @@ def _run_reporting_progress(
             raise
         finally:
             signal.signal(signal.SIGTERM, previous)
-        stdout = out_path.read_text(errors="replace")
-        stderr = err_path.read_text(errors="replace")
+        if reported is None:
+            stdout = out_path.read_text(errors="replace")
+            stderr = err_path.read_text(errors="replace")
+        else:
+            stdout, stderr = reported
     if proc.returncode != 0:
         # As in ``_run``: free the PIDs a wedged FFmpeg in the group still holds.
         try:
             os.killpg(proc.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
-    return subprocess.CompletedProcess(args, proc.returncode, stdout, stderr)
+    # A renderer stopped after it reported its failure failed on its own terms:
+    # report that failure, not the signal that cleaned it up.
+    returncode = 1 if reported is not None else proc.returncode
+    completed = subprocess.CompletedProcess(args, returncode, stdout, stderr)
+    completed.duration_seconds = round(time.monotonic() - started, 1)
+    if reported is not None:
+        completed.stopped_after_reported_failure = True
+    return completed
 
 
 def _render(output: str, quality: str, workers: int, reviewed: bool = False) -> None:
