@@ -35,6 +35,7 @@ from packages.core.ai.runtime.file_context import editor_document_round_processo
 from packages.core.ai.runtime.turn_policy import runtime_turn_max_rounds
 from packages.core.ai.runtime.output_policy import (
     BYOK_PROVIDER_ERROR_CODE,
+    PUBLIC_PARTIAL_RESULT_MESSAGE,
     PUBLIC_REQUEST_FAILURE_MESSAGE,
     runtime_assistant_stream_error_content,
     runtime_assistant_result_meta,
@@ -210,6 +211,40 @@ async def _save_final_assistant_message(**fields: Any) -> str | None:
             )
             return saved_id
     return None
+
+
+async def _resumed_reply_state(conversation_id: str, message_id: str) -> tuple[list[dict], list[dict], list[dict], str]:
+    """What a durable turn's reply already holds when the turn resumes after a park.
+
+    ``(tool_calls, assistant_blocks, sub_agent_events, content)``. A park ends
+    the stream that showed the turn so far; the resumed stream continues this
+    reply instead of replacing it.
+    """
+    from sqlalchemy import select
+
+    from packages.core.database import async_session as _session_factory
+    from packages.core.models.task import Message
+
+    try:
+        async with _session_factory() as db:
+            row = (await db.execute(
+                select(Message.tool_calls, Message.meta, Message.content).where(
+                    Message.id == message_id, Message.conversation_id == conversation_id,
+                )
+            )).first()
+    except Exception:  # noqa: BLE001 - a resume without history still answers
+        logger.warning("resumed reply state unavailable message=%s", message_id, exc_info=True)
+        return [], [], [], ""
+    if row is None:
+        return [], [], [], ""
+    tool_calls, meta, content = row
+    meta = meta if isinstance(meta, dict) else {}
+    return (
+        [dict(item) for item in tool_calls if isinstance(item, dict)] if isinstance(tool_calls, list) else [],
+        [item for item in meta.get("assistant_blocks") or () if isinstance(item, dict)],
+        [item for item in meta.get("sub_agent_events") or () if isinstance(item, dict)],
+        str(content or ""),
+    )
 
 
 async def _append_turn_transcript(ctx: Any, result: Any, *, run_id: str | None, assistant_message_id: str) -> None:
@@ -818,6 +853,22 @@ async def stream_chat_response(
             workspace_id=getattr(ctx, "workspace_id", None),
             started_at_ms=turn_started_at_ms,
         )
+        # A durable turn resumed after a park continues the reply its earlier
+        # streams built: their tool calls (and so their file attachments),
+        # process steps and sub-agent events. Starting empty overwrote them
+        # with the last segment's alone.
+        resumed_reply_content = ""
+        resumed_pending_tool_calls: set[int] = set()
+        if runtime_run_id and runtime_checkpoint and persist_messages and conversation_id and persisted_message_id[0]:
+            prior_tool_calls, prior_blocks, prior_sub_agent_events, resumed_reply_content = (
+                await _resumed_reply_state(conversation_id, persisted_message_id[0])
+            )
+            tool_results.extend(prior_tool_calls)
+            resumed_pending_tool_calls = {
+                index for index, call in enumerate(tool_results) if call.get("status") == "pending"
+            }
+            sub_agent_events.extend(prior_sub_agent_events)
+            assistant_blocks.restore(prior_blocks)
         text_buffer = [""]
         pending_post_tool_text = [""]
         pending_post_tool_chunks: list[str] = []
@@ -924,6 +975,20 @@ async def stream_chat_response(
             pending_post_tool_text[0] = ""
             pending_post_tool_chunks.clear()
 
+        def record_reply_tool_start(name: str, args: dict | None) -> None:
+            # A restarted checkpoint call continues its carried pending record.
+            # Consume it once; fresh calls, including identical ones, stay distinct.
+            carried_index = next((
+                index for index in sorted(resumed_pending_tool_calls)
+                if tool_results[index].get("status") == "pending"
+                and tool_results[index].get("name") == name
+                and tool_results[index].get("arguments") == args
+            ), None)
+            if carried_index is None:
+                runtime_record_tool_start_for_chat(tool_results, name, args)
+            else:
+                resumed_pending_tool_calls.discard(carried_index)
+
         def record_nested_tool_event(event_type: str, data: dict) -> None:
             nonlocal hitl_data
             tool_call = data.get("tool_call") if isinstance(data, dict) else None
@@ -933,7 +998,7 @@ async def stream_chat_response(
             args = tool_call.get("arguments")
             provider_approvals.capture_recorded_tool_call(tool_call)
             if event_type == "tool_start":
-                runtime_record_tool_start_for_chat(tool_results, name, args)
+                record_reply_tool_start(name, args)
                 flush_text_buffer()
                 classify_pending_post_tool_text("progress")
                 assistant_blocks.start_tool(
@@ -1162,7 +1227,7 @@ async def stream_chat_response(
             tools_started[0] = True
             last_tool_args[name] = args
             event_args = tool_arguments_for_chat(name, args)
-            runtime_record_tool_start_for_chat(tool_results, name, event_args)
+            record_reply_tool_start(name, event_args)
             flush_sentinel_scan_buffer()
             flush_text_buffer()
             classify_pending_post_tool_text("progress")
@@ -1550,6 +1615,31 @@ async def stream_chat_response(
 
                 if result and result.stop_reason == "waiting_resource" and runtime_run_id:
                     assistant_blocks.finish("waiting", now_ms=loop_ended_at_ms)
+                    if persist_messages and conversation_id and persisted_message_id[0]:
+                        # Keep what this stream showed for the resumed stream
+                        # to continue (_resumed_reply_state). Before the
+                        # approval/question records below: they set the
+                        # reply's kind and pending action on this same row.
+                        parked_content = (
+                            _strip_final_response_sentinel(streamed_text_content[0]).strip()
+                            or resumed_reply_content
+                        )
+                        await save_or_update_assistant_stream_message(
+                            conversation_id=conversation_id,
+                            entity_id=entity_id,
+                            workspace_id=ctx.workspace_id,
+                            agent_id=agent_id,
+                            message_id=persisted_message_id[0],
+                            content=parked_content,
+                            tool_calls=tool_results if tool_results else None,
+                            meta={
+                                "stream_status": "streaming",
+                                "stream_checkpoint": True,
+                                "sub_agent_events": sub_agent_events,
+                                **_runtime_assistant_origin_meta(ctx),
+                                **assistant_blocks.meta(),
+                            },
+                        )
                     from packages.core.config import get_settings as _runtime_settings
                     from packages.core.database import async_session as _runtime_state_session
                     from packages.core.services.runtime_run_service import (
@@ -1683,6 +1773,13 @@ async def stream_chat_response(
                     ):
                         result.content = "I did not get an edit back for this request. Please try again with the exact change you want."
                     generated_fallback_content = False
+                    # A turn that fails after delivering files must not read as
+                    # if nothing happened: the files stay attached to the reply.
+                    failure_fallback = (
+                        PUBLIC_PARTIAL_RESULT_MESSAGE
+                        if await chat_turn_attachments(tool_results, entity_id=entity_id)
+                        else PUBLIC_REQUEST_FAILURE_MESSAGE
+                    )
                     if (
                         not result.content
                         and result.tool_calls_made
@@ -1696,7 +1793,7 @@ async def stream_chat_response(
                             or result.error
                             or result.stop_reason in {"error", "credit_exhausted"}
                         ):
-                            result.content = PUBLIC_REQUEST_FAILURE_MESSAGE
+                            result.content = failure_fallback
                         else:
                             result.content = runtime_fallback_stream_final_summary(
                                 result.tool_calls_made,
@@ -1713,7 +1810,7 @@ async def stream_chat_response(
                         sanitized_content, entity_id=entity_id, user_id=user_id, workspace_id=workspace_id,
                     )
                     if internal_tool_failure_seen[0] and not sanitized_content.strip():
-                        sanitized_content = PUBLIC_REQUEST_FAILURE_MESSAGE
+                        sanitized_content = failure_fallback
                     if (
                         hitl_data is not None
                         and not result.error
