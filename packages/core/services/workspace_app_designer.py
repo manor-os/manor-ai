@@ -1753,11 +1753,11 @@ async def _page_usage(db: Any, workspace: Any, *, portable: Any, names: dict[str
     from packages.core.models.task import Conversation, Message
     from packages.core.models.workflow import WorkflowRun
     from packages.core.services.workflow_service import WORKSPACE_APP_ACTION_KEY
-    from packages.core.services.workspace_app_sections import WORKSPACE_APP_ACTION_META_KEY
+    from packages.core.services.workspace_app_sections import message_app_action
 
     since = datetime.now(timezone.utc) - timedelta(days=_USAGE_DAYS)
     started_from = WorkflowRun.trigger_data[WORKSPACE_APP_ACTION_KEY].as_string()
-    asked_from = Message.meta[WORKSPACE_APP_ACTION_META_KEY].as_string()
+    asked_from = message_app_action()
     starts: dict[str, int] = {}
     for key, count in [*(await db.execute(select(started_from, func.count()).where(
         WorkflowRun.entity_id == workspace.entity_id, WorkflowRun.workspace_id == workspace.id,
