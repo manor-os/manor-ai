@@ -4944,6 +4944,7 @@ export default function WorkspaceDetail() {
               || (g.metric_key ? formatUserFacingLabel(g.metric_key) : t("page.workspace_stats.no_measurement_source"));
             const noteParts = [
               source,
+              g.period ? t(`page.workspace_config.goal_period.${g.period}`) : "",
               g.measurement_cadence,
               g.deadline ? `${t("page.task_process.due")} ${g.deadline}` : "",
               linkedTaskCount > 0 ? `${completedTaskCount}/${linkedTaskCount}` : "",

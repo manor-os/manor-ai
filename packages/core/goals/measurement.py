@@ -137,6 +137,7 @@ async def _measure(
             goal.target_value,
             goal.deadline,
             goal.created_at,
+            goal.period,
         )
         value_depends_on_goal_state = False
         from packages.core.goals.scheduling import (
@@ -270,6 +271,7 @@ async def _measure(
                     locked_goal.target_value,
                     locked_goal.deadline,
                     locked_goal.created_at,
+                    locked_goal.period,
                 ) != measured_goal_state
             )
         ):
@@ -281,6 +283,11 @@ async def _measure(
         goal = locked_goal
 
         prev_pace_status = goal.pace_status
+        previous_period_value = (
+            params.get("previous_period_value")
+            if isinstance(params, dict) and is_workspace_internal_measurement_source(source)
+            else None
+        )
         measurement = await record_measurement(
             db,
             goal,
@@ -295,6 +302,10 @@ async def _measure(
                 Decimal("0")
                 if is_workspace_internal_measurement_source(source)
                 else None
+            ),
+            previous_period_value=(
+                Decimal(str(previous_period_value))
+                if previous_period_value is not None else None
             ),
         )
         new_pace_status = goal.pace_status
@@ -375,14 +386,20 @@ async def _resolve_integration(
     )).scalar_one_or_none()
 
 
-async def _measure_workspace_internal(db: AsyncSession, goal: Goal) -> Optional[dict]:
+async def _measure_workspace_internal(
+    db: AsyncSession, goal: Goal, *, now: Optional[datetime] = None,
+) -> Optional[dict]:
     """Measure deliverable-style goals from Manor's own runtime evidence.
 
     This is the default for workspace goals that don't have a connected
     external metric provider. It uses GoalTaskLink attribution first, because
     Strategist-created tasks already carry metric deltas such as "3 drafts" or
     "5 competitor signals".
+
+    A recurring Goal counts only tasks completed in the current period (and
+    reports the previous period's total so pace can judge it early on).
     """
+    from packages.core.goals.period import period_bounds, previous_period_bounds
     from packages.core.models.goal import GoalTaskLink
     from packages.core.models.task import Task
 
@@ -394,9 +411,19 @@ async def _measure_workspace_internal(db: AsyncSession, goal: Goal) -> Optional[
     )).all())
 
     total_delta = Decimal("0")
+    previous_delta = Decimal("0")
     completed = 0
     linked = 0
     evidence: list[dict] = []
+    now = now or datetime.now(timezone.utc)
+    current_window = period_bounds(goal.period, now) if goal.period else None
+    previous_window = previous_period_bounds(goal.period, now) if goal.period else None
+
+    def _in(window, at) -> bool:
+        if at is None:
+            return False
+        at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+        return window[0] <= at < window[1]
 
     for link, task in rows:
         if task is not None and task.entity_id != goal.entity_id:
@@ -412,7 +439,6 @@ async def _measure_workspace_internal(db: AsyncSession, goal: Goal) -> Optional[
             })
             continue
 
-        completed += 1
         if link.actual_impact is not None:
             delta = Decimal(str(link.actual_impact))
             source = "actual_impact"
@@ -422,6 +448,13 @@ async def _measure_workspace_internal(db: AsyncSession, goal: Goal) -> Optional[
         else:
             delta = Decimal("1")
             source = "completed_task"
+        if current_window is not None:
+            completed_at = getattr(task, "completed_at", None)
+            if _in(previous_window, completed_at):
+                previous_delta += delta
+            if not _in(current_window, completed_at):
+                continue
+        completed += 1
         total_delta += delta
         evidence.append({
             "task_id": link.task_id,
@@ -430,6 +463,20 @@ async def _measure_workspace_internal(db: AsyncSession, goal: Goal) -> Optional[
             "source": source,
         })
 
+    if current_window is not None:
+        return {
+            "value": total_delta,
+            "meta": {
+                "mode": "linked_task_impact",
+                "period": goal.period,
+                "period_start": current_window[0].isoformat(),
+                "linked_task_count": linked,
+                "completed_task_count": completed,
+                "delta": float(total_delta),
+                "previous_period_value": float(previous_delta),
+                "evidence": evidence[:20],
+            },
+        }
     baseline = Decimal(str(goal.baseline_value or 0))
     value = baseline + total_delta
     return {

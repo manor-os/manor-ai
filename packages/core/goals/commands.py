@@ -20,6 +20,7 @@ _MUTABLE_GOAL_FIELDS = frozenset({
     "baseline_value",
     "current_value",
     "deadline",
+    "period",
     "status",
     "stat_id",
     "measurement_source",

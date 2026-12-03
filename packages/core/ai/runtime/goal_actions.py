@@ -50,6 +50,7 @@ async def runtime_create_goal_action(
                 metric_key=raw_params["metric_key"],
                 target_value=Decimal(str(target)),
                 deadline=deadline,
+                period=raw_params.get("period") or None,
                 measurement_source=raw_params.get("measurement_source") or None,
                 measurement_cadence=raw_params.get("measurement_cadence") or None,
             )
@@ -64,6 +65,7 @@ async def runtime_create_goal_action(
             "target_value": float(goal.target_value),
             "status": goal.status,
             "deadline": goal.deadline.isoformat() if goal.deadline else None,
+            "period": goal.period,
         })
     except Exception as exc:
         logger.exception("create_goal failed")
@@ -137,6 +139,7 @@ async def runtime_get_goal_status_action(
                     "measurement_cadence": getattr(goal, "measurement_cadence", None),
                     "pace_status": goal.pace_status,
                     "deadline": goal.deadline.isoformat() if goal.deadline else None,
+                    "period": getattr(goal, "period", None),
                     "status": goal.status,
                     "workspace_id": goal.workspace_id,
                     "stat_id": goal.stat_id,

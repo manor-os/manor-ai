@@ -88,6 +88,12 @@ class Goal(Base, TimestampMixin):
     )
 
     deadline: Mapped[Optional[date]] = mapped_column(Date)
+    period: Mapped[Optional[str]] = mapped_column(String(16))
+    # NULL = one-off Goal. 'day' | 'week' | 'month' | 'quarter' | 'year' =
+    # the target restarts every calendar period ("15 questions each week"):
+    # current_value is the current period's amount and pace is judged per
+    # period (packages.core.goals.period). Distinct from measurement_cadence,
+    # which only says how often the value is read.
     pace_status: Mapped[Optional[str]] = mapped_column(String(20))
     # 'on_track' | 'behind' | 'ahead' | 'at_risk' | 'achieved' | 'unknown'
     pace_computed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))

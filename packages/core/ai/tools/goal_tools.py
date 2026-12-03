@@ -62,6 +62,11 @@ CREATE_GOAL_SCHEMA = {
                     "type": "string",
                     "description": "Target completion date (YYYY-MM-DD). Optional.",
                 },
+                "period": {
+                    "type": "string",
+                    "enum": ["day", "week", "month", "quarter", "year"],
+                    "description": "Only when the target restarts each period (15 per week = week).",
+                },
                 "workspace_id": {
                     "type": "string",
                     "description": "Workspace this goal belongs to. Omit for entity-level goals.",

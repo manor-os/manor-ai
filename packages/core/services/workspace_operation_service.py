@@ -616,6 +616,9 @@ def _apply_goal_measurement_updates(
         for key in ("metric_key", "target_value", "target", "status", "deadline", "description", "priority"):
             if key in update and update[key] is not None:
                 fields["target_value" if key == "target" else key] = update[key]
+        if "period" in update:
+            # null turns a recurring Goal back into a one-off.
+            fields["period"] = update["period"]
 
         if not fields:
             continue
@@ -1300,15 +1303,27 @@ def _op_rules_replace(state, payload, raw_patch):
     return _sync_operating_model_from_state(state)
 
 
+def _with_valid_goal_period(goal: Any) -> Any:
+    """Reject an unknown period while the change is staged, not at apply."""
+    if not isinstance(goal, dict) or "period" not in goal:
+        return goal
+    from packages.core.goals.period import normalize_goal_period
+
+    try:
+        return {**goal, "period": normalize_goal_period(goal["period"])}
+    except ValueError as exc:
+        raise OperationValidationError(str(exc)) from exc
+
+
 @_patch_op("goals.replace", "goal.replace", summary="replace the full goal list")
 def _op_goals_replace(state, payload, raw_patch):
-    state["goals"] = _as_list(payload.get("goals") or [])
+    state["goals"] = [_with_valid_goal_period(goal) for goal in _as_list(payload.get("goals") or [])]
     return _sync_operating_model_from_state(state)
 
 
 @_patch_op("goal.upsert", "goal.add", summary="insert or merge one goal by goal_key")
 def _op_goal_upsert(state, payload, raw_patch):
-    goal = _as_dict(payload.get("goal") or payload)
+    goal = _with_valid_goal_period(_as_dict(payload.get("goal") or payload))
     state["goals"] = _merge_by_key(
         state.get("goals"),
         goal,
@@ -3187,6 +3202,7 @@ async def _sync_goals_from_operation_state(
         should_install_measurement_schedule,
     )
     from packages.core.goals.locking import lock_workspace_for_goal_mutation
+    from packages.core.goals.period import normalize_goal_period
     from packages.core.goals.service import (
         create_goal,
         sync_workspace_goal_mode,
@@ -3309,6 +3325,11 @@ async def _sync_goals_from_operation_state(
             if "deadline" in raw
             else (existing.deadline if existing else None)
         )
+        period = (
+            normalize_goal_period(raw.get("period"))
+            if "period" in raw
+            else (existing.period if existing else None)
+        )
         description = raw.get("description") if "description" in raw else (existing.description if existing else None)
         priority = _coerce_goal_priority(raw.get("priority")) if "priority" in raw else (
             existing.priority if existing else _coerce_goal_priority(None)
@@ -3327,6 +3348,7 @@ async def _sync_goals_from_operation_state(
                 baseline_value=baseline_value,
                 current_value=current_value,
                 deadline=deadline,
+                period=period,
                 measurement_source=measurement_source,
                 measurement_cadence=measurement_cadence,
                 priority=priority,
@@ -3349,6 +3371,7 @@ async def _sync_goals_from_operation_state(
                 target_value=target_value,
                 baseline_value=baseline_value,
                 deadline=deadline,
+                period=period,
                 measurement_source=measurement_source,
                 measurement_cadence=measurement_cadence,
                 priority=priority,

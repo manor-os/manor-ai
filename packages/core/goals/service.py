@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from packages.core.constants.goals import GoalStatus
 from packages.core.goals.commands import (
     GoalUpdateCommand,
+    GoalUpdateValidationError,
     validate_goal_status_transition,
 )
 from packages.core.goals.factory import GoalIdentityFactory, GoalKeyConflictError
@@ -28,6 +29,12 @@ from packages.core.goals.locking import (
 )
 from packages.core.goals.numbers import goal_number_to_json, validate_goal_number
 from packages.core.goals.pace import compute_pace
+from packages.core.goals.period import (
+    normalize_goal_period,
+    previous_period_bounds,
+    stat_window_period,
+    validate_period_for_stat_window,
+)
 from packages.core.models.base import generate_ulid
 from packages.core.models.goal import Goal, GoalMeasurement, GoalTaskLink
 from packages.core.models.workspace import Workspace
@@ -70,6 +77,7 @@ def _goal_contract_payload(goal: Goal, previous: object = None) -> dict:
         "target_value": goal_number_to_json(goal.target_value),
         "baseline_value": goal_number_to_json(goal.baseline_value),
         "deadline": goal.deadline.isoformat() if goal.deadline else None,
+        "period": goal.period,
         "measurement_source": goal.measurement_source,
         "measurement_cadence": goal.measurement_cadence,
         "priority": goal.priority,
@@ -223,6 +231,7 @@ async def create_goal(
     description: Optional[str] = None,
     baseline_value: Optional[Decimal | float | int] = None,
     deadline: Optional[date] = None,
+    period: Optional[str] = None,
     measurement_source: Optional[dict] = None,
     measurement_cadence: Optional[str] = None,
     priority: int = 3,
@@ -236,6 +245,8 @@ async def create_goal(
     runtime-gated).
     """
     refuse_collaborator_external_measurement(measurement_source, entity_id=entity_id)
+    period = normalize_goal_period(period)
+    await _validate_goal_period_for_stat(db, stat_id=stat_id, period=period, entity_id=entity_id)
     workspace = await lock_workspace_for_goal_mutation(
         db,
         workspace_id=workspace_id,
@@ -288,6 +299,7 @@ async def create_goal(
             if baseline_value is not None else None
         ),
         deadline=deadline,
+        period=period,
         measurement_source=measurement_source,
         measurement_cadence=measurement_cadence,
         priority=priority,
@@ -394,6 +406,18 @@ async def update_goal(
             fields["measurement_source"], entity_id=entity_id, previous=goal.measurement_source,
         )
     validate_goal_status_transition(goal.status, fields.get("status"))
+    try:
+        if "period" in fields:
+            fields["period"] = normalize_goal_period(fields["period"])
+        if "period" in fields or "stat_id" in fields:
+            await _validate_goal_period_for_stat(
+                db,
+                stat_id=fields.get("stat_id", goal.stat_id),
+                period=fields.get("period", goal.period),
+                entity_id=entity_id,
+            )
+    except ValueError as exc:
+        raise GoalUpdateValidationError(str(exc)) from exc
     if fields.get("current_value") is not None and (goal.stat_id or fields.get("stat_id")):
         raise ValueError("A Stat-linked Goal value must be written through record_measurement or record_stat_assessment")
 
@@ -407,6 +431,7 @@ async def update_goal(
     previous_config = {
         "target_value": goal.target_value,
         "deadline": goal.deadline,
+        "period": goal.period,
         "status": goal.status,
         "stat_id": goal.stat_id,
     }
@@ -421,7 +446,7 @@ async def update_goal(
     for k, v in fields.items():
         if v is None and k not in {
             # explicit-clear-allowed fields
-            "deadline", "description", "measurement_source",
+            "deadline", "period", "description", "measurement_source",
             "measurement_cadence", "baseline_value", "stat_id",
         }:
             continue
@@ -432,7 +457,7 @@ async def update_goal(
         if hasattr(goal, k):
             setattr(goal, k, v)
 
-    if goal.stat_id != previous_stat_id:
+    if goal.stat_id != previous_stat_id or goal.period != previous_config["period"]:
         # A Stat binding owns the current observation contract. Retaining the
         # prior Stat's value would misrepresent the newly selected metric.
         goal.current_value = None
@@ -551,6 +576,7 @@ async def record_measurement(
     measured_at: Optional[datetime] = None,
     recompute_pace_now: bool = True,
     baseline_value_if_missing: Optional[Decimal | float | int] = None,
+    previous_period_value: Optional[Decimal | float | int] = None,
     _stat_projection: bool = False,
 ) -> GoalMeasurement:
     """Append a measurement, update goal.current_value, recompute pace.
@@ -620,6 +646,11 @@ async def record_measurement(
     old_pace = goal.pace_status
     achieved_now = False
     if recompute_pace_now:
+        period, rolling = await _effective_goal_period(db, goal)
+        if period is not None and previous_period_value is None and not rolling:
+            previous_period_value = await _previous_period_value(
+                db, goal, period=period, measured_at=measured_at,
+            )
         goal.pace_status = compute_pace(
             current_value=goal.current_value,
             baseline_value=goal.baseline_value,
@@ -627,11 +658,23 @@ async def record_measurement(
             created_at=goal.created_at,
             deadline=goal.deadline,
             today=measured_at.date(),
+            period=period,
+            measured_at=measured_at,
+            previous_period_value=(
+                Decimal(str(previous_period_value))
+                if previous_period_value is not None else None
+            ),
+            rolling=rolling,
         )
         goal.pace_computed_at = measured_at
 
-        # Achievement transition — recorded once.
-        if goal.pace_status == "achieved" and goal.status == GoalStatus.ACTIVE.value:
+        # Achievement transition — recorded once. A recurring Goal reaching
+        # this period's target stays active: next period starts again.
+        if (
+            period is None
+            and goal.pace_status == "achieved"
+            and goal.status == GoalStatus.ACTIVE.value
+        ):
             goal.status = GoalStatus.ACHIEVED.value
             goal.achieved_at = measured_at
             achieved_now = True
@@ -652,6 +695,63 @@ async def record_measurement(
             entity_id=goal.entity_id,
         )
     return measurement
+
+
+async def _validate_goal_period_for_stat(
+    db: AsyncSession,
+    *,
+    stat_id: Optional[str],
+    period: Optional[str],
+    entity_id: str,
+) -> None:
+    if not stat_id or period is None:
+        return
+    from packages.core.models.workspace_stat import WorkspaceStat
+
+    window = (await db.execute(select(WorkspaceStat.window).where(
+        WorkspaceStat.id == stat_id,
+        WorkspaceStat.entity_id == entity_id,
+    ))).scalar_one_or_none()
+    validate_period_for_stat_window(period, window)
+
+
+async def _effective_goal_period(db: AsyncSession, goal: Goal) -> tuple[Optional[str], bool]:
+    """The period pace is judged over, and whether its value is a rolling window.
+
+    A Stat that reports one week or month already gives per-period values, so
+    a deadline-free Goal on it repeats with that period unless it says otherwise.
+    """
+    if not goal.stat_id:
+        return goal.period, False
+    if goal.period is None and goal.deadline is not None:
+        return None, False
+    from packages.core.models.workspace_stat import WorkspaceStat
+
+    window = (await db.execute(select(WorkspaceStat.window).where(
+        WorkspaceStat.id == goal.stat_id,
+        WorkspaceStat.entity_id == goal.entity_id,
+    ))).scalar_one_or_none()
+    window_period, rolling = stat_window_period(window)
+    if goal.period is not None:
+        return goal.period, rolling and window_period == goal.period
+    return window_period, rolling
+
+
+async def _previous_period_value(
+    db: AsyncSession, goal: Goal, *, period: str, measured_at: datetime,
+) -> Optional[Decimal]:
+    """The last value read during the period before ``measured_at``'s."""
+    start, end = previous_period_bounds(period, measured_at)
+    return (await db.execute(
+        select(GoalMeasurement.value)
+        .where(
+            GoalMeasurement.goal_id == goal.id,
+            GoalMeasurement.measured_at >= start,
+            GoalMeasurement.measured_at < end,
+        )
+        .order_by(desc(GoalMeasurement.measured_at))
+        .limit(1)
+    )).scalar_one_or_none()
 
 
 async def list_measurements(

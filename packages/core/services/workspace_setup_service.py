@@ -2004,6 +2004,17 @@ async def finalize_setup(
         )
 
         linked_stat = stats_by_key.get(g.get("stat_key"))
+        from packages.core.goals.period import (
+            normalize_goal_period,
+            validate_period_for_stat_window,
+        )
+
+        try:
+            period = normalize_goal_period(g.get("period"))
+            if linked_stat is not None:
+                validate_period_for_stat_window(period, linked_stat.window)
+        except ValueError as exc:
+            raise WorkspaceProvisioningError(str(exc)) from exc
         measurement_source = None if linked_stat else default_workspace_measurement_source(
             g.get("measurement_source"),
             workspace_id=workspace_id,
@@ -2022,6 +2033,7 @@ async def finalize_setup(
             metric_key=metric_key,
             target_value=target_val,
             baseline_value=baseline_val,
+            period=period,
             measurement_source=measurement_source,
             measurement_cadence=None if linked_stat else measurement_cadence,
             priority=int(g.get("priority", 3)),

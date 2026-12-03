@@ -212,7 +212,7 @@ CHANGE_PATCH_WHITELIST: dict[str, frozenset[str]] = {
         "name", "steps", "variables", "description",
     }),
     "goal": frozenset({
-        "target_value", "deadline", "baseline_value", "priority",
+        "target_value", "deadline", "period", "baseline_value", "priority",
         "measurement_cadence", "status",
     }),
 }

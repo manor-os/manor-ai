@@ -658,6 +658,7 @@ async def _apply_goal_change(
             target_value=_as_decimal(patch["target_value"]),
             baseline_value=_as_decimal(patch.get("baseline_value")),
             deadline=_as_date(patch.get("deadline")),
+            period=patch.get("period"),
             measurement_source=patch.get("measurement_source"),
             measurement_cadence=patch.get("measurement_cadence"),
             priority=int(patch.get("priority") or 3),

@@ -1058,6 +1058,14 @@ def _validate_goals(recipe: dict[str, Any]) -> None:
             except ValueError:
                 raise PayloadError(f"recipe.goals[{index}].deadline must be an ISO date") from None
 
+        if goal.get("period") is not None:
+            from packages.core.goals.period import normalize_goal_period
+
+            try:
+                normalize_goal_period(goal["period"])
+            except ValueError as exc:
+                raise PayloadError(f"recipe.goals[{index}].period {exc}") from None
+
         measurement_source = goal.get("measurement_source")
         if measurement_source is not None and not isinstance(measurement_source, dict):
             raise PayloadError(f"recipe.goals[{index}].measurement_source must be an object")

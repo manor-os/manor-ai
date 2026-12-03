@@ -613,7 +613,9 @@ async def _search_goals(db: AsyncSession, ws_id: str, entity_id: str, q: str, li
         pct = min(100, int((current / target) * 100)) if target > 0 else 0
         lines.append(
             f"- goal_id={g.id} goal_key={g.goal_key} **{g.title}**: "
-            f"{current:,.0f} / {target:,.0f} ({pct}%) — {g.pace_status or 'unknown'}"
+            f"{current:,.0f} / {target:,.0f}"
+            + (f" this {g.period}" if g.period else "")
+            + f" ({pct}%) — {g.pace_status or 'unknown'}"
             + (f"\n  {g.description}" if g.description else "")
             + (f"\n  Cadence: {g.measurement_cadence}" if g.measurement_cadence else "")
             + (f" | Deadline: {g.deadline}" if g.deadline else "")

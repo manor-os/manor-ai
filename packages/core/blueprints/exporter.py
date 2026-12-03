@@ -972,6 +972,7 @@ async def _export_goals(
             # we keep it; current_value / pace are runtime — dropped.
             "baseline_value": goal_number_to_json(g.baseline_value),
             "deadline": g.deadline.isoformat() if g.deadline else None,
+            "period": g.period,
             "measurement_source": _without_nonportable_references(
                 g.measurement_source
             ),

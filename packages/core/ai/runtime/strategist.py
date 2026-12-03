@@ -300,7 +300,7 @@ Every change entry needs:
       - workflow_binding: enabled, status, trigger_type, trigger_ref,
         variables, name
       - workflow_definition: name, steps, variables, description
-      - goal: target_value, deadline, baseline_value, priority,
+      - goal: target_value, deadline, period, baseline_value, priority,
         measurement_cadence, status
     `pause` / `resume` / `delete` / `archive` need no patch (the operation
     says everything); `update`, `update_target` and `update_deadline` need a
