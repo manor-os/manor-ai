@@ -59,6 +59,12 @@ import AnchoredPopover from "./ui/AnchoredPopover";
 import Select from "./ui/Select";
 import { t } from "../lib/i18n";
 import { prepareChatUploadFile } from "../lib/browserImage";
+import {
+  chatAttachmentLimitBytes,
+  chatUploadBytes,
+  fitChatAttachments,
+} from "../lib/chatAttachmentLimit";
+import { useConfigStore } from "../stores/config";
 import { usePreviewFeatureAccess } from "../lib/previewFeatureAccess";
 import { connectorAccessState, integrationSetupState } from "../lib/integration-usability.mjs";
 
@@ -973,6 +979,7 @@ export default function ChatInputFooter({
   const attachedFilesRef = useRef<AttachedItem[]>([]);
   const [attachedFiles, setAttachedFilesState] = useState<AttachedItem[]>([]);
   const [preparingFiles, setPreparingFiles] = useState(false);
+  const chatMaxAttachmentMb = useConfigStore((state) => state.chat_max_attachment_mb);
   const fileDragDepthRef = useRef(0);
   const [fileDragActive, setFileDragActive] = useState(false);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
@@ -1888,11 +1895,25 @@ export default function ChatInputFooter({
 
   const attachLocalFiles = useCallback((files: File[]) => {
     if (files.length === 0) return;
-    const accepted = attachments === "room-files"
-      ? files.filter((file) => file.size <= ROOM_FILE_MAX_BYTES)
-      : files;
-    setAttachmentError(accepted.length !== files.length
-      ? t("component.chat_input_footer.knowledge_group_too_large") : "");
+    let accepted = files;
+    let error = "";
+    if (attachments === "room-files") {
+      accepted = files.filter((file) => file.size <= ROOM_FILE_MAX_BYTES);
+      if (accepted.length !== files.length) {
+        error = t("component.chat_input_footer.knowledge_group_too_large");
+      }
+    } else {
+      const fit = fitChatAttachments(
+        files,
+        chatUploadBytes(attachedFilesRef.current),
+        chatMaxAttachmentMb,
+      );
+      accepted = fit.accepted;
+      if (fit.rejected.length > 0) {
+        error = t("lib.api.chat_attachments_too_large", { max: chatMaxAttachmentMb ?? 0 });
+      }
+    }
+    setAttachmentError(error);
     if (accepted.length === 0) return;
     setAttachedFiles((prev) => [
       ...prev,
@@ -1904,7 +1925,7 @@ export default function ChatInputFooter({
         fileType: extensionFromMimeType(file.type),
       })),
     ]);
-  }, [attachments, setAttachedFiles]);
+  }, [attachments, chatMaxAttachmentMb, setAttachedFiles]);
 
   const handleFileSelect = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -2029,6 +2050,7 @@ export default function ChatInputFooter({
   );
 
   const removeAttachment = (idx: number) => {
+    setAttachmentError("");
     setAttachedFiles((prev) => prev.filter((_, i) => i !== idx));
   };
 
@@ -2081,6 +2103,17 @@ export default function ChatInputFooter({
         setPreparingFiles(false);
       }
     }
+    // Seeded retries and converted images reach here without passing the picker.
+    const uploadLimitBytes = chatAttachmentLimitBytes(chatMaxAttachmentMb);
+    if (
+      attachments === "documents" &&
+      uploadLimitBytes !== null &&
+      chatUploadBytes(snapshot) > uploadLimitBytes
+    ) {
+      setAttachmentError(t("lib.api.chat_attachments_too_large", { max: chatMaxAttachmentMb ?? 0 }));
+      sendLockedRef.current = false;
+      return;
+    }
     dismissHashAutocomplete(false, false);
     setAttachedFiles([]);
     setSelectedManualSkills([]);
@@ -2098,6 +2131,7 @@ export default function ChatInputFooter({
   }, [
     value,
     attachments,
+    chatMaxAttachmentMb,
     isSimple,
     humanChat,
     streaming,

@@ -282,6 +282,8 @@ const fr: Record<string, string> = {
   "page.app_layout.professional_page_description": "Passez au mode Professionnel pour accéder aux pages Workspace et à la configuration détaillée.",
   "page.app_layout.open_display_settings": "Ouvrir les paramètres d’affichage",
   "lib.api.conversation_run_active": "La demande précédente est toujours en cours. Attendez qu’elle se termine avant d’envoyer un autre message.",
+  "lib.api.chat_attachments_too_large": "Les pièces jointes dépassent la limite de {max} Mo par message. Importez les fichiers plus volumineux dans Connaissances, puis référencez-les depuis le chat.",
+  "lib.api.chat_request_too_large": "Ce message est trop volumineux pour être envoyé. Importez les fichiers volumineux dans Connaissances, puis référencez-les depuis le chat.",
   "download.in_progress": "Enregistrement du fichier…",
   "download.saved": "Fichier enregistré",
   "download.requested": "Téléchargement demandé",

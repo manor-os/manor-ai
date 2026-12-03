@@ -218,6 +218,38 @@ async def test_private_chat_attachment_adapter_marks_internal_surface(monkeypatc
 
 
 @pytest.mark.asyncio
+async def test_chat_refuses_uploads_over_the_message_limit_before_reading_them(monkeypatch):
+    from types import SimpleNamespace
+
+    from apps.api.errors import CodedError
+    from apps.api.routers import chat
+
+    mb = 1024 * 1024
+    prepared = []
+
+    async def prepare(**kwargs):
+        prepared.append(kwargs)
+
+    def uploads(*sizes):
+        return [UploadFile(filename=f"clip-{index}.mp4", file=io.BytesIO(), size=size)
+                for index, size in enumerate(sizes)]
+
+    monkeypatch.setattr(chat, "prepare_runtime_file_context_turn", prepare)
+    monkeypatch.setattr(chat, "get_settings", lambda: SimpleNamespace(MANOR_CHAT_MAX_ATTACHMENT_MB=2))
+
+    # The limit is on the whole message, and exactly the limit still passes.
+    await chat._build_attachments("hello", None, uploads(mb, mb), "entity", object())
+    assert len(prepared) == 1
+
+    with pytest.raises(CodedError) as refused:
+        await chat._build_attachments("hello", None, uploads(mb, mb + 1), "entity", object())
+    assert refused.value.status_code == 413
+    assert refused.value.detail["code"] == "lib.api.chat_attachments_too_large"
+    assert refused.value.detail["vars"] == {"max": 2}
+    assert len(prepared) == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("mutation", ["delete", "revoke"])
 async def test_waiting_upload_rechecks_workspace_and_write_permission(db_session, mutation):
     entity, user, workspace = await _setup(db_session, "member", "editor")
