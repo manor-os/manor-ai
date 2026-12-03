@@ -2212,7 +2212,7 @@ async def _run_video_sandbox_once(
     render_workers: int = 2,
     all_sources: bool = False,
 ) -> tuple[int, dict[str, Any], dict[str, bytes], str]:
-    from packages.core.ai.runtime.bash_sandbox import runtime_await_sandbox_execution
+    from packages.core.ai.runtime.bash_sandbox import runtime_await_sandbox_execution, runtime_command_wait_budget
     from packages.core.services.runtime_activity import activity_event, activity_scope, record_activity
     from packages.core.services.sandbox_session_service import (
         discard_one_shot_sandbox,
@@ -2331,7 +2331,11 @@ async def _run_video_sandbox_once(
                     sandbox_id=active_sandbox_id,
                     execution_id=execution_id,
                     first=started_exec,
-                    budget_seconds=exec_timeout + float(queue.get("queue_timeout") or 0) + 30,
+                    # For as long as it renders, where the runner ends a
+                    # command only once it has gone quiet.
+                    budget_seconds=await runtime_command_wait_budget(
+                        active_sandbox_id, exec_timeout + float(queue.get("queue_timeout") or 0) + 30,
+                    ),
                     runtime_context=context,
                 )
             except BaseException:

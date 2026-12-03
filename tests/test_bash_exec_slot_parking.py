@@ -15,6 +15,11 @@ never started, so it runs once on the user's new sandbox (no request is
 lost); one that was running when its sandbox was lost is reported, never
 run again.
 
+A command that is running is not waited for inside the tool for long
+either: nothing ends a working command by the clock, so the run parks on it
+(``sandbox_exec_running``) and resumes once it has ended. The turn then
+holds no worker, and no worker's time limit applies to it.
+
 Driven on real Postgres (reservation tickets, run parking, the wake sweep)
 against ``bash_sandbox_fakes.LocalSandbox`` with a slot queue (real ``sh``,
 real mirror scripts).
@@ -227,6 +232,85 @@ async def test_a_full_sandbox_parks_the_run_and_the_resume_collects_and_saves_ex
 async def _done(sandbox, execution_id: str) -> bool:
     record = sandbox.executions.get(execution_id)
     return bool(record and record.terminal)
+
+
+LONG_COMMAND = "sleep 2 && echo long > Knowledge/long.md && echo finished"
+
+
+@pytest.mark.asyncio
+async def test_a_long_running_command_parks_the_run_until_it_ends_and_is_collected_once(durable, monkeypatch):
+    """Owner 11-27: nothing running in a sandbox is to be cut off by the clock. A turn
+    used to wait for its command inside the worker, whose own limit then ended both."""
+    from packages.core.ai.runtime.control import RuntimeToolSuspension
+    from packages.core.ai.tools import sandbox_tools
+    from packages.core.models.runtime_run import RuntimeRun, RuntimeRunStatus, SandboxReservationStatus
+    from packages.core.services.runtime_run_service import project_runtime_run_status
+
+    world, sandbox = durable, durable["sandbox"]
+    saves = _counting_saves(monkeypatch)
+    monkeypatch.setattr(sandbox_tools, "PARK_AFTER_SECONDS", 0.5)
+    run_id = await _new_run(world)
+    try:
+        parked = await _bash(world, LONG_COMMAND, run_id=run_id)
+        assert isinstance(parked, RuntimeToolSuspension), parked
+        assert (parked.kind, parked.reason) == ("waiting_resource", "sandbox_exec_running")
+        await _park(run_id, parked)
+        ticket = await _ticket(run_id)
+        payload = ticket.request_payload
+        execution_id = payload["execution_id"]
+        assert ticket.status == SandboxReservationStatus.EXEC_WAITING.value and payload["until"] == "ended"
+        assert _user_launches(sandbox) == [execution_id] and saves == []
+        async with db_module.async_session() as db:
+            run = await db.get(RuntimeRun, run_id)
+            assert (run.status, run.status_reason) == (RuntimeRunStatus.WAITING_RESOURCE.value, "sandbox_exec_running")
+            # Stopping the turn stops exactly this command.
+            assert run.active_execution_id == execution_id
+            # It is working, not standing in a line: the person is not told it is waiting to start.
+            assert (await project_runtime_run_status(db, run, poll_after_seconds=1))["queue"] is None
+
+        assert await _wake() == 0, "still running: the run stays parked"
+        await _until(lambda: _done(sandbox, execution_id))
+        assert await _wake() == 1
+        assert (await _ticket(run_id)).status == SandboxReservationStatus.EXEC_READY.value
+
+        resumed = json.loads(await _bash(world, LONG_COMMAND, run_id=run_id, attempt=2))
+        assert resumed["exit_code"] == 0 and resumed["stdout"].strip() == "finished", resumed
+        assert (world["root"] / "Knowledge" / "long.md").read_text() == "long\n"
+        assert _user_launches(sandbox) == [execution_id], "collected, never run again"
+        assert len(saves) == 1, "file changes are saved back exactly once"
+        assert (await _ticket(run_id)).status == SandboxReservationStatus.CONSUMED.value
+    finally:
+        await _cleanup([run_id])
+
+
+@pytest.mark.asyncio
+async def test_a_command_lost_while_its_run_was_parked_on_it_is_reported_never_rerun(durable, monkeypatch, tmp_path):
+    from packages.core.ai.runtime.control import RuntimeToolSuspension
+    from packages.core.ai.tools import sandbox_tools
+
+    world = durable
+    boxes, state = _two_sandboxes(world, monkeypatch, tmp_path)
+    old, new = boxes["sbx-old"], boxes["sbx-new"]
+    saves = _counting_saves(monkeypatch)
+    monkeypatch.setattr(sandbox_tools, "PARK_AFTER_SECONDS", 0.5)
+    run_id = await _new_run(world)
+    try:
+        parked = await _bash(world, LONG_COMMAND, run_id=run_id)
+        assert isinstance(parked, RuntimeToolSuspension) and parked.reason == "sandbox_exec_running", parked
+        await _park(run_id, parked)
+        # The container dies while the command runs; admission would hand out the user's new sandbox.
+        state["gone"].add("sbx-old")
+        state["current"] = "sbx-new"
+        assert await _wake() == 1
+        await _claim(run_id)
+
+        result = json.loads(await _bash(world, LONG_COMMAND, run_id=run_id, attempt=2))
+        assert result["error"] == "sandbox_lost" and result["command_executed"] is True, result
+        assert _user_launches(new) == [], "a command that was running is never run again"
+        assert saves == [] and not (world["root"] / "Knowledge" / "long.md").exists()
+        await asyncio.sleep(2.1)  # let the orphaned local process finish
+    finally:
+        await _cleanup([run_id])
 
 
 @pytest.mark.asyncio

@@ -505,6 +505,23 @@ class SandboxClient:
             cancelled=bool(data["cancelled"]),
         )
 
+    async def extend_execution(self, sandbox_id: str, execution_id: str, timeout: int) -> float:
+        """Renew a running started command's timeout; returns the seconds it now has.
+
+        The command then ends ``timeout`` seconds from now (at most the
+        sandbox's own ``exec_timeout``) unless it is renewed again, so a
+        command its caller keeps vouching for has no total time limit. A
+        runner without the route is refused (``SandboxRunnerOutdatedError``);
+        a command that is not running answers 404.
+        """
+        route = "/api/v1/sandbox/{sandbox_id}/executions/{execution_id}/extend"
+        await self._gate("POST", route)
+        resp = await self._http.post(
+            route.format(sandbox_id=sandbox_id, execution_id=execution_id), json={"timeout": int(timeout)},
+        )
+        _raise_for_status(resp)
+        return float(resp.json()["timeout_seconds"])
+
     @staticmethod
     def _parse_execution_status(data: dict) -> ExecutionStatusResult:
         events = [

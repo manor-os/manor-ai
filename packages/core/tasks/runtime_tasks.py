@@ -84,6 +84,7 @@ from packages.core.services.sandbox_queue_service import (
     adopt_follower_reservations,
     list_exec_slot_waits,
     redeliver_exec_slot_resumes,
+    waits_for_command_end,
     wake_exec_slot_wait,
     claim_due_sandbox_runner_health_checks,
     claim_next_sandbox_allocation,
@@ -1401,15 +1402,16 @@ async def run_sandbox_scheduler_once() -> dict[str, Any]:
 
 
 async def _wake_exec_slot_waiters(session_factory: Any) -> int:
-    """Resume runs whose command left its sandbox's slot queue.
+    """Resume runs whose command left its sandbox's slot queue, or has ended.
 
     One status call per sandbox with parked runs: a command no longer in the
     runner's ``queued_execution_ids`` has started (or finished, or was
     cancelled), and a sandbox the runner no longer has lost it -- either way
     the run resumes and its re-executed tool call collects the outcome by
-    execution id. A ticket past its deadline wakes too, so a runner that
-    stays unreachable never strands a run. A runner that cannot answer right
-    now is asked again on the next tick.
+    execution id. A run parked on a running command (``until`` ``ended``)
+    resumes only once the command is in neither list. A ticket past its
+    deadline wakes too, so a runner that stays unreachable never strands a
+    run. A runner that cannot answer right now is asked again on the next tick.
     """
 
     from packages.core.services.sandbox_sdk.exceptions import SandboxNotFoundError
@@ -1423,31 +1425,34 @@ async def _wake_exec_slot_waiters(session_factory: Any) -> int:
                 str((ticket.request_payload or {}).get("sandbox_id") or ""),
                 str((ticket.request_payload or {}).get("execution_id") or ""),
                 ticket.deadline_at,
+                waits_for_command_end(ticket),
             )
             for ticket in tickets
         ]
     if not waiting:
         return 0
     now = datetime.now(timezone.utc)
-    by_sandbox: dict[str, list[tuple[str, str, Any]]] = {}
-    for ticket_id, sandbox_id, execution_id, deadline in waiting:
-        by_sandbox.setdefault(sandbox_id, []).append((ticket_id, execution_id, deadline))
+    by_sandbox: dict[str, list[tuple[str, str, Any, bool]]] = {}
+    for ticket_id, sandbox_id, execution_id, deadline, until_ended in waiting:
+        by_sandbox.setdefault(sandbox_id, []).append((ticket_id, execution_id, deadline, until_ended))
 
-    async def probe(sandbox_id: str) -> tuple[set[str] | None, bool]:
-        """(queued execution ids, gone) of one sandbox; (None, False) when unknown."""
+    async def probe(sandbox_id: str) -> tuple[set[str] | None, set[str], bool]:
+        """(queued execution ids, running ones, gone) of one sandbox; (None, {}, False) when unknown."""
         if not sandbox_id:
-            return None, True
+            return None, set(), True
         try:
             async with await sandbox_client_for(sandbox_id, timeout=5.0) as client:
                 info = await client.status(sandbox_id)
-            return set(info.queued_execution_ids or []), False
+            return (
+                set(info.queued_execution_ids or []), set(getattr(info, "active_execution_ids", None) or []), False,
+            )
         except SandboxNotFoundError:
-            return None, True
+            return None, set(), True
         except Exception as exc:  # noqa: BLE001 - unknown: ask again next tick
             if type(exc).__name__ == "SandboxRouteNotFoundError":
-                return None, True
+                return None, set(), True
             logger.info("Exec-slot sweep could not reach sandbox %s: %s", sandbox_id, exc)
-            return None, False
+            return None, set(), False
 
     # One probe per sandbox, concurrently: a runner that does not answer
     # costs one short timeout per tick, never one per parked run.
@@ -1455,11 +1460,13 @@ async def _wake_exec_slot_waiters(session_factory: Any) -> int:
     probes = dict(zip(sandbox_ids, await asyncio.gather(*(probe(sandbox_id) for sandbox_id in sandbox_ids))))
     wake: list[tuple[str, str]] = []
     for sandbox_id, entries in by_sandbox.items():
-        queued, gone = probes[sandbox_id]
-        for ticket_id, execution_id, deadline in entries:
+        queued, running, gone = probes[sandbox_id]
+        for ticket_id, execution_id, deadline, until_ended in entries:
             if gone:
                 wake.append((ticket_id, "sandbox_gone"))
-            elif queued is not None and execution_id not in queued:
+            elif queued is not None and execution_id not in queued and until_ended and execution_id not in running:
+                wake.append((ticket_id, "ended"))
+            elif queued is not None and execution_id not in queued and not until_ended:
                 wake.append((ticket_id, "left_queue"))
             elif deadline is not None and deadline <= now:
                 wake.append((ticket_id, "deadline"))

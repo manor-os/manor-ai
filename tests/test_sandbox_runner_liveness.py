@@ -665,6 +665,7 @@ _SANDBOX_ROUTE_REQUESTS = {
     ),
     ("GET", "/api/v1/sandbox/{sandbox_id}/executions/{execution_id}"): (None, "record"),
     ("POST", "/api/v1/sandbox/{sandbox_id}/executions/{execution_id}/cancel"): (None, "running"),
+    ("POST", "/api/v1/sandbox/{sandbox_id}/executions/{execution_id}/extend"): ({"timeout": 60}, "started"),
     ("POST", "/api/v1/sandbox/{sandbox_id}/executions/{execution_id}/responses"): (
         {"event_id": "ev-1", "payload": {}},
         "record",
@@ -684,6 +685,7 @@ _SANDBOX_ROUTE_REQUESTS = {
 # like every other route; DELETE stays idempotent.
 _REGISTRY_ONLY = {
     ("POST", "/api/v1/sandbox/{sandbox_id}/touch"),
+    ("POST", "/api/v1/sandbox/{sandbox_id}/executions/{execution_id}/extend"),
     ("DELETE", "/api/v1/sandbox/{sandbox_id}"),
 }
 # Admits the command, then the background task meets the dead container.
@@ -715,7 +717,7 @@ def test_route_table_covers_every_sandbox_route(service):
 
 def _prepare(runner, sandbox, setup):
     key = ("sbx-1", _EXECUTION_ID)
-    if setup in {"record", "running"}:
+    if setup in {"record", "running", "started"}:
         runner._execution_records[key] = ExecutionStatusResponse(
             sandbox_id="sbx-1",
             execution_id=_EXECUTION_ID,
@@ -723,8 +725,11 @@ def _prepare(runner, sandbox, setup):
             created_at=time.time(),
         )
         runner._execution_locks[key] = asyncio.Lock()
-    if setup == "running":
+    if setup in {"running", "started"}:
         sandbox.claim_command(_EXECUTION_ID, "python long.py", 60)
+    if setup == "started":
+        # A started command's own timeout, set once its process runs.
+        sandbox._exec_deadlines[_EXECUTION_ID] = time.monotonic() + 60
 
 
 @pytest.mark.parametrize("route", sorted(_SANDBOX_ROUTE_REQUESTS), ids=" ".join)

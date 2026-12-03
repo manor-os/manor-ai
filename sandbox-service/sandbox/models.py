@@ -307,6 +307,17 @@ class CancelExecutionResponse(BaseModel):
     cancelled: bool
 
 
+class ExtendExecutionRequest(BaseModel):
+    timeout: int = Field(..., description="Seconds the command may run from now", ge=1)
+
+
+class ExtendExecutionResponse(BaseModel):
+    sandbox_id: str
+    execution_id: str
+    # What was granted: at most the sandbox's exec_timeout, never less than the command already had.
+    timeout_seconds: float
+
+
 class FileReadRequest(BaseModel):
     path: str = Field(..., description="File path inside the container")
     skill: Optional[str] = Field(None, max_length=128, description="Skill view for /skill paths (see ExecRequest.skill)")

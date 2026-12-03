@@ -454,7 +454,11 @@ async def project_runtime_run_status(
                 )
             )
         ).scalar_one_or_none()
-        if reservation is not None:
+        # A run parked on a command that is running waits in no line: it is
+        # working, and the person is not told it is "waiting to start".
+        from packages.core.services.sandbox_queue_service import waits_for_command_end
+
+        if reservation is not None and not waits_for_command_end(reservation):
             position: int | None = None
             if reservation.status in {
                 SandboxReservationStatus.QUEUED.value,

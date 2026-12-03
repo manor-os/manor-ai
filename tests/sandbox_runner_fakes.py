@@ -64,9 +64,10 @@ class FakeDocker:
         self.baked_digests: dict[str, str] = {}
         self.materialized: list[list[str]] = []
         self.pid_available = True
+        self.on_activity = None
         self.lock = threading.Lock()
 
-    def __call__(self, args, *, input_data=None, timeout=120, allow_failure=False):
+    def __call__(self, args, *, input_data=None, timeout=120, allow_failure=False, deadline=None, on_activity=None):
         with self.lock:
             self.calls.append(list(args))
         verb = args[1]
@@ -104,7 +105,9 @@ class FakeDocker:
         if args[3:5] == ["du", "-skx"]:
             return completed(args, 0, stdout=f"{self.local_disk_kb}\t{args[5]}\n".encode())
         if "start_new_session=True" in joined:
-            return self._launcher(args)
+            # What the real call tells the runner when a started command shows activity.
+            self.on_activity = on_activity
+            return self._launcher(args, deadline)
         command = args[-1]
         if "/opt/manor/skill-deps/" in command:
             if self.preinstalled_deps:
@@ -140,13 +143,17 @@ class FakeDocker:
             return completed(args, 0, stdout=b"ZGF0YQ==")
         return completed(args)
 
-    def _launcher(self, args):
+    def _launcher(self, args, timeout_at=None):
+        """``timeout_at``: a started command's renewable timeout (``time.monotonic()``), as the real call reads it."""
         self.launcher_started.set()
         if self.launcher_timeout is not None:
             raise self.launcher_timeout
         if self.block:
-            deadline = time.monotonic() + 10
+            started = time.monotonic()
+            deadline = started + 10
             while not (self.release.is_set() or self.killed.is_set()):
+                if timeout_at is not None and time.monotonic() >= timeout_at():
+                    raise DockerCommandTimeout(round(time.monotonic() - started, 1), b"", b"")
                 if time.monotonic() > deadline:
                     raise AssertionError("blocked launcher was never released")
                 time.sleep(0.005)

@@ -144,6 +144,13 @@ class Config:
     OVERRIDE_MAX_PIDS: int = int(os.getenv("SANDBOX_OVERRIDE_MAX_PIDS", "1024"))
     OVERRIDE_MAX_WORKDIR_TMPFS: str = os.getenv("SANDBOX_OVERRIDE_MAX_WORKDIR_TMPFS", "4g")
     OVERRIDE_MAX_EXEC_TIMEOUT: int = int(os.getenv("SANDBOX_OVERRIDE_MAX_EXEC_TIMEOUT", "1800"))
+    # A started command's timeout counts from its last sign of work, not from
+    # its start. Its output is one; so is, looked at this often by the exec
+    # launcher, its processes having used this share of one CPU or having read
+    # or written this many bytes, or having come and gone.
+    ACTIVITY_INTERVAL_SECONDS: float = float(os.getenv("SANDBOX_ACTIVITY_INTERVAL_SECONDS", "5"))
+    ACTIVITY_MIN_CPU_SHARE: float = float(os.getenv("SANDBOX_ACTIVITY_MIN_CPU_SHARE", "0.01"))
+    ACTIVITY_MIN_IO_BYTES: int = int(os.getenv("SANDBOX_ACTIVITY_MIN_IO_BYTES", "4096"))
     OVERRIDE_MAX_INSTALL_TIMEOUT: int = int(
         os.getenv("SANDBOX_OVERRIDE_MAX_INSTALL_TIMEOUT", "900")
     )

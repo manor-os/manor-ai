@@ -1558,6 +1558,21 @@ class SkillRunner:
         ]:
             self._execution_responses.pop(response_key, None)
 
+    async def extend_execution(self, sandbox_id: str, execution_id: str, seconds: float) -> float:
+        """Renew a running started command's timeout; returns the seconds it now has.
+
+        The caller vouches that the command is still doing its work, so a
+        command is bounded by how long it may go without that, not by a total
+        (see ``DockerSandbox.extend_command``). ``ExecutionNotFound`` when no
+        started command with this id is running in the sandbox.
+        """
+        async with self._sandbox_scope(sandbox_id) as sandbox:
+            extend = getattr(sandbox, "extend_command", None)
+            left = extend(execution_id, seconds) if extend is not None else None
+            if left is None:
+                raise ExecutionNotFound(f"Execution not found: {execution_id} is not running")
+            return left
+
     async def cancel_execution(self, sandbox_id: str, execution_id: str) -> bool:
         """Cancel a running execution, background or synchronous, by its id.
 

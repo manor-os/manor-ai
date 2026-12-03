@@ -102,6 +102,29 @@ async def test_a_watched_sandbox_command_reports_its_progress_on_the_step(redis)
 
 
 @pytest.mark.asyncio
+async def test_a_command_is_waited_for_as_long_as_it_runs_on_a_runner_that_ends_it_only_once_quiet():
+    """Owner 11-27: nothing running in a sandbox is to be cut off by the clock. The
+    tool's own wait was one such clock: it stopped a command at its timeout plus a margin."""
+    from packages.core.ai.tools.sandbox_tools import _await_execution, _wait_budget
+    from packages.core.services.sandbox_sdk import capabilities as caps
+    from tests.sandbox_exec_fakes import CURRENT_RUNNER_HEALTH, SEPTEMBER_RUNNER_HEALTH
+
+    # The current runner counts a command's timeout from its last sign of work: no budget.
+    assert _wait_budget(caps.capabilities_from_health(CURRENT_RUNNER_HEALTH), 150) is None
+    # An older one ends it that long after it began: the tool keeps its backstop.
+    assert _wait_budget(caps.capabilities_from_health(SEPTEMBER_RUNNER_HEALTH), 150) == 150
+    assert _wait_budget(caps.UNKNOWN, 150) == 150
+
+    # Still running poll after poll, far past any budget a clock would have given it.
+    client = _Client([_status("running")] * 40 + [_status("completed")])
+    final, last = await _await_execution(
+        client, sandbox_id="sbx", execution_id="exe", first=_status("running"), budget_seconds=None,
+    )
+    assert (final.status, last, len(client.polls)) == ("completed", "completed", 41)
+    assert all(poll["wait_seconds"] == 30.0 for poll in client.polls)
+
+
+@pytest.mark.asyncio
 async def test_a_command_outside_a_workflow_step_keeps_the_long_poll(redis):
     from packages.core.ai.tools.sandbox_tools import _await_execution
 

@@ -51,7 +51,8 @@ API 和 worker 通过以下变量访问沙箱：
 | `SANDBOX_MEMORY_RESERVE` | `256m` | 为 Docker、沙箱服务和操作系统预留的内存。 |
 | `SANDBOX_MAX_CONTAINER_MEMORY` | 宿主机内存 − 预留 | 单个容器的内存上限；更大的请求会被压到该值（创建响应中带有警告）。 |
 | `SANDBOX_OVERRIDE_MAX_MEMORY` / `_CPUS` / `_PIDS` / `_WORKDIR_TMPFS` | `8g` / `8` / `1024` / `4g` | 调用方可请求的上限。只有内存、CPU、进程数、工作目录大小、网络（限于 `SANDBOX_ALLOWED_NETWORKS`）和超时可以覆盖；镜像、挂载和安全设置不可覆盖。 |
-| `SANDBOX_OVERRIDE_MAX_EXEC_TIMEOUT` / `_INSTALL_TIMEOUT` | `1800` / `900` | 调用方可请求的命令与安装超时上限。External agent 池 runner 把命令上限设为 `3600`。 |
+| `SANDBOX_OVERRIDE_MAX_EXEC_TIMEOUT` / `_INSTALL_TIMEOUT` | `1800` / `900` | 调用方可请求的命令与安装超时上限。External agent 池 runner 把命令上限设为 `3600`。对启动后轮询的命令，两者都不是总时长：超时从命令最后一次有动静算起，正在工作的命令不会因为耗时长而被结束；这个上限是命令在既没有动静、调用方也不续期（`POST /executions/{id}/extend`）的情况下最长能持续的时间。agent 运行（Claude Code、OpenAI）只要还在报告活动，Manor 就一直续期。 |
+| `SANDBOX_ACTIVITY_INTERVAL_SECONDS` / `_MIN_CPU_SHARE` / `_MIN_IO_BYTES` | `5` / `0.01` / `4096` | 除了命令打印的任何输出之外，什么算作「有动静」：每隔这么久查看一次，命令自己的进程用掉了这么多份额的一个 CPU，或读写了这么多字节，或有进程新起、退出。在超时时间内一样都没有的命令会被结束。 |
 | `SANDBOX_MAX_CONCURRENT_EXECUTIONS` | `4` | 一个沙箱同时运行的命令数；另受 内存/256 MiB 与 pids/32 约束。 |
 | `SANDBOX_MAX_QUEUED_EXECUTIONS` | `64` | 一个沙箱中可排队等待空闲槽位的命令数（跨会话与任务公平的先进先出）。 |
 | `SANDBOX_MAX_LIFETIME_SECONDS` | `86400` | 沙箱超过该时长后，在没有命令运行或等待时回收（`0` 表示从不）。其中文件是临时的。 |

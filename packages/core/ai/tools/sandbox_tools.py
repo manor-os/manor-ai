@@ -82,6 +82,7 @@ from packages.core.services.sandbox_session_service import (
 )
 from packages.core.services import sandbox_session_service as _sessions
 from packages.core.services.sandbox_sdk.capabilities import (
+    EXEC_QUIET_TIMEOUT,
     EXEC_START,
     SKILL_SLOTS,
     WORK_AREAS,
@@ -964,7 +965,14 @@ async def _sandbox_exec(
     queue_wait = _exec_queue_wait_seconds()
     fair_key = scope.binding_key if scope is not None else None
     started = None
-    last_status = "queued" if parked else None
+    # A run that parked on its running command: it is collected, never started again.
+    was_running = _parked_on_running_command(parked)
+    last_status = "running" if was_running else "queued" if parked else None
+    budget = _wait_budget(capabilities, queue_wait + timeout + 30)
+    # A durable run does not hold its worker for long work: it parks on the
+    # command and resumes when it has ended (only where the runner ends a
+    # command once it is quiet, so there is no clock to wait out here).
+    parks_while_running = durable and budget is None and not background
     keep_active = False
     try:
         client = await _get_client_for_sandbox(sandbox_id)
@@ -984,14 +992,17 @@ async def _sandbox_exec(
                 started = final = _finished_exec_status(result, sandbox_id=sandbox_id, execution_id=execution_id)
                 last_status = "running"
                 return _exec_result_text(final, sandbox_id=sandbox_id, command=command, timeout=timeout)
-            started = await client.start_exec(
-                sandbox_id=sandbox_id,
-                command=command,
-                timeout=timeout,
-                execution_id=execution_id,
-                fair_key=fair_key,
-                queue_timeout=queue_wait,
-                **placement,
+            started = (
+                await client.execution_status(sandbox_id, execution_id) if was_running
+                else await client.start_exec(
+                    sandbox_id=sandbox_id,
+                    command=command,
+                    timeout=timeout,
+                    execution_id=execution_id,
+                    fair_key=fair_key,
+                    queue_timeout=queue_wait,
+                    **placement,
+                )
             )
             if background:
                 try:
@@ -1018,14 +1029,31 @@ async def _sandbox_exec(
                     # cancelling the parked run withdraws it from the queue.
                     keep_active = True
                     return suspension
-            final, last_status = await _await_execution(
-                client,
-                sandbox_id=sandbox_id,
-                execution_id=execution_id,
-                first=started,
-                budget_seconds=queue_wait + timeout + 30,
-                on_status=sandbox_activity_recorder(runtime_context),
-            )
+            try:
+                final, last_status = await _await_execution(
+                    client,
+                    sandbox_id=sandbox_id,
+                    execution_id=execution_id,
+                    first=started,
+                    budget_seconds=PARK_AFTER_SECONDS if parks_while_running else budget,
+                    on_status=sandbox_activity_recorder(runtime_context),
+                )
+            except asyncio.TimeoutError:
+                if not parks_while_running:
+                    raise
+                last_status = "running"
+                suspension = await _park_on_exec_slot(
+                    runtime_context, sandbox_id=sandbox_id, execution_id=execution_id,
+                    wait_seconds=PARKED_RECHECK_SECONDS, until_ended=True,
+                )
+                if suspension is not None:
+                    keep_active = True
+                    return suspension
+                # Could not park: wait here for as long as it runs.
+                final, last_status = await _await_execution(
+                    client, sandbox_id=sandbox_id, execution_id=execution_id, first=started,
+                    budget_seconds=None, on_status=sandbox_activity_recorder(runtime_context),
+                )
         except asyncio.CancelledError:
             # This call's run (or the delegate running inside it) was
             # cancelled: stop -- or withdraw from the slot queue -- exactly
@@ -1234,16 +1262,20 @@ async def _park_on_exec_slot(
     execution_id: str,
     wait_seconds: int,
     continuation: dict[str, Any] | None = None,
+    until_ended: bool = False,
 ) -> Any | None:
     """Park the durable run while its command waits for a slot (``sandbox_exec_slot``).
 
-    ``continuation`` rides on the ticket for the resumed call (see
-    ``enqueue_exec_slot_wait``).
+    ``until_ended``: the command is running; the run parks until it has ended
+    (``sandbox_exec_running``), so a turn waiting for long work holds no
+    worker and is not bound by a worker's time limit. ``continuation`` rides
+    on the ticket for the resumed call (see ``enqueue_exec_slot_wait``).
     """
 
     from packages.core.ai.runtime.control import RuntimeToolSuspension
     from packages.core.models.runtime_run import RuntimeRun
     from packages.core.services.sandbox_queue_service import (
+        SANDBOX_EXEC_RUNNING_REASON,
         SANDBOX_EXEC_WAIT_REASON,
         enqueue_exec_slot_wait,
     )
@@ -1263,6 +1295,7 @@ async def _park_on_exec_slot(
                 # ticket outlives it a little so the run always wakes to its outcome.
                 wait_seconds=wait_seconds + 60,
                 continuation=continuation,
+                until_ended=until_ended,
             )
             await db.commit()
             return RuntimeToolSuspension(
@@ -1270,7 +1303,7 @@ async def _park_on_exec_slot(
                 reservation_id=ticket.id,
                 poll_after_seconds=_settings_poll_seconds(),
                 deadline_at=ticket.deadline_at,
-                reason=SANDBOX_EXEC_WAIT_REASON,
+                reason=SANDBOX_EXEC_RUNNING_REASON if until_ended else SANDBOX_EXEC_WAIT_REASON,
             )
     except Exception:  # noqa: BLE001 - waiting in-process is the safe fallback
         logger.warning("[sandbox] could not park on the exec-slot queue; waiting in-process", exc_info=True)
@@ -1318,19 +1351,55 @@ _RUNNER_BLIP_SECONDS = 20.0
 _WATCHED_POLL_SECONDS = 4.0
 
 
+#: A durable run waits this long in its worker for a running command, then
+#: parks on it. Most commands end sooner and never park.
+PARK_AFTER_SECONDS = 60
+#: A run parked on a running command looks again by itself this often, should
+#: the wake for the command's end never reach it.
+PARKED_RECHECK_SECONDS = 1800
+
+
+def _parked_on_running_command(parked: dict[str, Any] | None) -> bool:
+    """Whether the resumed call's ticket was for a command that was already running."""
+
+    from packages.core.services.sandbox_queue_service import EXEC_WAIT_UNTIL_ENDED
+
+    return bool(parked) and parked.get("until") == EXEC_WAIT_UNTIL_ENDED
+
+
+def _wait_budget(capabilities: RunnerCapabilities, seconds: float) -> float | None:
+    """How long a tool waits for its command before it stops waiting: ``None`` for as long as it runs.
+
+    A runner that counts a command's timeout from its last sign of work
+    (``EXEC_QUIET_TIMEOUT``) ends a command only once it has gone quiet, so a
+    command that is working is waited for. An older runner ends it
+    ``timeout`` seconds after it began; there ``seconds`` is the backstop.
+    """
+
+    return None if capabilities.has(EXEC_QUIET_TIMEOUT) else seconds
+
+
+async def command_wait_budget(sandbox_id: str, seconds: float) -> float | None:
+    """``_wait_budget`` for the runner hosting ``sandbox_id``."""
+
+    return _wait_budget(await _sessions.runner_capabilities_for_sandbox(sandbox_id), seconds)
+
+
 async def _await_execution(
     client: Any,
     *,
     sandbox_id: str,
     execution_id: str,
     first: Any,
-    budget_seconds: float,
+    budget_seconds: float | None,
     on_status: Callable[[Any], Awaitable[None]] | None = None,
 ) -> tuple[Any, str]:
     """Long-poll one execution until it ends. Returns (final status, last seen status).
 
-    Never hangs: ``asyncio.TimeoutError`` once the budget runs out; the
-    transport error once the runner stays unreachable for
+    ``budget_seconds`` None: for as long as the command runs (the runner ends
+    it once it has gone quiet). Otherwise ``asyncio.TimeoutError`` once the
+    budget runs out. Either way it never hangs on a runner that stopped
+    answering: the transport error once the runner stays unreachable for
     ``_RUNNER_BLIP_SECONDS``; the runner's own error (404 when the sandbox is
     gone) otherwise. The last status seen tells the caller whether the
     command had started.
@@ -1341,7 +1410,7 @@ async def _await_execution(
     """
 
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + max(1.0, float(budget_seconds))
+    deadline = None if budget_seconds is None else loop.time() + max(1.0, float(budget_seconds))
     status = first
     last_status = str(getattr(first, "status", "") or "")
     unreachable_since: float | None = None
@@ -1351,7 +1420,7 @@ async def _await_execution(
         after_sequence = int(getattr(first, "next_sequence", 0) or 0)
         await on_status(first)
     while not getattr(status, "terminal", False):
-        remaining = deadline - loop.time()
+        remaining = poll_ceiling if deadline is None else deadline - loop.time()
         if remaining <= 0:
             raise asyncio.TimeoutError(f"execution {execution_id} did not end within {budget_seconds:.0f}s")
         try:
@@ -1417,8 +1486,41 @@ def _disk_quota_error(detail: str) -> str:
     )
 
 
+# A command's own "No space left on device" (ENOSPC) names no disk, so the
+# agent cannot tell a too-small /tmp from a full work area and gives up on a
+# job that fits. /tmp and /var/tmp are small memory-backed disks; the
+# command's cwd is its work area on the larger shared /workspace.
+_DISK_FULL_HINT = (
+    "[A disk inside the sandbox is full (No space left on device). /tmp and /var/tmp are "
+    "small; the current directory is your work area on the larger shared /workspace, which "
+    "is limited too. Write large files into the current directory, not /tmp (for example "
+    "`mktemp -d -p .` or TMPDIR=$PWD/.tmp), and delete what you no longer need. Even a "
+    "shallow clone of a large repository may not fit: fetch only the files you need with "
+    "`git clone --depth 1 --filter=blob:none --sparse <url>`, then "
+    "`git sparse-checkout set --no-cone <paths>`. This is a limit of the sandbox, not of the "
+    "material you were given.]"
+)
+
+
+def _reports_disk_full(final: Any) -> bool:
+    if getattr(final, "exit_code", None) == 0:
+        return False
+    output = f"{getattr(final, 'stdout', '') or ''}\n{getattr(final, 'stderr', '') or ''}"
+    return "no space left on device" in output.lower()
+
+
+#: How the runner words a command it ended for going quiet (see the sandbox
+#: service's ``_run_in_container``); a runner that counts from the start does not say it.
+_QUIET_TIMEOUT_WORDS = "without any activity"
+
+
 def _exec_result_text(final: Any, *, sandbox_id: str, command: str, timeout: int) -> str:
-    """The model-facing outcome of a finished command, with accurate kill reasons."""
+    """The model-facing outcome of a finished command, with accurate kill reasons.
+
+    A failed or killed command may already have written to an external service.
+    Work-area placement and missing Skill credentials cannot settle that effect.
+    Keep the result available to the ordinary effect-evidence boundary.
+    """
 
     outcome = str(getattr(final, "outcome", "") or "")
     detail = str(getattr(final, "outcome_detail", "") or "")
@@ -1439,6 +1541,15 @@ def _exec_result_text(final: Any, *, sandbox_id: str, command: str, timeout: int
             f"The command was cancelled ({error or 'by a cancel request'}).",
         )
     if exit_code is None and "timed out" in error.lower():
+        if _QUIET_TIMEOUT_WORDS in error.lower():
+            # It was not stopped for taking long: it had stopped doing anything.
+            return _sandbox_error(
+                SandboxToolErrorCode.EXEC_TIMEOUT,
+                f"The command was stopped: for {timeout}s it showed no sign of work (it printed nothing, "
+                "used no CPU and read or wrote nothing), so it was waiting on something that did not come. "
+                "A command that is working is never stopped for taking long. Do not automatically repeat a "
+                "command with side effects; if it has to wait in silence for longer, raise its timeout.",
+            )
         return _sandbox_error(
             SandboxToolErrorCode.EXEC_TIMEOUT,
             f"Command exceeded its {timeout}s limit and was stopped. Do not automatically repeat "
@@ -1454,6 +1565,8 @@ def _exec_result_text(final: Any, *, sandbox_id: str, command: str, timeout: int
         parts.append(f"[{detail or outcome}]")
     elif exit_code is None and error:
         parts.append(f"[error: {error}]")
+    if outcome != "disk_killed" and _reports_disk_full(final):
+        parts.append(_DISK_FULL_HINT)
     parts.append(f"[exit_code: {exit_code if exit_code is not None else 'unknown'}]")
     logger.info(
         "[sandbox] exec: sandbox=%s exit=%s outcome=%s cmd=%s",
@@ -1564,7 +1677,13 @@ _SANDBOX_EXEC_SCHEMA = {
             "properties": {
                 "sandbox_id": {"type": "string", "description": "Sandbox ID returned by sandbox_create"},
                 "command": {"type": "string", "description": "Shell command to run"},
-                "timeout": {"type": "integer", "description": "Timeout in seconds (default 60, max 300)"},
+                "timeout": {
+                    "type": "integer",
+                    "description": (
+                        "Seconds the command may show no activity before it is stopped (default 60, max 300); "
+                        "a working command is not stopped for taking long"
+                    ),
+                },
                 "background": {
                     "type": "boolean",
                     "description": (
@@ -2755,15 +2874,11 @@ async def _sandbox_save_result(
             ))
     elif url:
         try:
-            import httpx
-            async with httpx.AsyncClient(timeout=120, follow_redirects=True) as http:
-                resp = await http.get(url)
-            if resp.status_code != 200:
-                return _sandbox_error(
-                    SandboxToolErrorCode.DOWNLOAD_FAILED,
-                    f"Failed to download URL (HTTP {resp.status_code}): {url}",
-                )
-            content_bytes = resp.content
+            # This download leaves from the API or worker, not the sandbox, so
+            # it goes through the shared fetcher that refuses private addresses.
+            from packages.core.services.web_fetch import fetch_url
+
+            content_bytes = (await fetch_url(url, timeout=120, max_bytes=200 * 1024 * 1024)).content
         except Exception as exc:
             logger.exception("[sandbox] save_result download failed: %s", exc)
             return _sandbox_error(

@@ -183,7 +183,10 @@ class LocalSandbox:
         except _Timeout as exc:
             if not record.terminal:
                 record.stdout, record.stderr = exc.stdout, exc.stderr
-                record.status, record.error = "failed", f"Command timed out after {timeout}s"
+                # A current runner ends a started command only once it has gone
+                # quiet, and says so; an older one counts from the command's start.
+                quiet = " without any activity (it ran for 1s)" if self.health.get("exec_quiet_timeout") else ""
+                record.status, record.error = "failed", f"Command timed out after {timeout}s{quiet}"
         finally:
             record.done.set()
             self.running.discard(record.execution_id)
@@ -254,7 +257,10 @@ class LocalSandbox:
         return SimpleNamespace(sandbox_id=sandbox_id, execution_id=execution_id, cancelled=cancelled)
 
     async def status(self, sandbox_id):
-        return SimpleNamespace(sandbox_id=sandbox_id, status="running", queued_execution_ids=self.queued_execution_ids())
+        return SimpleNamespace(
+            sandbox_id=sandbox_id, status="running", queued_execution_ids=self.queued_execution_ids(),
+            active_execution_ids=sorted(self.running),
+        )
 
     async def destroy(self, sandbox_id):
         return None
