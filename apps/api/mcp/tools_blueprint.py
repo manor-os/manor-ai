@@ -316,8 +316,10 @@ _UPGRADE_TOOLS = [
          "target_version, including an older one). Nothing changes. Returns every differing item with "
          "its action (update, keep_yours, customized, missing, unchanged), the installed and target "
          "versions, available_versions, version_change (the semver step and why), the changelog, "
-         "setup preflight, active_runs (an open or paused run blocks apply) and the two fingerprints "
-         "apply needs. Items omit their full before/after content unless include_content=true.",
+         "setup preflight, active_runs (an open run blocks apply), waiting_runs (runs waiting only for a person's "
+         "review or input: they do not block, keep their configuration, and block undo until they finish) and the two fingerprints "
+         "apply needs. Machine-generated translations do not count as local component edits; "
+         "human translations do. Items omit their full before/after content unless include_content=true.",
          preview_workspace_upgrade,
          properties={"workspace_id": string("Installed Workspace."), "target_version": _TARGET_VERSION,
                      **_UPGRADE_INPUTS,
@@ -350,7 +352,9 @@ _UPGRADE_TOOLS = [
          required=("workspace_id",), destructive=True),
     Tool("revert_workspace_upgrade", "Undo Workspace upgrade",
          "Put back what the most recent upgrade changed. Refused once the Workspace has been changed "
-         "since that upgrade. To return to an older release later, preview it with target_version instead.",
+         "since that upgrade. New component restore points tolerate subsequent machine translations, "
+         "but still protect human translations and private configuration; older restore points remain "
+         "strict. To return to an older release later, preview it with target_version instead.",
          revert_workspace_upgrade,
          properties={"workspace_id": string("Installed Workspace.")},
          required=("workspace_id",), destructive=True),
