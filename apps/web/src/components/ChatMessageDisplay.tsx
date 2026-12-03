@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, resolveDisplayMediaUrl } from "../lib/api";
+import { useDocumentThumbnail } from "./ui/useDocumentThumbnail";
+import { useSeenNearViewport } from "../lib/useElementVisible";
 import type { ChatMessage } from "../lib/chatStream";
 import { getLocale, t } from "../lib/i18n";
 import type { Document } from "../lib/types";
@@ -356,10 +358,6 @@ export function chatMessageReferencesFromAttachments(
   return references;
 }
 
-function documentReferenceKind(doc: Document): ChatMessageDisplayReference["kind"] {
-  return inferReferenceKind(doc.name, doc.mime_type || undefined, doc.file_type || undefined);
-}
-
 const REFERENCE_DOCUMENT_CACHE_TTL_MS = 30 * 60 * 1000;
 const referenceDocumentCache = new Map<
   string,
@@ -609,91 +607,29 @@ function referenceBadge(ref: ChatMessageDisplayReference) {
   return (ref.fileType || extensionFromName(ref.name) || "FILE").toUpperCase().slice(0, 4);
 }
 
-function revokeObjectUrl(url: string) {
-  if (url.startsWith("blob:")) URL.revokeObjectURL(url);
-}
-
 function ChatMessageReferenceThumb({ refItem }: { refItem: ChatMessageDisplayReference }) {
-  const [thumbUrl, setThumbUrl] = useState<string>("");
-
+  const documentId = generatedFileDocumentId(refItem);
+  const visual = refItem.kind === "image" || refItem.kind === "video";
+  // A history holds many files: each picture is fetched once its badge comes near the screen.
+  const { ref: badgeRef, seen } = useSeenNearViewport<HTMLSpanElement>();
+  const thumbnail = useDocumentThumbnail(documentId, refItem.mimeType === "image/svg+xml" || /\.svg$/i.test(refItem.name) ? "preview.svg" : refItem.kind === "video" ? "preview.mp4" : "preview.jpg", { enabled: visual && seen });
+  const [external, setExternal] = useState<{ key: string; url: string } | null>(null);
+  const direct = refItem.previewUrl || refItem.url || "";
   useEffect(() => {
-    let cancelled = false;
-    let revokeThumb = () => {};
-    setThumbUrl("");
-    if (refItem.kind !== "image" && refItem.kind !== "video") {
-      return () => {};
-    }
-
-    const loadDocumentThumb = async (doc: { id: string }, kind = refItem.kind) => {
-      const url =
-        kind === "video"
-          ? await api.documents.videoThumbnail(doc.id, { cache: true })
-          : await api.documents.imageThumbnail(doc.id, { cache: true });
-      return { url, revoke: () => revokeObjectUrl(url) };
-    };
-
-    const loadThumb = async () => {
-      if (refItem.kind === "image" && refItem.previewUrl) {
-        return { url: refItem.previewUrl, revoke: () => {} };
-      }
-      if (refItem.document_id) {
-        try {
-          return await loadDocumentThumb({ id: refItem.document_id });
-        } catch {
-          // Try URL/name fallback below.
-        }
-      }
-      if (refItem.kind === "image" && refItem.url) {
-        try {
-          return await resolveDisplayMediaUrl(refItem.url);
-        } catch {
-          // Try document lookup below.
-        }
-      }
-      const doc = await resolveChatMessageReferenceDocument(refItem);
-      if (doc) {
-        const kind = documentReferenceKind(doc);
-        if (kind === "image" || kind === "video") {
-          return loadDocumentThumb(doc, kind);
-        }
-      }
-      return null;
-    };
-
-    loadThumb()
-      .then((resolved) => {
-        if (!resolved) return;
-        if (cancelled) {
-          resolved.revoke();
-          return;
-        }
-        revokeThumb = resolved.revoke;
-        setThumbUrl(resolved.url);
-      })
-      .catch(() => {
-        if (!cancelled) setThumbUrl("");
-      });
-    return () => {
-      cancelled = true;
-      revokeThumb();
-    };
-  }, [refItem.document_id, refItem.kind, refItem.url, refItem.previewUrl]);
-
-  if (thumbUrl) {
-    return (
-      <img
-        className="chat-message-reference-thumb-img"
-        src={thumbUrl}
-        alt={t("component.chat_message.reference_thumbnail")}
-      />
-    );
-  }
-
-  return (
-    <span className={`chat-message-reference-thumb chat-message-reference-thumb--${refItem.kind}`}>
-      {referenceBadge(refItem)}
-    </span>
-  );
+    if (documentId || refItem.kind !== "image" || !direct || !seen) return;
+    let active = true;
+    let revoke = () => {};
+    resolveDisplayMediaUrl(direct).then((resolved) => {
+      revoke = resolved.revoke;
+      if (active) setExternal({ key: direct, url: resolved.url });
+      else revoke();
+    }).catch(() => {});
+    return () => { active = false; revoke(); };
+  }, [documentId, refItem.kind, direct, seen]);
+  const src = documentId ? thumbnail.src : external?.key === direct ? external.url : null;
+  return src ? <img className="chat-message-reference-thumb-img" src={src}
+    alt={t("component.chat_message.reference_thumbnail")} loading="lazy" onError={thumbnail.onError} />
+    : <span ref={badgeRef} className={`chat-message-reference-thumb chat-message-reference-thumb--${refItem.kind}`}>{referenceBadge(refItem)}</span>;
 }
 
 export function ChatMessageReferenceStrip({

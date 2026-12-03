@@ -1533,6 +1533,53 @@ async def test_unbound_upgrade_http_endpoints_reject_without_persisted_mutation(
 
 
 @pytest.mark.asyncio
+async def test_management_reads_do_not_queue_behind_a_workspace_write(client):
+    """The upgrade preview and the agent list only read the Workspace.
+
+    They used to lock its row (and the preview the whole entity) for the rest
+    of the request, so one slow preview made every other read and write of the
+    Workspace wait on the database, holding admission slots while they did.
+    """
+    import asyncio
+
+    import packages.core.database as db_module
+
+    registration = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "management-read-locks",
+            "email": "management-read-locks@test.local",
+            "password": "pass123",
+            "entity_name": "Management read locks",
+        },
+    )
+    assert registration.status_code in (200, 201), registration.text
+    headers = {"Authorization": f"Bearer {registration.json()['access_token']}"}
+    created = await client.post(
+        "/api/v1/workspaces", headers=headers, json={"name": "Management read locks"},
+    )
+    assert created.status_code == 201, created.text
+    workspace_id = created.json()["id"]
+
+    async with db_module.async_session() as writer:
+        # What an in-progress settings update holds on the row.
+        await writer.execute(
+            select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(key_share=True)
+        )
+        agents = await asyncio.wait_for(
+            client.get(f"/api/v1/workspaces/{workspace_id}/agents", headers=headers), timeout=10,
+        )
+        preview = await asyncio.wait_for(
+            client.get(f"/api/v1/workspaces/{workspace_id}/blueprint/upgrade/v3", headers=headers),
+            timeout=10,
+        )
+        await writer.rollback()
+    assert agents.status_code == 200, agents.text
+    # Not installed from a Blueprint: answered, rather than waiting on the row.
+    assert preview.status_code < 500, preview.text
+
+
+@pytest.mark.asyncio
 async def test_explicit_builtin_id_resolves_a_legacy_platform_row(
     db_session, opc_payload,
 ):

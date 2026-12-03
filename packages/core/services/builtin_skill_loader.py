@@ -15,6 +15,7 @@ entity sees them without duplicating rows per tenant.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import re
@@ -413,9 +414,19 @@ def _read_builtin_skill_spec(skill_dir: Path) -> dict | None:
 
 
 def _packaged_builtin_skill_spec(slug: str) -> dict | None:
+    # Packaged bundles do not change while a deployment runs, but every upgrade
+    # preview and component capture asks for the same Skills, and reading and
+    # hashing the bundles runs on the event loop. Keyed by the directory list
+    # too, so a different set of bundles is read afresh.
+    spec = _read_packaged_builtin_skill_spec(slug, tuple(_builtin_skill_dirs()))
+    return copy.deepcopy(spec)
+
+
+@lru_cache(maxsize=256)
+def _read_packaged_builtin_skill_spec(slug: str, skill_dirs: tuple[Path, ...]) -> dict | None:
     # Resolve only repository-controlled directories, never a row's skill_dir.
     matches = []
-    for skill_dir in _builtin_skill_dirs():
+    for skill_dir in skill_dirs:
         manifest = skill_dir / "SKILL.md"
         if not manifest.is_file():
             continue

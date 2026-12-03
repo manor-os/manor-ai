@@ -387,6 +387,19 @@
   font-size: 12px;
 }
 .workspace-app-view__draft p { flex: 1; margin: 0; }
+/* A refresh that failed: the page shown is the last one loaded. */
+.workspace-app-view__stale {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 18px;
+  padding: 6px 8px 6px 14px;
+  border-radius: calc(12px * var(--app-radius-scale, 1));
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.workspace-app-view__stale p { flex: 1; margin: 0; }
 
 /* An entry grows with the App: a narrow column on a small pane, a wide page on a wide one. */
 .workspace-app-flow { display: grid; align-content: start; gap: 16px; width: 100%; max-width: clamp(580px, 82cqi, 1120px); margin: 0 auto; }

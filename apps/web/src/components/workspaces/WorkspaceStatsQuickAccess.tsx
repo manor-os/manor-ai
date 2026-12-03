@@ -28,6 +28,7 @@ import {
 } from "../../lib/workspaceTaskAttention";
 import { useAuthStore } from "../../stores/auth";
 import { useIsCollaborator } from "../../lib/collaboratorSession";
+import { useAfterStartup } from "../../lib/useAfterStartup";
 import {
   IconArrowDown,
   IconArrowUp,
@@ -1147,10 +1148,12 @@ export default function WorkspaceStatsQuickAccess({
     enabled: Boolean(workspaceId && enabled && quickAccessOpen),
     staleTime: 30_000,
   });
+  // The badge's tasks can wait for the first screen's reads; opening the panel asks at once.
+  const afterStartup = useAfterStartup();
   const taskAttentionQuery = useQuery({
     queryKey: ["tasks", "workspace-attention", workspaceId],
     queryFn: () => api.tasks.listAttention(workspaceId),
-    enabled: Boolean(workspaceId && enabled),
+    enabled: Boolean(workspaceId && enabled && (afterStartup || quickAccessOpen)),
     staleTime: 30_000,
   });
   const workspaceQuery = useQuery({

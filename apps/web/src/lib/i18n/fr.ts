@@ -384,6 +384,8 @@ const fr: Record<string, string> = {
   "component.workspace_app_view.display_chat": "Discussion",
   "component.workspace_app_view.display_split": "Partagé",
   "component.workspace_app_view.display_app": "App",
+  "component.workspace_app_view.reconnecting": "Le service est occupé pour le moment. Reconnexion…",
+  "component.workspace_app_view.stale": "Mise à jour impossible pour le moment. Affichage du dernier contenu chargé.",
   "component.workspace_chat.say_something_to": "Écrivez à {name}",
   "component.workspace_chat.empty_copy": "Parlez à Manor AI ou mentionnez un employé IA avec @.",
   "page.workspace_detail.attach_workflow": "Ajouter un workflow",

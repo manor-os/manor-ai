@@ -114,20 +114,9 @@ class WorkspaceDraftBusyError(ValueError):
 
 def _is_lock_not_available(exc: BaseException) -> bool:
     """Postgres lock_timeout (SQLSTATE 55P03), however the driver wraps it."""
-    seen: set[int] = set()
-    stack = [exc]
-    while stack:
-        current = stack.pop()
-        if id(current) in seen:
-            continue
-        seen.add(id(current))
-        if str(getattr(current, "sqlstate", None) or getattr(current, "pgcode", None) or "") == "55P03":
-            return True
-        stack.extend(
-            nested for nested in (getattr(current, "orig", None), current.__cause__, current.__context__)
-            if isinstance(nested, BaseException)
-        )
-    return False
+    from packages.core.database_runtime import is_lock_not_available
+
+    return is_lock_not_available(exc)
 
 
 def opening_user_message(initial_brief: Optional[str]) -> str:

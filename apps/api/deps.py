@@ -11,17 +11,23 @@ Usage:
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+from sqlalchemy import or_, select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
 from packages.core.database import get_db
-from packages.core.database_runtime import release_read_transaction
+from packages.core.database_runtime import (
+    DatabaseSession,
+    is_lock_not_available,
+    is_read_only_transaction,
+    release_read_transaction,
+)
 from packages.core.models.user import User
 from packages.core.permissions import (
     Permission,

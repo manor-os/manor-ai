@@ -437,17 +437,17 @@ def _release_admission_group(session) -> None:
         group.release(owner)
 
 
-async def release_read_transaction(db) -> bool:
-    """Explicit snapshot boundary; never commit unknown/flushed writes/locks.
+def is_read_only_transaction(db) -> bool:
+    """Whether ``db`` is in a managed transaction that has provably only read.
 
-    Loaded attributes stay available (the factory uses expire_on_commit=False).
-    Callers must re-read current permission/lifecycle facts before later effects.
-    Unmanaged legacy/test Sessions cannot prove safety and are left untouched.
+    False for unmanaged legacy/test Sessions, savepoints, pending or flushed
+    writes and statements that may write or lock: committing such a
+    transaction could publish someone else's work early.
     """
     session = getattr(db, "sync_session", None)
     if not isinstance(session, DatabaseSession) or not db.in_transaction():
         return False
-    if (
+    return not (
         db.in_nested_transaction()
         or session.new
         or session.deleted
@@ -455,7 +455,35 @@ async def release_read_transaction(db) -> bool:
         # Session.dirty is conservative: same-value setattr marks an instance
         # dirty without a net change, and flush would not emit UPDATE.
         or any(session.is_modified(obj) for obj in tuple(session.dirty))
-    ):
+    )
+
+
+def is_lock_not_available(exc: BaseException) -> bool:
+    """Postgres lock_timeout (SQLSTATE 55P03), however the driver wraps it."""
+    seen: set[int] = set()
+    stack = [exc]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if str(getattr(current, "sqlstate", None) or getattr(current, "pgcode", None) or "") == "55P03":
+            return True
+        stack.extend(
+            nested for nested in (getattr(current, "orig", None), current.__cause__, current.__context__)
+            if isinstance(nested, BaseException)
+        )
+    return False
+
+
+async def release_read_transaction(db) -> bool:
+    """Explicit snapshot boundary; never commit unknown/flushed writes/locks.
+
+    Loaded attributes stay available (the factory uses expire_on_commit=False).
+    Callers must re-read current permission/lifecycle facts before later effects.
+    Unmanaged legacy/test Sessions cannot prove safety and are left untouched.
+    """
+    if not is_read_only_transaction(db):
         return False
     await db.commit()
     return True

@@ -542,6 +542,7 @@ RECEIPT_PROJECTIONS: dict[str, ReceiptProjection] = {
     "generate_image": _generate_image,
     "merge_videos": _completed_file("merge"),
     "still_to_video": _completed_file("render"),
+    "apply_demo_effects": _completed_file("demo"),
     "derive_image_aspect": _derived_poster,
     "normalize_audio_loudness": _completed_file("normalize"),
     "align_subtitles": _completed_file("subtitle"),

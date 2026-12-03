@@ -26,6 +26,8 @@ import java from "react-syntax-highlighter/dist/esm/languages/prism/java";
 import go from "react-syntax-highlighter/dist/esm/languages/prism/go";
 import docker from "react-syntax-highlighter/dist/esm/languages/prism/docker";
 import { api, parseTaskAttachmentUrl, resolveDisplayMediaUrl } from "../lib/api";
+import { useDocumentThumbnail } from "./ui/useDocumentThumbnail";
+import { useSeenNearViewport } from "../lib/useElementVisible";
 import { t } from "../lib/i18n";
 import InlineFileReferenceCard from "./InlineFileReferenceCard";
 import ChatFilePreview, { FoldedPreview, ResultFilePreview, previewName } from "./ChatFilePreview";
@@ -306,11 +308,16 @@ async function markdownImageBytes(src: string): Promise<{ url: string; revoke: (
 }
 
 function ProtectedMarkdownImage({ src, alt }: { src?: string; alt?: string }) {
+  const target = src ? resultFilePreviewTarget(src, window.location.origin) : null;
+  const documentId = target && "documentId" in target && !/\.svg$/i.test(alt || "") ? target.documentId : null;
+  // A long reply or history can hold many pictures: each is fetched once it comes near the screen.
+  const { ref: placeRef, seen } = useSeenNearViewport<HTMLSpanElement>();
+  const thumbnail = useDocumentThumbnail(documentId, "preview.jpg", { enabled: seen });
   const [display, setDisplay] = useState<{ src: string; url: string | null; failed: boolean } | null>(null);
   const current = display?.src === src ? display : null;
 
   useEffect(() => {
-    if (!src) return;
+    if (!src || documentId || !seen) return;
     let cancelled = false;
     let revoke = () => {};
     markdownImageBytes(src)
@@ -323,11 +330,17 @@ function ProtectedMarkdownImage({ src, alt }: { src?: string; alt?: string }) {
         if (!cancelled) setDisplay({ src, url: null, failed: true });
       });
     return () => { cancelled = true; revoke(); };
-  }, [src]);
+  }, [src, documentId, seen]);
+
+  // Where the picture will be, so it is noticed coming near the screen.
+  const place = seen ? null : <span ref={placeRef} aria-hidden="true" />;
+  if (documentId) return thumbnail.src ? <img src={thumbnail.src} alt={alt || ""} loading="lazy"
+    style={{ maxWidth: "100%", borderRadius: 10 }} onError={thumbnail.onError} />
+    : thumbnail.error && alt ? <span className="chat-md-image-missing">{alt}</span> : place;
 
   // Never a broken picture: an image that cannot load reads as its name.
   if (current?.failed) return alt ? <span className="chat-md-image-missing">{alt}</span> : null;
-  if (!current?.url) return null;
+  if (!current?.url) return place;
   return <img src={current.url} alt={alt || ""} style={{ maxWidth: "100%", borderRadius: 10 }}
     onError={() => src && setDisplay({ src, url: null, failed: true })} />;
 }
