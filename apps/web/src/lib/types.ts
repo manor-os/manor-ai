@@ -641,6 +641,19 @@ export interface Document {
   /** Signed manor-media thumbnail, on browser list responses when the server issues one. */
   thumbnail_url?: string | null;
   current_user_capabilities?: string[];
+  /** Whose home this file is in, while browsing a home several owners have. */
+  home_owner?: HomeOwner | null;
+}
+
+/**
+ * Who an item in a shared-name Knowledge home ("Unfiled", "Chat sessions")
+ * belongs to, for the viewer: theirs, the account's, or another member's.
+ * Not who may see it: that stays `visibility`.
+ */
+export interface HomeOwner {
+  kind: "you" | "account" | "member";
+  id?: string;
+  name?: string;
 }
 
 // Agents
@@ -1437,6 +1450,10 @@ export interface DocumentFolderInfo {
   current_user_capabilities?: string[];
   // Workspace artifact root (or a folder holding one): the API refuses deletion.
   delete_blocked_by_workspace?: boolean;
+  /** The member a folder belongs to, when that is not the viewer. */
+  owner_name?: string | null;
+  /** Whose home this folder is in, while browsing a home several owners have. */
+  home_owner?: HomeOwner | null;
 }
 
 export interface AccessRequest {
