@@ -26,6 +26,7 @@ WORKFLOW_RUN_STARTED = "workflow_run_started"
 WORKFLOW_RUN_COMPLETED = "workflow_run_completed"
 WORKFLOW_RUN_FAILED = "workflow_run_failed"
 WORKFLOW_RUN_PAUSED = "workflow_run_paused"
+WORKFLOW_RUN_CANCELLED = "workflow_run_cancelled"
 
 # ── proposals (M7) ─────────────────────────────────────────────────
 PROPOSAL_CREATED = "proposal_created"
