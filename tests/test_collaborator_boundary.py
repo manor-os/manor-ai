@@ -146,6 +146,7 @@ async def test_collaborator_token_reaches_only_its_live_workspace(client, db_ses
     staff_id = next(row["id"] for row in customer_seat if row.get("user_id") == r.id)
     refused = [
         await client.post(f"/api/v1/workspaces/{target}/delivery-phase", headers=inside, json={"action": "accept"}),
+        await client.put(f"/api/v1/workspaces/{target}/delivery-auto-sync", headers=inside, json={"enabled": True}),
         await client.post(f"/api/v1/workspaces/{target}/staff", headers=inside, json={"user_id": p.id}),
         await client.delete(f"/api/v1/workspaces/{target}/staff/{staff_id}", headers=inside),
         await client.put(
@@ -160,7 +161,7 @@ async def test_collaborator_token_reaches_only_its_live_workspace(client, db_ses
             "/api/v1/workspaces/trash/purge", headers=inside, json={"workspace_ids": [target]},
         ),
     ]
-    assert [response.status_code for response in refused] == [403] * 6
+    assert [response.status_code for response in refused] == [403] * 7
     assert refused[-1].json()["detail"] == "This page is not available to external collaborators"
     current = (await client.get(f"/api/v1/workspaces/{target}", headers=inside)).json()["settings"]
     # The API hides the package alias, but an echo of that record still

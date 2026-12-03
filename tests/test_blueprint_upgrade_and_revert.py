@@ -2189,6 +2189,8 @@ async def test_applying_uses_locked_workspace_settings_instead_of_stale_preview(
     db = SimpleNamespace(
         get=AsyncMock(return_value=locked_workspace),
         execute=AsyncMock(return_value=SimpleNamespace(scalar_one_or_none=lambda: None)),
+        scalar=AsyncMock(return_value=None),
+        scalars=AsyncMock(return_value=SimpleNamespace(all=lambda: [])),
         flush=AsyncMock(),
     )
 
