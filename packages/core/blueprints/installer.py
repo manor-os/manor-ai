@@ -49,11 +49,12 @@ from typing import Any, Awaitable, Callable, Optional
 from sqlalchemy import and_, or_, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from packages.core.services.workspace_autonomy import PROACTIVITY_LEVELS
 from packages.core.blueprints.knowledge_templates import (
     INITIAL_BODY_KEY,
     normalize_knowledge_template,
 )
-from packages.core.constants.agents import is_master_agent
+from packages.core.constants.agents import MANOR_AGENT_ID, is_master_agent
 from packages.core.constants.blueprints import (
     BlueprintInstallTodoKind,
     installed_blueprint_job_id,
@@ -69,7 +70,7 @@ from packages.core.blueprints.freshness import (
     blueprint_upgrade_unsupported_fingerprint,
 )
 from packages.core.blueprints.payload import (
-    PayloadError, migrate_payload, validate_payload,
+    PayloadError, _is_secret_shape, migrate_payload, validate_payload,
 )
 from packages.core.blueprints.registry import sync_installed_package
 from packages.core.blueprints.simulation import resolve_simulation_experience
@@ -107,7 +108,9 @@ from packages.core.models.workspace import (
     ToolDefinition,
     Workspace,
 )
-from packages.core.services.agent_runtime_config import normalize_agent_runtime_config
+from packages.core.change_origin import runs_as_install
+from packages.core.revisions import record_created
+from packages.core.services.agent_service import runnable_agent_config
 from packages.core.services.entity_service import create_workspace
 from packages.core.services.integration_resolution import is_user_facing_integration_provider
 from packages.core.services.document_metadata import merge_document_metadata
@@ -177,6 +180,28 @@ def blueprint_workflow_installation_source_id(
 class InstallError(Exception):
     """Raised when a blueprint can't be installed (malformed payload,
     missing required agents, etc.)."""
+
+
+class InstallRefusedError(InstallError):
+    """The plan or the company's rules do not allow what the Blueprint needs (its own database or service).
+
+    ``code`` is ``plan_required`` or ``company_rule``; nothing was installed.
+    """
+
+    def __init__(self, code: str, message: str):
+        super().__init__(message)
+        self.code = code
+
+
+class InstallRehearsalFailedError(InstallError):
+    """The Blueprint's service failed its rehearsal on an empty database; nothing was installed.
+
+    ``rehearsal`` is the report (id, with_data, steps).
+    """
+
+    def __init__(self, message: str, rehearsal: dict):
+        super().__init__(message)
+        self.rehearsal = rehearsal
 
 
 class InstallMode(str, Enum):
@@ -305,9 +330,17 @@ async def materialize_workspace_recipe_resources(
 
     Direct Blueprint install and the AI Draft path both call this primitive.
     It deliberately receives an existing Workspace and performs no lifecycle,
-    transaction, capacity, approval, or post-commit dispatch work itself.
+    transaction, capacity or approval work itself. A live install's server is
+    released after the caller's commit (nothing is queued if it rolls back).
     """
-    workflow_specs = [dict(item) for item in recipe.get("workflows") or [] if isinstance(item, Mapping)]
+    workflow_specs = [
+        await _materialize_workflow_spec_document_refs(
+            db, entity_id=entity_id, workspace_id=workspace.id, spec=dict(item),
+        )
+        for item in recipe.get("workflows") or [] if isinstance(item, Mapping)
+    ]
+    await _install_database(db, entity_id=entity_id, workspace_id=workspace.id, recipe=recipe,
+                            release_server=mode != InstallMode.SIMULATE, user_id=user_id)
     stat_ids: list[str] = []
     stat_ids_by_key: dict[str, str] = {}
     for stat_payload in recipe.get("stats") or []:
@@ -324,11 +357,12 @@ async def materialize_workspace_recipe_resources(
 
     workflow_ids: dict[str, str] = {}
     binding_ids: dict[str, str] = {}
+    created_workflow_ids: set[str] = set()
     for spec in workflow_specs:
         workflow_id = await _install_workflow(
             db, entity_id=entity_id, workspace_id=workspace.id, w=spec,
             source_template_id=source_template_id, source_version=source_version,
-            installed_by=user_id, adopt_unmapped=False,
+            installed_by=user_id, adopt_unmapped=False, created_ids=created_workflow_ids,
         )
         if workflow_id:
             workflow_ids[str(spec.get("slug") or "").strip()] = workflow_id
@@ -347,10 +381,14 @@ async def materialize_workspace_recipe_resources(
             workflow_id = await _install_workflow(
                 db, entity_id=entity_id, workspace_id=workspace.id, w=resolved,
                 source_template_id=source_template_id, source_version=source_version,
-                installed_by=user_id, adopt_unmapped=False,
+                installed_by=user_id, adopt_unmapped=False, created_ids=created_workflow_ids,
             )
             if workflow_id:
                 workflow_ids[slug] = workflow_id
+        if workflow_id in created_workflow_ids:
+            created_workflow_ids.discard(workflow_id)
+            workflow_row = await db.get(WorkflowDefinition, workflow_id)
+            await record_created(db, workflow_row, summary=f"Added the flow “{workflow_row.name}”")
         if workflow_id and not bool(spec.get("internal")):
             binding_id = await _install_workflow_binding(
                 db, entity_id=entity_id, workspace_id=workspace.id,
@@ -1238,6 +1276,7 @@ def _declare_subscribed_services(
         logger.info("blueprint subscriptions referenced undeclared services; declared %s", added)
 
 
+@runs_as_install
 async def install_blueprint(
     db: AsyncSession,
     *,
@@ -1259,7 +1298,8 @@ async def install_blueprint(
     """Materialise a blueprint payload as a new workspace. Caller commits.
 
     ``workspace_name`` overrides the blueprint's title for the workspace
-    name — handy when the operator wants their own label.
+    name — handy when the operator wants their own label. Every change row
+    the install writes carries ``source=install`` and one ``install_id``.
     """
     try:
         validate_payload(payload)
@@ -1364,6 +1404,7 @@ async def install_blueprint(
     primary_work = om_full.pop("primary_work", None) or ""
     heartbeat_enabled = bool(om_full.pop("heartbeat_enabled", False))
     heartbeat_cadence = om_full.pop("heartbeat_cadence", None)
+    heartbeat_proactivity = om_full.pop("heartbeat_proactivity", None)
     ws_settings_seed = dict(om_full.pop("settings", None) or {})
     runtime_contract_fingerprints: dict[str, str] = {}
     blocking_setup = ws_settings_seed.get("blocking_setup")
@@ -1440,6 +1481,8 @@ async def install_blueprint(
     settings = settings_with_default_workspace_access(workspace.settings)
     if user_id:
         settings.setdefault("created_by_user_id", user_id)
+    if heartbeat_proactivity in PROACTIVITY_LEVELS:
+        settings["strategist"] = {**(settings.get("strategist") or {}), "proactivity": heartbeat_proactivity}
     if personalization:
         settings["blueprint_personalization"] = dict(personalization)
     if mode == InstallMode.SIMULATE:
@@ -1565,6 +1608,16 @@ async def install_blueprint(
         )
         if sk_id and sk.get("slug"):
             skill_id_by_slug[sk["slug"]] = sk_id
+    # A Skill bound on the Workspace's services names its embedded Skill by
+    # slug; bind it to the row just installed (its local slug may differ).
+    installed_skill_bindings = [
+        {**row, "skill_id": skill_id_by_slug[str(row["skill_key"])]}
+        if isinstance(row, dict) and str(row.get("skill_key") or "") in skill_id_by_slug
+        else row
+        for row in (workspace.operating_model or {}).get("skill_bindings") or []
+    ]
+    if installed_skill_bindings != ((workspace.operating_model or {}).get("skill_bindings") or []):
+        workspace.operating_model = {**(workspace.operating_model or {}), "skill_bindings": installed_skill_bindings}
 
     # External skill requirements can refer to platform built-ins such as the
     # Chrome runtime skill. Seed those rows before resolving agent bindings so
@@ -1984,6 +2037,9 @@ async def install_blueprint(
     from packages.core.blueprints.reconfigure import capture_install_baseline
 
     await capture_install_baseline(db, workspace=workspace, payload=payload)
+    from packages.core.blueprints.release_fence import write_release_fence
+
+    await write_release_fence(db, workspace)
     # Text the Blueprint ships in one language reads in each viewer's.
     from packages.core.services.workspace_translation import schedule_workspace_translation
 
@@ -2219,6 +2275,7 @@ async def _install_subscription(
         )
         db.add(agent)
         await db.flush()
+        await record_created(db, agent, summary=f"Added a placeholder agent “{agent.name}”")
         return None, InstallTodo(
             kind=BlueprintInstallTodoKind.MISSING_AGENT.value,
             detail=(
@@ -2346,12 +2403,159 @@ async def _install_goal(
             if g.get("baseline_value") is not None else None
         ),
         deadline=deadline,
+        period=g.get("period"),
         measurement_source=measurement_source,
         measurement_cadence=g.get("measurement_cadence"),
         priority=int(g.get("priority", 3)),
         install_schedule=runtime_enabled,
     )
     return goal.id
+
+
+async def _install_database(
+    db: AsyncSession, *, entity_id: str, workspace_id: str, recipe: Mapping[str, Any], release_server: bool = False,
+    user_id: str | None = None,
+) -> None:
+    """Give the new Workspace its own database with the Blueprint's structure, empty of rows,
+    its own service on that database when the Blueprint carries one, and its
+    independent server ready to release when it carries one of those."""
+    from packages.core.blueprints.payload import (
+        PayloadError,
+        database_migrations_from_recipe,
+        server_from_recipe,
+        service_from_recipe,
+    )
+    from packages.core.services import workspace_database
+
+    try:
+        migrations = database_migrations_from_recipe(dict(recipe))
+        service = service_from_recipe(dict(recipe))
+        server = server_from_recipe(dict(recipe))
+    except PayloadError as exc:
+        raise InstallError(str(exc)) from exc
+    if server is not None and server["mode"] == "author_hosted":
+        # Its author runs the server for everyone: this company gets an address to it, nothing to run.
+        await _open_hosted_server(db, entity_id=entity_id, workspace_id=workspace_id, server=server,
+                                  open_address=release_server, user_id=user_id)
+        server = None
+    if not migrations and service is None and server is None:
+        return
+    # Before any rehearsal: a plan or rule that refuses it refuses it whatever the rehearsal finds.
+    from packages.core.services.company_rules import CompanyRuleError, require_level
+
+    try:
+        await require_level(db, entity_id=entity_id, level=2 if (service or server) is not None else 1,
+                            workspace_id=workspace_id)
+    except CompanyRuleError as exc:
+        raise InstallRefusedError(exc.code, exc.message) from None
+    report = await _rehearse_install(entity_id=entity_id, workspace_id=workspace_id,
+                                     migrations=migrations, service=service)
+    try:
+        await workspace_database.provision(db, workspace_id=workspace_id, entity_id=entity_id)
+        if migrations:
+            await workspace_database.apply_migrations(db, workspace_id=workspace_id, migrations=migrations)
+    except workspace_database.WorkspaceDatabaseError as exc:
+        raise InstallError(f"The Workspace's own database could not be set up: {exc.message}") from exc
+    if service is not None:
+        from packages.core.services import workspace_service_runner
+
+        # Recorded asleep: it starts at its first call, never inside this transaction.
+        try:
+            await workspace_service_runner.record_release(
+                db, workspace_id=workspace_id, entity_id=entity_id, spec=service, note="installed from a Blueprint",
+            )
+        except workspace_service_runner.WorkspaceServiceError as exc:
+            raise InstallError(f"The Workspace's own service could not be set up: {exc.message}") from exc
+    if server is not None:
+        from packages.core.models.workspace import Workspace
+        from packages.core.services import workspace_server_runner
+
+        # Never started inside the install: a live install releases it once this
+        # transaction commits (rehearsed on this Workspace's data first), and one
+        # that waits for an account goes live when that account is connected.
+        workspace = await db.get(Workspace, workspace_id)
+        try:
+            await workspace_server_runner.record_from_blueprint(
+                db, entity_id=entity_id, workspace_id=workspace_id, name=getattr(workspace, "name", "") or "App",
+                recipe=server, user_id=user_id, note="installed from a Blueprint",
+                release=release_server,
+            )
+        except workspace_server_runner.ServerError as exc:
+            raise InstallError(f"The Workspace's server could not be set up: {exc.message}") from exc
+    if report is not None:
+        from datetime import datetime, timezone
+
+        from packages.core.models.workspace_runtime import WorkspaceRehearsal
+
+        # Kept with the install: a simulated or refused install leaves no record.
+        db.add(WorkspaceRehearsal(
+            id=report.id, entity_id=entity_id, workspace_id=workspace_id, cause="blueprint_install",
+            passed=report.passed, with_data=False, steps=report.steps, finished_at=datetime.now(timezone.utc),
+        ))
+        await db.flush()
+
+
+async def _open_hosted_server(
+    db: AsyncSession, *, entity_id: str, workspace_id: str, server: Mapping[str, Any], open_address: bool,
+    user_id: str | None,
+) -> None:
+    """Give the installing company its own address to the author's server, and say so in the Workspace chat."""
+    from packages.core.i18n import t
+    from packages.core.models.user import User
+    from packages.core.models.workspace import Workspace
+    from packages.core.services import workspace_server_runner
+    from packages.core.services.workspace_language import workspace_language
+    from packages.core.workspace_chat.service import post_message
+
+    workspace = await db.get(Workspace, workspace_id)
+    blueprint_id = ((getattr(workspace, "settings", None) or {}).get("_blueprint") or {}).get("blueprint_id")
+    if not open_address:
+        return
+    try:
+        site = await workspace_server_runner.open_hosted_entry(
+            db, entity_id=entity_id, workspace_id=workspace_id, blueprint_id=blueprint_id,
+            name=getattr(workspace, "name", "") or "App", user_id=user_id,
+            access=(server.get("entry") or {}).get("access"),
+        )
+    except workspace_server_runner.ServerError as exc:
+        raise InstallError(f"The author's server could not be reached from this Workspace: {exc.message}") from exc
+    entry = workspace_server_runner.entry_payload(site)
+    user = await db.get(User, user_id) if user_id else None
+    locale = await workspace_language(workspace_id, db=db) or getattr(user, "locale", None) or "en"
+    await post_message(db, entity_id=entity_id, workspace_id=workspace_id,
+                       body=t("workspace_server.notice_hosted_at", locale=locale, url=entry["url"]),
+                       message_kind="system", author_kind="system",
+                       refs=[{"type": "workspace_server", "id": workspace_id}],
+                       meta={"workspace_server_outcome": {"hosted": True}, "workspace_server_url": entry["url"]})
+
+
+async def _rehearse_install(*, entity_id: str, workspace_id: str, migrations, service):
+    """Start the Blueprint's service on an empty database with its structure and run its scenarios.
+
+    Only a Blueprint with a service is rehearsed, and only where Workspace
+    services run: the structure alone is applied in the install itself, so a
+    bad one already stops it. Returns the passing report, or None when there
+    was nothing to rehearse; a failure stops the install before it is written.
+    """
+    if service is None:
+        return None
+    from packages.core import database
+    from packages.core.services import workspace_database, workspace_service_runner
+    from packages.core.services.workspace_runtime_rehearsal import rehearse_new
+
+    if workspace_service_runner.unavailable_reason() is not None:
+        return None
+    try:
+        report = await rehearse_new(database.async_session, entity_id=entity_id, workspace_id=workspace_id,
+                                    migrations=migrations, spec=service)
+    except workspace_database.WorkspaceDatabaseError as exc:
+        raise InstallError(f"The Workspace's own database could not be set up: {exc.message}") from exc
+    if not report.passed:
+        raise InstallRehearsalFailedError(
+            f"The Blueprint was not installed. {report.summary()}",
+            {"id": report.id, "with_data": False, "steps": report.steps},
+        )
+    return report
 
 
 async def _install_stat(
@@ -2393,6 +2597,7 @@ async def _install_stat(
             collector_overrides=payload.get("collector_config"),
             origin="blueprint",
             install_schedule=install_schedule,
+            value_limit=payload.get("value_limit"),
             **cadence_override,
         )
     else:
@@ -2415,6 +2620,7 @@ async def _install_stat(
             origin="blueprint",
             goal_eligible=bool(payload.get("goal_eligible", True)),
             install_schedule=install_schedule,
+            value_limit=payload.get("value_limit"),
         )
     return stat.id
 
@@ -2639,10 +2845,16 @@ async def _install_scheduled_job(
         sub = subscriptions[0]
         agent_id = sub.agent_id
         execution_target["agent_subscription_id"] = sub.id
+    # ``main_agent`` is the portable name for the Workspace's own main Agent;
+    # the installed Job names that Agent the way chat-created Jobs do.
+    main_agent = execution_target.pop("main_agent", None) is True
     if execution_type == "agent" and not service_key:
-        raise InstallError(
-            "scheduled agent requires a portable execution_target.service_key"
-        )
+        if not main_agent:
+            raise InstallError(
+                "scheduled agent requires a portable execution_target.service_key, "
+                "or main_agent: true for the Workspace's main Agent"
+            )
+        agent_id = MANOR_AGENT_ID
     if execution_type == "agent" and not agent_id:
         raise InstallError(
             f"scheduled agent service {service_key!r} has no active Workspace subscription"
@@ -2690,6 +2902,7 @@ async def _install_scheduled_job(
     from packages.core.services.product_growth import persist_scheduled_job
 
     await persist_scheduled_job(db, row)
+    await record_created(db, row, summary=f"Scheduled “{row.name}”")
     return row.id
 
 
@@ -2761,10 +2974,10 @@ async def _install_embedded_skill(
         from packages.core.revisions import (
             SKILL_CONTENT_REVISION_FIELDS,
             bump_revision,
-            content_patch_for,
+            content_change_for,
         )
         merged_tools = sorted(set(existing.tools or []) | set(sk.get("tools") or []))
-        content_patch = content_patch_for(
+        content_before, content_patch = content_change_for(
             existing,
             {"tools": merged_tools, "status": "active"},
             SKILL_CONTENT_REVISION_FIELDS,
@@ -2773,7 +2986,7 @@ async def _install_embedded_skill(
         if existing.status != "active":
             existing.status = "active"
         if content_patch:
-            await bump_revision(db, existing, patch=content_patch)
+            await bump_revision(db, existing, patch=content_patch, before=content_before)
         logger.info(
             "blueprint install: skill %r already exists in entity as %r, reconciling",
             slug, existing.slug,
@@ -2824,6 +3037,7 @@ async def _install_embedded_skill(
     )
     db.add(row)
     await db.flush()
+    await record_created(db, row, summary=f"Added the skill “{row.display_name or row.name}”")
     if source_blueprint_id:
         await record_marketplace_resource_link(
             db,
@@ -2911,12 +3125,12 @@ async def _install_embedded_agent(
         from packages.core.revisions import (
             AGENT_CONTENT_REVISION_FIELDS,
             bump_revision,
-            content_patch_for,
+            content_change_for,
         )
         agent = existing
         config = dict(agent.config or {})
         config.update(dict(a.get("config") or {}))
-        config = normalize_agent_runtime_config(config)
+        config = await runnable_agent_config(db, entity_id, config, previous_config=agent.config)
         capabilities = sorted({
             str(capability).strip()
             for capability in (
@@ -2930,7 +3144,7 @@ async def _install_embedded_agent(
         # M11: same rule as skills — an idempotent re-install that produces
         # the identical merged config and an already-active agent must not
         # bump the revision.
-        content_patch = content_patch_for(
+        content_before, content_patch = content_change_for(
             agent,
             {"config": config, "status": "active"},
             AGENT_CONTENT_REVISION_FIELDS,
@@ -2938,13 +3152,13 @@ async def _install_embedded_agent(
         agent.status = "active"
         agent.config = config
         if content_patch:
-            await bump_revision(db, agent, patch=content_patch)
+            await bump_revision(db, agent, patch=content_patch, before=content_before)
         logger.info(
             "blueprint install: agent %r already exists in entity, reconciling bindings",
             slug,
         )
     else:
-        config = normalize_agent_runtime_config(a.get("config"))
+        config = await runnable_agent_config(db, entity_id, a.get("config"))
         capabilities = sorted({
             str(capability).strip()
             for capability in a.get("business_capabilities") or []
@@ -2977,6 +3191,7 @@ async def _install_embedded_agent(
         )
         db.add(agent)
         await db.flush()
+        await record_created(db, agent, summary=f"Added the agent “{agent.name}”")
 
     if source_blueprint_id:
         await record_marketplace_resource_link(
@@ -3691,6 +3906,10 @@ async def _materialize_knowledge_pack_document(
     document_key = str(document.get("key") or "").strip()
     if not path or not body:
         return None, False
+    from packages.core.blueprints.payload import starter_document_path_is_contained
+
+    if not starter_document_path_is_contained(path):
+        raise InstallError(f"Blueprint starter {path!r} is outside the Workspace folder")
 
     rows = await _knowledge_pack_document_rows(
         db, entity_id=entity_id, group_id=group_id,
@@ -3847,6 +4066,31 @@ def _blueprint_workflow_trigger_config(w: dict[str, Any]) -> dict[str, Any]:
     if w.get("trigger_ref"):
         trigger_config["trigger_ref"] = w["trigger_ref"]
     return trigger_config
+
+
+def _reinstalled_binding_trigger_config(
+    stored: Mapping[str, Any] | None,
+    desired: dict[str, Any],
+    *,
+    trigger_type: str,
+) -> dict[str, Any]:
+    """The Blueprint's trigger config, keeping the binding's local secrets.
+
+    A Blueprint never carries secrets such as the inbound ``webhook_token``
+    (export strips them), so replacing the stored config outright would
+    silently break a webhook URL the customer already uses. Secret-shaped
+    keys the Blueprint does not set keep their stored value; a webhook
+    binding that still has no token gets a new one.
+    """
+    from packages.core.services.workflow_service import new_webhook_token
+
+    merged = dict(desired)
+    for key, value in dict(stored or {}).items():
+        if key not in merged and _is_secret_shape(str(key)):
+            merged[key] = value
+    if trigger_type == "webhook" and not merged.get("webhook_token"):
+        merged["webhook_token"] = new_webhook_token()
+    return merged
 
 
 def _blueprint_workflow_definition_values(w: dict[str, Any]) -> dict[str, Any]:
@@ -4056,7 +4300,7 @@ async def _materialize_workflow_document_refs(
         return deepcopy(node)
     if not workspace_id:
         raise InstallError("Workflow Knowledge references require a Workspace")
-    ids = {}
+    documents = {}
     for key in keys:
         rows = await _workspace_blueprint_document_rows(
             db, entity_id=entity_id, workspace_id=workspace_id, document_key=key,
@@ -4064,8 +4308,170 @@ async def _materialize_workflow_document_refs(
         if len(rows) != 1 or rows[0].is_trashed:
             raise InstallError("Workflow Knowledge starter is missing or ambiguous in this Workspace")
         await _require_blueprint_document_owned_by_workspace(db, rows[0], workspace_id)
-        ids[key] = rows[0].id
-    return WorkflowDocumentDependencyFactory.to_runtime(node, document_id_by_key=ids)
+        documents[key] = rows[0]
+
+    def address(key: str, form: str) -> str:
+        from packages.core.services.generated_file_refs import entity_fs_open_url
+
+        document = documents[key]
+        if form == "fs" and document.fs_path:
+            return entity_fs_open_url(entity_id, document.fs_path)
+        return f"/{'viewer' if form == 'viewer' else 'documents'}/{document.id}"
+
+    try:
+        return WorkflowDocumentDependencyFactory.to_runtime(
+            node, document_id_by_key={key: row.id for key, row in documents.items()}, document_address=address,
+        )
+    except WorkflowDependencyError as exc:
+        raise InstallError(str(exc)) from exc
+
+
+async def _materialize_workflow_spec_document_refs(
+    db: AsyncSession, *, entity_id: str, workspace_id: Optional[str], spec: dict[str, Any],
+) -> dict[str, Any]:
+    """A Flow spec whose Knowledge references name this Workspace's own documents.
+
+    Steps are resolved by ``_materialize_workflow_skill_refs``; this covers the
+    rest of the spec a binding is made from (variables, configs), so the
+    definition and its binding read the same documents.
+    """
+    resolved = dict(spec)
+    for name in ("variables", "binding_config", "trigger_config", "trigger_ref", "proposal_authorization"):
+        if name in resolved:
+            resolved[name] = await _materialize_workflow_document_refs(
+                db, entity_id=entity_id, workspace_id=workspace_id, node=resolved[name],
+            )
+    for name in ("steps", "variables", "binding_config", "trigger_config", "trigger_ref", "proposal_authorization"):
+        if name in resolved:
+            resolved[name] = await _materialize_workspace_file_refs(
+                db, entity_id=entity_id, workspace_id=workspace_id, node=resolved[name],
+            )
+    return resolved
+
+
+async def _materialize_workspace_file_refs(
+    db: AsyncSession, *, entity_id: str, workspace_id: Optional[str], node: Any,
+) -> Any:
+    """Each Workspace-file placeholder as the address of this Workspace's own file.
+
+    The package carried a file from the exporting Workspace's folder; it lands
+    at the same path in this Workspace's folder and is never written over, so
+    a reinstall or upgrade keeps what the Workspace has changed since.
+    """
+    from packages.core.blueprints.package import ASSET_DIR, parse_workspace_file_placeholder, string_values
+    from packages.core.services.generated_file_refs import entity_fs_open_url
+
+    placeholders = {text: parsed for text in set(string_values(node))
+                    if (parsed := parse_workspace_file_placeholder(text))}
+    if not placeholders:
+        return deepcopy(node)
+    if not workspace_id:
+        raise InstallError("Workflow Workspace files require a Workspace")
+    addresses = {
+        text: await _installed_workspace_file_address(
+            db, entity_id=entity_id, workspace_id=workspace_id,
+            sha256=sha256, extension=extension, rel_path=rel_path,
+        )
+        for text, (sha256, extension, rel_path) in placeholders.items()
+    }
+    if any(not address for address in addresses.values()):
+        # No filesystem to hold the file: fall back to the package's fixed copy.
+        addresses = {
+            text: address or entity_fs_open_url(entity_id, f"{ASSET_DIR}/{sha256}{extension}")
+            for text, address in addresses.items()
+            for sha256, extension, _path in [placeholders[text]]
+        }
+
+    def walk(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: walk(item) for key, item in value.items()}
+        if isinstance(value, list):
+            return [walk(item) for item in value]
+        return addresses.get(value, value) if isinstance(value, str) else value
+
+    return walk(node)
+
+
+async def _installed_workspace_file_address(
+    db: AsyncSession, *, entity_id: str, workspace_id: str, sha256: str, extension: str, rel_path: str,
+) -> str:
+    import asyncio
+    import hashlib
+    import mimetypes
+    import os
+
+    from packages.core.blueprints.knowledge_files import create_starter_file
+    from packages.core.blueprints.package import ASSET_DIR
+    from packages.core.blueprints.payload import starter_document_path_is_contained
+    from packages.core.config import get_settings
+    from packages.core.services.entity_fs import EntityFilesystemError, resolve_path
+    from packages.core.services.generated_file_refs import entity_fs_open_url
+    from packages.core.services.knowledge_visibility import normalize_rel_path
+    from packages.core.services.workspace_artifacts import (
+        ensure_workspace_document_folder,
+        workspace_artifact_storage_base,
+    )
+
+    path = normalize_rel_path(rel_path)
+    if not path or not starter_document_path_is_contained(path):
+        raise InstallError(f"Blueprint Workspace file {rel_path!r} is outside the Workspace folder")
+    workspace = await db.get(Workspace, workspace_id)
+    if workspace is None or workspace.entity_id != entity_id or not workspace.artifact_folder_id:
+        raise InstallError("Blueprint Workspace file requires a Workspace artifact folder")
+    if not get_settings().MANOR_FS_ENABLED:
+        return ""
+    fs_path = f"{workspace_artifact_storage_base(workspace.artifact_folder_id)}/{path}"
+    address = entity_fs_open_url(entity_id, fs_path)
+    existing = (await db.execute(select(Document.id).where(
+        Document.entity_id == entity_id, Document.fs_path == fs_path, Document.is_trashed.is_(False),
+    ).limit(1))).scalar_one_or_none()
+    full_path = resolve_path(entity_id, fs_path)
+    if existing is not None or (full_path and await asyncio.to_thread(os.path.exists, full_path)):
+        return address
+
+    source = resolve_path(entity_id, f"{ASSET_DIR}/{sha256}{extension}")
+
+    def read() -> bytes | None:
+        try:
+            with open(source, "rb") as handle:
+                return handle.read()
+        except (OSError, TypeError):
+            return None
+
+    data = await asyncio.to_thread(read) if source else None
+    if data is None or hashlib.sha256(data).hexdigest() != sha256:
+        raise InstallError(f"Blueprint Workspace file {path!r} was not stored with the package")
+    try:
+        create_starter_file(db, entity_id=entity_id, path=fs_path, body=data)
+    except (ValueError, EntityFilesystemError) as exc:
+        raise InstallError(f"Could not create Blueprint Workspace file {path!r}: {exc}") from exc
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        text = None
+    mime_type = mimetypes.guess_type(path)[0] or "application/octet-stream"
+    db.add(Document(
+        id=generate_ulid(),
+        entity_id=entity_id,
+        name=path.rsplit("/", 1)[-1],
+        fs_path=fs_path,
+        file_size=len(data),
+        file_type=extension.lstrip(".") or None,
+        mime_type=mime_type,
+        vector_status=VectorStatus.PENDING,
+        source="blueprint",
+        visibility="workspace",
+        classification="internal",
+        folder_id=await ensure_workspace_document_folder(
+            entity_id=entity_id, workspace_id=workspace_id, rel_path=path, db=db,
+        ),
+        metadata_=merge_document_metadata(
+            origin={"workspace_id": workspace_id},
+            extra={"blueprint_workspace_file": path, **({"content_text": text} if text is not None else {})},
+        ),
+    ))
+    await db.flush()
+    return address
 
 
 async def _materialize_workflow_skill_refs(
@@ -4170,8 +4576,13 @@ async def _install_workflow(
     authorize_existing_update: Optional[
         Callable[[WorkflowDefinition], Awaitable[None]]
     ] = None,
+    created_ids: Optional[set[str]] = None,
 ) -> Optional[str]:
     """Translate a blueprint workflow into a WorkflowDefinition row.
+
+    A caller that writes a Flow in two passes (its identity first, its
+    subworkflow references after) passes ``created_ids``: a new row's id is
+    added there and the caller logs the creation once the content is final.
 
     Source identity is ``(installation mapping id, component key)``. Blueprint
     callers pass a Workspace-derived mapping id and create a Workspace-scoped
@@ -4281,6 +4692,10 @@ async def _install_workflow(
     )
     db.add(row)
     await db.flush()
+    if created_ids is None:
+        await record_created(db, row, summary=f"Added the flow “{row.name}”")
+    else:
+        created_ids.add(row.id)
     db.add(WorkflowTemplateInstallation(
         id=generate_ulid(),
         entity_id=entity_id,
@@ -4416,31 +4831,36 @@ async def _install_workflow_binding(
         blueprint_bindings[0] if blueprint_bindings else None,
     )
     if binding is not None:
-        binding.trigger_type = trigger_type
-        binding.trigger_config = trigger_config
-        binding.enabled = binding_enabled
-        binding.status = binding_status
-        binding.name = w.get("name") or slug
-        binding.config = {
-            **dict(binding.config or {}),
-            **binding_config,
-        }
-        binding.variables = {
-            **{
-                key: value
-                for key, value in dict(binding.variables or {}).items()
-                if key not in deprecated_variable_keys
+        await _assign_logged(db, binding, {
+            "trigger_type": trigger_type,
+            "trigger_config": _reinstalled_binding_trigger_config(
+                binding.trigger_config,
+                trigger_config,
+                trigger_type=trigger_type,
+            ),
+            "enabled": binding_enabled,
+            "status": binding_status,
+            "name": w.get("name") or slug,
+            "config": {
+                **dict(binding.config or {}),
+                **binding_config,
             },
-            **variables_dict,
-        }
+            "variables": {
+                **{
+                    key: value
+                    for key, value in dict(binding.variables or {}).items()
+                    if key not in deprecated_variable_keys
+                },
+                **variables_dict,
+            },
+        })
         # Older installers could leave both the previous trigger binding and
         # the replacement behind. Preserve run history but retire duplicate
         # blueprint deployments so Agent discovery stays unambiguous.
         for duplicate in blueprint_bindings:
             if duplicate.id == binding.id:
                 continue
-            duplicate.enabled = False
-            duplicate.status = "inactive"
+            await _assign_logged(db, duplicate, {"enabled": False, "status": "inactive"})
         await db.flush()
         return binding.id
 
@@ -4455,10 +4875,24 @@ async def _install_workflow_binding(
         variables=variables_dict,
         config=binding_config,
     )
-    binding.enabled = binding_enabled
-    binding.status = binding_status
+    await _assign_logged(db, binding, {"enabled": binding_enabled, "status": binding_status})
     await db.flush()
     return binding.id
+
+
+async def _assign_logged(db: AsyncSession, row: Any, values: dict[str, Any]) -> None:
+    """Set ``values`` on a revisioned row; behavior fields that really change
+    move its revision with their before."""
+    from packages.core.revisions import CONTENT_FIELDS_BY_KIND, bump_revision, content_change_for, target_kind_for
+
+    before, patch = content_change_for(
+        row, values, CONTENT_FIELDS_BY_KIND[target_kind_for(row)], include_none=True,
+    )
+    before = deepcopy(before)
+    for key, value in values.items():
+        setattr(row, key, value)
+    if patch:
+        await bump_revision(db, row, patch=patch, before=before)
 
 
 # ── Post-install checks ───────────────────────────────────────────────

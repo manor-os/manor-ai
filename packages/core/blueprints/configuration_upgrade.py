@@ -105,6 +105,7 @@ _FIELDS = {
         "target_value",
         "baseline_value",
         "deadline",
+        "period",
         "measurement_source",
         "measurement_cadence",
         "priority",
@@ -375,6 +376,14 @@ def _stat_source(spec: dict) -> dict:
     source["collection_cadence"] = (
         str(source["collection_cadence"]).strip().lower() if source["collection_cadence"] else None
     )
+    from packages.core.stats.service import StatError, parse_value_limit
+
+    try:
+        limit = parse_value_limit(spec.get("value_limit"))
+    except StatError as exc:
+        raise ConfigurationUpgradeError(f"Blueprint Stat limit: {exc}") from exc
+    if limit:
+        source["value_limit"] = limit
     return _safe(source)
 
 
@@ -722,6 +731,9 @@ async def _read(db: AsyncSession, workspace: Any, target: dict, *, lock: bool = 
     target["row_id"] = row.id
     if kind in _FIELDS:
         content = {key: getattr(row, key) for key in _FIELDS[kind]}
+        if kind == "stat" and row.value_limit:
+            # Present only when set, as a Blueprint carries it, so content recorded before limits existed still matches.
+            content["value_limit"] = row.value_limit
         if kind == "subscription":
             agent = await db.get(Agent, row.agent_id)
             if agent is None or (agent.entity_id is not None and agent.entity_id != workspace.entity_id):
@@ -1636,6 +1648,9 @@ async def _write(
                 **values,
             )
             await persist_scheduled_job(db, row)
+            from packages.core.revisions import record_created, row_label
+
+            await record_created(db, row, summary=f"Added {row_label(row)}")
         else:
             await ScheduledJobMutationFactory.apply(db, row, values, changed_by_kind="user", changed_by_id=by_user_id)
     elif kind == "stat":
@@ -1670,6 +1685,9 @@ async def _write(
                 if _json(getattr(row, key)) != value:
                     setattr(row, key, value)
                     changed = True
+            if _json(row.value_limit) != content.get("value_limit"):
+                row.value_limit = copy.deepcopy(content.get("value_limit"))
+                changed = True
             if changed:
                 row.revision += 1
         row.status = content["status"]
@@ -1684,6 +1702,9 @@ async def _write(
 
         values = {key: value for key, value in content.items() if key not in {"goal_key", "stat_key", "retired"}}
         values["deadline"] = date.fromisoformat(values["deadline"]) if values.get("deadline") else None
+        from packages.core.goals.period import normalize_goal_period
+
+        values["period"] = normalize_goal_period(values.get("period"))
         for key in ("target_value", "baseline_value"):
             if values.get(key) is not None:
                 values[key] = validate_goal_number(values[key])
@@ -1720,6 +1741,7 @@ async def _write(
             )
         else:
             patch = {key: value for key, value in values.items() if getattr(row, key) != value}
+            before = {key: copy.deepcopy(getattr(row, key)) for key in patch}
             if "stat_id" in patch:
                 # A new Stat has a different observation contract. Keep every
                 # measurement row, but never display the old Stat's cached
@@ -1734,10 +1756,11 @@ async def _write(
             if row.status not in {"achieved", "abandoned"}:
                 status = "paused" if content.get("retired") else "active"
                 if row.status != status:
+                    before.setdefault("status", row.status)
                     row.status = status
                     patch["status"] = status
             if patch:
-                await bump_revision(db, row, patch=patch, changed_by_kind="user", changed_by_id=by_user_id)
+                await bump_revision(db, row, patch=patch, before=before, changed_by_kind="user", changed_by_id=by_user_id)
             await db.flush()
             await _sync_workspace_goal_contract(db, row)
         await _sync_collection(db, workspace, kind, row)
@@ -1919,7 +1942,8 @@ async def _retire(
             from packages.core.revisions import bump_revision
 
             row.status = "paused"
-            await bump_revision(db, row, patch={"status": "paused"}, changed_by_kind="user", changed_by_id=by_user_id)
+            await bump_revision(db, row, patch={"status": "paused"}, before={"status": "active"},
+                                changed_by_kind="user", changed_by_id=by_user_id)
         await _sync_collection(db, workspace, kind, row)
     elif kind == "knowledge_pack":
         row.settings = {
@@ -1945,26 +1969,28 @@ async def _retire(
     await db.flush()
 
 
-async def apply_configuration(
+async def validate_configuration(
     db: AsyncSession,
     *,
     workspace: Any,
-    payload: dict,
     plan: dict,
     choices: dict[str, str] | None = None,
-    by_user_id: str | None = None,
-    actor: Any = None,
-    reference_remaps: dict[str, dict[str, str]] | None = None,
-) -> dict:
+) -> None:
+    """Check every reviewed row before the upgrade's first write.
+
+    Rows are read FOR UPDATE, so they stay as reviewed for the rest of the
+    transaction. Run this before the component step: retiring an agent there
+    also retires its subscriptions, which this plan covers too, and those
+    rows would no longer match the review.
+    """
     workspace = await _lock_workspace(db, workspace)
     choices = choices or {}
-    targets = copy.deepcopy(plan["targets"])
     items = {item["key"]: item for item in plan["items"]}
     if set(choices) - set(items):
         raise ConfigurationUpgradeError("Configuration choices no longer match the reviewed plan")
-    # Validate every row before the first write. Runtime counters are excluded
-    # from this CAS; an unrelated observation may arrive without invalidating it.
-    for key, target in targets.items():
+    # Runtime counters are excluded from this CAS; an unrelated observation
+    # may arrive without invalidating it.
+    for key, target in plan["targets"].items():
         current, row = await _read(db, workspace, target, lock=True)
         if _current_fingerprint(current, row) != items[key]["expected_fingerprint"]:
             raise ConfigurationUpgradeError("Workspace configuration changed after review")
@@ -1975,6 +2001,31 @@ async def apply_configuration(
             raise ConfigurationUpgradeError("Review every configuration conflict before upgrading")
         if items[key].get("blocked_reason") and decision != "keep_yours":
             raise ConfigurationUpgradeError(items[key]["blocked_reason"])
+
+
+async def apply_configuration(
+    db: AsyncSession,
+    *,
+    workspace: Any,
+    payload: dict,
+    plan: dict,
+    choices: dict[str, str] | None = None,
+    by_user_id: str | None = None,
+    actor: Any = None,
+    reference_remaps: dict[str, dict[str, str]] | None = None,
+    validated: bool = False,
+) -> dict:
+    """Write the reviewed configuration.
+
+    ``validated`` says the caller already ran ``validate_configuration`` in
+    this transaction, before any other write; otherwise it runs here first.
+    """
+    if not validated:
+        await validate_configuration(db, workspace=workspace, plan=plan, choices=choices)
+    workspace = await _lock_workspace(db, workspace)
+    choices = choices or {}
+    targets = copy.deepcopy(plan["targets"])
+    items = {item["key"]: item for item in plan["items"]}
     schedules_before = await _schedule_snapshots(db, workspace)
     selected_governance = _selected_governance_content(workspace, plan, choices)
     restore, updated, kept = [], [], []

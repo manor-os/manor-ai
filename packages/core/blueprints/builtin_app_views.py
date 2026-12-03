@@ -97,7 +97,8 @@ def project_tree_view(flow: str, *, parent: tuple[str, str], child: tuple[str, s
                       references: tuple[tuple[str, str], ...] = (("voices", "Voices"),),
                       remake: tuple[str, str, str] | None = None,
                       make: tuple[str, str, dict[str, str]] | None = None,
-                      plan_path: str = "episodes", child_flow: str | None = None) -> dict[str, Any]:
+                      plan_path: str = "episodes", child_flow: str | None = None,
+                      empty_message: str | None = None) -> dict[str, Any]:
     """One App section for a project and the projects inside it.
 
     Pick a project (a series, a campaign) to see what it is about, how many of
@@ -113,7 +114,8 @@ def project_tree_view(flow: str, *, parent: tuple[str, str], child: tuple[str, s
     ``make`` (action, label, inputs) puts one on each planned child, its Flow
     inputs filled from the card's ``parent`` or plan ``code``. ``child_flow``
     is the Flow that makes the children when it is not ``flow``, which makes
-    the parents. The App designer offers the same layout to Workspaces it
+    the parents. ``empty_message`` is what the cards say before the first
+    parent exists. The App designer offers the same layout to Workspaces it
     designs.
     """
     parent_type, parent_label = parent
@@ -141,6 +143,7 @@ def project_tree_view(flow: str, *, parent: tuple[str, str], child: tuple[str, s
             "context": {"kind": "project", "source": "parents", "label": parent_label, "display": "cards",
                         "progress": "child_rollup",
                         **({"cover": "images_references"} if any(kind == "images" for kind, _ in references) else {})},
+            **({"display": {"empty_message": empty_message}} if empty_message else {}),
             "blocks": [
                 {"key": "about", "type": "summary", "source": "parents", "title": "About", "fields": [
                     {"label": label, "field": [key], "hide_when_empty": True} for key, label in about]},
@@ -440,7 +443,8 @@ BUILTIN_APP_VIEWS: dict[str, dict[str, Any]] = {
             about=(("premise", "Premise"),),
             child_fields=(("synopsis", "Synopsis"),),
             stages={"in_production": "Making", "made": "Ready"}, done="made",
-            references=(("voices", "Voices"), ("images", "Visuals")), remake=_SERIES_REMAKE, make=_SERIES_MAKE)},
+            references=(("voices", "Voices"), ("images", "Visuals")), remake=_SERIES_REMAKE, make=_SERIES_MAKE,
+            empty_message="No series yet. Make an episode as the start of a new series and it appears here.")},
     "creative-video-v1": {**_with_variants(_studio(
         "Video series studio", "Make a video series",
         "Short narrated vertical videos, one episode at a time.",
@@ -553,7 +557,9 @@ def _outputs(*shelves: tuple[str, str, str | None, str]) -> list[dict[str, Any]]
 # What each page keeps its made work under, so decks, episodes and articles do
 # not mix in one recent-files strip.
 _APP_OUTPUTS: dict[str, list[dict[str, Any]]] = {
-    "creative-gif-v1": _outputs(("animations", "Your GIFs", None, "gallery")),
+    # Every GIF the Workspace keeps, newest first: a revision counts too, not only the request that started it.
+    "creative-gif-v1": [*_outputs(), {"id": "animations", "block": "outputs", "title": "Your GIFs", "view": "gallery",
+                                      "source": "workspace", "limit": 12, "mime_types": ["image/gif"]}],
     "creative-presentation-v1": _outputs(("decks", "Decks", "produce-presentation-v1", "gallery")),
     "creative-carousel-agent-v1": _outputs(("carousels", "Carousels", None, "gallery")),
     "creative-carousel-v1": _outputs(("carousels", "Carousels", "produce-carousel-v1", "gallery")),
