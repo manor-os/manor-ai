@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 
 import { api } from "../../src/lib/api";
 import WorkspaceAppView from "../../src/components/workspaces/WorkspaceAppView";
+import contentBlueprint from "../../../../packages/core/blueprints/configs/solo_company/solo-content-distribution-studio-v1.json";
 import "../../src/index.css";
 
 const workspaceId = "publication-records-fixture";
@@ -381,6 +382,81 @@ const view = {
   config: { visual: "plain", layout: "feature", components: [component] },
   actions: [{ key: "workflow:publish", kind: "workflow", binding_id: "publish", workflow_id: "publish", title: "Publish content", description: "Start a new publication", inputs: [] }],
 };
+
+// The shipped batch-card configuration, with independent platform outcomes.
+if (params.has("batch-cards")) {
+  const postComponent = contentBlueprint.recipe.operating_model.app_view.components[0];
+  view.config.components = [postComponent] as any;
+  let batches = [
+    { id: "batch-launch", label: "Product launch campaign", status: "needs_attention", period_key: "2026-11-04",
+      summary: "Introduce our new product, share founder lessons and update the community.",
+      platforms: "LinkedIn · Medium · Reddit" },
+    { id: "batch-customers", label: "Customer stories", status: "completed", period_key: "2026-11-03",
+      summary: "How our customers build their daily workflows.", platforms: "X" },
+  ];
+  api.workspaces.dismissAppViewProject = async (_workspaceId, key, id, item) => {
+    if (key !== postComponent.key) throw new Error("Wrong component");
+    if (params.has("dismiss-error")) throw new Error("Cancellation failed. Try again.");
+    if (item) {
+      if (item.block !== "posts" || !posts.some((post) => post.id === id && post.batch === item.contextId)) throw new Error("Wrong post context");
+      posts = posts.filter((post) => post.id !== id);
+      if (!posts.some((post) => post.batch === item.contextId)) {
+        batches = batches.filter((batch) => batch.id !== item.contextId);
+        return { project_id: id, status: "removed", removed_context_id: item.contextId };
+      }
+    } else {
+      batches = batches.filter((batch) => batch.id !== id);
+    }
+    return { project_id: id, status: "removed" };
+  };
+  let posts = [
+    { id: "post-success", batch: "batch-launch", label: "Product launch", status: "published", platform: "linkedin", content_date: "2026-11-04",
+      text: "Meet our new product. " + "Built from customer feedback. ".repeat(12) + "Read the full launch story.",
+      publication_url: "https://www.linkedin.com/posts/launch" },
+    { id: "post-failed", batch: "batch-launch", label: "Founder lessons", status: "failed", platform: "medium", content_date: "2026-11-04",
+      text: "Three things we learned from our first customers.", reason: "Not signed in to Medium." },
+    { id: "post-skipped", batch: "batch-launch", label: "Community update", status: "not_published", platform: "reddit", content_date: "2026-11-04",
+      text: "An update for the community.", reason: "You chose not to publish this post." },
+    { id: "post-customer", batch: "batch-customers", label: "Customer spotlight", status: "published", platform: "x", content_date: "2026-11-03",
+      text: "How our customers build their daily workflows.", publication_url: "https://x.com/studio/status/123" },
+  ];
+  if (params.has("empty-batch")) posts = posts.filter((post) => post.batch !== "batch-launch");
+  function fields(block: any, post: any) {
+    return (block.fields || []).flatMap((field: any) => {
+      const value = field.source === "posts" ? posts.filter((row) => row.batch === post.id).map((row: any) => row[field.field[0]]) : post[field.field[0]];
+      if (!value || (Array.isArray(value) && !value.length)) return [];
+      return [{ label: field.label, format: field.format, value: field.labels?.[value] || value,
+        ...(field.format === "provider" ? { provider: post.platform } : {}),
+        ...(field.format === "provider_list" ? { providers: value.map((provider: string) => ({ provider, label: field.labels?.[provider] || provider })) } : {}),
+        ...(field.format === "link" ? { href: value } : {}),
+      }];
+    });
+  }
+  api.workspaces.appViewContexts = async (_workspaceId, _key, options) => ({
+    component: postComponent, status: "ready", errors: [], next_cursor: batches.length < 2 || options?.cursor ? null : "page2",
+    items: (batches.length < 2 ? batches : options?.cursor ? batches.slice(1) : batches.slice(0, 1)).map((batch) => ({
+      kind: "project", id: batch.id, label: batch.label, status: batch.status,
+      card_fields: fields(postComponent.blocks[0], batch),
+    })),
+  } as any);
+  api.workspaces.appViewComponentData = async (_workspaceId, _key, options) => {
+    const batch = batches.find((row) => row.id === options?.contextId)!;
+    const batchPosts = posts.filter((post) => post.batch === batch.id);
+    return {
+      component: postComponent, context: { kind: "project", id: batch.id }, status: "ready",
+      can_dismiss: !params.has("readonly"),
+      blocks: postComponent.blocks.map((block) => ({ ...block,
+        status: block.source === "days" || posts.some((post) => post.batch === batch.id) ? "ready" : "empty", next_cursor: null,
+        items: block.type === "project_rollup" ? [{ id: batch.id, total: batchPosts.length,
+          counts_by_stage: Object.fromEntries([...new Set(batchPosts.map((post) => post.status))]
+            .map((stage) => [stage, batchPosts.filter((post) => post.status === stage).length])),
+        }] : (block.source === "days" ? [batch] : batchPosts).map((row) => ({
+          id: row.id, label: row.label, status: row.status, fields: fields(block, row),
+        })),
+      })),
+    } as any;
+  };
+}
 
 const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 function Fixture() {
