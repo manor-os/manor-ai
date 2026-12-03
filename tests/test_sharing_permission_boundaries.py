@@ -1903,6 +1903,9 @@ async def test_folder_list_gate_rechecks_grant_before_response(
         json={"subject_id": member["user_id"], "capabilities": ["view"]},
     )
     assert granted.status_code == 201, granted.text
+    # The grant alone shows the private folder, in the tree Knowledge opens with.
+    shown = await client.get("/api/v1/documents/folder-tree?include_counts=false", headers=member_headers)
+    assert folder_id in {row["id"] for row in shown.json()}
 
     ready = asyncio.Event()
     proceed = asyncio.Event()

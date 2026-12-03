@@ -149,6 +149,14 @@ async def test_deleted_workspace_folder_is_hidden_preserved_and_restored(
     assert deleted["artifact_folder_id"] not in visible_folder_ids
     tree_by_id = {folder["id"]: folder for folder in tree}
     assert tree_by_id[active["artifact_folder_id"]]["delete_blocked_by_workspace"] is True
+    # The tree Knowledge opens with, without counts, flags the same folders.
+    uncounted = (await client.get(
+        "/api/v1/documents/folder-tree?include_counts=false",
+        headers=headers,
+    )).json()
+    assert {folder["id"]: folder["delete_blocked_by_workspace"] for folder in uncounted} == {
+        folder["id"]: folder["delete_blocked_by_workspace"] for folder in tree
+    }
 
     root_browse = (await client.get(
         "/api/v1/documents/browse",
