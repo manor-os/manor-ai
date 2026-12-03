@@ -35,7 +35,9 @@ logger = logging.getLogger(__name__)
 
 TRANSLATION_LANGUAGES = TRANSLATED_LANGUAGES
 _LANGUAGE_NAMES = {"en": "English", "zh": "Simplified Chinese"}
-TRANSLATION_MODEL = os.getenv("WORKSPACE_TRANSLATION_MODEL", "google/gemini-2.5-flash-lite")
+# When this model fails for an account (gone for its key, provider down), the
+# translation continues on the Workspace's chat model.
+TRANSLATION_MODEL = os.getenv("WORKSPACE_TRANSLATION_MODEL", "google/gemini-3.5-flash-lite")
 # Text a person reads. Values a run receives are never machine-translated.
 _TEXT_KEYS = frozenset({
     "name", "title", "label", "description", "placeholder", "eyebrow", "review_title",
@@ -321,6 +323,7 @@ async def _translate(
             workspace_id=workspace_id,
             source=RUNTIME_WORKSPACE_TRANSLATION_SOURCE,
             model=TRANSLATION_MODEL,
+            chat_model_fallback=True,
             temperature=0.1,
             response_format={"type": "json_object"},
             max_tokens=8000,

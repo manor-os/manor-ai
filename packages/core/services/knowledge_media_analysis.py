@@ -37,7 +37,7 @@ METADATA_KEY = "media_analysis"
 # Knowledge retrieval evaluation (images, video, audio; Chinese and English):
 # top-3 hit rate 93% at about $0.0004 per image, the same hit rate as models
 # costing 3-4x more. Operators can point it at another image-capable model.
-MEDIA_ANALYSIS_MODEL = os.getenv("MEDIA_ANALYSIS_MODEL", "google/gemini-2.5-flash-lite")
+MEDIA_ANALYSIS_MODEL = os.getenv("MEDIA_ANALYSIS_MODEL", "google/gemini-3.5-flash-lite")
 # The platform transcription model when the account has no STT key of its own:
 # the cheapest route that returns plain text (no timestamps are needed here).
 PLATFORM_STT_MODEL = "openai/gpt-4o-mini-transcribe"

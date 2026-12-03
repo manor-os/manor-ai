@@ -340,8 +340,14 @@ async def runtime_execute_text_completion(
     byok: bool | None = None,
     stream_handler: Any | None = None,
     metadata: dict[str, Any] | None = None,
+    chat_model_fallback: bool = False,
 ) -> RuntimeTextCompletionResult:
-    """Run a one-shot LLM completion with Runtime-owned billing context setup."""
+    """Run a one-shot LLM completion with Runtime-owned billing context setup.
+
+    When the model fails, work that left the model to the role continues on the
+    Workspace's chat model. A caller that chose ``model`` keeps it and sees the
+    failure, unless ``chat_model_fallback`` says any working text model will do.
+    """
 
     from packages.core.ai.llm_client import chat_completion
     from packages.core.ai.runtime.billing import runtime_ensure_billing_context
@@ -397,10 +403,12 @@ async def runtime_execute_text_completion(
         content, usage = await chat_completion(
             response_language_messages(messages, language), **completion_kwargs,
         )
-        if (usage or {}).get("error") and not model:
+        if (usage or {}).get("error") and (not model or chat_model_fallback):
             # Staging 2026-11-03: the backend model answered 503 to every call, so memory
             # stopped working and nothing said so. The chat model is the Workspace's own
-            # working route; background work continues on it.
+            # working route; background work continues on it. Staging 2026-12-01: a
+            # chosen model can be gone for the account's own key (Google retired
+            # gemini-2.5-flash-lite for new keys), so a caller may opt in too.
             chat_model, chat_metadata, _chat_byok = await runtime_resolve_text_completion_route(
                 entity_id=entity_id,
                 user_id=user_id,
