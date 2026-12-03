@@ -1,11 +1,11 @@
 import { useEffect, useMemo, useState, type CSSProperties } from "react";
 import { useQueries } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
 import { api, type WorkspaceAgentMapping } from "../../lib/api";
 import { t } from "../../lib/i18n";
 import type { Workspace } from "../../lib/types";
 import AgentAvatar from "../ui/AgentAvatar";
-import { useConfigStore } from "../../stores/config";
+import { IconSparkles } from "../icons";
+import { WELCOME_BUSINESSES, type WelcomeBusiness } from "../../lib/welcomeBusiness";
 
 /* The empty Manor conversation says one thing in large type: "Hand it to
  * ___." The blank cycles through your Workspaces; above it each Workspace's
@@ -54,7 +54,6 @@ export default function ManorWelcome({
   moreOpen: boolean;
   onToggleMore: () => void;
 }) {
-  let showMarketplace = false;
   const shownWorkspaces = useMemo(
     () => workspaces.filter((workspace) => workspace.status !== "archived").slice(0, MAX_WORKSPACES),
     [workspaces],
@@ -106,15 +105,27 @@ export default function ManorWelcome({
   const active = crews.length ? beat % crews.length : 0;
   const current = crews[active];
 
+
   // Each chip fills the composer with a sentence the person can finish.
-  const chips = (firstRun
-    ? ["food", "ecommerce", "creator", "local"]
-    : ["progress", "report", "find_workspace"]
-  ).map((key) => ({
-    key,
-    label: t(`component.manor_welcome.chip_${key}`),
-    prompt: t(`component.manor_welcome.prompt_${key}`),
-  }));
+  const chips: { key: string; label: string; prompt: string; business: WelcomeBusiness | null; guessed?: boolean }[] = firstRun
+    ? [
+      ...WELCOME_BUSINESSES.map((key) => ({
+        key,
+        label: t(`component.manor_welcome.chip_${key}`),
+        prompt: t(`component.manor_welcome.prompt_${key}`),
+        business: key,
+      })),
+    ]
+    : ["progress", "report", "find_workspace"].map((key) => ({
+      key,
+      label: t(`component.manor_welcome.chip_${key}`),
+      prompt: t(`component.manor_welcome.prompt_${key}`),
+      business: null,
+    }));
+
+  // The chip a new account picks fills the composer and chooses what the shelf
+  // offers; until then the shelf follows the guess.
+  const [pickedChip, setPickedChip] = useState<string | null>(null);
 
   return (
     <div className="manor-welcome">
@@ -157,20 +168,25 @@ export default function ManorWelcome({
 
       <div className="manor-welcome-chips">
         {chips.map((chip) => (
-          <button key={chip.key} type="button" className="manor-welcome-chip" onClick={() => onPrompt(chip.prompt)}>
+          <button
+            key={chip.key}
+            type="button"
+            className={`manor-welcome-chip${chip.guessed ? " is-guess" : ""}`}
+            aria-pressed={firstRun ? pickedChip === chip.key : undefined}
+            title={chip.guessed ? t("component.manor_welcome.guess_hint") : undefined}
+            onClick={() => {
+              if (firstRun) setPickedChip(chip.key);
+              onPrompt(chip.prompt);
+            }}
+          >
+            {chip.guessed && <IconSparkles size={13} />}
             {chip.label}
           </button>
         ))}
       </div>
 
+
       <div className="manor-welcome-links">
-        {/* The marketplace is a cloud place. */}
-        {showMarketplace && <>
-          <Link to="/workspaces?view=marketplace" className="manor-welcome-link">
-            {t("component.manor_welcome.browse_marketplace")}
-          </Link>
-          <span aria-hidden="true">·</span>
-        </>}
         <button type="button" className="manor-welcome-link" aria-expanded={moreOpen} onClick={onToggleMore}>
           {t(moreOpen ? "component.manor_welcome.less" : "component.manor_welcome.more")}
         </button>

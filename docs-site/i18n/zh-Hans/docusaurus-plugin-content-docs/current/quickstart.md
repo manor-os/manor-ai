@@ -16,7 +16,7 @@ title: 快速开始
 完成本指南后,你将拥有:
 
 - 打开在 `http://localhost:18080` 的 Manor AI Web 应用。
-- 已登录的本地演示账号。
+- 已登录本地实例的账号。
 - 运行中的 API、worker、PostgreSQL、Redis、MinIO 和沙箱服务。
 - 已配置的模型提供商密钥,Agent 可以回答问题。
 
@@ -44,7 +44,7 @@ title: 快速开始
 | 1 | 克隆仓库 | 本地的 `manor-ai` 检出 |
 | 2 | 启动 Docker Compose | 核心容器变为 healthy |
 | 3 | 打开 Web 应用 | `localhost:18080` 的登录页 |
-| 4 | 登录 | 演示账号进入工作区界面 |
+| 4 | 注册并登录 | 进入工作区界面 |
 | 5 | 添加模型密钥 | 聊天或 Agent 能回答简单提示词 |
 
 </div>
@@ -71,11 +71,7 @@ docker compose up --build -d
 http://localhost:18080
 ```
 
-自托管模式默认预置一个本地演示账号:
-
-```text
-demo@manor.local / manor-demo
-```
+选择创建账号，用自己的邮箱和至少 12 个字符的独立密码注册。登录后，创建你的第一个工作区。
 
 ### 4. 配置模型提供商
 

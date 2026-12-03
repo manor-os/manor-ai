@@ -29,7 +29,7 @@ docker compose logs api --tail=100
   失效）。
 - 数据库迁移已完成（它们在 API 启动时运行——在 API 日志中查找
   Alembic 相关行）。
-- 本地演示登录（`demo@manor.local`）所需的种子数据存在。
+- 全新安装后请先注册自己的账号。示例配置的密码策略会拒绝旧演示密码。
 
 ## API 无法连接数据库 {#api-cannot-connect-to-database}
 

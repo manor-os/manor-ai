@@ -42,7 +42,7 @@ Agent 运行时使用的 BYOK 凭据，通过 `/api/v1/api-keys` 或设置界面
 ```bash
 curl -sS http://localhost:18080/api/v1/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"email":"demo@manor.local","password":"manor-demo"}'
+  -d '{"email":"YOUR_REGISTERED_EMAIL","password":"YOUR_PASSWORD"}'
 ```
 
 ## 核心资源 {#core-resources}
@@ -84,7 +84,7 @@ ReDoc。
 TOKEN="$(
   curl -sS http://localhost:18080/api/v1/auth/login \
     -H "Content-Type: application/json" \
-    -d '{"email":"demo@manor.local","password":"manor-demo"}' \
+    -d '{"email":"YOUR_REGISTERED_EMAIL","password":"YOUR_PASSWORD"}' \
     | jq -r .access_token
 )"
 ```

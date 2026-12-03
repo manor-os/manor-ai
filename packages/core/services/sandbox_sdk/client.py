@@ -12,8 +12,7 @@ from __future__ import annotations
 import base64
 
 import httpx
-from typing import Awaitable, Callable, Optional
-
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Optional
 
 from .capabilities import (
     REQUEST_GATES,

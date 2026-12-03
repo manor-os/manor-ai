@@ -16,7 +16,7 @@ about 5-10 minutes after Docker images are available locally.
 By the end of this guide, you should have:
 
 - The Manor AI web app open at `http://localhost:18080`.
-- A local demo account signed in.
+- A signed-in account on your local instance.
 - The API, worker, PostgreSQL, Redis, MinIO, and sandbox services running.
 - A model provider key configured so agents can answer.
 
@@ -44,7 +44,7 @@ Install:
 | 1 | Clone the repository | A local `manor-ai` checkout |
 | 2 | Start Docker Compose | Core containers become healthy |
 | 3 | Open the web app | Login page at `localhost:18080` |
-| 4 | Sign in | Workspace UI loads with the demo account |
+| 4 | Register and sign in | The workspace UI loads |
 | 5 | Add a model key | Chat or agents can run a simple prompt |
 
 </div>
@@ -71,11 +71,8 @@ Open:
 http://localhost:18080
 ```
 
-Self-hosted mode seeds a local demo account by default:
-
-```text
-demo@manor.local / manor-demo
-```
+Choose **Create account** and register with your email and a unique password
+of at least 12 characters. After signing in, create your first workspace.
 
 ### 4. Configure a Model Provider
 

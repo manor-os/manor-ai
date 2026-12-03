@@ -54,6 +54,7 @@ const WorkspaceCollaboration = lazy(() => import("./pages/WorkspaceCollaboration
 const Account = lazy(() => import("./pages/Account"));
 const BrowserSessions = lazy(() => import("./pages/BrowserSessions"));
 const OAuthCallback = lazy(() => import("./pages/OAuthCallback"));
+const SiteAccess = lazy(() => import("./pages/SiteAccess"));
 const IntegrationOAuthDone = lazy(() => import("./pages/IntegrationOAuthDone"));
 const OAuthAuthorize = lazy(() => import("./pages/OAuthAuthorize"));
 const NotFound = lazy(() => import("./pages/NotFound"));

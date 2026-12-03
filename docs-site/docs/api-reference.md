@@ -44,7 +44,7 @@ managed with `/api/v1/api-keys` or the Settings UI.
 ```bash
 curl -sS http://localhost:18080/api/v1/auth/login \
   -H "Content-Type: application/json" \
-  -d '{"email":"demo@manor.local","password":"manor-demo"}'
+  -d '{"email":"YOUR_REGISTERED_EMAIL","password":"YOUR_PASSWORD"}'
 ```
 
 ## Core Resources
@@ -86,7 +86,7 @@ need the exact field-level contract.
 TOKEN="$(
   curl -sS http://localhost:18080/api/v1/auth/login \
     -H "Content-Type: application/json" \
-    -d '{"email":"demo@manor.local","password":"manor-demo"}' \
+    -d '{"email":"YOUR_REGISTERED_EMAIL","password":"YOUR_PASSWORD"}' \
     | jq -r .access_token
 )"
 ```

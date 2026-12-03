@@ -29,7 +29,8 @@ Check:
   it invalidates all sessions).
 - Database migrations completed (they run on API startup — look for Alembic
   lines in the API log).
-- Seed data exists for the local demo login (`demo@manor.local`).
+- On a fresh installation, register your own account first. The example
+  password policy rejects the legacy demo password.
 
 ## API Cannot Connect to Database
 

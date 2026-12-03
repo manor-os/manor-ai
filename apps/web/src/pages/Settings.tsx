@@ -77,6 +77,7 @@ import {
   formatDateOnly, relativeTime,
 } from "../lib/format";
 
+import { userHasPermission } from "../lib/permissions";
 
 /* ═══════════════════════════════════════════════════════════════════
    {t("ui.shared_components")}

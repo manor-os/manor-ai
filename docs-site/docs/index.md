@@ -55,7 +55,7 @@ Allow about 5-10 minutes after Docker images are available locally.
 | Step | Page or command | What you should see | Approx. |
 | --- | --- | --- | --- |
 | 1 | `docker compose up --build -d` | Core containers become healthy | 2-5 min |
-| 2 | `http://localhost:18080` | Login page and seeded demo account | 1 min |
+| 2 | `http://localhost:18080` | Register a local account | 1 min |
 | 3 | Settings | Provider key saved in your deployment | 1-2 min |
 | 4 | Workspace | Tasks, goals, documents, and runtime score | 1 min |
 | 5 | Governance | Sensitive actions require approval before tools run | 1 min |
@@ -79,11 +79,8 @@ Open the local web app:
 http://localhost:18080
 ```
 
-Self-hosted mode seeds a local demo account:
-
-```text
-demo@manor.local / manor-demo
-```
+Choose **Create account** and register with your email and a unique password
+of at least 12 characters. Create your first workspace after signing in.
 
 ### 3. Add a model key
 
@@ -117,7 +114,7 @@ tool runs.
 By the end of the path you should have:
 
 - A browser session at `http://localhost:18080`.
-- A signed-in local demo account.
+- A signed-in account on your local instance.
 - The API, worker, database, cache, object storage, and sandbox services
   running.
 - A workspace with tasks, goals, and governance rules visible.

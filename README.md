@@ -142,11 +142,8 @@ docker compose up --build -d
 
 Open **http://localhost:18080**.
 
-Self-hosted mode seeds a local demo account by default:
-
-```text
-demo@manor.local / manor-demo
-```
+On first launch, choose **Create account** and register with your email and a
+unique password of at least 12 characters.
 
 After signing in, add your model provider keys in Settings. Manor AI is BYOK in
 self-hosted deployments; provider credentials stay in your deployment.
@@ -155,9 +152,9 @@ self-hosted deployments; provider credentials stay in your deployment.
 
 Use the first run to verify the whole system, not just the login page:
 
-1. Start the Docker Compose stack and sign in with the demo account.
+1. Start the Docker Compose stack and sign in with your account.
 2. Add a model provider key in Settings.
-3. Open the seeded workspace and inspect goals, tasks, documents, and rules.
+3. Create your first workspace, then open it to inspect its goals, tasks, documents, and rules.
 4. Create or run a task so an agent uses workspace context and tools.
 5. Trigger a governed action and confirm it pauses for human approval.
 6. Review the resulting task status, evidence, comments, and audit trail.
