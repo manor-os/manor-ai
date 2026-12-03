@@ -118,6 +118,8 @@ class WorkOverdueWatcher:
                 urgency=AttentionUrgency.ACT_TODAY.value,
                 title=f"Overdue: {task.title}",
                 opened_at=task.deadline,
+                # Still late a day, then four days on: reminded, and looked at again.
+                stage=stage_for_age(task.deadline, now, REMINDER_STAGE_HOURS),
                 evidence={
                     "label": task.title, "task_id": task.id,
                     "deadline": task.deadline.isoformat(), "status": str(task.status),
