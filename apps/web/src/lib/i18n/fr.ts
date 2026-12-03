@@ -665,6 +665,7 @@ const fr: Record<string, string> = {
   "page.login.verify_email": "Vérifier l’adresse e-mail",
   "page.login.reset_password": "Réinitialiser le mot de passe",
   "page.login.two_factor_desc": "Votre compte est protégé par l’authentification à deux facteurs.",
+  "page.login.confirm_google_link": "Saisissez votre code Manor pour associer ce compte Google.",
   "page.login.verify_email_desc": "Saisissez le code de vérification envoyé à votre adresse e-mail.",
   "page.login.reset_desc": "Nous enverrons un lien de réinitialisation à votre adresse e-mail.",
   "page.login.sign_in_desc": "Connectez-vous pour gérer vos processus métier.",

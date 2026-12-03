@@ -100,13 +100,13 @@ async def test_user_purge_batch_commits_each_success(monkeypatch):
         )
         for _ in range(3)
     ]
-    purge_calls: list[str] = []
+    purge_calls: list[tuple[str, datetime]] = []
 
     async def fake_list(_db):
         return candidates
 
-    async def fake_purge(_db, user_id):
-        purge_calls.append(user_id)
+    async def fake_purge(_db, user_id, *, expected_deleted_at):
+        purge_calls.append((user_id, expected_deleted_at))
         if user_id == candidates[1].id:
             raise RuntimeError("isolated candidate failure")
         return True
@@ -117,6 +117,6 @@ async def test_user_purge_batch_commits_each_success(monkeypatch):
 
     await _async_purge_users()
 
-    assert purge_calls == [candidate.id for candidate in candidates]
+    assert purge_calls == [(candidate.id, candidate.deleted_at) for candidate in candidates]
     assert fake_db.commits == 2
     assert fake_db.rollbacks == 1
