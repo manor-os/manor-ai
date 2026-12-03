@@ -1237,13 +1237,17 @@ async def list_global_chat_flow_entrypoints(
     user: Any,
     workspace_id: str | None = None,
     require_control: bool = True,
-) -> list[tuple[WorkspaceChatEntrypoint, WorkflowBinding, WorkflowDefinition, Any]]:
+) -> list[tuple[WorkspaceChatEntrypoint, WorkflowBinding, Any, Any]]:
     """Return Workspace-published Flows the current user may invoke from Chat.
 
     Global Chat has no implicit Workspace boundary, so every option carries its
     owning Workspace. Callers with an active Workspace pass ``workspace_id``;
     the query and launch lookup then fail closed to that exact Workspace. Every
     result is also filtered by the same read/control policy used at launch.
+
+    Each row is the entry point, its binding, its Flow (``id``, ``name``,
+    ``description``, ``variables`` and only its entry nodes as ``steps``) and
+    its Workspace (``id`` and ``name``).
     """
     from packages.core.models.workspace import Workspace
     from packages.core.services.workspace_access import (
@@ -1253,8 +1257,15 @@ async def list_global_chat_flow_entrypoints(
 
     if user is None or str(getattr(user, "entity_id", "") or "") != entity_id:
         return []
+    # Only the fields an entry point and its launch read: a Flow's entry nodes
+    # stand in for its step graph, and a Workspace is its id and name, so the
+    # list no longer decodes every Flow's graph and every Workspace's settings.
     query = (
-        select(WorkflowBinding, WorkflowDefinition, Workspace)
+        select(
+            WorkflowBinding, WorkflowDefinition.id, WorkflowDefinition.name,
+            WorkflowDefinition.description, WorkflowDefinition.variables, entry_steps_column(),
+            Workspace.id, Workspace.name,
+        )
         .join(WorkflowDefinition, WorkflowDefinition.id == WorkflowBinding.workflow_id)
         .join(Workspace, Workspace.id == WorkflowBinding.workspace_id)
         .where(
@@ -1269,15 +1280,17 @@ async def list_global_chat_flow_entrypoints(
     )
     if workspace_id:
         query = query.where(WorkflowBinding.workspace_id == workspace_id)
-    rows = (await db.execute(query)).all()
-    candidates = [
-        (entrypoint, binding, workflow, workspace)
-        for binding, workflow, workspace in rows
-        if (entrypoint := normalize_chat_entrypoint(binding, workflow)) is not None
+    rows = [
+        (
+            binding,
+            SimpleNamespace(**dict(zip(("id", "name", "description", "variables", "steps"), flow))),
+            SimpleNamespace(id=space_id, name=space_name),
+        )
+        for binding, *flow, space_id, space_name in (await db.execute(query)).all()
     ]
     # Many Flows share a Workspace: decide each Workspace once, by the same
-    # read and control policy the launch applies.
-    workspace_ids = {str(item[3].id) for item in candidates}
+    # read and control policy the launch applies, before projecting its Flows.
+    workspace_ids = {str(workspace.id) for _binding, _workflow, workspace in rows}
     allowed = await user_readable_workspace_ids(
         db,
         entity_id=entity_id,
@@ -1293,7 +1306,12 @@ async def list_global_chat_flow_entrypoints(
             user_id=user.id,
             role=user.role,
         )
-    visible = [item for item in candidates if str(item[3].id) in allowed]
+    visible = [
+        (entrypoint, binding, workflow, workspace)
+        for binding, workflow, workspace in rows
+        if str(workspace.id) in allowed
+        and (entrypoint := normalize_chat_entrypoint(binding, workflow)) is not None
+    ]
     return sorted(
         visible,
         key=lambda item: (
@@ -1312,7 +1330,7 @@ async def get_global_chat_flow_entrypoint(
     user: Any,
     binding_id: str,
     workspace_id: str | None = None,
-) -> tuple[WorkspaceChatEntrypoint, WorkflowBinding, WorkflowDefinition, Any] | None:
+) -> tuple[WorkspaceChatEntrypoint, WorkflowBinding, Any, Any] | None:
     rows = await list_global_chat_flow_entrypoints(
         db,
         entity_id=entity_id,
