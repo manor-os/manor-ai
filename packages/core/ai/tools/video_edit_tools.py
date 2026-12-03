@@ -22,6 +22,7 @@ import re
 import shlex
 import shutil
 import time
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,7 @@ from packages.core.ai.runtime.video_edit_sessions import (
     assert_video_edit_session_owner,
     close_video_edit_session,
     load_closed_video_edit_session,
-    load_owner_video_edit_session,
+    load_current_video_edit_session,
     make_current_video_edit_session,
     load_video_edit_session,
     new_video_edit_session,
@@ -42,6 +43,8 @@ from packages.core.ai.runtime.video_edit_sessions import (
     save_video_edit_session,
     video_edit_owner_key,
     video_edit_session_events,
+    video_edit_session_slot,
+    video_edit_slot_key,
 )
 from packages.core.ai.runtime.tool_context import runtime_tool_call_context_from_kwargs
 from packages.core.ai.runtime.tool_error_contract import tool_error_payload
@@ -102,8 +105,9 @@ _restart_retry_sleep = asyncio.sleep
 
 _SANDBOX_PIDS_LIMIT = 512
 # The warm-registry sub-scope of the authoring session: one dedicated session
-# container per owner (the user; entity × task for a user-less run), apart from
-# the owner's general sandbox.
+# container per session slot (the user's chat work; each workflow run or task
+# of the user, as ``video-edit:<work key>``; entity × task for a user-less
+# run), apart from the owner's general sandbox.
 VIDEO_SESSION_REUSE_SCOPE = "video-edit"
 _VIDEO_RUNTIME_SKILL = "video-edit-runtime"
 _VIDEO_SANDBOX_ENV = {
@@ -214,6 +218,58 @@ def _video_owner_key(context: Any) -> str:
     )
 
 
+def _video_work_key(context: Any) -> str:
+    """The run a user's session slot belongs to: its workflow run, else its task.
+
+    A user's chat work, in any of their conversations, shares one session.
+    Each workflow run (every step of it, tool or agent) or standalone task the
+    user runs gets its own, so two runs at the same time never replace each
+    other's session or container. A user-less caller is owned per run already.
+    """
+
+    from packages.core.ai.runtime.sandbox import runtime_task_binding_key, runtime_workflow_binding_key
+
+    if not str(getattr(context, "user_id", None) or "").strip():
+        return ""
+    workflow_run_id = str(getattr(context, "workflow_run_id", None) or "").strip()
+    if workflow_run_id:
+        return runtime_workflow_binding_key(workflow_run_id)
+    task_id = str(getattr(context, "task_id", None) or "").strip()
+    return runtime_task_binding_key(task_id) if task_id else ""
+
+
+@dataclass(frozen=True)
+class _VideoSessionSlot:
+    """Where an authoring session's container lives: one container per slot.
+
+    ``binding_key`` is the sandbox binding key the session was started under
+    and ``work_key`` its run (``_video_work_key``). A session started by one
+    run and touched by another (by its id, as its owner may) is recovered,
+    released and replaced in its own slot, never in the caller's.
+    """
+
+    binding_key: str
+    work_key: str = ""
+
+    @property
+    def reuse_scope(self) -> str:
+        return f"{VIDEO_SESSION_REUSE_SCOPE}:{self.work_key}" if self.work_key else VIDEO_SESSION_REUSE_SCOPE
+
+
+def _caller_video_slot(context: Any) -> _VideoSessionSlot:
+    return _VideoSessionSlot(binding_key=_video_binding_key(context), work_key=_video_work_key(context))
+
+
+def _recorded_video_slot(state: dict[str, Any]) -> _VideoSessionSlot:
+    return _VideoSessionSlot(
+        binding_key=str(state.get("conversation_id") or ""), work_key=str(state.get("work_key") or ""),
+    )
+
+
+def _video_slot_key(context: Any) -> str:
+    return video_edit_slot_key(_video_owner_key(context), _video_work_key(context))
+
+
 def _video_exec_queue(context: Any) -> dict[str, Any]:
     """Fair-queue parameters of a command in a Video Edit container.
 
@@ -229,23 +285,29 @@ def _video_exec_queue(context: Any) -> dict[str, Any]:
     return sandbox_exec_queue_params(work_area=work_area or None, skill=_VIDEO_RUNTIME_SKILL)
 
 
-def _video_sandbox_scope(context: Any) -> tuple[Any, str]:
+def _video_sandbox_scope(context: Any, slot: _VideoSessionSlot | None = None) -> tuple[Any, str]:
     """The owner and binding key every Video Edit container is admitted under.
 
     The caller's sandbox scope (``primary_sandbox_scope_for``, the one
     resolver every sandbox consumer shares): per user for human work -- the
-    authoring session is the user's dedicated ``user:video-edit`` role
-    container, whichever conversation or agent admits it -- and per task or
-    workflow run (in its workspace) for user-less work. Conversation and agent
-    are attribution only.
+    authoring session is a dedicated ``user:video-edit`` role container of
+    the user's, one per session slot -- and per task or workflow run (in its
+    workspace) for user-less work. Conversation and agent are attribution
+    only. ``slot`` names an existing session's binding key, so a session is
+    recovered and released where it was started.
     """
 
-    from packages.core.ai.runtime.sandbox import primary_sandbox_scope_for
+    from packages.core.ai.runtime.sandbox import primary_sandbox_scope_for, runtime_sandbox_scope
     from packages.core.services.sandbox_session_service import SandboxOwner
 
     scope = primary_sandbox_scope_for(context)
     if scope is None or not _video_owner_key(context):
         raise PermissionError("Video Edit sandboxes need an entity and a user (or, user-less, a task run).")
+    if slot is not None and slot.binding_key and slot.binding_key != scope.binding_key:
+        scope = runtime_sandbox_scope(
+            entity_id=scope.entity_id, user_id=scope.user_id,
+            binding_key=slot.binding_key, workspace_id=scope.workspace_id,
+        )
     owner = SandboxOwner(entity_id=scope.entity_id, user_id=scope.user_id, workspace_id=scope.workspace_id)
     return owner, scope.binding_key
 
@@ -257,15 +319,22 @@ def _video_sandbox_identity(
     purpose: str,
     pool: str | None = None,
     config_overrides: dict[str, Any] | None = None,
+    slot: _VideoSessionSlot | None = None,
 ):
-    """The owner, bundle and binding of one Video Edit container."""
+    """The owner, bundle and binding of one Video Edit container.
+
+    An authoring session's container is admitted in its slot: the caller's
+    for a new session, the recorded one (``_recorded_video_slot``) for an
+    existing session.
+    """
 
     from packages.core.services.sandbox_session_service import (
         SandboxBinding,
         SandboxBundle,
     )
 
-    owner, scope_key = _video_sandbox_scope(context)
+    slot = slot or _caller_video_slot(context)
+    owner, scope_key = _video_sandbox_scope(context, slot)
     bundle = SandboxBundle(
         skill_name=_VIDEO_RUNTIME_SKILL,
         files=_video_sandbox_bundle(),
@@ -273,7 +342,7 @@ def _video_sandbox_identity(
         source="builtin",
         config=_video_sandbox_config(config_overrides),
         auto_install=False,
-        reuse_scope=VIDEO_SESSION_REUSE_SCOPE if purpose == "video-session" else None,
+        reuse_scope=slot.reuse_scope if purpose == "video-session" else None,
         lifetime=lifetime,
         purpose=purpose,
         # The image's baked copy when the runner holds this version; the
@@ -309,14 +378,15 @@ async def _admit_video_sandbox(
     session: bool,
     pool: str | None = None,
     config_overrides: dict[str, Any] | None = None,
+    slot: _VideoSessionSlot | None = None,
 ) -> Any:
     """Admit a Video Edit container through the sandbox session service.
 
-    ``session`` admits the authoring session (SESSION: replaces whatever this
-    scope registered before); otherwise a ONE_SHOT render container the
-    caller discards. Raises ``VideoSandboxParked`` when the durable run was
-    parked on a reservation and ``VideoEditRuntimeUnavailable`` for any
-    refusal.
+    ``session`` admits the authoring session (SESSION: replaces whatever its
+    slot registered before, never another slot's); otherwise a ONE_SHOT
+    render container the caller discards. Raises ``VideoSandboxParked`` when
+    the durable run was parked on a reservation and
+    ``VideoEditRuntimeUnavailable`` for any refusal.
     """
 
     from packages.core.services.sandbox_session_service import (
@@ -332,6 +402,7 @@ async def _admit_video_sandbox(
         purpose="video-session" if session else "video-render",
         pool=pool,
         config_overrides=config_overrides,
+        slot=slot,
     )
     for attempt in range(2):
         admitted = await admit_sandbox(owner=owner, bundle=bundle, binding=binding)
@@ -385,8 +456,10 @@ async def _granted_render_workers(admitted: Any, client: Any, cpu_ceiling: float
     return _render_workers_for(_video_sandbox_cpus(container_config, health, cpu_ceiling))
 
 
-async def _discard_video_session_sandbox(context: Any, sandbox_id: str) -> str:
-    """Destroy an authoring session container this caller owns."""
+async def _discard_video_session_sandbox(
+    context: Any, sandbox_id: str, slot: _VideoSessionSlot | None = None,
+) -> str:
+    """Destroy an authoring session container this caller owns, in its slot."""
 
     from packages.core.services.sandbox_session_service import (
         SandboxLifetime,
@@ -396,7 +469,7 @@ async def _discard_video_session_sandbox(context: Any, sandbox_id: str) -> str:
     if not sandbox_id:
         return "destroy_failed"
     owner, bundle, binding = _video_sandbox_identity(
-        context, lifetime=SandboxLifetime.SESSION, purpose="video-session",
+        context, lifetime=SandboxLifetime.SESSION, purpose="video-session", slot=slot,
     )
     return await discard_session_sandbox(owner=owner, bundle=bundle, binding=binding, sandbox_id=sandbox_id)
 
@@ -1451,11 +1524,14 @@ async def _upload_sandbox_sources(
     await asyncio.gather(*(_upload(source) for source in source_files))
 
 
-async def _create_video_session_sandbox(project_dir: Path, context: Any) -> tuple[str, dict[str, Any]]:
-    """Admit the scope's long-lived, network-isolated video Sandbox and seed its source.
+async def _create_video_session_sandbox(
+    project_dir: Path, context: Any, slot: _VideoSessionSlot | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Admit the slot's long-lived, network-isolated video Sandbox and seed its source.
 
-    Admission goes through the sandbox session service as a SESSION: it
-    replaces (destroys) the container this scope registered before, waits for
+    ``slot`` defaults to the caller's (a new session); a recovery passes the
+    session's own. Admission goes through the sandbox session service as a
+    SESSION: it replaces (destroys) the container this slot registered before, waits for
     capacity the way the caller's runtime does (parks a durable run, waits in
     a task worker, allocates inline from a skill's tool loop) and records the
     container's runner and run like every other sandbox.
@@ -1468,20 +1544,23 @@ async def _create_video_session_sandbox(project_dir: Path, context: Any) -> tupl
 
     return await _retry_sandbox_restart(
         "Starting the Video Edit sandbox session",
-        lambda: _create_video_session_sandbox_once(project_dir, context),
+        lambda: _create_video_session_sandbox_once(project_dir, context, slot),
         lost_sandbox_is_transient=True,
         retry_in_process=_admission_retries_in_process(context),
     )
 
 
-async def _create_video_session_sandbox_once(project_dir: Path, context: Any) -> tuple[str, dict[str, Any]]:
+async def _create_video_session_sandbox_once(
+    project_dir: Path, context: Any, slot: _VideoSessionSlot | None = None,
+) -> tuple[str, dict[str, Any]]:
     source_files = _project_source_files(project_dir) if project_dir.is_dir() else []
     source_bytes = sum(path.stat().st_size for path in source_files)
     if source_bytes > _MAX_SANDBOX_PROJECT_BYTES:
         raise ValueError("Video source project exceeds the 1.5 GB sandbox limit")
 
+    slot = slot or _caller_video_slot(context)
     started_at = time.perf_counter()
-    admitted = await _admit_video_sandbox(context, session=True)
+    admitted = await _admit_video_sandbox(context, session=True, slot=slot)
     sandbox_id = admitted.sandbox_id
     created_at = time.perf_counter()
     client = None
@@ -1525,7 +1604,7 @@ async def _create_video_session_sandbox_once(project_dir: Path, context: Any) ->
         }
     except BaseException as exc:
         # Nothing references a session that never finished starting.
-        await _discard_video_session_sandbox(context, sandbox_id)
+        await _discard_video_session_sandbox(context, sandbox_id, slot)
         if isinstance(exc, (ValueError, VideoEditRuntimeUnavailable)) or not isinstance(exc, Exception):
             raise
         raise VideoEditRuntimeUnavailable(f"Video editing sandbox could not start: {exc}") from exc
@@ -1552,15 +1631,15 @@ async def _release_video_session_sandbox(state: dict[str, Any], context: Any) ->
     """Free the authoring sandbox; _ensure_video_session_sandbox recreates it.
 
     Discarded through the session service like every Video Edit container, so
-    the scope's registry no longer names it and the next session operation
-    rebuilds it from durable source.
+    the session slot's registry no longer names it and the next session
+    operation rebuilds it from durable source.
     """
 
     sandbox_id = str(state.get("sandbox_id") or "")
     if not sandbox_id:
         return
     try:
-        outcome = await _discard_video_session_sandbox(context, sandbox_id)
+        outcome = await _discard_video_session_sandbox(context, sandbox_id, _recorded_video_slot(state))
     except Exception:
         logger.info("video session sandbox %s release failed", sandbox_id, exc_info=True)
         return
@@ -1637,18 +1716,20 @@ async def _ensure_video_session_sandbox_once(
         finally:
             await client.close()
 
-    # The recorded container is gone or unusable. Only the owner's current
+    # The recorded container is gone or unusable. Only its slot's current
     # session may be rebuilt: an older record (replaced by a later start)
-    # would otherwise take the owner's one session container back.
-    current = await current_video_edit_session_id(str(state.get("owner_key") or ""))
+    # would otherwise take the slot's one session container back. The
+    # rebuild stays in the session's own slot, whoever touched it.
+    current = await current_video_edit_session_id(video_edit_session_slot(state))
     if current and current != str(state.get("session_id") or ""):
         raise ValueError(
             "This Video Edit session was replaced by a newer session of the same owner; "
             "continue in that session or call start again."
         )
     # Destroy what is left of it and start a replacement from the durable source.
-    await _discard_video_session_sandbox(context, sandbox_id)
-    replacement_id, metrics = await _create_video_session_sandbox(project_dir, context)
+    slot = _recorded_video_slot(state)
+    await _discard_video_session_sandbox(context, sandbox_id, slot)
+    replacement_id, metrics = await _create_video_session_sandbox(project_dir, context, slot)
     state["sandbox_id"] = replacement_id
     append_video_edit_session_event(
         state,
@@ -2275,6 +2356,7 @@ async def _start_video_session(
         workspace_id=context.workspace_id,
         project_path=project_rel,
         legacy_external_authoring=legacy_external_authoring,
+        work_key=_video_work_key(context),
     )
     append_video_edit_session_event(
         state,
@@ -2313,14 +2395,16 @@ async def _start_video_session(
 
 
 async def _retire_previous_video_session(context: Any, *, entity_id: str, entity_root: Path) -> None:
-    """``start`` replaces the owner's current session, wherever it was started.
+    """``start`` replaces the current session of the caller's slot.
 
+    A user's chat start replaces their chat session from any conversation; a
+    workflow run's or task's start replaces only that run's own session.
     Its editable source is synchronized first (best effort: ``write_files``
     already wrote every file to Manor), then its container is destroyed and
     the record dropped, so a restart never leaves the old container running.
     """
 
-    previous = await load_owner_video_edit_session(_video_owner_key(context))
+    previous = await load_current_video_edit_session(_video_slot_key(context))
     if previous is None:
         return
     try:
@@ -2341,7 +2425,7 @@ async def _retire_previous_video_session(context: Any, *, entity_id: str, entity
             )
     except Exception:  # noqa: BLE001 - the container may already be gone
         pass
-    await _discard_video_session_sandbox(context, sandbox_id)
+    await _discard_video_session_sandbox(context, sandbox_id, _recorded_video_slot(previous))
     await close_video_edit_session(previous)
 
 
@@ -2354,7 +2438,7 @@ async def _resolve_owned_video_session(
 ) -> dict[str, Any]:
     state = await load_video_edit_session(session_id)
     if state is None and not session_id:
-        state = await load_owner_video_edit_session(_video_owner_key(context))
+        state = await load_current_video_edit_session(_video_slot_key(context))
     if state is None:
         raise ValueError("Video Edit session not found or expired; call start again")
     assert_video_edit_session_owner(
@@ -3714,6 +3798,7 @@ async def _video_edit_handler(
                 workspace_id=context.workspace_id,
                 project_path=project_rel,
                 legacy_external_authoring=True,
+                work_key=_video_work_key(context),
             )
             append_video_edit_session_event(
                 session_state,
@@ -3898,7 +3983,9 @@ async def _video_edit_handler(
                 context=context,
             )
             with _tracked_write(_session_sandbox_target(session_state)):
-                closed = await _discard_video_session_sandbox(context, str(session_state["sandbox_id"]))
+                closed = await _discard_video_session_sandbox(
+                    context, str(session_state["sandbox_id"]), _recorded_video_slot(session_state),
+                )
             if closed != "destroyed":
                 return _json_error(
                     "The Video Edit session was synchronized, but its Sandbox could not be "

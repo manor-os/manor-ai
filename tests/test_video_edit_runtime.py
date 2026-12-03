@@ -1061,6 +1061,87 @@ async def test_a_replaced_video_session_never_takes_the_owners_container_back(tm
 
 
 @pytest.mark.asyncio
+async def test_concurrent_runs_of_one_user_keep_their_own_video_sessions(tmp_path: Path, monkeypatch, local_runner):
+    """Two runs of one user start Video Edit at the same time (seen live: two
+    Product Video revisions, where the second start destroyed the first run's
+    sandbox). Each run keeps its own session and container; a restart inside
+    a run replaces only that run's; a run that touches another run's session
+    rebuilds it in that run's slot; the user's chat session is its own slot."""
+
+    from packages.core.ai.tools import video_edit_tools
+    from packages.core.services import entity_fs
+
+    dead_containers: set[str] = set()
+    local_runner.exec_handler = _video_runtime_exec(dead_containers, {"probe": 0})
+    monkeypatch.setattr(entity_fs, "assert_entity_filesystem_ready", lambda: str(tmp_path))
+    monkeypatch.setattr(entity_fs, "get_entity_root", lambda _entity_id: str(tmp_path))
+
+    def fake_atomic_write(entity_id, rel_path, data, **kwargs):
+        target = tmp_path / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+        return str(target)
+
+    monkeypatch.setattr(entity_fs, "write_entity_file_atomic", fake_atomic_write)
+    runs = {"a": {"_workflow_run_id_from_context": "01RUNA00000000000000000000"},
+            "b": {"_workflow_run_id_from_context": "01RUNB00000000000000000000"},
+            "task": {"task_id": "01TASK00000000000000000000"}, "chat": {}}
+
+    async def call(run, **arguments):
+        # Both workflow runs report from the same Workspace conversation.
+        return json.loads(await video_edit_tools._video_edit_handler(
+            entity_id="entity-1", user_id="user-1", conversation_id="conversation-workspace",
+            **runs[run], **arguments,
+        ))
+
+    def newest() -> str:
+        return local_runner.created[-1]["sandbox_id"]
+
+    run_a = await call("a", operation="start", project_path="Videos/revision-a")
+    container_a = newest()
+    run_b = await call("b", operation="start", project_path="Videos/revision-b")
+    container_b = newest()
+    task = await call("task", operation="start", project_path="Videos/task")
+    container_task = newest()
+    assert local_runner.live() == {container_a, container_b, container_task}
+
+    for run, started in (("a", run_a), ("b", run_b), ("task", task)):
+        written = await call(run, operation="write_files", session_id=started["session_id"],
+                             files={"BRIEF.md": f"# {run}"})
+        assert written["status"] == "source_updated"
+        # Without a session id each run finds its own session, not the other's.
+        status = await call(run, operation="status", after_event_seq=0)
+        assert status["session_id"] == started["session_id"] and status["recovered"] is False
+    assert len(local_runner.created) == 3
+
+    # A restart inside run A replaces run A's session only.
+    restarted = await call("a", operation="start", project_path="Videos/revision-a")
+    container_a2 = newest()
+    assert local_runner.live() == {container_a2, container_b, container_task}
+    stale = await call("a", operation="status", session_id=run_a["session_id"])
+    assert "call start again" in stale["message"]
+    assert local_runner.live() == {container_a2, container_b, container_task}
+
+    # Run B touches run A's session after its container died: the rebuild
+    # stays in run A's slot and run B's container is untouched.
+    dead_containers.add(container_a2)
+    recovered = await call("b", operation="status", session_id=restarted["session_id"])
+    assert recovered["recovered"] is True
+    container_a3 = newest()
+    assert local_runner.live() == {container_a3, container_b, container_task}
+    assert (await call("b", operation="status", session_id=run_b["session_id"]))["recovered"] is False
+    assert (await call("a", operation="status", after_event_seq=0))["session_id"] == restarted["session_id"]
+
+    # The user's chat session is a slot of its own beside the runs.
+    chat = await call("chat", operation="start", project_path="Videos/chat")
+    assert local_runner.live() == {container_a3, container_b, container_task, newest()}
+
+    for run, started in (("a", restarted), ("b", run_b), ("task", task), ("chat", chat)):
+        assert (await call(run, operation="close", session_id=started["session_id"]))["status"] == "closed"
+    assert local_runner.live() == set()
+
+
+@pytest.mark.asyncio
 async def test_video_edit_start_retries_only_container_loss_during_initial_injection(
     tmp_path: Path, local_runner,
 ):
@@ -1446,9 +1527,11 @@ def test_no_effect_reference_rejections_come_only_from_the_read_only_preflight()
 
 def test_video_containers_are_admitted_in_the_callers_per_user_sandbox_scope() -> None:
     """Video Edit uses the one per-user scope resolver (sandbox-user-conversation):
-    a human user's authoring session is their dedicated ``user:video-edit``
-    role container in every conversation; a group room run and user-less work
-    keep containers of their own scope; a render is never registered."""
+    a human user's chat authoring session is their dedicated ``user:video-edit``
+    role container in every conversation, and each workflow run or task of the
+    user gets a ``user:video-edit:<run>`` role container of its own; a group
+    room run and user-less work keep containers of their own scope; a render
+    is never registered."""
 
     from packages.core.ai.runtime.sandbox import runtime_room_binding_key
     from packages.core.ai.tools.video_edit_tools import _video_sandbox_identity
@@ -1489,7 +1572,8 @@ def test_video_containers_are_admitted_in_the_callers_per_user_sandbox_scope() -
         assert workflow.conversation_id is None and workflow.task_id is None
         assert owner.user_id == (user_id or "")
         if user_id:
-            assert scope == (True, "user:video-edit")
+            # The user's run has its own session container beside their chat one.
+            assert scope == (True, f"user:video-edit%3A{workflow.sandbox_binding_key}")
         else:
             assert owner.workspace_id == "ws-9"
             assert scope == (True, f"conversation:{workflow.sandbox_binding_key}:video-edit")
@@ -1574,21 +1658,23 @@ async def test_render_releases_the_authoring_sandbox_before_its_own(tmp_path, mo
 
 @pytest.mark.asyncio
 async def test_releasing_the_authoring_sandbox_discards_it_through_the_session_service(monkeypatch):
-    """The release is the scope's own discard (registry entry and container),
-    never a direct client: the next session operation rebuilds it."""
+    """The release is the session slot's own discard (registry entry and
+    container), never a direct client: the next session operation rebuilds it.
+    The slot is the session's, whichever run releases it."""
     from packages.core.ai.tools import video_edit_tools
 
     discarded = []
 
-    async def discard(context, sandbox_id):
-        discarded.append((context.user_id, sandbox_id))
+    async def discard(context, sandbox_id, slot):
+        discarded.append((context.user_id, sandbox_id, slot.reuse_scope))
         return "destroyed"
 
     monkeypatch.setattr(video_edit_tools, "_discard_video_session_sandbox", discard)
-    context = SimpleNamespace(user_id="user-1")
-    await video_edit_tools._release_video_session_sandbox({"sandbox_id": "authoring"}, context)
+    context = SimpleNamespace(user_id="user-1", workflow_run_id="01OTHERRUN000000000000000A")
+    state = {"sandbox_id": "authoring", "conversation_id": "IRUN-A", "work_key": "IRUN-A"}
+    await video_edit_tools._release_video_session_sandbox(state, context)
     await video_edit_tools._release_video_session_sandbox({"sandbox_id": ""}, context)
-    assert discarded == [("user-1", "authoring")]
+    assert discarded == [("user-1", "authoring", "video-edit:IRUN-A")]
 
 
 def test_render_uploads_only_the_assets_the_page_names(tmp_path):
