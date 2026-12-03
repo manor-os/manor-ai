@@ -906,6 +906,24 @@ async def test_document_query_combines_plural_and_range_filters_before_paginatio
     assert total == 2
     assert [row.name for row in rows] == ["Quarterly report.pdf"]
 
+    # Several search terms match a document that contains any one of them.
+    rows, total = await list_documents(
+        db_session,
+        entity_id,
+        name_search=["EXPORT", "oversized", ""],
+        workspace_ids=[workspace_a, workspace_b],
+    )
+    assert total == 2
+    assert {row.name for row in rows} == {"Quarterly export.csv", "Quarterly oversized.pdf"}
+
+    # ``name_only`` leaves out what only the paths, types or metadata contain.
+    rows, total = await list_documents(db_session, entity_id, name_search=[workspace_b])
+    assert {row.name for row in rows} == {"Quarterly export.csv"}
+    rows, total = await list_documents(db_session, entity_id, name_search=[workspace_b, "agent"], name_only=True)
+    assert (rows, total) == ([], 0)
+    rows, _ = await list_documents(db_session, entity_id, name_search=["EXPORT"], name_only=True)
+    assert [row.name for row in rows] == ["Quarterly export.csv"]
+
     with pytest.raises(ValueError, match="file_size_min"):
         await list_documents(
             db_session,

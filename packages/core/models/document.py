@@ -49,6 +49,9 @@ class Document(Base, TimestampMixin):
         Index("ix_documents_browse_date", "entity_id", "is_trashed", "created_at", "id"),
         Index("ix_documents_browse_folder_date", "entity_id", "folder_id", "is_trashed", "created_at", "id"),
         Index("ix_documents_name", "entity_id", "name"),
+        # Name searches that match file names alone (20261119_02).
+        Index("ix_documents_name_trgm", "name", postgresql_using="gin",
+              postgresql_ops={"name": "gin_trgm_ops"}),
         Index("ix_documents_fs_path", "fs_path"),
         Index(
             "uq_documents_upload_idempotency",
