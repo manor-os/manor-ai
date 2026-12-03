@@ -6,6 +6,8 @@ one-time consumption and terminal-state tests through the unified policy API.
 
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 
 import pytest
@@ -322,10 +324,29 @@ async def test_chat_approve_once_grants_consumes_then_reasks(db_session, monkeyp
     assert third_payload["approval_token"] != token
 
 
+_PDF_BASE64 = base64.b64encode(b"%PDF" * 1500).decode()
+_LONG_BODY = "Please review the attached candidate profile. " * 100
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("body", "attachments", "listed"), [
+    ("Please review.", [{"filename": "candidate.txt", "data_base64": "YQ=="}], ["- candidate.txt (1 B)"]),
+    (
+        "Please review.",
+        [
+            {"filename": "candidate.pdf", "content_type": "application/pdf", "data_base64": _PDF_BASE64},
+            {"document_id": "document-1"},
+        ],
+        ["- candidate.pdf (application/pdf, 5.9 KB)", "- Workspace document document-1"],
+    ),
+    (_LONG_BODY, [{"document_id": "document-1"}], ["- Workspace document document-1"]),
+], ids=["small-inline", "large-inline-and-document", "long-body"])
 async def test_chat_approval_resumes_exact_typed_arguments_without_model_rewrite(
     db_session,
     monkeypatch,
+    body,
+    attachments,
+    listed,
 ):
     monkeypatch.setattr(database, "async_session", lambda: _SessionContext(db_session))
     from packages.core.ai.runtime.approval_service import resolve_runtime_approval_turn
@@ -334,12 +355,25 @@ async def test_chat_approval_resumes_exact_typed_arguments_without_model_rewrite
     args = {
         "to": "reviewer@example.test",
         "subject": "Candidate",
-        "body": "Please review.",
-        "attachments": [{"filename": "candidate.txt", "data_base64": "YQ=="}],
+        "body": body,
+        "attachments": attachments,
     }
     blocked = json.loads(
         await _guard(ids, dict(args), name="mcp__email__send_email") or "{}"
     )
+    # The reviewer sees the body (or its start) and every file by name, type
+    # and size, never its bytes.
+    card = blocked["hitl"]
+    shown, _, files = card["content"].partition("\n\nAttachments:\n")
+    assert shown.startswith("Please review")
+    assert body.startswith(shown.removesuffix("…"))
+    assert files == "\n".join(listed)
+    assert card["args_preview"]["to"] == "reviewer@example.test"
+    assert "data_base64" not in json.dumps(card["args_preview"])
+    assert len(card["args_preview"]["attachments"]) == len(attachments)
+    # A summarised preview is never stored as replayable arguments.
+    stored = (await db_session.get(HitlRequest, blocked["approval_token"])).context
+    assert stored["retry_args"] in (None, args)
 
     resolution = await resolve_runtime_approval_turn(
         db_session,
@@ -355,10 +389,104 @@ async def test_chat_approval_resumes_exact_typed_arguments_without_model_rewrite
     forced = resolution.runtime_metadata["forced_tool_calls"]
     assert len(forced) == 1
     assert forced[0]["name"] == "mcp__email__send_email"
-    assert forced[0]["arguments"]["attachments"] == [
-        {"filename": "candidate.txt", "data_base64": "YQ=="}
-    ]
+    assert forced[0]["arguments"]["attachments"] == attachments
+    assert forced[0]["arguments"]["body"] == body
     assert forced[0]["arguments"]["approval_token"] == blocked["approval_token"]
+
+
+class _MemoryObjectStore:
+    def __init__(self):
+        self.objects: dict[str, bytes] = {}
+        self.written: dict[str, object] = {}
+
+    async def get(self, key):
+        return self.objects.get(key)
+
+    async def put(self, key, data):
+        from datetime import datetime, timezone
+
+        self.objects[key] = data
+        self.written[key] = datetime.now(timezone.utc)
+
+    async def delete(self, key):
+        self.objects.pop(key, None)
+
+    async def list(self, prefix):
+        return sorted(key for key in self.objects if key.startswith(prefix))
+
+    async def list_folders(self, prefix):
+        return sorted({prefix + key[len(prefix):].split("/", 1)[0] + "/" for key in self.objects if key.startswith(prefix)})
+
+    async def last_written(self, prefix):
+        return max((when for key, when in self.written.items() if key.startswith(prefix)), default=None)
+
+
+@pytest.mark.asyncio
+async def test_large_attachment_approval_holds_bytes_outside_the_row_and_replays_them_exactly(
+    db_session,
+    monkeypatch,
+):
+    # Catches: a large inline attachment refused as too large to approve, its
+    # bytes copied into the request row or the replayed call, or the approved
+    # retry running without the exact bytes the reviewer approved.
+    monkeypatch.setattr(database, "async_session", lambda: _SessionContext(db_session))
+    from packages.core.ai.runtime import approval_blobs
+    from packages.core.ai.runtime.approval_service import resolve_runtime_approval_turn
+    from packages.core.services import object_store
+
+    store = _MemoryObjectStore()
+    monkeypatch.setattr(object_store, "patient_object_store", lambda: store)
+    ids = await _fixture(db_session, hitl_capability="external.email")
+    data = base64.b64encode(bytes(range(256)) * 480).decode()  # 120 KB, past the 64,000-char row limit
+    attachments = [
+        {"filename": "deck.pdf", "content_type": "application/pdf", "data_base64": data},
+        {"document_id": "document-1"},
+    ]
+    args = {"to": "reviewer@example.test", "subject": "Deck", "body": "Attached.", "attachments": attachments}
+
+    blocked = json.loads(await _guard(ids, json.loads(json.dumps(args)), name="mcp__email__send_email") or "{}")
+
+    assert blocked.get("error") == "approval_required", blocked
+    assert "deck.pdf (application/pdf, 120.0 KB)" in blocked["hitl"]["content"]
+    request = await db_session.get(HitlRequest, blocked["approval_token"])
+    assert data not in json.dumps(request.context)
+    assert list(store.objects) == [f"approval-blobs/{ids['entity_id']}/{hashlib.sha256(data.encode()).hexdigest()}"]
+    assert data.encode() not in next(iter(store.objects.values()))  # sealed, not stored in the clear
+
+    resolution = await resolve_runtime_approval_turn(
+        db_session, conversation_id=ids["conversation_id"], entity_id=ids["entity_id"],
+        user_id=ids["user_id"], hitl_id=blocked["approval_token"], action="approve",
+    )
+    forced = resolution.runtime_metadata["forced_tool_calls"][0]["arguments"]
+    assert data not in json.dumps(forced)  # the transcript replays a marker, not the bytes
+
+    # Another tool, or a marker this approval does not hold, gets nothing back,
+    # and the runtime refuses that call before it reaches any provider.
+    with pytest.raises(approval_blobs.ApprovalBlobUnavailable):
+        await approval_blobs.rehydrate_for_token(
+            db_session, dict(forced), entity_id=ids["entity_id"], tool_name="mcp__gmail__send_message",
+        )
+    from packages.core.ai.runtime.tool_execution import runtime_prepare_tool_execution
+
+    prepared = await runtime_prepare_tool_execution(
+        tool_name="mcp__gmail__send_message", arguments=dict(forced),
+        entity_id=ids["entity_id"], user_id=ids["user_id"], conversation_id=ids["conversation_id"],
+    )
+    assert json.loads(prepared.blocked_result)["error"] == "approval_file_data_unavailable"
+    restored = await approval_blobs.rehydrate_for_token(
+        db_session, dict(forced), entity_id=ids["entity_id"], tool_name="mcp__email__send_email",
+    )
+    assert restored["attachments"] == attachments
+    assert await _guard(ids, restored, name="mcp__email__send_email") is None  # the exact approved call runs
+
+    # Spent, the request no longer names the bytes; once old enough they go.
+    from datetime import datetime, timedelta, timezone
+
+    assert (await db_session.get(HitlRequest, blocked["approval_token"])).status == "consumed"
+    assert await approval_blobs.sweep_unreferenced(db_session) == 0  # still within the grace period
+    store.written = {key: datetime.now(timezone.utc) - timedelta(hours=2) for key in store.written}
+    assert await approval_blobs.sweep_unreferenced(db_session) == 1
+    assert store.objects == {}
 
 
 @pytest.mark.asyncio
