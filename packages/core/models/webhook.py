@@ -23,6 +23,10 @@ class WebhookEndpoint(Base, TimestampMixin):
     url: Mapped[str] = mapped_column(String(1000), nullable=False)
     secret: Mapped[Optional[str]] = mapped_column(String(255))
     events: Mapped[list] = mapped_column(ARRAY(String), server_default="{}")
+    workspace_ids: Mapped[list] = mapped_column(
+        ARRAY(String(26)), nullable=False, default=list, server_default="{}",
+    )
+    """Workspaces this endpoint hears from; empty means every Workspace (and entity-level events)."""
     headers: Mapped[dict] = mapped_column(JSONB, server_default="{}")
     enabled: Mapped[bool] = mapped_column(Boolean, default=True, server_default="true")
     description: Mapped[Optional[str]] = mapped_column(String(500))

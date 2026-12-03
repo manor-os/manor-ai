@@ -71,6 +71,14 @@ class CreditUsageLog(Base):
             "ix_credit_usage_task", "task_id",
             postgresql_where=text("task_id IS NOT NULL"),
         ),
+        Index(
+            "ix_credit_usage_run_step", "workflow_run_id", "step_id",
+            postgresql_where=text("workflow_run_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_credit_usage_test_run", "test_run_id",
+            postgresql_where=text("test_run_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(26), primary_key=True, default=generate_ulid)
@@ -85,6 +93,12 @@ class CreditUsageLog(Base):
     """The media job (video) this row bills; reconciles with the job's generation id."""
     task_id: Mapped[Optional[str]] = mapped_column(String(26))
     """The Task whose execution made the call; ``None`` outside Task work."""
+    workflow_run_id: Mapped[Optional[str]] = mapped_column(String(26))
+    step_id: Mapped[Optional[str]] = mapped_column(String(100))
+    test_run_id: Mapped[Optional[str]] = mapped_column(String(26))
+    """The test run the charge belongs to; the "Testing" usage group reads it (token rows are purged)."""
+    token_usage_log_id: Mapped[Optional[str]] = mapped_column(String(26))
+    """The token row of the same provider call, written in the same ``_write_usage``."""
     pricing_source: Mapped[Optional[str]] = mapped_column(String(50))
     """``official_tokens``, ``estimated``, ``unpriced``, ``unknown`` or ``gateway_reported`` (media calls only).
 

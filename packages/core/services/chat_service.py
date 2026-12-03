@@ -670,6 +670,26 @@ def _schedule_tool_path_recording(
     task.add_done_callback(_RECORDING_TASKS.discard)
 
 
+async def _chat_turn_scope(conversation_id: str | None, workspace_id: str | None) -> dict:
+    """Scope overrides for a chat turn: test only when its conversation is a test conversation."""
+    if not conversation_id or not workspace_id:
+        return {}
+    from sqlalchemy import select
+
+    from packages.core.database import async_session
+    from packages.core.execution_scope import chat_turn_scope_overrides
+    from packages.core.models.task import Conversation
+
+    try:
+        # One primary-key read, released before the turn's model calls.
+        async with async_session() as db:
+            meta = await db.scalar(select(Conversation.meta).where(Conversation.id == conversation_id))
+    except Exception:  # noqa: BLE001 - a turn is never refused for its attribution
+        logger.warning("chat turn scope lookup failed conversation=%s", conversation_id, exc_info=True)
+        return {}
+    return chat_turn_scope_overrides(meta, workspace_id=workspace_id)
+
+
 async def stream_chat_response(
     message: "str | list[dict]",
     conversation_id: str | None,
@@ -2064,7 +2084,14 @@ async def stream_chat_response(
 
         if await turn_cancel_requested():
             raise _ChatPreparationCancelled()
-        task = asyncio.create_task(_run_loop())
+        from packages.core.execution_scope import use_scope
+
+        # The loop task copies the context when it is created: a test
+        # conversation's turn runs, and is attributed, as test work.
+        with use_scope(**await _chat_turn_scope(
+            conversation_id if persist_messages else None, ctx.workspace_id,
+        )):
+            task = asyncio.create_task(_run_loop())
 
         # Yield events as they arrive + keepalive.
         # If the client disconnects (GeneratorExit is thrown at the yield point

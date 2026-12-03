@@ -36,6 +36,14 @@ class TokenUsageLog(Base):
             "ix_token_usage_task", "task_id",
             postgresql_where=text("task_id IS NOT NULL"),
         ),
+        Index(
+            "ix_token_usage_run_step", "workflow_run_id", "step_id",
+            postgresql_where=text("workflow_run_id IS NOT NULL"),
+        ),
+        Index(
+            "ix_token_usage_test_run", "test_run_id",
+            postgresql_where=text("test_run_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(26), primary_key=True, default=generate_ulid)
@@ -84,6 +92,12 @@ class TokenUsageLog(Base):
     """The media job (video) a BYOK row records; ``None`` for every other call."""
     task_id: Mapped[Optional[str]] = mapped_column(String(26))
     """The Task whose execution made the call; ``None`` outside Task work."""
+    workflow_run_id: Mapped[Optional[str]] = mapped_column(String(26))
+    """The Workflow run whose execution made the call (from the execution scope); never ``operation_id``."""
+    step_id: Mapped[Optional[str]] = mapped_column(String(100))
+    """The run's step; a parallel sub-step keeps its ``{step}_sub_N`` id."""
+    test_run_id: Mapped[Optional[str]] = mapped_column(String(26))
+    """The test run (C) the call belongs to; ``None`` for live work."""
     api_key_source: Mapped[Optional[str]] = mapped_column(String(30))
     """Credential source used for the call: platform / byok / legacy."""
     pricing_source: Mapped[Optional[str]] = mapped_column(String(50))
@@ -105,7 +119,7 @@ class ToolCallLog(Base):
     Sibling to ``TokenUsageLog``. Same dimensions (entity/workspace/agent
     /user/conversation) so a single admin query can stitch together
     "what did this agent spend money on AND what did it call". Written
-    fire-and-forget from ``chat_logger.log_tool_exec``.
+    fire-and-forget from ``chat_logger.schedule_tool_call_log``.
     """
     __tablename__ = "tool_call_logs"
     __table_args__ = (
@@ -114,6 +128,12 @@ class ToolCallLog(Base):
         Index("ix_tool_call_tool_name", "entity_id", "tool_name", "created_at"),
         Index("ix_tool_call_source_created", "source", "created_at"),
         Index("ix_tool_call_outcome", "outcome", "created_at"),
+        Index(
+            "ix_tool_call_run_step", "workflow_run_id", "step_id", "created_at",
+            postgresql_where=text("workflow_run_id IS NOT NULL"),
+        ),
+        Index("ix_tool_call_task", "task_id", "created_at", postgresql_where=text("task_id IS NOT NULL")),
+        Index("ix_tool_call_test_run", "test_run_id", postgresql_where=text("test_run_id IS NOT NULL")),
     )
 
     id: Mapped[str] = mapped_column(String(26), primary_key=True, default=generate_ulid)
@@ -136,6 +156,10 @@ class ToolCallLog(Base):
     search_tools legitimately finding nothing, which the boolean alone
     cannot: both look like "not an error" today."""
     tool_args: Mapped[Optional[Any]] = mapped_column(JSON)
+    workflow_run_id: Mapped[Optional[str]] = mapped_column(String(26))
+    step_id: Mapped[Optional[str]] = mapped_column(String(100))
+    task_id: Mapped[Optional[str]] = mapped_column(String(26))
+    test_run_id: Mapped[Optional[str]] = mapped_column(String(26))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )

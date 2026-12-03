@@ -187,6 +187,15 @@ class WorkflowRun(Base, TimestampMixin):
         ),
         # A child run names its parent here; the subflow lookups filter on it.
         Index("ix_workflow_runs_parent_run_id", text("(trigger_data->>'parent_run_id')")),
+        Index("ix_workflow_runs_workspace_created", "workspace_id", "created_at", "id"),
+        Index(
+            "ix_workflow_runs_capture_due", "capture_expires_at",
+            postgresql_where=text("capture_expires_at IS NOT NULL"),
+        ),
+        Index(
+            "ix_workflow_runs_test_run", "test_run_id",
+            postgresql_where=text("test_run_id IS NOT NULL"),
+        ),
     )
 
     id: Mapped[str] = mapped_column(String(26), primary_key=True, default=generate_ulid)
@@ -256,6 +265,15 @@ class WorkflowRun(Base, TimestampMixin):
     terminal_effects_next_attempt_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True)
     )
+    usage_summary: Mapped[Optional[dict]] = mapped_column(JSONB(none_as_null=True))
+    """Credits, tokens and calls per step, written when the run settles (developer trace only).
+    ``none_as_null``: a cleared summary is SQL NULL, so "not computed yet" is one test."""
+    capture_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    """When this run's full capture is purged; ``None`` once purged or for a summary run."""
+    execution_mode: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="live", server_default="live",
+    )
+    test_run_id: Mapped[Optional[str]] = mapped_column(String(26))
     summary_workflow_name: Mapped[Optional[str]] = query_expression()
     summary_current_step_name: Mapped[Optional[str]] = query_expression()
     summary_display_i18n: Mapped[Optional[dict]] = query_expression()

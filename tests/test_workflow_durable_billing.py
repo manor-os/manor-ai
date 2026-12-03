@@ -67,6 +67,7 @@ async def test_each_invocation_binds_a_durable_suppressed_context_and_its_callba
         seen["suppress"] = ctx.suppress
         seen["source"] = ctx.source
         seen["task_id"] = ctx.task_id
+        seen["operation_id"] = ctx.operation_id
         seen["callbacks"] = (kwargs["on_llm_call_before"], kwargs["on_llm_usage_settled"])
         return "ok"
 
@@ -94,6 +95,8 @@ async def test_each_invocation_binds_a_durable_suppressed_context_and_its_callba
     assert seen["source"] == RUNTIME_WORKFLOW_AGENT_BILLING_SOURCE
     # A run started from a Task bills its agent steps to that Task.
     assert seen["task_id"] == "task_1"
+    # Media a tool in the step pays for is tied to the run, like the step's own model calls.
+    assert seen["operation_id"] == "run_1"
     assert all(callable(cb) for cb in seen["callbacks"])
     # The bound context is released once the invocation returns.
     assert runtime_current_billing_context() is None
