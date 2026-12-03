@@ -177,6 +177,7 @@ class BlueprintSetupPreflightFactory:
         user_id: str | None,
         selected_channel_config_ids: dict[str, str] | None = None,
         workspace_id: str | None = None,
+        existing_routes_only: bool = False,
     ) -> BlueprintSetupPreflight:
         """Evaluate an already validated, credential-free contract subset."""
         integration_specs = [
@@ -374,6 +375,10 @@ class BlueprintSetupPreflightFactory:
                     ChannelConfig.owner_user_id == user_id,
                     ChannelConfig.workspace_id.is_(None),
                 )
+            if existing_routes_only:
+                # A background delivery cannot choose an unbound account or
+                # repurpose an existing route to satisfy a new declaration.
+                statement = statement.where(ChannelConfig.id.in_(matching_ids))
             channel_rows = list((await db.execute(
                 statement.order_by(ChannelConfig.created_at, ChannelConfig.id)
                 .execution_options(populate_existing=True)
