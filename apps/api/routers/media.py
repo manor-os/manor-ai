@@ -816,20 +816,36 @@ async def _start_video_job(
     Credits, BYOK routing and the reservation are all decided there; a refusal
     (no credits, unsupported model or reference) comes back as a 422 the user
     can act on.
-    """
-    from packages.core.ai.runtime import runtime_generate_video_media
 
-    raw = await runtime_generate_video_media(
-        entity_id=user.entity_id,
+    The caller's billing context is bound as an agent turn binds its own: the
+    job's usage scope comes from it, and the payer (the provider during a
+    client delivery trial) is resolved and pinned at first use, so the model,
+    key and credit hold all belong to the same payer.
+    """
+    from packages.core.ai.runtime import (
+        RUNTIME_GENERATE_VIDEO_TOOL_SOURCE,
+        runtime_generate_video_media,
+        runtime_llm_billing_context,
+    )
+
+    async with runtime_llm_billing_context(
+        user.entity_id,
         user_id=user.id,
-        prompt=prompt,
-        name=name,
-        params=params,
         workspace_id=workspace_id,
         conversation_id=conversation_id,
-        workflow_context=workflow_context,
-        lineage=lineage,
-    )
+        source=RUNTIME_GENERATE_VIDEO_TOOL_SOURCE,
+    ):
+        raw = await runtime_generate_video_media(
+            entity_id=user.entity_id,
+            user_id=user.id,
+            prompt=prompt,
+            name=name,
+            params=params,
+            workspace_id=workspace_id,
+            conversation_id=conversation_id,
+            workflow_context=workflow_context,
+            lineage=lineage,
+        )
     try:
         result = json.loads(raw)
     except (TypeError, ValueError):

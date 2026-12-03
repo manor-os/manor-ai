@@ -9,6 +9,8 @@ clip's maker or the writers of its Workspace.
 from __future__ import annotations
 
 import json
+import logging
+from unittest.mock import AsyncMock
 
 import pytest
 from httpx import AsyncClient
@@ -164,6 +166,45 @@ async def test_generating_now_into_a_workspace_needs_write_access(
     assert started_jobs[0]["workspace_id"] == workspace_id
     assert started_jobs[0]["params"] == {"duration": 5, "aspect_ratio": "9:16"}
     assert started_jobs[0]["lineage"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_studio_video_job_is_billed_to_its_caller(
+    client: AsyncClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture,
+):
+    """The route binds the caller's billing context, so the job never falls back to the tool's own scope."""
+    from packages.core.ai.tools import extended_tools
+
+    headers = await _auth(client, "media_versions_billed")
+    me = await _me(client, headers)
+    async with db_module.async_session() as db:
+        workspace = Workspace(entity_id=me["entity_id"], name="Studio")
+        db.add(workspace)
+        await db.flush()
+        db.add(WorkspaceStaff(workspace_id=workspace.id, staff_id=None, user_id=me["id"], role="owner", status="active"))
+        await db.commit()
+        workspace_id = workspace.id
+    # The Account's own key: no credits are held, and the provider is never called.
+    monkeypatch.setattr(extended_tools, "_resolve_user_video_model", AsyncMock(return_value="bytedance/seedance-2.0"))
+    monkeypatch.setattr(extended_tools, "_resolve_user_media_credentials", AsyncMock(return_value=("own-key", "", True)))
+    monkeypatch.setattr(media_tasks, "schedule_video_job", lambda _job_id: None)
+    caller = {"entity_id": me["entity_id"], "user_id": me["id"], "workspace_id": workspace_id}
+
+    with caplog.at_level(logging.WARNING, logger="packages.core.services.metering"):
+        created = await client.post(
+            "/api/v1/media/jobs", headers=headers,
+            json={"prompt": "Rain on a street corner", "workspace_id": workspace_id, "duration": 5},
+        )
+        assert created.status_code == 201, created.text
+        await _finish(created.json()["id"])
+        redone = await client.post(f"/api/v1/media/jobs/{created.json()['id']}/regenerate", headers=headers, json={})
+        assert redone.status_code == 201, redone.text
+
+    assert "metering.unbound_context" not in caplog.text
+    async with db_module.async_session() as db:
+        for job_id in (created.json()["id"], redone.json()["id"]):
+            job = (await db.execute(select(MediaJob).where(MediaJob.id == job_id))).scalar_one()
+            assert job.params["usage_scope"] == caller
 
 
 @pytest.mark.asyncio
