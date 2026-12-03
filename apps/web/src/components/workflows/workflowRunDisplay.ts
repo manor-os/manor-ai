@@ -986,8 +986,91 @@ export function splitWorkflowErrorItems(text: string): { lead: string[]; items: 
   return { lead, items };
 }
 
+function sentenceFromKey(key: string): string {
+  const words = key.replace(/_seconds$/, "").replace(/_id$/, "").replace(/[_-]+/g, " ").trim();
+  return words ? words[0].toUpperCase() + words.slice(1) : "";
+}
+
+function readableFindingDetail(key: string, value: unknown): string {
+  if (value == null || value === "" || (Array.isArray(value) && !value.length)) return "";
+  const label = sentenceFromKey(key);
+  if (typeof value === "number") return `${label} ${value}${key.endsWith("_seconds") ? " s" : ""}`;
+  if (typeof value === "string" || typeof value === "boolean") return `${label} ${redactSensitiveText(`${value}`)}`;
+  if (Array.isArray(value) && value.every((item) => typeof item === "string" || typeof item === "number")) {
+    return `${label} ${value.slice(0, 12).join(", ")}`;
+  }
+  return "";
+}
+
+// Record ids and flags mean nothing to the person reading a hand-off.
+function isInternalFindingKey(key: string, value: unknown): boolean {
+  return typeof value === "boolean" || /(^|_)ids?$/.test(key);
+}
+
+/** One line per finding code: repeats of a code (one per scene, asset, ...) merge their values. */
+function groupedFindingLines(errors: unknown[]): string[] {
+  const groups = new Map<string, Record<string, unknown>[]>();
+  const lines: string[] = [];
+  for (const item of errors.slice(0, 40)) {
+    const finding = asRecord(item);
+    if (!finding) {
+      lines.push(readablePart(item));
+      continue;
+    }
+    const key = String(finding.code || finding.message || "");
+    groups.set(key, [...(groups.get(key) || []), finding]);
+  }
+  for (const findings of groups.values()) {
+    const first = findings[0];
+    const title = readablePart(first.message) || sentenceFromKey(String(first.code || "")) || "Check failed";
+    const keys = [...new Set(findings.flatMap((finding) => Object.keys(finding)))]
+      .filter((key) => key !== "code" && key !== "message");
+    const details = keys.map((key) => {
+      const values = findings.map((finding) => finding[key]).filter((detail) => detail != null && detail !== "");
+      if (findings.length === 1 || values.some((detail) => typeof detail === "object")) {
+        return values.length ? readableFindingDetail(key, values[0]) : "";
+      }
+      return readableFindingDetail(key, [...new Set(values.map((detail) => String(detail)))]);
+    }).filter(Boolean);
+    lines.push(details.length ? `${title}: ${details.join(" · ")}` : title);
+  }
+  return lines;
+}
+
+/**
+ * Plain lines for a check's findings ({errors: [{code, ...details}]}, or
+ * validator_errors beside an agent's observed state), the shape Workflow
+ * validators report. Returns [] for anything else.
+ */
+export function workflowFindingLines(value: unknown): string[] {
+  const record = asRecord(value);
+  const errorsKey = record && Array.isArray(record.errors) ? "errors"
+    : record && Array.isArray(record.validator_errors) ? "validator_errors" : "";
+  const errors = errorsKey && record ? record[errorsKey] as unknown[] : null;
+  if (!record || !errors?.length) return [];
+  const lines = groupedFindingLines(errors);
+  for (const [key, detail] of Object.entries(record)) {
+    if (key === errorsKey || key === "valid" || isInternalFindingKey(key, detail)) continue;
+    const nested = asRecord(detail);
+    if (nested) {
+      // What the agent saw (its observed state) reads as one line per described fact.
+      for (const [nestedKey, nestedDetail] of Object.entries(nested)) {
+        if (isInternalFindingKey(nestedKey, nestedDetail)) continue;
+        const line = readableFindingDetail(nestedKey, nestedDetail);
+        if (line) lines.push(line);
+      }
+      continue;
+    }
+    const line = readableFindingDetail(key, detail);
+    if (line) lines.push(line);
+  }
+  return lines.filter(Boolean).slice(0, 24);
+}
+
 export function formatWorkflowError(value: unknown, truncationText: string): string {
   if (value == null || value === "") return "";
+  const findings = workflowFindingLines(value);
+  if (findings.length) return boundedUtf8(findings.join("\n"), truncationText);
   const explain = (text: string) => text === "workflow_effect_deadline_expired"
     ? "The allowed time window has ended, so this action was not executed. Arrange a new window before retrying. (workflow_effect_deadline_expired)"
     : text;
@@ -1725,7 +1808,8 @@ export function workflowCurrentStepLabelKey(
 export function workflowRunNeedsInput(
   run: Pick<WorkflowRunView, "status" | "businessOutcome" | "action">,
 ): boolean {
-  return run.status === "completed"
+  // A sub-flow that stops to ask a person fails, so its parent stops too; it still needs input.
+  return (run.status === "completed" || run.status === "failed")
     && (run.businessOutcome || run.action?.business_outcome) === "needs_input";
 }
 

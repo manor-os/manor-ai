@@ -424,3 +424,14 @@ async def test_a_render_resumed_after_its_container_parked_does_not_rebuild_the_
     assert run.await_count == 2
     assert ensure.await_count == (2 if session_recreated else 1)
     assert release.await_count == (2 if session_recreated else 1)
+
+
+def test_video_edit_skill_ends_scenes_with_the_faded_property_not_visibility():
+    """A visibility hard kill rendered a whole later scene black in the final MP4 while review frames
+    looked right; the renderer seeks frames out of order. Exits end on the property they faded."""
+    skill = Path(video.__file__).resolve().parents[1] / "skills" / "video-edit" / "SKILL.md"
+    text = skill.read_text(encoding="utf-8")
+
+    assert "tl.set(<sel>, {opacity: 0}" in text
+    assert 'Do not use `{visibility: "hidden"}` hard kills' in text
+    assert 'tl.set(<sel>, {visibility: "hidden"}, <end>)' not in text

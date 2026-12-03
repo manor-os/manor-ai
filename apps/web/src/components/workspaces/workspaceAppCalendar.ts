@@ -39,6 +39,8 @@ export function calendarDisplayStage(item: WorkspaceAppDataItem, completedStages
   const stage = item.status || "";
   if (completedStages.includes(stage)) return stage;
   const execution = item.execution?.status;
+  // A run that stopped to ask a person for input has not failed the item.
+  if (item.execution?.outcome === "needs_input") return stage;
   if (execution === "failed" || execution === "cancelled") return execution;
   if (CALENDAR_IN_PROGRESS_STAGES.includes(stage as (typeof CALENDAR_IN_PROGRESS_STAGES)[number])
     && (execution === "paused" || execution === "pending")) return execution;

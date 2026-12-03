@@ -1,0 +1,17 @@
+{
+  "id": "product-video-director",
+  "name": "product-video-director",
+  "display_name": "Product Video Director",
+  "type": "runtime_guidance",
+  "execution_mode": "instructions_only",
+  "description": "Direct a product promo video in Video Edit: design each shot from the real product, write the HyperFrames composition, review rendered frames against a visual checklist, and revise until the video reads as a product film rather than a slide deck.",
+  "category": "video",
+  "output_format": "guidance",
+  "bundle_roots": ["references"],
+  "tags": ["video", "product-video", "promo", "hyperframes", "motion-graphics", "runtime-guidance", "builtin"],
+  "tools": [],
+  "search": {
+    "terms": ["product promo video", "product explainer", "feature video", "saas launch video", "rebuilt product ui animation"],
+    "examples": ["direct a product promo video from captured screens", "design product video shots with camera moves", "review product video frames and revise"]
+  }
+}

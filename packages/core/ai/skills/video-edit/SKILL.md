@@ -200,10 +200,15 @@ and often `manor_hint`; apply those. Write the source so these never fire:
 - `overlapping_clips_same_track`: clips on one track must not overlap in time.
 - `invalid_parent_traversal_in_asset_path`: no `../` in any `src`, `href` or
   CSS `url()`, also inside `compositions/`; paths are root-relative (`assets/…`).
-- `gsap_exit_missing_hard_kill` / `scene_layer_missing_visibility_kill`: after a
-  fade-out add `tl.set(<sel>, {visibility: "hidden"}, <end>)`; never tween
-  `visibility`/`display` on a `.clip` itself (`gsap_animates_clip_element`) —
-  animate an inner wrapper.
+- `gsap_exit_missing_hard_kill`: end each exit with a hard kill at the clip
+  boundary that sets the property you faded, e.g. `tl.set(<sel>, {opacity: 0},
+  <end>)` after an opacity fade. Do not use `{visibility: "hidden"}` hard kills:
+  the renderer seeks frames out of order, and a stale visibility kill can blank a
+  whole later scene in the final MP4 while the review frames still look right.
+  `scene_layer_missing_visibility_kill` only checks elements whose id is `scene`
+  plus digits (`scene1`), so give scene layers other ids (`scene-1`, `s-intro`).
+  Never tween `visibility`/`display` on a `.clip` itself
+  (`gsap_animates_clip_element`) — animate an inner wrapper.
 - `gsap_timeline_set_initial_hide`: author initial hidden states in CSS or
   `gsap.set()`, not `tl.set(..., 0)`.
 - Fonts: `font_family_without_font_face` and `google_fonts_import` fail. Declare

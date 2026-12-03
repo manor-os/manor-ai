@@ -1,0 +1,12 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><link rel="stylesheet" href="style.css"><link rel="stylesheet" href="icons.css"></head><body>
+<main id="pv" data-composition-id="pv" data-start="0" data-duration="24.00" data-fps="30" data-width="1920" data-height="1080">
+<div id="d1-host" data-composition-id="d1" data-composition-src="compositions/d1.html" data-start="0.00" data-duration="7.00" data-track-index="1"></div>
+<div id="d2-host" data-composition-id="d2" data-composition-src="compositions/d2.html" data-start="7.00" data-duration="8.00" data-track-index="2"></div>
+<div id="d3-host" data-composition-id="d3" data-composition-src="compositions/d3.html" data-start="15.00" data-duration="9.00" data-track-index="1"></div>
+</main>
+<script src="./assets/vendor/gsap.min.js"></script>
+<script>
+window.__timelines = window.__timelines || {};
+window.__timelines['pv'] = gsap.timeline({ paused: true });
+</script></body></html>

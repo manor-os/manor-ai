@@ -1,0 +1,58 @@
+<template id="w1-template">
+<div id="w1-root" data-composition-id="w1" data-width="1920" data-height="1080">
+<div class="pvk-stage"></div>
+<div id="w1-wrap" class="wrap">
+<div class="pvk-kicker">Marketplace</div>
+<div class="pvk-title" id="w1-title">Pick a ready&#8209;made <span class="em">AI team</span></div>
+<div id="w1-win" class="pvk-window" style="left:690px;top:120px;width:1170px;height:760px">
+<div class="pvk-bar"><span class="dots"><i></i><i></i><i></i></span>Manor <span class="muted">· Workspace Marketplace</span></div>
+<div id="w1-search" class="search"><span class="ico i-magnifying-glass"></span><span id="w1-q"></span><span class="pvk-caret" id="w1-caret"></span></div>
+<div class="grid" id="w1-grid"><div id="w1-c0" class="bp"><img src="assets/references/solo-content-distribution-studio-v1.webp" alt=""><div class="t">OPC Content Studio and Distribution</div><div class="d">Write from your knowledge, then publish approved content</div></div>
+<div id="w1-c1" class="bp"><img src="assets/references/creative-podcast-v1.webp" alt=""><div class="t">AI Podcast Studio</div><div class="d">Turn a topic into a narrated podcast episode</div></div>
+<div id="w1-c2" class="bp"><img src="assets/references/creative-handbook-v1.webp" alt=""><div class="t">Illustrated Handbook Studio</div><div class="d">Make an illustrated guide from your material</div></div>
+<div id="w1-c3" class="bp"><img src="assets/references/video-studio-v1.webp" alt=""><div class="t">Video Studio</div><div class="d">Make and edit videos with AI</div></div></div>
+<div id="w1-detail" class="detail"><img src="assets/references/solo-content-distribution-studio-v1.webp?v=2" alt="">
+<div><div class="t">OPC Content Studio and Distribution</div>
+<div class="d">Write from your knowledge and current signals, then publish approved content to six platforms.</div>
+<span id="w1-get" class="btn">Get for free</span></div></div>
+<div id="w1-dialog" class="dialog"><h3>Install: OPC Content Studio and Distribution</h3>
+<div class="lbl">Install mode</div><div class="seg"><span class="on">Live</span><span>Simulation</span></div>
+<div class="lbl">Approval mode here</div><div class="select">Run automatically</div>
+<div class="actions"><span class="btn ghost">Cancel</span><span id="w1-install" class="btn">Install Live</span></div></div>
+</div>
+</div>
+<script>
+(function(){
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+const root = document.getElementById('w1-root');
+
+tl.fromTo('#w1-title',{y:40,opacity:0},{y:0,opacity:1,duration:0.7,ease:'expo.out'},0);
+tl.fromTo('#w1-win',{y:120,rotationX:8,opacity:0},{y:0,rotationX:0,opacity:1,duration:0.9,ease:'expo.out'},0.1);
+tl.fromTo('#w1-grid .bp',{y:30,opacity:0},{y:0,opacity:1,duration:0.5,stagger:0.08,ease:'power2.out'},0.5);
+const cur = PVK.cursor(root, 1500, 980);
+let t = PVK.moveTo(tl, cur, '#w1-search', 1.1, {dx:-300});
+PVK.click(tl, cur, '#w1-search', t, {dx:-300});
+t = PVK.type(tl, root, '#w1-q', 'content', t + 0.15, {cps:12});
+tl.to(['#w1-c1','#w1-c2','#w1-c3'],{opacity:0.25,scale:0.94,filter:'grayscale(1)',duration:0.4,stagger:0.05},t);
+tl.to('#w1-c0',{scale:1.06,boxShadow:'0 18px 40px rgba(0,0,0,.18)',duration:0.4,ease:'back.out(2)'},t);
+t = PVK.moveTo(tl, cur, '#w1-c0', t + 0.3);
+PVK.click(tl, cur, '#w1-c0', t);
+tl.to('#w1-grid',{opacity:0,duration:0.3},t + 0.15);
+tl.fromTo('#w1-detail',{opacity:0,scale:0.96},{opacity:1,scale:1,duration:0.5,ease:'expo.out'},t + 0.2);
+t = PVK.moveTo(tl, cur, '#w1-get', t + 0.9);
+PVK.click(tl, cur, '#w1-get', t);
+tl.fromTo('#w1-dialog',{opacity:0,y:60},{opacity:1,y:0,duration:0.5,ease:'expo.out'},t + 0.2);
+tl.to('#w1-detail',{opacity:0,duration:0.3},t + 0.1);
+t = PVK.moveTo(tl, cur, '#w1-install', t + 1.2);
+PVK.ring(tl, root, '#w1-install', t, 1.6, 8);
+tl.to('#w1-win',{scale:1.06,transformOrigin:'100% 40%',duration:2.2,ease:'sine.inOut'},t - 0.6);
+tl.to('#w1-caret',{opacity:0,duration:0.01},2.6);
+
+tl.to('#w1-wrap',{x:-90,duration:0.35,ease:'power2.in'},10.65);
+tl.set('#w1-wrap',{opacity:0},11.00);
+window.__timelines['w1'] = tl;
+})();
+</script>
+</div>
+</template>

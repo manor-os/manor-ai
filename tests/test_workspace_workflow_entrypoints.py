@@ -2239,6 +2239,60 @@ async def test_unconfirmed_effect_projects_reconciliation_without_retry_action(
 
 
 @pytest.mark.asyncio
+async def test_a_run_that_newly_needs_input_moves_its_card_after_earlier_approvals(
+    monkeypatch,
+) -> None:
+    """The activity row dates from the run's start; its retry card must not sit above later approvals."""
+    from datetime import datetime, timezone
+
+    from packages.core.services import workflow_chat_projection as projection
+
+    started = datetime(2026, 11, 16, 3, 31, tzinfo=timezone.utc)
+    activity = SimpleNamespace(
+        meta={"workflow_title": "Create product video"},
+        content="",
+        pending_action=None,
+        created_at=started,
+    )
+    run = SimpleNamespace(
+        id="needs-input",
+        binding_id="binding-1",
+        trigger_source="workspace_chat",
+        trigger_data={"_workspace_chat_entrypoint": {
+            "enabled": True, "conversation_id": "conversation-1", "activity_message_id": "activity-1",
+        }},
+        definition_snapshot={"nodes": [{"id": "collect_assets", "type": "agent", "name": "Collect assets"}]},
+        step_results={"end": {"status": "completed", "retry_state": {
+            "retry_from_step_id": "collect_assets", "observed_problem": "Scene S01 shows the wrong section.",
+        }}},
+        variables={"__result": {"status": "needs_input"}},
+        status="completed",
+        current_step_id="end",
+        effective_attempt_number=1,
+        effective_retry_of_run_id=None,
+        effective_retry_from_step_id=None,
+        error=None,
+    )
+
+    async def activity_message(*_args, **_kwargs):
+        return activity
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(projection, "_activity_message", activity_message)
+    monkeypatch.setattr(projection, "_notify_update", noop)
+
+    await projection._project_workflow_run_status_chat(object(), run=run)
+    assert activity.pending_action["kind"] == "workflow_retry"
+    moved = activity.created_at
+    assert moved > started
+    # Re-projecting the same open card keeps its place.
+    await projection._project_workflow_run_status_chat(object(), run=run)
+    assert activity.created_at == moved
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "global_conversation",
     [False, True],

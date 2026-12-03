@@ -77,11 +77,17 @@ async def transcribe_blob(
     require_timestamps: bool = False,
     reference_transcript: Optional[str] = None,
     word_timestamps: bool = False,
+    prompt: Optional[str] = None,
 ) -> WhisperResult:
     """Send ``blob`` to OpenAI Whisper, return the transcript + duration.
 
     ``word_timestamps`` asks for per-word times. The Vercel gateway returns
     either line segments or words, not both; with it, its segments are words.
+
+    ``prompt`` is words the audio is expected to contain (Whisper's recognition
+    hint); only the native transcription route sends it. Native segments keep
+    Whisper's ``no_speech_prob`` and ``avg_logprob`` so a caller can tell heard
+    speech from what the decoder made up.
 
     Does NOT bill — caller is responsible for that step (audio router
     bills against the requesting user; file_context bills against the
@@ -496,6 +502,8 @@ async def transcribe_blob(
         data["timestamp_granularities[]"] = ["word", "segment"]
     if language:
         data["language"] = language
+    if prompt and str(prompt).strip():
+        data["prompt"] = str(prompt).strip()
 
     try:
         async with httpx.AsyncClient(timeout=120.0, **http_options) as client:
@@ -542,6 +550,11 @@ async def transcribe_blob(
                     "start": float(seg.get("start") or 0.0),
                     "end": float(seg.get("end") or 0.0),
                     "text": seg_text,
+                    **{
+                        key: float(seg[key])
+                        for key in ("no_speech_prob", "avg_logprob")
+                        if isinstance(seg.get(key), (int, float))
+                    },
                 }
             )
 

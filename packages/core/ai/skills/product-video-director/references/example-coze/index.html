@@ -1,0 +1,23 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><link rel="stylesheet" href="style.css"></head><body>
+<main id="pv" data-composition-id="pv" data-start="0" data-duration="84.20" data-fps="30" data-width="1920" data-height="1080">
+<section id="pv-bg" class="clip" data-start="0" data-duration="84.20" data-track-index="0"><div id="blob-a" class="blob"></div><div id="blob-b" class="blob"></div></section>
+<div id="s01-host" data-composition-id="s01" data-composition-src="compositions/s01.html" data-start="0.00" data-duration="5.00" data-track-index="1"></div>
+<div id="s02-host" data-composition-id="s02" data-composition-src="compositions/s02.html" data-start="5.00" data-duration="12.00" data-track-index="2"></div>
+<div id="s03-host" data-composition-id="s03" data-composition-src="compositions/s03.html" data-start="17.00" data-duration="6.00" data-track-index="1"></div>
+<div id="s04-host" data-composition-id="s04" data-composition-src="compositions/s04.html" data-start="23.00" data-duration="14.00" data-track-index="2"></div>
+<div id="s05-host" data-composition-id="s05" data-composition-src="compositions/s05.html" data-start="37.00" data-duration="13.92" data-track-index="1"></div>
+<div id="s06-host" data-composition-id="s06" data-composition-src="compositions/s06.html" data-start="50.92" data-duration="15.08" data-track-index="2"></div>
+<div id="s07-host" data-composition-id="s07" data-composition-src="compositions/s07.html" data-start="66.00" data-duration="13.00" data-track-index="1"></div>
+<div id="s08-host" data-composition-id="s08" data-composition-src="compositions/s08.html" data-start="79.00" data-duration="5.20" data-track-index="2"></div>
+<div id="caps-host" data-composition-id="caps" data-composition-src="compositions/caps.html" data-start="0" data-duration="84.20" data-track-index="3"></div>
+<audio id="narration" class="clip" src="assets/references/take-normalized.wav" data-start="0.00" data-duration="82.92" data-track-index="4" data-volume="1"></audio>
+</main>
+<script src="./assets/vendor/gsap.min.js"></script>
+<script>
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+tl.fromTo('#blob-a',{x:0,y:0},{x:180,y:120,duration:84.20,ease:'sine.inOut'},0);
+tl.fromTo('#blob-b',{x:0,y:0},{x:-160,y:-90,duration:84.20,ease:'sine.inOut'},0);
+window.__timelines['pv'] = tl;
+</script></body></html>

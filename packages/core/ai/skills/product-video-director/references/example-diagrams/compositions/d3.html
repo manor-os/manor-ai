@@ -1,0 +1,61 @@
+<template id="d3-template">
+<div id="d3-root" data-composition-id="d3" data-width="1920" data-height="1080">
+<div id="d3-wrap" class="wrap">
+<div id="d3-h" class="h1">Ask. <span class="em">Agents work.</span> You approve.</div>
+<svg width="1920" height="1080" style="position:absolute;left:0;top:0">
+<path d="M250,640 H1680" stroke="#D9D2C4" stroke-width="10" stroke-linecap="round"/>
+<path id="d3-fill" d="M250,640 H1680" stroke="#2F6B61" stroke-width="10" stroke-dasharray="1430" stroke-dashoffset="1431"/>
+</svg>
+<div id="d3-a" class="station" style="left:40px;top:330px"><div class="hd"><span class="ico i-chat-circle-text"></span>You ask</div>
+<div class="bd" id="d3-ask"></div></div>
+<div id="d3-b" class="station" style="left:505px;top:330px"><div class="hd"><span class="ico i-robot"></span>Agent works</div>
+<div class="bd"><div id="d3-st0" class="step" style="opacity:0"><span class="ico i-check-circle"></span>Read your brief</div>
+<div id="d3-st1" class="step" style="opacity:0"><span class="ico i-check-circle"></span>Draft three ideas</div>
+<div id="d3-st2" class="step" style="opacity:0"><span class="ico i-check-circle"></span>Hook and call to action</div>
+<svg width="320" height="40" style="margin-top:22px"><rect width="320" height="16" rx="8" fill="#E6E0D4"/><rect id="d3-bar" width="0" height="16" rx="8" fill="#2F6B61"/></svg></div></div>
+<div id="d3-c" class="station" style="left:970px;top:330px"><div class="hd"><span class="ico i-sparkle" style="color:var(--amber)"></span>Result</div>
+<div class="bd"><div class="tag">HOOK</div>
+<div id="d3-res" style="font-weight:700;margin-top:8px">&ldquo;There&rsquo;s a new muffin in the neighborhood.&rdquo;</div>
+<div class="tag" style="margin-top:22px">CALL TO ACTION</div><div style="font-weight:700;margin-top:8px">&ldquo;Stop by and try one.&rdquo;</div></div></div>
+<div id="d3-d" class="station" style="left:1435px;top:330px"><div class="hd"><span class="ico i-shield-check" style="color:var(--accent-deep)"></span><span id="d3-gt">Needs you</span></div>
+<div class="bd" style="font-size:29px">Review the topic brief before anything is published.</div>
+<div id="d3-gate" class="gate-btn">Approve</div></div>
+<div id="d3-ok" class="chip" style="left:1530px;top:268px;opacity:0;background:var(--amber)">Approved</div>
+<div id="d3-ripple" class="ripple" style="left:1585px;top:690px"></div>
+<div id="d3-cursor" class="cursor" style="left:1720px;top:880px;opacity:0"><svg viewBox="0 0 24 24" width="54" height="54"><path d="M4 2l15 11-7 1.2L15.6 21l-2.8 1.3-3.4-7-5.2 4.8z" fill="#FFFFFF" stroke="#1C2624" stroke-width="1.6" stroke-linejoin="round"/></svg></div>
+</div>
+<script>
+(function(){
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+tl.fromTo('#d3-h',{y:40},{y:0,duration:0.7,ease:'expo.out'},0);
+tl.fromTo('#d3-a',{y:420},{y:0,duration:0.7,ease:'expo.out'},0.10);
+tl.fromTo('#d3-b',{y:420},{y:0,duration:0.7,ease:'expo.out'},0.20);
+tl.fromTo('#d3-c',{y:420},{y:0,duration:0.7,ease:'expo.out'},0.30);
+tl.fromTo('#d3-d',{y:420},{y:0,duration:0.7,ease:'expo.out'},0.40);
+const ask='Three promo ideas for our new lemon muffin';const typed={n:0};const askEl=document.getElementById('d3-ask');
+tl.to(typed,{n:ask.length,duration:1.3,ease:'none',onUpdate:()=>{askEl.textContent=ask.slice(0,Math.round(typed.n));}},0.8);
+tl.to('#d3-fill',{strokeDashoffset:1070,duration:0.5,ease:'power2.inOut'},2.1);
+tl.fromTo('#d3-st0',{opacity:0,x:-20},{opacity:1,x:0,duration:0.35,ease:'power2.out'},2.50);
+tl.fromTo('#d3-st1',{opacity:0,x:-20},{opacity:1,x:0,duration:0.35,ease:'power2.out'},3.00);
+tl.fromTo('#d3-st2',{opacity:0,x:-20},{opacity:1,x:0,duration:0.35,ease:'power2.out'},3.50);
+tl.to('#d3-bar',{attr:{width:320},duration:1.6,ease:'power1.inOut'},2.5);
+tl.to('#d3-fill',{strokeDashoffset:600,duration:0.5,ease:'power2.inOut'},4.2);
+tl.fromTo('#d3-res',{scale:0.9},{scale:1,duration:0.5,ease:'back.out(2)'},4.4);
+tl.to('#d3-fill',{strokeDashoffset:0,duration:0.5,ease:'power2.inOut'},5.2);
+tl.set('#d3-cursor',{opacity:1},5.3);
+tl.to('#d3-cursor',{x:-110,y:-170,duration:0.8,ease:'power3.inOut'},5.4);
+tl.to('#d3-cursor',{scale:0.85,duration:0.12,yoyo:true,repeat:1},6.3);
+tl.fromTo('#d3-ripple',{scale:0.3,opacity:0.6},{scale:1.7,opacity:0,duration:0.6,ease:'power2.out'},6.3);
+tl.set('#d3-gate',{backgroundColor:'#2F6B61'},6.3);
+tl.set('#d3-gt',{textContent:'Approved by you'},6.3);
+tl.fromTo('#d3-ok',{opacity:0,y:20},{opacity:1,y:0,duration:0.4,ease:'back.out(2)'},6.45);
+tl.to('#d3-d',{scale:1.04,duration:0.4,yoyo:true,repeat:1,ease:'sine.inOut'},6.45);
+tl.to('#d3-cursor',{opacity:0,duration:0.3},7.4);
+tl.to('#d3-wrap',{x:-90,duration:0.35,ease:'power2.in'},8.65);
+tl.set('#d3-wrap',{opacity:0},9.00);
+window.__timelines['d3'] = tl;
+})();
+</script>
+</div>
+</template>

@@ -1,0 +1,17 @@
+{
+  "id": "product-video-producer",
+  "name": "product-video-producer",
+  "display_name": "Product Video Producer",
+  "type": "runtime_guidance",
+  "execution_mode": "instructions_only",
+  "description": "Research a product in the browser, work out how it fits together, collect real material, and write a product model and a feature storyboard (what it is, how it works, what you get) for a product explainer video.",
+  "category": "video",
+  "output_format": "guidance",
+  "bundle_roots": ["references"],
+  "tags": ["video", "product-video", "research", "storyboard", "product-model", "runtime-guidance", "builtin"],
+  "tools": [],
+  "search": {
+    "terms": ["product video storyboard", "product research for video", "feature explainer storyboard", "product model"],
+    "examples": ["research a product and storyboard its explainer video", "work out how a product works before making its video", "turn product features into a video storyboard"]
+  }
+}

@@ -1912,12 +1912,16 @@ async def _project_workflow_run_status_chat(
             if isinstance(node, dict)
         }
         step_name = node_names.get(step_id, "")
+        if (activity.pending_action or {}).get("kind") != PendingActionKind.WORKFLOW_RETRY.value:
+            # The activity message was created when the run started; a request to act belongs
+            # after the approvals the run received since, or it reads as still open above them.
+            activity.created_at = datetime.now(timezone.utc)
         activity.pending_action = {
             "kind": PendingActionKind.WORKFLOW_RETRY.value,
             # Lists of open decisions name the card by its title; the observed
             # problem is raw tool output and reads as a file path or stack trace.
             "title": (
-                f"{title} needs more input" if run.status != "failed"
+                f"{title} needs more input" if run.status != "failed" or business_outcome == "needs_input"
                 else f"{title} stopped at {step_name}" if step_name
                 else f"{title} stopped"
             ),
