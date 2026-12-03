@@ -128,6 +128,19 @@ class PayloadError(ValueError):
     """Raised on malformed payloads."""
 
 
+def starter_document_path_is_contained(path: str) -> bool:
+    """Whether a starter document path names a file inside the Workspace folder.
+
+    The path comes from the Blueprint's author and is joined onto the installing
+    Workspace's folder. ``..`` would climb out of it, and a dot-prefixed part
+    reaches hidden company files such as agent memory.
+    """
+    if not isinstance(path, str) or "\\" in path or path.startswith("/"):
+        return False
+    parts = path.split("/")
+    return all(part and part not in {".", ".."} and not part.startswith(".") for part in parts)
+
+
 # ── Forbidden field-name patterns (secret-leak prevention) ────────────
 #
 # We scan KEY NAMES anywhere in the payload tree. Values are not
@@ -1311,6 +1324,11 @@ def _validate_v11(p: dict[str, Any]) -> None:
             if not isinstance(path, str) or not path.endswith((".md", ".csv")):
                 raise PayloadError(
                     f"knowledge_pack {pack_slug!r}: starter_documents must be .md or .csv text files (got {path!r})"
+                )
+            if not starter_document_path_is_contained(path):
+                raise PayloadError(
+                    f"knowledge_pack {pack_slug!r}: starter document path must stay inside the "
+                    f"Workspace folder, with no '..', absolute or dot-prefixed parts (got {path!r})"
                 )
             if path in pack_paths:
                 raise PayloadError(

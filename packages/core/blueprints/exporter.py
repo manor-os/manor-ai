@@ -2236,6 +2236,9 @@ def _export_skill_row(sk: Skill, *, slug: str | None = None, files: dict[str, st
     """Serialise a Skill row to the embedded.skills shape. Tools listed
     here also need to land in contract.requires.tools — caller does that."""
     config = _without_nonportable_references(dict(sk.config or {}))
+    # Credential values an earlier version copied onto the row never travel.
+    config.pop("env_var_values", None)
+    config.pop("credentials_configured", None)
     if files:
         config["extra_files"] = {**files, **(config.get("extra_files") or {})}
     return {

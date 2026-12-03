@@ -1320,3 +1320,23 @@ def test_subworkflow_requires_declared_portable_component_key():
 def test_supported_versions_contains_current_and_predecessor():
     assert BLUEPRINT_VERSION in SUPPORTED_VERSIONS
     assert "1.0" in SUPPORTED_VERSIONS
+
+
+@pytest.mark.parametrize(
+    ("path", "contained"),
+    [
+        ("guide.md", True),
+        ("playbooks/intake.csv", True),
+        ("../guide.md", False),
+        ("../../../.ai/memory/ORG.md", False),
+        ("/etc/guide.md", False),
+        (".ai/memory/ORG.md", False),
+        ("docs/./guide.md", False),
+        ("docs\\guide.md", False),
+    ],
+)
+def test_starter_document_path_stays_inside_the_workspace_folder(path, contained):
+    """The author's path is joined onto the installer's Workspace folder."""
+    from packages.core.blueprints.payload import starter_document_path_is_contained
+
+    assert starter_document_path_is_contained(path) is contained

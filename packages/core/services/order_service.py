@@ -188,10 +188,13 @@ async def add_order_item(
 
 
 async def update_order_item(
-    db: AsyncSession, item_id: str, **fields,
+    db: AsyncSession, order_id: str, item_id: str, **fields,
 ) -> Optional[BusinessOrderItem]:
+    """Update one item of ``order_id``; the caller has authorized that order."""
     result = await db.execute(
-        select(BusinessOrderItem).where(BusinessOrderItem.id == item_id)
+        select(BusinessOrderItem).where(
+            BusinessOrderItem.id == item_id, BusinessOrderItem.order_id == order_id,
+        )
     )
     item = result.scalar_one_or_none()
     if not item:
@@ -209,9 +212,12 @@ async def update_order_item(
     return item
 
 
-async def remove_order_item(db: AsyncSession, item_id: str) -> bool:
+async def remove_order_item(db: AsyncSession, order_id: str, item_id: str) -> bool:
+    """Remove one item of ``order_id``; the caller has authorized that order."""
     result = await db.execute(
-        select(BusinessOrderItem).where(BusinessOrderItem.id == item_id)
+        select(BusinessOrderItem).where(
+            BusinessOrderItem.id == item_id, BusinessOrderItem.order_id == order_id,
+        )
     )
     item = result.scalar_one_or_none()
     if not item:

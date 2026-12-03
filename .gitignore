@@ -4,7 +4,13 @@
 .env.production
 .env.cloud
 .env.oss-test
+# Any other environment file (.env.prod, .env.staging, ...) is a secret too.
+.env.*
+!.env.example
+.cloud.*.env
 .secrets/
+# Local security audit reports hold exploit details.
+.gstack/
 
 
 # ── Python ──

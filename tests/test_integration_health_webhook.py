@@ -3,6 +3,17 @@ from __future__ import annotations
 import pytest
 
 
+@pytest.fixture(autouse=True)
+def _example_hosts_resolve_as_public(monkeypatch):
+    """The webhook probe goes through the public-address guard; the fake client never connects."""
+    from packages.core.services import dashboard_http
+
+    async def public_host(_hostname, _port=443):
+        return ("93.184.216.34",)
+
+    monkeypatch.setattr(dashboard_http, "_resolve_public_host", public_host)
+
+
 class _Response:
     def __init__(self, status_code: int):
         self.status_code = status_code

@@ -319,16 +319,17 @@ async def test_lark_cancel_consumes_state_without_tokens(lark_db, local_state):
         assert failed.value.status_code == 400
 
 
-def test_lark_cloud_shared_client_cannot_be_changed_by_entity_admin(monkeypatch):
-    from apps.api.routers.admin_oauth import _require_local_lark_config_write
+@pytest.mark.parametrize("server_key", ["lark", "gmail"])
+def test_cloud_shared_oauth_client_cannot_be_changed_by_entity_admin(monkeypatch, server_key):
+    from apps.api.routers.admin_oauth import require_self_hosted_oauth_client_write
     from fastapi import HTTPException
 
     monkeypatch.setenv("DEPLOYMENT_MODE", "cloud")
     with pytest.raises(HTTPException) as failed:
-        _require_local_lark_config_write("lark")
+        require_self_hosted_oauth_client_write(server_key)
     assert failed.value.status_code == 403
     monkeypatch.setenv("DEPLOYMENT_MODE", "oss")
-    _require_local_lark_config_write("lark")
+    require_self_hosted_oauth_client_write(server_key)
 
 
 @pytest.mark.asyncio

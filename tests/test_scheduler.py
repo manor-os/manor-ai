@@ -5258,6 +5258,7 @@ async def test_delete_api_hides_driver_that_becomes_managed_after_precheck(
         agent_initiative_id=None,
         execution_type="agent",
         workspace_id=None,
+        user_id="user-1",
     )
 
     async def stale_precheck(*_args, **_kwargs):
@@ -5284,7 +5285,7 @@ async def test_delete_api_hides_driver_that_becomes_managed_after_precheck(
     with pytest.raises(HTTPException) as exc_info:
         await scheduler_router.delete_job(
             "job-1",
-            user=SimpleNamespace(entity_id="entity-1"),
+            user=SimpleNamespace(id="user-1", entity_id="entity-1"),
             db=object(),
         )
 

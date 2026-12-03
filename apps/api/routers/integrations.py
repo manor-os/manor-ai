@@ -2414,6 +2414,40 @@ def _wechat_runner_url_from_creds(credentials: dict[str, Any]) -> str:
     return str(credentials.get("runner_url") or _WECHAT_RUNNER_URL).rstrip("/")
 
 
+_WECHAT_SESSION_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+
+async def _wechat_runner_request(
+    db: AsyncSession, credentials: dict[str, Any], session_id: str, *, entity_id: str,
+) -> tuple[str, dict[str, str]]:
+    """Runner address and headers for reading one integration's own session.
+
+    The stored credentials are whatever the integration was saved with, so they
+    are not trusted to choose where the deployment's runner token is sent or
+    which session it reads: the built-in runner is asked only about a session
+    this company paired, and a self-hosted runner gets only its own token.
+    """
+    if not session_id or len(session_id) > 128 or not set(session_id) <= _WECHAT_SESSION_ID_CHARS:
+        raise HTTPException(422, "Invalid WeChat session id")
+    runner_url = _wechat_runner_url_from_creds(credentials)
+    own_token = str(credentials.get("bearer_token") or "").strip()
+    if runner_url == _WECHAT_RUNNER_URL:
+        owner_entity_id = await db.scalar(
+            select(WechatPersonalSession.entity_id).where(WechatPersonalSession.session_id == session_id)
+        )
+        if owner_entity_id != entity_id:
+            raise HTTPException(404, "WeChat session not found")
+        return runner_url, _wechat_runner_headers(own_token or None)
+    from packages.core.constants.plans import is_cloud
+
+    if is_cloud():
+        raise HTTPException(422, "A custom WeChat runner is not supported here. Reconnect by scanning the QR code.")
+    headers = {"Accept": "application/json"}
+    if own_token:
+        headers["Authorization"] = f"Bearer {own_token}"
+    return runner_url, headers
+
+
 async def _wechat_personal_session_for_owner(
     db: AsyncSession,
     *,
@@ -2853,12 +2887,12 @@ async def wechat_personal_status(
     if not sid:
         return {"online": False, "qr_pending": False,
                 "last_error": "Integration has no session_id — re-scan needed."}
-    runner_url = _wechat_runner_url_from_creds(credentials)
+    runner_url, runner_headers = await _wechat_runner_request(db, credentials, sid, entity_id=user.entity_id)
     try:
         async with _httpx.AsyncClient(timeout=6) as client:
             r = await client.get(
                 f"{runner_url}/sessions/{sid}/status",
-                headers=_wechat_runner_headers(credentials.get("bearer_token")),
+                headers=runner_headers,
             )
         if r.status_code == 404:
             return {"online": False, "qr_pending": False,
@@ -2902,12 +2936,12 @@ async def wechat_personal_qr(
     sid = _wechat_session_id_from_creds(credentials)
     if not sid:
         raise HTTPException(404, "Integration has no session_id.")
-    runner_url = _wechat_runner_url_from_creds(credentials)
+    runner_url, runner_headers = await _wechat_runner_request(db, credentials, sid, entity_id=user.entity_id)
     try:
         async with _httpx.AsyncClient(timeout=8) as client:
             r = await client.get(
                 f"{runner_url}/sessions/{sid}/qr.png",
-                headers=_wechat_runner_headers(credentials.get("bearer_token")),
+                headers=runner_headers,
             )
     except _httpx.HTTPError as e:
         raise HTTPException(502, f"Runner unreachable: {e}")
@@ -3803,9 +3837,9 @@ async def set_oauth_config(
     )
 
     await check_effective_user_permission(db, user, Permission.USERS_MANAGE)
-    from apps.api.routers.admin_oauth import _require_local_lark_config_write
+    from apps.api.routers.admin_oauth import require_self_hosted_oauth_client_write
 
-    _require_local_lark_config_write(server_key)
+    require_self_hosted_oauth_client_write(server_key)
 
     if not is_oauth_provider(server_key):
         raise HTTPException(400, f"{server_key} is not an OAuth provider")
@@ -4198,6 +4232,13 @@ def _prepare_channel_credentials(provider: str, credentials: dict | None) -> dic
             raise HTTPException(422, str(exc)) from exc
         prepared.pop("app_secret", None)
         prepared.pop("verify_token", None)
+    elif canonical_provider_key(provider) == "wechat_personal":
+        from packages.core.constants.plans import is_cloud
+
+        if is_cloud():
+            # Pairing by QR code stores these itself; a hand-written runner
+            # address would point the deployment's runner token somewhere else.
+            raise HTTPException(422, "Connect personal WeChat by scanning the QR code.")
     elif canonical_provider_key(provider) == "wechat_official":
         if not str(prepared.get("app_id") or "").strip():
             raise HTTPException(422, "WeChat app_id is required")

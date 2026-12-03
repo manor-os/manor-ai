@@ -3,15 +3,14 @@ from __future__ import annotations
 
 from typing import Any, Literal, Optional
 
-from fastapi import APIRouter, Depends, Query
-from pydantic import BaseModel
+from fastapi import APIRouter, Depends, HTTPException, Query
+from pydantic import BaseModel, Field
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.core.database import get_db
 from packages.core.models.user import User
 from packages.core.services.usage_service import (
-    log_token_usage,
     list_usage,
     get_usage_summary,
 )
@@ -50,14 +49,14 @@ class UsageListResponse(BaseModel):
 
 class UsageLogCreateRequest(BaseModel):
     model: str
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    total_tokens: int = 0
+    prompt_tokens: int = Field(default=0, ge=0)
+    completion_tokens: int = Field(default=0, ge=0)
+    total_tokens: int = Field(default=0, ge=0)
     workspace_id: str | None = None
     user_id: str | None = None
     conversation_id: str | None = None
     provider: str | None = None
-    cost_usd: float | None = None
+    cost_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     source: str | None = None
 
 
@@ -208,40 +207,43 @@ async def create_usage_log(
     db: AsyncSession = Depends(get_db),
 ):
     # Provider auto-extract from model id when caller didn't supply one.
+    from packages.core.models.workspace import Workspace
+    from packages.core.services import metering
     from packages.core.services.model_resolver import llm_provider_from_model
     provider = req.provider or llm_provider_from_model(req.model)
 
-    entry = await log_token_usage(
-        db, user.entity_id,
-        model=req.model,
-        prompt_tokens=req.prompt_tokens,
-        completion_tokens=req.completion_tokens,
-        total_tokens=req.total_tokens,
-        workspace_id=req.workspace_id,
-        user_id=req.user_id,
-        conversation_id=req.conversation_id,
-        provider=provider,
-        cost_usd=req.cost_usd,
-        source=req.source,
-    )
+    if req.workspace_id is not None:
+        # The charge moves the Workspace's budget: only the caller's own Workspace may be named.
+        owned = await db.scalar(select(Workspace.id).where(
+            Workspace.id == req.workspace_id, Workspace.entity_id == user.entity_id,
+        ))
+        if owned is None:
+            raise HTTPException(404, "Workspace not found")
 
-    # Record via unified billing (credits = provider_cost × margin × CREDITS_PER_USD)
-    from packages.core.services.billing_service import record_token_usage
-    await record_token_usage(
-        db, user.entity_id,
-        input_tokens=req.prompt_tokens or 0,
-        output_tokens=req.completion_tokens or 0,
-        model=req.model,
-        provider=provider,
-        pricing_source="openrouter" if provider == "openrouter" else "official",
-        workspace_id=req.workspace_id,
-        user_id=req.user_id,
-        conversation_id=req.conversation_id,
-        cost_usd=req.cost_usd,
-        business_type=req.source,
+    # Self-reported usage is billed to the caller's own company. A reported
+    # cost is billed as given; otherwise the tokens are priced, and an
+    # unpriced model leaves a flagged zero-credit row.
+    result = await metering.meter_usage(
+        db,
+        metering.UsageEvent(
+            kind="llm", model=req.model, source=req.source,
+            prompt_tokens=req.prompt_tokens or 0, completion_tokens=req.completion_tokens or 0,
+            total_tokens=req.total_tokens or None, provider=provider,
+            provider_usage={"cost_usd": req.cost_usd},
+            route_pricing_source="openrouter" if provider == "openrouter" else "official",
+        ),
+        scope=metering.UsageScope(
+            entity_id=user.entity_id, payer_entity_id=user.entity_id, workspace_id=req.workspace_id,
+            # Usage a caller reports is attributed to that caller, never to a colleague.
+            user_id=user.id, conversation_id=req.conversation_id,
+        ),
+        strict=True,
     )
-
-    return _to_response(entry)
+    if result.token_row is None:
+        # The writer decides what is worth recording; strict, it raises on a
+        # failed write, so no row means a report with no tokens and no cost.
+        raise HTTPException(400, "Usage reports no tokens and no cost: nothing to record")
+    return _to_response(result.token_row)
 
 
 @router.get("/summary", response_model=UsageSummaryResponse)

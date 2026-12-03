@@ -184,6 +184,18 @@ async def delete_one_department(
 
 # ── Schedule Routes ──
 
+async def _require_company_staff(db: AsyncSession, user: User, staff_id: str) -> None:
+    """404 unless ``staff_id`` is a staff member of the caller's company."""
+    from sqlalchemy import select
+
+    from packages.core.models.staff import Staff
+
+    if await db.scalar(
+        select(Staff.id).where(Staff.id == staff_id, Staff.entity_id == user.entity_id)
+    ) is None:
+        raise HTTPException(404, "Staff member not found")
+
+
 @router.get("/{staff_id}/schedule", response_model=list[ScheduleResponse])
 async def get_weekly_schedule(
     staff_id: str,
@@ -191,6 +203,7 @@ async def get_weekly_schedule(
     db: AsyncSession = Depends(get_db),
 ):
     """Get the weekly recurring schedule for a staff member."""
+    await _require_company_staff(db, user, staff_id)
     entries = await get_staff_schedule(db, staff_id)
     return [ScheduleResponse(**e) for e in entries]
 
@@ -203,6 +216,7 @@ async def set_weekly_schedule(
     db: AsyncSession = Depends(get_db),
 ):
     """Replace the full weekly schedule for a staff member (bulk upsert)."""
+    await _require_company_staff(db, user, staff_id)
     schedules = [s.model_dump() for s in req.schedules]
     created = await update_staff_schedule(db, staff_id, schedules)
     return [
@@ -224,6 +238,7 @@ async def add_schedule_exception_endpoint(
     db: AsyncSession = Depends(get_db),
 ):
     """Add a one-off schedule exception (PTO, shift swap, etc.)."""
+    await _require_company_staff(db, user, staff_id)
     from datetime import time as _time
 
     shift_start = None

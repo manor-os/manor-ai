@@ -1422,13 +1422,22 @@ async def search_files(
     root = _entity_root(user.entity_id)
     async with _entity_filesystem_read_boundary(root):
         try:
+            # The caller's text is only ever a value: the glob rides on its flag,
+            # the query follows -e, and "--" ends option parsing before the root,
+            # so neither can be read as a ripgrep option (--pre runs a program).
             proc = await asyncio.create_subprocess_exec(
-                "rg", "--json", "--max-count", "3", "--glob", glob_pattern,
-                "--max-filesize", "1M", query, root,
+                "rg", "--no-config", "--json", "--max-count", "3", f"--glob={glob_pattern}",
+                "--max-filesize", "1M", "-e", query, "--", root,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                cwd=root,
             )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+            try:
+                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise
         except asyncio.TimeoutError:
             return {"results": [], "error": "Search timed out"}
         except FileNotFoundError:

@@ -73,6 +73,10 @@ async def setup_2fa(db: AsyncSession, user_id: str) -> dict:
     user = result.scalar_one_or_none()
     if not user:
         return {"error": "User not found"}
+    # A first-factor session must not replace an enrolled authenticator:
+    # disabling takes a current code, and only then can setup start again.
+    if user.totp_enabled:
+        return {"error": "2FA is already enabled. Disable it with a current code before setting it up again."}
 
     secret = generate_totp_secret()
     user.totp_secret = secret  # store (will enable after verification)

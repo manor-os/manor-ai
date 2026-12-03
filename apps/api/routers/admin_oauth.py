@@ -64,11 +64,19 @@ class UpdateOAuthClientRequest(BaseModel):
     scopes: Optional[str] = None
 
 
-def _require_local_lark_config_write(server_key: str) -> None:
+def require_self_hosted_oauth_client_write(server_key: str) -> None:
+    """Refuse a company admin's write to an OAuth client on a shared deployment.
+
+    Each provider's client is one row for the whole deployment. On a self-hosted
+    install the company admin is the operator; on cloud every signed-up company
+    has an admin, so the write belongs to Platform Admin integrations.
+    """
     from packages.core.constants.plans import is_cloud
 
-    if server_key == "lark" and is_cloud():
-        raise HTTPException(403, "Configure Lark through Platform Admin integrations.")
+    if is_cloud():
+        raise HTTPException(
+            403, f"Configure the {server_key} OAuth client through Platform Admin integrations."
+        )
 
 
 @router.get("", response_model=list[OAuthClientStatus])
@@ -126,7 +134,7 @@ async def update_oauth_client(
     user: User = Depends(get_current_user),
 ) -> dict:
     await _require_admin(db, user)
-    _require_local_lark_config_write(server_key)
+    require_self_hosted_oauth_client_write(server_key)
     if server_key not in _PROVIDER_OAUTH_META:
         raise HTTPException(404, f"Unknown OAuth provider: {server_key}")
     if not body.client_id.strip() or (
@@ -240,7 +248,7 @@ async def reset_oauth_client(
     """Clear the UI override on this provider so env bootstrap
     re-seeds it on next restart."""
     await _require_admin(db, user)
-    _require_local_lark_config_write(server_key)
+    require_self_hosted_oauth_client_write(server_key)
     if server_key not in _PROVIDER_OAUTH_META:
         raise HTTPException(404, f"Unknown OAuth provider: {server_key}")
 

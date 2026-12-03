@@ -282,7 +282,7 @@ async def update_item(
     order = await get_order(db, user.entity_id, order_id)
     if not order:
         raise HTTPException(404, "Order not found")
-    item = await update_order_item(db, item_id, **req.model_dump(exclude_none=True))
+    item = await update_order_item(db, order_id, item_id, **req.model_dump(exclude_none=True))
     if not item:
         raise HTTPException(404, "Order item not found")
     return _to_item_response(item)
@@ -298,6 +298,6 @@ async def delete_item(
     order = await get_order(db, user.entity_id, order_id)
     if not order:
         raise HTTPException(404, "Order not found")
-    ok = await remove_order_item(db, item_id)
+    ok = await remove_order_item(db, order_id, item_id)
     if not ok:
         raise HTTPException(404, "Order item not found")

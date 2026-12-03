@@ -883,6 +883,9 @@ async def test_wechat_personal(
     if creds.get("bearer_token"):
         headers["Authorization"] = f"Bearer {creds['bearer_token']}"
     session_id = (creds.get("session_id") or "").strip()
+    if session_id and not session_id.replace("-", "").replace("_", "").isalnum():
+        # A session id is one path segment; anything else would address another runner route.
+        return _fail("Stored WeChat session id is not valid; reconnect by scanning the QR code.", t0)
 
     if not session_id:
         try:
@@ -969,11 +972,21 @@ async def test_webhook(creds: dict) -> HealthResult:
     if not url:
         return _fail("No webhook URL on record.", t0)
     try:
-        async with httpx.AsyncClient(timeout=8) as client:  # type: ignore[union-attr]
+        # The address is saved by a company member; probe public hosts only.
+        from packages.core.services.dashboard_http import (
+            create_public_https_transport,
+            resolve_public_https_target,
+        )
+
+        target = await resolve_public_https_target(str(url), allow_nonstandard_port=True)
+        async with httpx.AsyncClient(  # type: ignore[union-attr]
+            timeout=8, trust_env=False, follow_redirects=False,
+            transport=create_public_https_transport(target),
+        ) as client:
             # HEAD may not be supported; fall back to OPTIONS
-            resp = await client.head(url)
+            resp = await client.head(target.url)
             if resp.status_code == 405:
-                resp = await client.options(url)
+                resp = await client.options(target.url)
     except Exception as e:
         return _fail(f"Network error: {e}", t0)
     if resp.status_code in (401, 403):
