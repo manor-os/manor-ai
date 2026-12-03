@@ -252,6 +252,8 @@ test("ordinary Chat creates a measured Workspace and round-trips its Blueprint t
 
     const panel = page.getByRole("region", { name: "Draft summary" });
     await expect(panel).toBeVisible();
+    // Budget, autonomy and goal measurement sit under More settings, below the plain-words plan.
+    await panel.getByText("More settings", { exact: true }).click();
     await expect(panel.getByText("No monthly credit cap", { exact: true })).toBeVisible();
     const runtimeMode = panel.getByRole("switch", { name: "Run automatically after creation" });
     await expect(runtimeMode).toBeChecked();

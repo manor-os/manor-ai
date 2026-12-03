@@ -20,6 +20,8 @@ const PAGE_HEADER_META_CLASS =
 
 interface PageHeaderPortalContextValue {
   target: HTMLDivElement | null;
+  /** Shell-wide controls every app-level header ends with (e.g. Feedback). */
+  trailing?: ReactNode;
 }
 
 const PageHeaderPortalContext = createContext<PageHeaderPortalContextValue | null>(null);
@@ -74,11 +76,11 @@ export function PageHeaderSubtitle({ children, className = "" }: { children: Rea
   return <div className={`${PAGE_HEADER_SUBTITLE_CLASS} ${className}`}>{children}</div>;
 }
 
-export function PageHeaderBoundary({ children }: { children: ReactNode }) {
+export function PageHeaderBoundary({ children, trailing }: { children: ReactNode; trailing?: ReactNode }) {
   const [target, setTarget] = useState<HTMLDivElement | null>(null);
 
   return (
-    <PageHeaderPortalContext.Provider value={{ target }}>
+    <PageHeaderPortalContext.Provider value={{ target, trailing }}>
       <div ref={setTarget} className="page-header-host shrink-0" data-page-header-host />
       {children}
     </PageHeaderPortalContext.Provider>
@@ -128,7 +130,7 @@ export default function PageHeader({
   subtitle,
   breadcrumb,
   meta,
-  actions,
+  actions: pageActions,
   tabs,
   toolbar,
   children,
@@ -136,6 +138,11 @@ export default function PageHeader({
   contentMaxWidth,
 }: PageHeaderProps) {
   const portalContext = useContext(PageHeaderPortalContext);
+  // App-level headers end with the shell's own controls, after the page's actions.
+  const trailing = portalContext && !inline ? portalContext.trailing : null;
+  const actions = trailing
+    ? <>{pageActions}{trailing}</>
+    : pageActions;
   const hasControls = tabs || toolbar || children || actions;
   // Tabs or a search need their own line on a narrow page; a lone action never does.
   const actionsOnly = Boolean(actions) && !tabs && !toolbar && !children;

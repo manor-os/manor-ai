@@ -15,6 +15,9 @@ from packages.core.models.user import User
 from packages.core.services import workspace_recommendations as wr
 
 SUGGESTION = {"blueprint_id": None, "title": "Dealer support", "reason": "You sell through dealers.", "brief": "I want dealer support."}
+BUSINESS = {"category": "ecommerce", "label": "Bike shop", "detail": "Hand-built steel frames", "prompt": "I build and sell bicycles, and"}
+GOALS = ["More repeat riders", "Sell online"]
+NOTHING_YET = {"items": [], "sources": [], "business": None, "goal": "", "goal_options": []}
 
 
 @pytest.fixture
@@ -40,7 +43,7 @@ def fakes(monkeypatch):
 
     async def ask(payload, catalog, *, entity_id, user_id):
         calls["model"].append(payload)
-        return "Acme Bikes builds bicycles.", [dict(SUGGESTION)]
+        return "Acme Bikes builds bicycles.", [dict(SUGGESTION)], dict(BUSINESS), list(GOALS)
 
     monkeypatch.setattr(wr, "_search_company", search)
     monkeypatch.setattr(wr, "_ask_model", ask)
@@ -51,10 +54,12 @@ def fakes(monkeypatch):
     return calls
 
 
-async def _register(client: AsyncClient, db_session, email: str) -> tuple[dict[str, str], str]:
+async def _register(
+    client: AsyncClient, db_session, email: str, entity_name: str = "Acme Bikes",
+) -> tuple[dict[str, str], str]:
     token = (await register_user_and_get_token(client, json={
         "username": email.split("@")[0], "email": email,
-        "password": "Recommendations123!", "entity_name": "Acme Bikes",
+        "password": "Recommendations123!", "entity_name": entity_name,
     })).json()["access_token"]
     user = await db_session.scalar(select(User).where(User.email == email))
     return {"Authorization": f"Bearer {token}"}, user.id
@@ -126,10 +131,84 @@ def test_a_suggestion_must_be_a_real_blueprint_or_carry_a_brief():
         {"blueprint_id": "invented", "title": "", "reason": "fits", "brief": "no name"},
         {"blueprint_id": null, "title": "No brief", "reason": "fits", "brief": ""}
     ]}"""
-    summary, items = wr._parse_recommendations(content, {"real"})
+    summary, items, business, goals = wr._parse_recommendations(content, {"real"})
     assert summary == "Makes bikes."
     assert [(item["blueprint_id"], item["title"]) for item in items] == [("real", ""), (None, "Custom")]
-    assert wr._parse_recommendations("not json", {"real"}) == ("", [])
+    assert business is None
+    assert goals == []
+    assert wr._parse_recommendations("not json", {"real"}) == ("", [], None, [])
+
+
+def test_a_business_guess_needs_a_name_and_words_to_start_from():
+    def guess(business):
+        return wr._parse_recommendations(f'{{"recommendations": [], "business": {business}}}', set())[2]
+
+    assert guess('{"category": "food", "label": "Bakery", "prompt": "I run a bakery and"}') == {
+        "category": "food", "label": "Bakery", "detail": "", "prompt": "I run a bakery and",
+    }
+    assert guess(
+        '{"category": "food", "label": "Bakery", "detail": "Sourdough by the station", "prompt": "I run a bakery and"}'
+    )["detail"] == "Sourdough by the station"
+    # An unknown category still names the business; the welcome just offers no category's picks.
+    assert guess('{"category": "law", "label": "Law firm", "prompt": "I run a law firm and"}')["category"] == "other"
+    assert guess('{"category": "food", "label": "", "prompt": "I run"}') is None
+    assert guess('{"category": "food", "label": "Bakery", "prompt": ""}') is None
+    assert guess("null") is None
+
+
+def test_marketplace_listings_lead_and_one_workspace_to_build_completes_them():
+    content = """{"recommendations": [
+        {"blueprint_id": null, "title": "Weekly posts", "reason": "r", "brief": "b1"},
+        {"blueprint_id": "carousel", "title": "", "reason": "r", "brief": "b2"},
+        {"blueprint_id": null, "title": "Review replies", "reason": "r", "brief": "b3"},
+        {"blueprint_id": "series", "title": "", "reason": "r", "brief": "b4"},
+        {"blueprint_id": "podcast", "title": "", "reason": "r", "brief": "b5"},
+        {"blueprint_id": "handbook", "title": "", "reason": "r", "brief": "b6"}
+    ]}"""
+    _, items, _, _ = wr._parse_recommendations(content, {"carousel", "series", "podcast", "handbook"})
+    assert [item["blueprint_id"] or item["title"] for item in items] == [
+        "carousel", "series", "podcast", "Weekly posts",
+    ]
+
+
+def test_goals_to_pick_follow_the_business_and_an_outline_is_whole_or_absent():
+    outline = '{"work": "3 posts a week", "crew": "A writer", "know": "Your menu", "ask": "Before posting"}'
+    content = f"""{{"business": {{"category": "food", "label": "Cafe", "prompt": "I run a cafe and"}},
+        "goal_options": ["More new guests", "More new guests", "Full weekends", "Regulars return", "Fourth"],
+        "recommendations": [
+            {{"blueprint_id": null, "title": "Posts", "reason": "r", "brief": "b1", "outline": {outline}}},
+            {{"blueprint_id": "carousel", "title": "", "reason": "r", "brief": "b2", "outline": {{"work": "Daily"}}}}
+        ]}}"""
+    _, items, _, goals = wr._parse_recommendations(content, {"carousel"})
+    assert goals == ["More new guests", "Full weekends", "Regulars return"]
+    assert "outline" not in items[0]
+    assert items[1]["outline"] == {"work": "3 posts a week", "crew": "A writer", "know": "Your menu", "ask": "Before posting"}
+    # Without a business to tailor them to, goals are not offered.
+    assert wr._parse_recommendations('{"goal_options": ["More new guests"], "recommendations": []}', set())[3] == []
+
+
+@pytest.mark.asyncio
+async def test_a_picked_goal_redoes_the_suggestions_for_it(client: AsyncClient, db_session, fakes, monkeypatch):
+    headers, user_id = await _register(client, db_session, "shop@acme-bikes.com")
+    await wr.refresh_workspace_recommendations(user_id)
+    scheduled: list[str] = []
+    monkeypatch.setattr(wr, "schedule_workspace_recommendations", scheduled.append)
+
+    ready = (await client.get("/api/v1/workspace-drafts/recommendations", headers=headers)).json()
+    assert (ready["status"], ready["goal"], ready["goal_options"]) == ("ready", "", GOALS)
+
+    saved = await client.put("/api/v1/admin/preferences", headers=headers, json={wr.BUSINESS_GOAL_PREFERENCE: GOALS[0]})
+    assert saved.status_code == 200
+    answering = (await client.get("/api/v1/workspace-drafts/recommendations", headers=headers)).json()
+    # The earlier suggestions stay visible while ones for the goal are made.
+    assert (answering["status"], answering["goal"], answering["items"]) == ("pending", GOALS[0], [SUGGESTION])
+    assert scheduled == [user_id]
+
+    # Fresh by age, but made for no goal: redone now with the goal as a signal.
+    assert (await wr.refresh_workspace_recommendations(user_id))["status"] == "refreshed"
+    assert fakes["model"][-1]["goal"] == GOALS[0]
+    answered = (await client.get("/api/v1/workspace-drafts/recommendations", headers=headers)).json()
+    assert (answered["status"], answered["goal"]) == ("ready", GOALS[0])
 
 
 @pytest.mark.asyncio
@@ -137,7 +216,7 @@ async def test_a_company_is_looked_up_once_and_a_deleted_memory_stays_deleted(cl
     headers, user_id = await _register(client, db_session, "owner@acme-bikes.com")
 
     pending = await client.get("/api/v1/workspace-drafts/recommendations", headers=headers)
-    assert pending.json() == {"status": "pending", "items": [], "sources": []}
+    assert pending.json() == {"status": "pending", **NOTHING_YET}
 
     assert (await wr.refresh_workspace_recommendations(user_id))["status"] == "refreshed"
     assert fakes["search"] == ["acme-bikes.com"]
@@ -147,6 +226,7 @@ async def test_a_company_is_looked_up_once_and_a_deleted_memory_stays_deleted(cl
     ready = (await client.get("/api/v1/workspace-drafts/recommendations", headers=headers)).json()
     assert ready["status"] == "ready"
     assert ready["items"] == [SUGGESTION]
+    assert ready["business"] == BUSINESS
     assert "public_web" in ready["sources"]
 
     db_session.expire_all()
@@ -165,11 +245,19 @@ async def test_a_company_is_looked_up_once_and_a_deleted_memory_stays_deleted(cl
 
 @pytest.mark.asyncio
 async def test_a_personal_mailbox_is_never_searched(client: AsyncClient, db_session, fakes):
-    _, user_id = await _register(client, db_session, "owner@gmail.com")
+    _, user_id = await _register(client, db_session, "owner@gmail.com", entity_name="")
     await wr.refresh_workspace_recommendations(user_id)
     assert fakes["search"] == []
-    # With no records and nothing public there is nothing to reason from, so no model call either.
+    # With no records, no company name and nothing public there is nothing to reason from.
     assert fakes["model"] == []
+
+
+@pytest.mark.asyncio
+async def test_a_typed_company_name_is_enough_to_guess_the_business(client: AsyncClient, db_session, fakes):
+    _, user_id = await _register(client, db_session, "rider@gmail.com", entity_name="Acme Bikes")
+    await wr.refresh_workspace_recommendations(user_id)
+    assert fakes["search"] == []
+    assert [payload["company"] for payload in fakes["model"]] == ["Acme Bikes"]
 
 
 @pytest.mark.asyncio
@@ -232,7 +320,7 @@ async def test_opted_out_user_gets_no_background_recommendations(client: AsyncCl
     monkeypatch.setattr(wr, "schedule_workspace_recommendations", scheduled.append)
 
     response = await client.get("/api/v1/workspace-drafts/recommendations", headers=headers)
-    assert response.json() == {"status": "ready", "items": [], "sources": []}
+    assert response.json() == {"status": "ready", **NOTHING_YET}
     assert scheduled == []
     assert (await wr.refresh_workspace_recommendations(user_id))["status"] == "disabled"
     assert fakes == {"search": [], "model": []}
@@ -279,7 +367,7 @@ async def test_active_secondary_company_cannot_read_primary_company_suggestions(
         preferences={wr._PREFERENCE_KEY: {"entity_id": "primary", "items": [SUGGESTION]}},
     )
     response = await wr.read_workspace_recommendations(SecondaryCompanySession(), user)
-    assert response == {"status": "ready", "items": [], "sources": []}
+    assert response == {"status": "ready", **NOTHING_YET}
     assert scheduled == []
 
 
@@ -297,5 +385,5 @@ async def test_primary_company_change_invalidates_cached_suggestions(fakes, monk
         preferences={wr._PREFERENCE_KEY: {"entity_id": "previous", "items": [SUGGESTION]}},
     )
     response = await wr.read_workspace_recommendations(PrimaryCompanySession(), user)
-    assert response == {"status": "pending", "items": [], "sources": []}
+    assert response == {"status": "pending", **NOTHING_YET}
     assert scheduled == [user.id]

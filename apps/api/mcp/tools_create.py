@@ -264,9 +264,15 @@ TOOLS = [
          required=("draft_id", "message")),
     Tool("list_workspace_recommendations", "List recommended Workspaces",
          "Workspaces worth creating for the signed-in user, from their memories, Workspaces, "
-         "connected integrations and public information about their company. Each item has a "
-         "blueprint_id (null when no Blueprint fits), title, reason and a brief to pass to "
-         "start_workspace_draft. status pending means the first result is still being prepared.",
+         "connected integrations, public information about their company and the goal they picked. "
+         "Marketplace Blueprints come first, then at most one Workspace to build from scratch. "
+         "Each item has a blueprint_id (null for one to build), title, reason, a brief to pass to "
+         "start_workspace_draft, and may have an outline (work, crew, know, ask: how it would run). "
+         "business is a guess at what the user's business is (category, label, detail, and an "
+         "unfinished first-person prompt), or null without evidence. goal is the goal the user "
+         "picked for their business (empty when unset) and goal_options are goals to offer them. "
+         "status pending means suggestions are still being prepared, for a first result or for a "
+         "newly picked goal.",
          list_workspace_recommendations,
          read_only=True, idempotent=True),
     Tool("get_workspace_draft", "Get Workspace draft",

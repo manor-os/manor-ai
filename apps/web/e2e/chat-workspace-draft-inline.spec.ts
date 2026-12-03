@@ -531,7 +531,7 @@ async function mockApp(
   };
 }
 
-const OPENING_QUESTION = "A workspace keeps the work, context, agents, and rules in one place. What should this workspace run?";
+const OPENING_QUESTION = "A workspace keeps the work, context, agents, and rules in one place. What would you like to hand over?";
 
 async function mockDraftOpening(page: Page, failOpening = false) {
   const app = await mockApp(page);
@@ -605,7 +605,7 @@ for (const width of [1440, 390]) {
     await page.goto("/workspaces/new");
 
     const question = page.locator(".draft-msg-row.assistant");
-    await expect(question).toContainText("What should this workspace run?");
+    await expect(question).toContainText("What would you like to hand over?");
     await expect(page.locator(".draft-msg-row.user")).toHaveCount(0);
     await expect(page.locator(".draft-starters button")).toHaveCount(3);
     // Opening the page starts nothing: no model call and no draft until an answer.
@@ -613,7 +613,7 @@ for (const width of [1440, 390]) {
     await expect(page).toHaveURL(/\/workspaces\/new$/);
 
     await page.reload();
-    await expect(question).toContainText("What should this workspace run?");
+    await expect(question).toContainText("What would you like to hand over?");
     expect(app.openingRequests).toHaveLength(0);
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
     expect(app.pageErrors).toEqual([]);
@@ -647,7 +647,7 @@ for (const recovery of ["retry", "reload"]) {
 test("blank creation accepts the user's answer after the opening question", async ({ page }) => {
   const app = await mockDraftOpening(page);
   await page.goto("/workspaces/new");
-  await expect(page.locator(".draft-msg-row.assistant")).toContainText("What should this workspace run?");
+  await expect(page.locator(".draft-msg-row.assistant")).toContainText("What would you like to hand over?");
 
   const answer = "Help our design team plan the weekly delivery.";
   const composer = page.locator(".draft-chat").getByRole("textbox");
@@ -785,6 +785,12 @@ test("ordinary Chat keeps Workspace creation inline and restores the saved draft
   await expect(panel).toBeVisible();
   await expect(page.getByRole("button", { name: "Edit" })).toHaveCount(0);
   expect(state.fuzzyDocumentLookupCalls()).toBe(0);
+  // The plan reads in plain words first; the configuration behind it waits under More settings.
+  for (const row of ["It does", "Who does it", "Works from", "Checks with you"]) {
+    await expect(panel.getByText(row, { exact: true })).toBeVisible();
+  }
+  await expect(panel.getByText("Product planning", { exact: true })).toBeHidden();
+  await panel.getByText("More settings", { exact: true }).click();
   await expect(panel.getByText("Product planning", { exact: true })).toBeVisible();
   await expect(panel.getByText("Delivery tracking", { exact: true })).toBeVisible();
   await expect(panel.getByText("Shape the weekly plan.", { exact: false })).toBeVisible();
@@ -795,13 +801,14 @@ test("ordinary Chat keeps Workspace creation inline and restores the saved draft
   await expect(panel.getByText("Ada Product", { exact: true })).toBeVisible();
   await expect(panel.getByText("Owns final roadmap approval.", { exact: false })).toBeVisible();
   await expect(panel.getByText("Knowledge sources", { exact: true })).toBeVisible();
-  await expect(panel.getByText("Product brief", { exact: true })).toBeVisible();
+  // Named once in plain words ("Works from") and once with its details under More settings.
+  await expect(panel.getByText("Product brief", { exact: true })).toHaveCount(2);
+  await expect(panel.locator(".workspace-draft-more").getByText("Product brief", { exact: true })).toBeVisible();
   await expect(panel.getByText("Included", { exact: true })).toBeVisible();
   await expect(panel.getByText("Link Existing", { exact: true })).toBeVisible();
   await expect(panel.getByText("Retired launch notes", { exact: true })).toBeVisible();
   await expect(panel.getByText("Excluded", { exact: true })).toBeVisible();
   await expect(panel.getByText("Login required", { exact: false })).toBeVisible();
-  await panel.getByText("More settings", { exact: true }).click();
   await expect(panel.getByText("Commitment Rate", { exact: true })).toBeVisible();
   await expect(panel.getByText("Verified delivery rate", { exact: true })).toBeVisible();
   await expect(panel.getByText("Accepted weekly commitments divided by all agreed commitments × 100; no review stays unmeasured.", { exact: true })).toBeVisible();
@@ -857,6 +864,7 @@ test("Draft library measurement shows the collector's canonical definition", asy
   await page.goto("/chat");
   await page.locator("button.chat-artifact-summary-open", { hasText: "Focused product collaboration" }).click();
   const panel = page.getByRole("region", { name: "Draft summary" });
+  await panel.getByText("More settings", { exact: true }).click();
   await expect(panel.getByText("Tasks completed in the selected time window.", { exact: true })).toBeVisible();
   await expect(panel.getByText("Automatic collection · starts unmeasured", { exact: true })).toBeVisible();
 });

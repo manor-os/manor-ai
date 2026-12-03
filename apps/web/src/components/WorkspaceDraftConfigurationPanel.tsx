@@ -15,6 +15,7 @@ import Input from "./ui/Input";
 import LoadingSpinner from "./ui/LoadingSpinner";
 import Select from "./ui/Select";
 import Toggle from "./ui/Toggle";
+import WorkspaceDraftPagePreview from "./WorkspaceDraftPagePreview";
 
 type DraftFields = Record<string, any>;
 
@@ -27,6 +28,13 @@ export interface WorkspaceDraftConfigurationPanelProps {
   onCreate?: () => Promise<void>;
   onDraftChange?: (draft: WorkspaceDraft) => void;
 }
+
+const BUILD_POLL_MS = 5000;
+
+/* Each language in its own name: a choice is read by people who speak it. */
+const LANGUAGE_NAMES: Record<string, string> = {
+  en: "English", zh: "中文", ja: "日本語", es: "Español", fr: "Français", de: "Deutsch", vi: "Tiếng Việt",
+};
 
 function humanize(value: unknown) {
   return String(value || "")
@@ -149,8 +157,76 @@ function channelNames(fields: DraftFields) {
     .filter(Boolean)));
 }
 
+/* A planned draft that is not built yet: the plan (`_build_spec`) is what there is to show. */
+function unbuiltPlan(draft: WorkspaceDraft): Record<string, any> | null {
+  const phase = draft.plan?.phase;
+  if (phase !== "plan" && phase !== "building") return null;
+  const spec = (draft.fields as DraftFields)._build_spec;
+  return spec && typeof spec === "object" ? spec as Record<string, any> : null;
+}
+
+/* A confirmed plan on its way to a Workspace with nothing for the person to do:
+   the server builds it on by itself between turns. Not when it ran out of
+   attempts, or when Manor asked something only they can answer. */
+export function buildUnderway(draft: WorkspaceDraft | null | undefined): boolean {
+  if (!draft?.plan?.confirmed || draft.status === "finalized" || draft.status === "abandoned") return false;
+  if (draft.plan.phase === "built") return true;
+  const last = draft.messages[draft.messages.length - 1];
+  const asked = !draft.working && last?.role === "assistant" && Boolean(last.question);
+  return draft.plan.phase === "building" && !draft.plan.delayed && !asked;
+}
+
+type PlainSummary = { work: string; crew: string[]; know: string[]; ask: string };
+
+function uniqueText(values: string[]): string[] {
+  return [...new Set(values.map((value) => value.trim()).filter(Boolean))];
+}
+
+/* The plan in the person's words: what it does, who does it, what they work
+   from, and when it checks with them. Everything technical stays in More settings. */
+function plainSummary(fields: DraftFields, spec: Record<string, any> | null): PlainSummary {
+  const services = asList(fields.services);
+  const serviceName = (key: unknown) => {
+    const service = services.find((item) => (item?.service_key || item?.key) === key);
+    return service ? labelFor(service, humanize(key)) : humanize(key);
+  };
+  const mappings = asList(fields.agent_mappings);
+  const crew = mappings.length || !spec
+    ? mappings.map((item) => {
+      const agent = String(item.agent_name || item.recommended_agent_name || item.create_agent_draft?.agent_name || "");
+      const service = serviceName(item.service_key);
+      return agent && service ? `${agent} · ${service}` : agent || service;
+    })
+    : asList(spec.agents).map((item) => compactParts([item.role, serviceName(item.service_key)]));
+  const knowledge = asList(fields.knowledge_attachments).filter((item) => item?.approved !== false);
+  const know = knowledge.length || !spec
+    ? knowledge.map((item, index) => labelFor(item, `Source ${index + 1}`))
+    : asList(spec.knowledge).map((item) => String(item.name || humanize(item.key)));
+  const approvalRules = asList(fields.rules)
+    .filter((rule) => rule?.rule_type === "approval" || asList(rule?.approval_selectors).length > 0)
+    .map((rule, index) => labelFor(rule, `Rule ${index + 1}`));
+  const approvalWork = [
+    ...services.filter((item) => /approval/i.test(String(item?.autonomy_level || ""))).map((item) => serviceName(item?.service_key || item?.key)),
+    ...asList(spec?.workflows)
+      .filter((flow) => asList(flow.stages).some((stage) => stage?.kind === "approval"))
+      .map((flow) => String(flow.purpose || humanize(flow.slug))),
+  ];
+  const ask = approvalRules.length
+    ? uniqueText(approvalRules).join(t("page.workspace_draft_chat.summary.separator"))
+    : approvalWork.length
+      ? t("page.workspace_draft_chat.summary.ask_before", { items: uniqueText(approvalWork).join(t("page.workspace_draft_chat.summary.separator")) })
+      : t("page.workspace_draft_chat.summary.ask_none");
+  return {
+    work: String(fields.primary_work || fields.operating_context || "").trim(),
+    crew: uniqueText(crew),
+    know: uniqueText(know),
+    ask,
+  };
+}
+
 function completeness(draft: WorkspaceDraft) {
-  if (draft.status === "finalized" || draft.ready) return 100;
+  // A plan that can be confirmed, or was, is complete as a plan.
+  if (draft.status === "finalized" || draft.ready || draft.plan?.ready || draft.plan?.confirmed) return 100;
   const fields = draft.fields as DraftFields;
   const services = asList(fields.services);
   const mappings = asList(fields.agent_mappings);
@@ -228,6 +304,7 @@ export default function WorkspaceDraftConfigurationPanel({
     queryFn: () => api.workspaceDrafts.get(draftId),
     enabled: Boolean(draftId) && !controlledDraft,
     refetchOnMount: "always",
+    refetchInterval: (current) => (buildUnderway(current.state.data) ? BUILD_POLL_MS : false),
   });
   const settledRefreshRequired = Boolean(
     !controlledDraft && draftId && previousUpdatingRef.current && !updating,
@@ -266,6 +343,23 @@ export default function WorkspaceDraftConfigurationPanel({
       }).catch(() => {
         // Keep the finalize error as the actionable message. A later query
         // refresh can retry if this background state read also fails.
+      });
+    },
+  });
+
+  const buildMutation = useMutation({
+    mutationFn: () => api.workspaceDrafts.build(draftId),
+    onSuccess: (updated) => {
+      queryClient.setQueryData(["workspace-draft", draftId], updated);
+      onDraftChange?.(updated);
+    },
+    onError: (error: Error) => {
+      toast.error(t("page.workspace_draft_chat.plan.could_not_start_build"), error.message);
+      void api.workspaceDrafts.get(draftId).then((updated) => {
+        queryClient.setQueryData(["workspace-draft", draftId], updated);
+        onDraftChange?.(updated);
+      }).catch(() => {
+        // Keep the build error as the actionable message.
       });
     },
   });
@@ -417,12 +511,16 @@ export default function WorkspaceDraftConfigurationPanel({
       ...asList(fields.flagged_integrations),
       ...asList(fields.missing_integrations),
     ];
+    const spec = unbuiltPlan(draft);
+    const planned = (built: DetailItem[], rows: unknown, row: (item: any) => DetailItem) =>
+      built.length || !spec ? built : asList(rows).map(row);
     const evaluation = fields.evaluation || fields.evaluation_config || {};
     const budget = fields.budget_policy || {};
     const budgetAmount = Number(budget.monthly_budget_credits || 0);
     const hasEffectiveBudgetCap = Number.isFinite(budgetAmount) && budgetAmount > 0;
     return {
       fields,
+      summary: plainSummary(fields, spec),
       services,
       mappings,
       goals,
@@ -436,7 +534,17 @@ export default function WorkspaceDraftConfigurationPanel({
         labelFor(item, `Service ${index + 1}`),
         [humanize(item.autonomy_level), item.owner_role, item.description],
       )),
-      mappingDetails: mappings.map((item) => {
+      flowDetails: asList(spec?.workflows).map((item) => {
+        const stages = asList(item.stages).map((stage) => stage?.kind === "approval"
+          ? t("page.workspace_draft_chat.plan.approval_stage")
+          : humanize(stage?.service_key || stage?.id));
+        // One stage is just its service; a chain shows who hands to whom.
+        return detailItem(
+          item.purpose || humanize(item.slug),
+          [stages.length > 1 ? stages.join(" → ") : humanize(item.service_key)],
+        );
+      }),
+      mappingDetails: planned(mappings.map((item) => {
         const service = humanize(item.service_key) || t("page.workspace_draft_chat.unnamed_service");
         const customAgent = item.create_agent_draft || {};
         const agent = item.agent_name || item.recommended_agent_name || customAgent.agent_name || humanize(item.strategy) || t("page.workspace_draft_chat.unmapped");
@@ -452,7 +560,10 @@ export default function WorkspaceDraftConfigurationPanel({
             { label: t("page.workspace_draft_chat.agent_config.missing_skills"), value: customAgent.missing_skill_specs },
           ],
         );
-      }),
+      }), spec?.agents, (item) => detailItem(
+        humanize(item.service_key),
+        [item.role, asList(item.deliverables).map((kind) => String(kind).toUpperCase())],
+      )),
       goalDetails: goals.map((item, index) => {
         const configured = item.measurement || asList(fields.stats).find(
           (stat) => (stat.key || stat.library_key) === item.stat_key,
@@ -483,7 +594,7 @@ export default function WorkspaceDraftConfigurationPanel({
           ? [{ label: t("page.workspace_draft_chat.staff_id"), value: item.staff_id }]
           : [],
       )),
-      knowledgeDetails: knowledge.map((item, index) => {
+      knowledgeDetails: planned(knowledge.map((item, index) => {
         const mode = String(item.mode || "create_new");
         const starterDocument = item.generate_starter_doc == null
           ? mode === "create_new"
@@ -511,13 +622,16 @@ export default function WorkspaceDraftConfigurationPanel({
             },
           ],
         );
-      }),
+      }), spec?.knowledge, (item) => detailItem(
+        item.name || humanize(item.key),
+        [item.purpose, asList(item.for_services).map(humanize)],
+      )),
       ruleDetails: rules.map((item, index) => detailItem(
         labelFor(item, `Rule ${index + 1}`),
         [humanize(item.rule_type), humanize(item.severity), humanize(item.scope), asList(item.approval_selectors).map((selector) => humanize(selector.category || selector.action_key))],
         [{ label: t("page.workspace_draft_chat.field.enforcement"), value: ruleEnforcementCopy(item) }],
       )),
-      automationDetails: automations.map((item, index) => detailItem(
+      automationDetails: planned(automations.map((item, index) => detailItem(
         labelFor(item, `Automation ${index + 1}`),
         [
           humanize(item.trigger || item.schedule_kind),
@@ -527,10 +641,16 @@ export default function WorkspaceDraftConfigurationPanel({
           item.timezone,
           humanize(item.service_key),
         ],
+      )), spec?.automations, (item) => detailItem(
+        humanize(item.key),
+        [item.cadence, item.timezone || spec?.timezone, humanize(item.workflow || item.service_key)],
       )),
-      integrationDetails: integrations.map((item, index) => detailItem(
+      integrationDetails: planned(integrations.map((item, index) => detailItem(
         humanize(item.provider || item.name || `Integration ${index + 1}`),
         [item.purpose, item.required === false ? t("page.workspace_draft_chat.value.optional") : t("page.workspace_draft_chat.value.required")],
+      )), spec?.integrations, (item) => detailItem(
+        humanize(item.provider),
+        [asList(item.required_by).map(humanize)],
       )),
       channelDetails: channelDetails(fields),
       budgetDetails: [
@@ -570,6 +690,18 @@ export default function WorkspaceDraftConfigurationPanel({
     };
   }, [draft, measurementLibrary.data]);
 
+  // Hooks run before the loading return below, so a panel that waits for its draft keeps the same hooks.
+  const pageVersion = draft?.plan?.page?.version ?? null;
+  const pageFromBuild = Boolean(draft?.plan?.page?.from_build);
+  const [shown, setShown] = useState<"plan" | "page">("plan");
+  // A new version of the page is what the person is waiting to see: open it when it arrives.
+  const shownVersion = useRef<number | null>(pageVersion);
+  useEffect(() => {
+    if (pageVersion !== null && shownVersion.current !== null && pageVersion !== shownVersion.current) setShown("page");
+    if (pageVersion !== null && shownVersion.current === null && pageFromBuild) setShown("page");
+    shownVersion.current = pageVersion;
+  }, [pageVersion, pageFromBuild]);
+
   if (!draft || !view) {
     return (
       <div className="workspace-draft-panel workspace-draft-panel--loading">
@@ -580,7 +712,19 @@ export default function WorkspaceDraftConfigurationPanel({
 
   const finalized = draft.status === "finalized";
   const editable = draft.status === "active" || draft.status === "ready";
-  const busy = creating || updating || settledRefreshRequired || query.isFetching || operation !== null || applyMutation.isPending || autonomyMutation.isPending || personalizationMutation.isPending || channelMutation.isPending || finalizeMutation.isPending;
+  const busy = creating || updating || settledRefreshRequired || query.isFetching || operation !== null || applyMutation.isPending || autonomyMutation.isPending || personalizationMutation.isPending || channelMutation.isPending || finalizeMutation.isPending || buildMutation.isPending;
+  const plan = draft.plan ?? null;
+  // Confirmed and being built; the Workspace follows without another click.
+  const building = buildUnderway(draft) && plan?.phase === "building";
+  const createdSoon = buildUnderway(draft) && plan?.phase === "built";
+  const buildDelayed = plan?.phase === "building" && Boolean(plan.delayed);
+  const confirmsPlan = Boolean(plan?.phase === "plan" && plan.ready);
+  // A plan gives its person a page: they see it beside the plan and approve both with Create.
+  const pagePlanned = Boolean(plan && plan.phase !== "created" && (plan.page || plan.missing.includes("page")));
+  const pageDesigning = Boolean(plan?.missing.includes("page") && (draft.working || buildUnderway(draft)));
+  const parts = Object.values(draft.build_progress || {});
+  // A designed part counts as soon as its designer ends, not when the slowest one does.
+  const partsBuilt = parts.filter((state) => state === "accepted" || state === "skipped" || state === "candidate").length;
   const applyBlueprint = async (blueprintId: string) => {
     if (!editable || busy || operationRef.current) return;
     operationRef.current = "blueprint";
@@ -607,7 +751,9 @@ export default function WorkspaceDraftConfigurationPanel({
       if (personalizationDirty) {
         await personalizationMutation.mutateAsync();
       }
-      if (onCreate) await onCreate();
+      // A plan is confirmed and built on the server; a built draft is created here.
+      if (confirmsPlan && !draft.ready) await buildMutation.mutateAsync();
+      else if (onCreate) await onCreate();
       else await finalizeMutation.mutateAsync();
     } catch {
       // The owning mutation presents the error; keep the panel available to retry.
@@ -646,30 +792,43 @@ export default function WorkspaceDraftConfigurationPanel({
         </header>
 
 
-        <div className="workspace-draft-details">
+        {pagePlanned && (
+          <div className="workspace-draft-panel__switch" role="tablist" aria-label={t("page.workspace_draft_chat.page.switch")}>
+            {(["plan", "page"] as const).map((option) => (
+              <button key={option} type="button" role="tab" aria-selected={shown === option} onClick={() => setShown(option)}>
+                {t(`page.workspace_draft_chat.page.tab_${option}`)}
+                {option === "page" && plan?.page?.from_build ? <span className="workspace-draft-panel__switch-dot" aria-hidden="true" /> : null}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {pagePlanned && shown === "page" ? (
+          <WorkspaceDraftPagePreview draftId={draft.id} page={plan?.page} designing={pageDesigning} />
+        ) : <div className="workspace-draft-details">
           <section>
-            <span>{t("page.workspace_draft_chat.field.workspace_type")}</span>
-            {(humanize(view.fields.kind)) ? <strong>{humanize(view.fields.kind)}</strong> : <span className="workspace-draft-empty">—</span>}
+            <span>{t("page.workspace_draft_chat.summary.work")}</span>
+            {view.summary.work ? <strong>{view.summary.work}</strong> : <span className="workspace-draft-empty">—</span>}
           </section>
           <section>
-            <span>{t("page.workspace_draft_chat.field.how_it_will_be_used")}</span>
-            {(view.fields.operating_context) ? <strong>{view.fields.operating_context}</strong> : <span className="workspace-draft-empty">—</span>}
+            <span>{t("page.workspace_draft_chat.summary.crew")}</span>
+            {view.summary.crew.length > 0
+              ? <strong>{view.summary.crew.join(t("page.workspace_draft_chat.summary.separator"))}</strong>
+              : <span className="workspace-draft-empty">—</span>}
           </section>
           <section>
-            <span>{t("page.workspace_draft_chat.field.main_work")}</span>
-            {(view.fields.primary_work) ? <strong>{view.fields.primary_work}</strong> : <span className="workspace-draft-empty">—</span>}
+            <span>{t("page.workspace_draft_chat.summary.know")}</span>
+            {view.summary.know.length > 0
+              ? <strong>{view.summary.know.join(t("page.workspace_draft_chat.summary.separator"))}</strong>
+              : <span className="workspace-draft-empty">—</span>}
           </section>
           <section>
-            <span>{t("page.workspace_draft_chat.field.services_to_run")}</span>
-            <DetailList values={view.serviceDetails} />
+            <span>{t("page.workspace_draft_chat.summary.ask")}</span>
+            <strong>{view.summary.ask}</strong>
           </section>
-          <section>
-            <span>{t("page.workspace_draft_chat.field.agent_assignments")}</span>
-            <DetailList values={view.mappingDetails} />
-          </section>
-          <section>
+          {/* Which account a channel uses is the person's to choose, so it stays in view. */}
+          {channelRequirements.length > 0 && <section>
             <span>{t("page.workspace_draft_chat.field.channels")}</span>
-            <DetailList values={view.channelDetails} />
             {channelRequirements.map((requirement) => (
               <div key={requirement.requirement_key} style={{ marginTop: 8 }}>
                 <small style={{ display: "block", color: "var(--text-muted)", marginBottom: 4 }}>
@@ -688,26 +847,6 @@ export default function WorkspaceDraftConfigurationPanel({
                 />
               </div>
             ))}
-          </section>
-          {view.goals.length > 0 && <section>
-            <span>{t("page.workspace_draft_chat.field.goals")}</span>
-            <DetailList values={view.goalDetails} />
-          </section>}
-          {view.staff.length > 0 && <section>
-            <span>{t("page.workspace_draft_chat.field.staff")}</span>
-            <DetailList values={view.staffDetails} />
-          </section>}
-          <section>
-            <span>{t("page.workspace_draft_chat.field.knowledge_sources")}</span>
-            <DetailList values={view.knowledgeDetails} />
-          </section>
-          {view.rules.length > 0 && <section>
-            <span>{t("page.workspace_draft_chat.field.rules")}</span>
-            <DetailList values={view.ruleDetails} />
-          </section>}
-          {view.automations.length > 0 && <section>
-            <span>{t("page.workspace_draft_chat.field.automations")}</span>
-            <DetailList values={view.automationDetails} />
           </section>}
           {personalizationSchema.length > 0 && <section>
             <span>{t("page.workspace_draft_chat.blueprint_personalization")}</span>
@@ -747,7 +886,7 @@ export default function WorkspaceDraftConfigurationPanel({
               </Button>
             </div>
           </section>}
-          {view.integrations.length > 0 && <section className="workspace-draft-details__warning">
+          {view.integrationDetails.length > 0 && <section className="workspace-draft-details__warning">
             <span>{t("page.workspace_draft_chat.field.integrations_to_connect")}</span>
             <DetailList values={view.integrationDetails} />
             <div style={{ display: "flex", gap: 8, marginTop: 8 }}>
@@ -765,6 +904,54 @@ export default function WorkspaceDraftConfigurationPanel({
           </section>}
           <details className="workspace-draft-more">
             <summary>{t("page.workspace_draft_chat.more_settings")}</summary>
+          <section>
+            <span>{t("page.workspace_draft_chat.field.workspace_type")}</span>
+            {(humanize(view.fields.kind)) ? <strong>{humanize(view.fields.kind)}</strong> : <span className="workspace-draft-empty">—</span>}
+          </section>
+          <section>
+            <span>{t("page.workspace_draft_chat.field.how_it_will_be_used")}</span>
+            {(view.fields.operating_context) ? <strong>{view.fields.operating_context}</strong> : <span className="workspace-draft-empty">—</span>}
+          </section>
+          {LANGUAGE_NAMES[String(view.fields.language || "")] && <section>
+            <span>{t("page.workspace_draft_chat.field.language")} · {t("page.workspace_draft_chat.field.language_scope")}</span>
+            <strong>{LANGUAGE_NAMES[String(view.fields.language)]}</strong>
+          </section>}
+          <section>
+            <span>{t("page.workspace_draft_chat.field.services_to_run")}</span>
+            <DetailList values={view.serviceDetails} />
+          </section>
+          <section>
+            <span>{t("page.workspace_draft_chat.field.agent_assignments")}</span>
+            <DetailList values={view.mappingDetails} />
+          </section>
+          <section>
+            <span>{t("page.workspace_draft_chat.field.channels")}</span>
+            <DetailList values={view.channelDetails} />
+          </section>
+          {view.goals.length > 0 && <section>
+            <span>{t("page.workspace_draft_chat.field.goals")}</span>
+            <DetailList values={view.goalDetails} />
+          </section>}
+          {view.staff.length > 0 && <section>
+            <span>{t("page.workspace_draft_chat.field.staff")}</span>
+            <DetailList values={view.staffDetails} />
+          </section>}
+          <section>
+            <span>{t("page.workspace_draft_chat.field.knowledge_sources")}</span>
+            <DetailList values={view.knowledgeDetails} />
+          </section>
+          {view.rules.length > 0 && <section>
+            <span>{t("page.workspace_draft_chat.field.rules")}</span>
+            <DetailList values={view.ruleDetails} />
+          </section>}
+          {view.flowDetails.length > 0 && <section>
+            <span>{t("page.workspace_draft_chat.field.work_flows")}</span>
+            <DetailList values={view.flowDetails} />
+          </section>}
+          {view.automationDetails.length > 0 && <section>
+            <span>{t("page.workspace_draft_chat.field.automations")}</span>
+            <DetailList values={view.automationDetails} />
+          </section>}
           <section className="workspace-draft-runtime">
             <div className="workspace-draft-runtime__copy">
               <span>{t("page.workspace_draft_chat.runtime_mode")}</span>
@@ -795,7 +982,7 @@ export default function WorkspaceDraftConfigurationPanel({
             <span>{t("page.workspace_draft_chat.field.notes")}</span>
             <strong>{view.notes}</strong>
           </section>}
-        </div>
+        </div>}
 
         {draft.suggested_blueprint && !draft.applied_blueprint_id && editable && (
           <div className="workspace-draft-blueprint">
@@ -818,22 +1005,43 @@ export default function WorkspaceDraftConfigurationPanel({
       </div>
 
       {/* The action appears once there is something to create; until then, Manor is asking. */}
-      {(finalized || (editable && draft.ready)) && <footer className="workspace-draft-panel__footer">
+      {(finalized || (editable && (draft.ready || confirmsPlan || building || buildDelayed))) && <footer className="workspace-draft-panel__footer">
         {finalized ? (
           <Button size="lg" variant="primary" onClick={() => navigate(`/workspaces/${draft.finalized_workspace_id}`)}>
             {t("page.blueprint_detail.open_workspace")}
           </Button>
+        ) : building ? (
+          <>
+            <Button size="lg" variant="primary" disabled loading ariaBusy>
+              {t("page.workspace_draft_chat.plan.building")}
+            </Button>
+            <p aria-live="polite">
+              {parts.length > 0
+                ? t("page.workspace_draft_chat.plan.building_parts_hint", { done: partsBuilt, total: parts.length })
+                : t("page.workspace_draft_chat.plan.building_hint")}
+            </p>
+          </>
+        ) : buildDelayed && !draft.ready ? (
+          // Nothing here is the person's to fix, so there is nothing to press.
+          <p aria-live="polite">{t("page.workspace_draft_chat.plan.delayed_hint")}</p>
         ) : (
-          <Button
-            size="lg"
-            variant="primary"
-            disabled={!draft.ready || busy || invalidPersonalizationKeys.size > 0}
-            loading={operation === "create" || creating || finalizeMutation.isPending}
-            ariaBusy={busy}
-            onClick={createWorkspace}
-          >
-            {t("page.workspaces.create_workspace")}
-          </Button>
+          <>
+            <Button
+              size="lg"
+              variant="primary"
+              disabled={!(draft.ready || confirmsPlan) || busy || invalidPersonalizationKeys.size > 0}
+              loading={operation === "create" || creating || finalizeMutation.isPending || buildMutation.isPending}
+              ariaBusy={busy}
+              onClick={createWorkspace}
+            >
+              {t(confirmsPlan && plan?.page ? "page.workspace_draft_chat.page.create_with_page" : "page.workspaces.create_workspace")}
+            </Button>
+            {createdSoon ? (
+              <p aria-live="polite">{t(plan?.trying ? "page.workspace_draft_chat.plan.trying_hint" : "page.workspace_draft_chat.plan.creating_hint")}</p>
+            ) : confirmsPlan && !draft.ready && (
+              <p>{t("page.workspace_draft_chat.plan.confirm_hint")}</p>
+            )}
+          </>
         )}
       </footer>}
     </section>

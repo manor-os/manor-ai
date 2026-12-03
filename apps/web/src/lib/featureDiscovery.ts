@@ -8,6 +8,7 @@ export const FEATURE_DISCOVERIES = {
   groupChat: { id: "group-chat", version: 1 },
   workspaceApp: { id: "workspace-app", version: 1 },
   clients: { id: "clients", version: 1 },
+  tasks: { id: "tasks", version: 1 },
 } as const;
 
 export type FeatureDiscovery = { id: string; version: number };
