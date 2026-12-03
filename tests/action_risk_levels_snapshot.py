@@ -309,6 +309,8 @@ RISK_LEVELS: dict[str, tuple[str, ...]] = {
     'sandbox.cancel': ('medium',),
     'sandbox.create': ('low',),
     'sandbox.exec': ('low',),
+    # Classified medium since it was added; enumerated here once a Task loop arms it as a host tool.
+    'sandbox.external_agent.delegate': ('medium',),
     'sandbox.file.modify': ('medium',),
     'sandbox.respond': ('low',),
     'shopify.add_order_tags': ('medium',),
