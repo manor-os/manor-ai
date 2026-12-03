@@ -2205,7 +2205,15 @@ export default function Knowledge() {
     !!folder && !folder.delete_blocked_by_workspace && canManageFolderItem(folder)
   ), [canManageFolderItem]);
 
+  // The URL is followed only when it changes. Every handler sets its state
+  // right away and writes the URL in the router's transition, so the URL
+  // trails the state for a render; re-reading it then would put back the
+  // previous value (typing in search lost and repeated keystrokes).
+  const lastSyncedParamsRef = useRef<string | null>(null);
   useEffect(() => {
+    const paramsKey = searchParams.toString();
+    if (lastSyncedParamsRef.current === paramsKey) return;
+    lastSyncedParamsRef.current = paramsKey;
     const nextSearch = searchParams.get("q") || "";
     const nextSection = pickQueryValue(searchParams.get("section"), LIBRARY_SECTION_VALUES, "all");
     const nextType = pickQueryValue(searchParams.get("type"), FILE_TYPE_FILTER_VALUES, "all");
