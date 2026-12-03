@@ -25,12 +25,18 @@ import { getLocale, t } from "../../lib/i18n";
 import { workflowRunPath } from "../../lib/workflowRoutes";
 import { usePreviewFeatureAccess } from "../../lib/previewFeatureAccess";
 import { formatWorkspaceStatValue, workspaceStatAttentionPresentation } from "../../lib/workspaceStats";
-import { IconArrowRight, IconBell, IconChevronRight, IconMusicNote, IconPause, IconPlay, IconWarning } from "../icons";
+import { IconArrowRight, IconBell, IconChevronRight, IconMusicNote, IconPause, IconPlay, IconChecklist } from "../icons";
 import { useToastStore } from "../../stores/toast";
 import Button from "../ui/Button";
 import { useDocumentThumbnail } from "../ui/useDocumentThumbnail";
+import { SignedMediaRefreshContext, useSignedMediaRefresh } from "../ui/useSignedMediaUrl";
 import IntegrationConnectRow from "../integrations/IntegrationConnectRow";
+import WorkflowRunResumeControl from "../workflows/WorkflowRunResumeControl";
 import { useWorkspaceAppDraftId } from "./workspaceAppDraft";
+import { useElementVisible } from "../../lib/useElementVisible";
+import { useOriginal } from "./WorkspaceAppMedia";
+import { mayAnimate } from "./workspaceAppMediaPresentation";
+import AttentionContext, { attentionPresentation } from "../AttentionContext";
 
 const WorkspaceAppDecisionDialog = lazy(() => import("./WorkspaceAppDecisionDialog"));
 import { openMetricDetail } from "./WorkspaceAppMetricDetail";
@@ -134,6 +140,8 @@ function OutputsSection({ workspaceId, section, runAction }: {
     const items = (data as { items?: WorkspaceAppOutputRun[] } | undefined)?.items || [];
     return items.some((run) => !TERMINAL_RUN_STATUSES.has(run.status)) ? 10_000 : 60_000;
   });
+  // Tiles whose signed thumbnails expired ask this section to sign them again.
+  const refreshSignedMedia = useSignedMediaRefresh(query.refetch);
   const runs = (query.data?.block === "outputs" ? query.data.items : []) as WorkspaceAppOutputRun[];
   // A section is named by its config, else after the flow it is scoped to, so two output sections differ.
   const title = section.title || section.source_title || t("component.workspace_app_view.outputs_title");
@@ -182,15 +190,21 @@ function OutputsSection({ workspaceId, section, runAction }: {
   return <section className="workspace-app-view__section workspace-app-section" aria-label={title}>
     {head}
     {!runs.length || (!gallery && !listed.length) ? <p className="workspace-app-section__note">{t("component.workspace_app_view.outputs_empty")}</p>
-      : gallery ? <OutputsGallery runs={runs} openRun={openRun} />
+      : gallery ? <SignedMediaRefreshContext.Provider value={refreshSignedMedia}><OutputsGallery runs={runs} openRun={openRun} /></SignedMediaRefreshContext.Provider>
         : <ul className="workspace-app-outputs">{listed.map((run) => {
           const tone = runStatusTone(run);
           // Name what came out; the action that made it is the byline.
-          const action = run.title || section.source_title || t("component.workspace_app_view.outputs_run");
+          const kept = run.kind === "file" ? run.files[0] : undefined;
+          // A kept file was not "a run": its byline is who made it, or that it is a saved file.
+          const action = run.title || (kept ? t("component.workspace_app_view.outputs_saved_file")
+            : section.source_title || t("component.workspace_app_view.outputs_run"));
           const name = run.result_title || action;
           const when = relativeTime(run.started_at || run.created_at, "");
+          const version = run.version === "latest" ? t("component.workspace_app_view.outputs_version_latest")
+            : run.version === "earlier" ? t("component.workspace_app_view.outputs_version_earlier") : "";
           const label = <><strong className="workspace-app-outputs__name">{name}</strong>
-            <small>{name === action ? when : `${action} · ${when}`}</small></>;
+            <small>{[name === action ? "" : action, version, when].filter(Boolean).join(" · ")}</small></>;
+          const keptHref = kept ? fileHref(kept) : null;
           // The result opens in the App entry that made it; the full run page
           // belongs to Flows and is offered only where Flows is open.
           const actionKey = run.kind === "chat" ? null : runAction?.(run);
@@ -200,6 +214,8 @@ function OutputsSection({ workspaceId, section, runAction }: {
               {run.kind === "chat" && run.message_id ? <button type="button" className="workspace-app-outputs__open" onClick={() => navigate({
                 pathname: location.pathname, search: location.search, hash: `workspace-chat-message-${run.message_id}`,
               })}>{label}</button>
+              // A kept file opens itself.
+              : keptHref ? <Link to={keptHref}>{label}</Link>
               : actionKey ? <button type="button" className="workspace-app-outputs__open" onClick={() => navigate(
                 `${location.pathname}${location.search}`,
                 { state: { ...location.state, workspaceApp: { workspaceId, actionKey, runId: run.run_id } } },
@@ -267,16 +283,17 @@ function OutputFileLink({ file }: { file: WorkspaceAppOutputFile }) {
   return <li>{href ? <Link to={href} title={file.name}>{content}</Link> : <span>{content}</span>}</li>;
 }
 
-/** The document's own preview image; the tile keeps its icon until one loads. */
+/** The document's own preview image, signed or through the API; the tile keeps its icon until one loads. */
 function OutputThumbnail({ file, onShape }: { file: WorkspaceAppOutputFile; onShape?: (shape: "wide" | "tall") => void }) {
-  const thumbnail = useDocumentThumbnail(file.document_id, file.name);
+  const thumbnail = useDocumentThumbnail(file.document_id, file.name, { thumbnailUrl: file.thumbnail_url });
   const kind = thumbnail.kind;
   const [broken, setBroken] = useState(false);
-  if (!thumbnail.src || broken) return null;
+  const src = thumbnail.src;
+  if (!src || broken) return null;
   return <>
     {/* A page or slide is shown whole; a picture or frame fills the tile. */}
     <img className={`workspace-app-gallery__thumb${kind === "page" || kind === "presentation" ? " workspace-app-gallery__thumb--page" : ""}`}
-      src={thumbnail.src} alt="" loading="lazy" onError={() => setBroken(true)}
+      src={src} alt="" loading="lazy" decoding="async" onError={thumbnail.onError || (() => setBroken(true))}
       onLoad={(event) => {
         const { naturalWidth, naturalHeight } = event.currentTarget;
         if (naturalWidth > naturalHeight * 1.15) onShape?.("wide");
@@ -447,6 +464,24 @@ function GalleryAudioTile({ run, file, first }: { run: WorkspaceAppOutputRun; fi
   </li>;
 }
 
+/** Whether a file moves (a GIF, an animated WebP or APNG), by its type or its name. */
+function movingPicture(file: WorkspaceAppOutputFile): boolean {
+  return mayAnimate(file.mime) || /\.(gif|webp|apng)$/i.test(file.name);
+}
+
+/** Whether the person asked for less motion; a moving picture then stays on its still frame. */
+function usePrefersReducedMotion(): boolean {
+  const [reduced, setReduced] = useState(() => typeof window !== "undefined" && window.matchMedia?.("(prefers-reduced-motion: reduce)").matches === true);
+  useEffect(() => {
+    const media = window.matchMedia?.("(prefers-reduced-motion: reduce)");
+    if (!media) return;
+    const onChange = () => setReduced(media.matches);
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  }, []);
+  return reduced;
+}
+
 /**
  * One file as its preview, shaped by what it is: a recording plays in place, a
  * landscape page or frame takes two columns so it reads at size, and a portrait
@@ -454,16 +489,21 @@ function GalleryAudioTile({ run, file, first }: { run: WorkspaceAppOutputRun; fi
  */
 function GalleryFileTile({ run, file, first }: { run: WorkspaceAppOutputRun; file: WorkspaceAppOutputFile; first: boolean }) {
   const [shape, setShape] = useState<"wide" | "tall" | null>(null);
+  // A moving picture shows its still until its tile is on screen, then the file itself moves (its own bytes, once).
+  const tile = useElementVisible<HTMLLIElement>();
+  const reducedMotion = usePrefersReducedMotion();
+  const moving = useOriginal(file.document_id, movingPicture(file) && tile.visible && !reducedMotion);
   if (AUDIO_FILE.test(file.name)) return <GalleryAudioTile run={run} file={file} first={first} />;
   const href = fileHref(file);
   const { extension, Icon } = fileVisual(file.name);
   const body = <>
     <span className="workspace-app-gallery__glyph" aria-hidden="true"><Icon size={22} /></span>
     <OutputThumbnail file={file} onShape={setShape} />
+    {moving && <img className="workspace-app-gallery__thumb" src={moving} alt="" />}
     {first && <PublishedMarks run={run} />}
     <span className="workspace-app-gallery__caption"><span>{file.name}</span>{extension && <small>{extension}</small>}</span>
   </>;
-  return <li className={shape ? `workspace-app-gallery__${shape}` : undefined}>
+  return <li ref={tile.ref} className={shape ? `workspace-app-gallery__${shape}` : undefined}>
     {href ? <Link className="workspace-app-gallery__card" to={href} title={file.name}>{body}</Link> : <span className="workspace-app-gallery__card">{body}</span>}
   </li>;
 }
@@ -514,6 +554,7 @@ function metricStat(metric: WorkspaceAppMetric): WorkspaceStatDefinition {
 
 // Where the number comes from and how fresh it is; gaps and schedules live in the drawer.
 function metricNote(metric: WorkspaceAppMetric): string {
+  if (metric.sample) return t("component.workspace_app_view.metrics_sample");
   return [
     metric.collector_type === "agent_review" ? t("component.workspace_app_view.metrics_assessed") : null,
     metric.updated_at ? relativeTime(metric.updated_at, "") : null,
@@ -682,6 +723,8 @@ function plainSummary(value: string | null | undefined): string {
     .replace(/`([^`]+)`/g, "$1")
     // A summary cut mid-markup leaves unclosed markers behind.
     .replace(/\*\*|`/g, "")
+    // A pictograph the writer led with (a clipboard before "Workspace proposal") is decoration, not the title.
+    .replace(/^[\p{Extended_Pictographic}\uFE0F\u200D\s]+/u, "")
     .replace(/\s+/g, " ")
     .trim();
 }
@@ -696,27 +739,42 @@ function queuePrimaryLabel(option: string): string {
 
 /** A pending decision. A workflow review can be accepted here, with a glimpse of
  * what is waiting; anything else, and every change request, opens its card in the App. */
-function DecisionRow({ item, workspaceId }: { item: WorkspaceAppQueueItem; workspaceId: string }) {
+function DecisionRow({ item, workspaceId, showSeconds }: { item: WorkspaceAppQueueItem; workspaceId: string; showSeconds: boolean }) {
   const queryClient = useQueryClient();
   const toast = useToastStore();
-  const navigate = useNavigate();
-  const flowsAccess = usePreviewFeatureAccess("flows");
   const [opened, setOpened] = useState(false);
   const run = item.workflow_run;
-  const open = () => run ? navigate(workflowRunPath(run.workflow_id, run.run_id, workspaceId)) : setOpened(true);
+  const open = () => setOpened(true);
   const accept = useMutation({
     mutationFn: () => api.workspaces.chat.resolveAction(workspaceId, item.message_id, item.primary_option!),
     onSuccess: () => queryClient.invalidateQueries({ queryKey: ["workspace-app-section", workspaceId] }),
     onError: (error: Error) => toast.error(t("component.workspace_app_view.queue_accept_failed"), error.message),
   });
   const title = plainSummary(item.summary) || t("component.workspace_app_view.queue_untitled");
+  const attention = attentionPresentation(item, {
+    subject: title,
+    action: t("component.workspace_app_view.queue_action"),
+    createdAt: item.created_at,
+  });
   const previews = item.previews || [];
   const dialog = opened && <Suspense fallback={null}>
-    <WorkspaceAppDecisionDialog workspaceId={workspaceId} messageId={item.message_id} title={title} onClose={() => setOpened(false)} />
+    <WorkspaceAppDecisionDialog workspaceId={workspaceId} messageId={item.message_id} title={attention.subject} onClose={() => setOpened(false)} />
   </Suspense>;
+  if (run) {
+    // A run started outside any chat is answered here too, in the run's own review, without leaving the App.
+    return <li className="workspace-app-notices__row">
+      <WorkflowRunResumeControl runId={run.run_id} title={attention.subject} trigger={(openReview, busy) => <button type="button" onClick={openReview} disabled={busy}>
+        <span className="workspace-app-group__icon" aria-hidden="true"><IconChecklist size={16} /></span>
+        <span className="workspace-app-group__text">
+          <AttentionContext presentation={attention} className="workspace-app-attention-context" showSeconds={showSeconds} />
+        </span>
+        <span className="workspace-app-notices__open">{t("component.workspace_app_view.queue_open")}<IconArrowRight size={14} aria-hidden="true" /></span>
+      </button>} />
+    </li>;
+  }
   if (!item.primary_option) {
     return <li className="workspace-app-notices__row">
-      <button type="button" onClick={open} disabled={Boolean(run) && !flowsAccess.enabled}>
+      <button type="button" onClick={open}>
         {/* An Agent asking about files shows a few of them; answering stays on its chat card. */}
         {previews.length > 0
           ? <span className="workspace-app-notices__previews" aria-hidden="true">
@@ -724,10 +782,9 @@ function DecisionRow({ item, workspaceId }: { item: WorkspaceAppQueueItem; works
               <OutputThumbnail file={{ name: preview.name, document_id: preview.document_id } as WorkspaceAppOutputFile} />
             </span>)}
           </span>
-          : <span className="workspace-app-group__icon workspace-app-group__icon--attention" aria-hidden="true"><IconWarning size={16} /></span>}
+          : <span className="workspace-app-group__icon" aria-hidden="true"><IconChecklist size={16} /></span>}
         <span className="workspace-app-group__text">
-          <strong>{title}</strong>
-          <small>{relativeTime(item.created_at, "")}</small>
+          <AttentionContext presentation={attention} className="workspace-app-attention-context" showSeconds={showSeconds} />
         </span>
         <span className="workspace-app-notices__open">{t("component.workspace_app_view.queue_open")}<IconArrowRight size={14} aria-hidden="true" /></span>
       </button>
@@ -742,10 +799,9 @@ function DecisionRow({ item, workspaceId }: { item: WorkspaceAppQueueItem; works
             <OutputThumbnail file={{ name: preview.name, document_id: preview.document_id } as WorkspaceAppOutputFile} />
           </span>)}
         </span>
-        : <span className="workspace-app-group__icon workspace-app-group__icon--attention" aria-hidden="true"><IconWarning size={16} /></span>}
+        : <span className="workspace-app-group__icon" aria-hidden="true"><IconChecklist size={16} /></span>}
       <span className="workspace-app-group__text">
-        <strong>{title}</strong>
-        <small>{relativeTime(item.created_at, "")}</small>
+        <AttentionContext presentation={attention} className="workspace-app-attention-context" showSeconds={showSeconds} />
       </span>
     </button>
     <span className="workspace-app-notices__actions">
@@ -815,9 +871,26 @@ const BLOCK_RENDERERS: Record<WorkspaceAppSectionBlock, BlockRenderer> = {
   queue: {
     kind: "notice",
     refetch: () => 30_000,
-    rows: (data, workspaceId) => data.block !== "queue" ? [] : data.items.map((item) => ({
-      key: `decision:${item.key}`, urgent: true, node: <DecisionRow key={item.key} item={item} workspaceId={workspaceId} />,
-    })),
+    rows: (data, workspaceId) => {
+      if (data.block !== "queue") return [];
+      const counts = new Map<string, number>();
+      const keys = data.items.map((item) => {
+        const fallbackTitle = plainSummary(item.summary) || t("component.workspace_app_view.queue_untitled");
+        const attention = attentionPresentation(item, {
+          subject: fallbackTitle,
+          action: t("component.workspace_app_view.queue_action"),
+          createdAt: item.created_at,
+        });
+        const minute = attention.time ? new Date(attention.time).toISOString().slice(0, 16) : "";
+        const key = `${attention.subject}\u0000${attention.action}\u0000${minute}`;
+        counts.set(key, (counts.get(key) || 0) + 1);
+        return key;
+      });
+      return data.items.map((item, index) => ({
+        key: `decision:${item.key}`, urgent: true,
+        node: <DecisionRow key={item.key} item={item} workspaceId={workspaceId} showSeconds={(counts.get(keys[index]) || 0) > 1} />,
+      }));
+    },
   },
   actions: { kind: "page" },
   metrics: { kind: "section", render: ({ workspaceId, section, canStart }) => <MetricsSection workspaceId={workspaceId} section={section} canStart={canStart} /> },

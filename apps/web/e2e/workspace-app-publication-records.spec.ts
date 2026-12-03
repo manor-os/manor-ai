@@ -3,6 +3,113 @@ import { expect, test } from "@playwright/test";
 const fixture = "/e2e/fixtures/workspace-app-publication-records.html";
 
 for (const width of [1440, 390]) {
+  test(`batch cards group platforms and open each post's publication details at ${width}px`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height: 900 });
+    await page.addInitScript(() => localStorage.setItem("manor_locale", "en"));
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto(`${fixture}?batch-cards`);
+    const posts = page.getByRole("region", { name: "Daily posts", exact: true });
+    const batch = posts.getByRole("button", { name: /Product launch campaign/ });
+    await expect(posts.locator(".workspace-app-data__pack")).toHaveCount(1);
+    await expect(batch).toContainText("Introduce our new product, share founder lessons and update the community.");
+    await expect(batch.locator(".workspace-app-data__platform")).toHaveText(["LinkedIn", "Medium", "Reddit"]);
+    for (const provider of ["linkedin", "medium", "reddit"]) {
+      await expect(batch.locator(`[data-integration-brand="${provider}"]`)).toBeVisible();
+    }
+    await expect(batch.locator('time[datetime="2026-11-04"]')).toBeVisible();
+    await expect(posts.getByRole("combobox")).toHaveCount(0);
+    await expect(posts.getByText("Not signed in to Medium.")).toHaveCount(0);
+    await posts.getByRole("button", { name: "Show more", exact: true }).click();
+    await expect(posts.locator(".workspace-app-data__pack")).toHaveCount(2);
+    await expect(posts.getByRole("button", { name: /Customer stories/ })).toContainText("X");
+    await expect(posts.getByRole("button", { name: /Customer stories/ }).locator('[data-integration-brand="x"]')).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath(`batch-cards-${width}.png`), fullPage: true, animations: "disabled" });
+    await batch.focus();
+    await page.keyboard.press("Enter");
+    const detail = page.getByRole("dialog", { name: "Product launch campaign", exact: true });
+    await expect(detail).toBeVisible();
+    const bounds = await detail.boundingBox();
+    expect(bounds).toMatchObject({ x: 0, y: 0, width, height: 900 });
+    const back = detail.getByRole("button", { name: /All Batches/ });
+    expect((await back.boundingBox())!.y).toBeLessThan(80);
+    await expect(detail.locator(".manor-dialog-footer")).toHaveCount(0);
+    const rows = detail.getByRole("listitem");
+    await expect(rows).toHaveCount(3);
+    const published = rows.filter({ hasText: "Product launch" });
+    const failed = rows.filter({ hasText: "Founder lessons" });
+    const skipped = rows.filter({ hasText: "Community update" });
+    await expect(published).toContainText("LinkedIn");
+    await expect(published.getByText("Published", { exact: true })).toBeVisible();
+    await expect(published.getByRole("link", { name: "https://www.linkedin.com/posts/launch", exact: true }))
+      .toHaveAttribute("href", "https://www.linkedin.com/posts/launch");
+    await expect(published.locator(".workspace-app-data__summary-full")).toContainText("Read the full launch story.");
+    await expect(published.getByText("Show more", { exact: true })).toHaveCount(0);
+    await expect(failed).toContainText("Medium");
+    await expect(failed).toContainText("Three things we learned from our first customers.");
+    await expect(failed.getByText("Couldn't publish", { exact: true })).toBeVisible();
+    await expect(failed.getByText("Not signed in to Medium.")).toBeVisible();
+    await expect(failed.getByRole("link")).toHaveCount(0);
+    await expect(skipped).toContainText("Reddit");
+    await expect(skipped).toContainText("An update for the community.");
+    await expect(skipped.getByText("Not published", { exact: true })).toBeVisible();
+    await expect(skipped.getByText("You chose not to publish this post.")).toBeVisible();
+    await expect(skipped.getByRole("link")).toHaveCount(0);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1)).toBe(true);
+    await page.screenshot({ path: testInfo.outputPath(`batch-details-${width}.png`), fullPage: true, animations: "disabled" });
+    await detail.getByRole("button", { name: /All Batches/ }).click();
+    await expect(posts.locator(".workspace-app-data__pack")).toHaveCount(2);
+    await posts.getByRole("button", { name: /Customer stories/ }).click();
+    const customer = page.getByRole("dialog", { name: "Customer stories", exact: true });
+    await expect(customer.getByRole("listitem")).toHaveCount(1);
+    await expect(customer).toContainText("Customer spotlight");
+    await expect(customer).not.toContainText("Product launch");
+    await page.keyboard.press("Escape");
+    await expect(customer).toHaveCount(0);
+    await batch.click();
+    await failed.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(detail).toBeVisible();
+    await expect(rows).toHaveCount(2);
+    await expect(failed).toHaveCount(0);
+    await expect(published).toBeVisible();
+    await expect(skipped).toBeVisible();
+    await back.click();
+    await expect(posts.getByRole("button", { name: /Product launch campaign/ })).toHaveCount(1);
+    await expect(batch.locator(".workspace-app-data__platform")).toHaveText(["LinkedIn", "Reddit"]);
+    await expect(posts.getByRole("button", { name: /Customer stories/ })).toHaveCount(1);
+    await batch.click();
+    await published.getByRole("button", { name: "Remove from list", exact: true }).click();
+    await skipped.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(detail).toHaveCount(0);
+    await expect(batch).toHaveCount(0);
+    await expect(posts.getByRole("button", { name: /Customer stories/ })).toHaveCount(1);
+    expect(errors).toEqual([]);
+  });
+}
+
+test("removing a post preserves detail on failure and is unavailable to a reader", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("manor_locale", "en"));
+  await page.goto(`${fixture}?batch-cards&dismiss-error`);
+  await page.getByRole("button", { name: /Product launch campaign/ }).click();
+  const detail = page.getByRole("dialog", { name: "Product launch campaign", exact: true });
+  await detail.getByRole("listitem").filter({ hasText: "Founder lessons" }).getByRole("button", { name: "Cancel", exact: true }).click();
+  await expect(detail.getByRole("alert")).toHaveText("Cancellation failed. Try again.");
+  await expect(detail.getByRole("listitem")).toHaveCount(3);
+  await page.goto(`${fixture}?batch-cards&readonly`);
+  await page.getByRole("button", { name: /Product launch campaign/ }).click();
+  await expect(detail.getByRole("listitem")).toHaveCount(3);
+  await expect(detail.getByRole("button", { name: "Cancel", exact: true })).toHaveCount(0);
+  await expect(detail.getByRole("button", { name: "Delete batch", exact: true })).toHaveCount(0);
+  await page.goto(`${fixture}?batch-cards&empty-batch`);
+  await page.getByRole("button", { name: /Product launch campaign/ }).click();
+  await expect(detail).toContainText("No posts in this batch.");
+  await detail.getByRole("button", { name: "Delete batch", exact: true }).click();
+  await expect(detail).toHaveCount(0);
+  await expect(page.getByRole("button", { name: /Product launch campaign/ })).toHaveCount(0);
+});
+
+for (const width of [1440, 390]) {
   test(`publication records keep metrics with their publication at ${width}px`, async ({ page }, testInfo) => {
     await page.setViewportSize({ width, height: 900 });
     await page.addInitScript(() => localStorage.setItem("manor_locale", "en"));

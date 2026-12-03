@@ -2,6 +2,7 @@ import ApprovalModeTrigger from "./approvals/ApprovalModeTrigger";
 import { getPreferredTimeZone } from "../lib/format";
 import { isPersonalAgentConversation } from "../lib/agentConversations";
 import ImagePreview from "./file-preview/ImagePreview";
+import { documentThumbnailKind, useDocumentThumbnail } from "./ui/useDocumentThumbnail";
 import {
   lazy,
   Suspense,
@@ -41,7 +42,7 @@ import {
   type ResponseSurfaceSubmissionResult,
   type SubAgentEvent,
   type ToolCall,
-  formatRuntimeQueueStatus,
+  runtimeWaitPresentation,
   isInternalFilePermissionMessage,
   isRedundantApprovalResolutionReceipt,
   isTerminalStreamSnapshot,
@@ -126,7 +127,7 @@ import AgentWelcome from "./chat/AgentWelcome";
 import ManorWelcome from "./chat/ManorWelcome";
 import UserAvatar from "./ui/UserAvatar";
 import ChatActionCard, { ApprovalSummary } from "./ui/ChatActionCard";
-import ApprovalActionBar from "./ui/ApprovalActionBar";
+import ApprovalDecisionCard, { approvalBatch, openApprovals } from "./approvals/ApprovalDecisionCard";
 import { isTikTokPublishApproval } from "./workflows/TikTokPublishReview";
 import WorkspaceRailVisual from "./ui/WorkspaceRailVisual";
 import { DEFAULT_APPROVAL_OPTIONS } from "../lib/approvalOptions";
@@ -178,6 +179,7 @@ import {
   type ChatModePayload,
 } from "./ChatModeBriefPanel";
 import { isSiteAttachment } from "../lib/publishedSites";
+import { isRepositoryAttachment } from "../lib/repositoryAttachments";
 import {
   CHAT_MESSAGE_REFERENCE_CARD_LIMIT,
   type ChatMessageDisplayProjectionOptions,
@@ -212,6 +214,7 @@ import {
   generatedFileOpenReference,
   normalizeFileRef,
 } from "../lib/fileReferences";
+import { resultFilePreviewTarget } from "../lib/resultFiles";
 import {
   assertDiagramPreviewFileSize,
   diagramPreviewTextFromFsRead,
@@ -295,6 +298,32 @@ function hasVisibleUserContent(message: ChatMessage | undefined): boolean {
 const isNewManorConversationId = (id?: string) =>
   !!id && id.startsWith("manor-new:");
 
+// The person's latest Manor conversation as last resumed, so Chat can open it
+// while the conversation list is still on its way.
+const LATEST_MANOR_CONVERSATION_KEY = "manor_latest_chat_conversation";
+
+function rememberedLatestManorConversation(userId?: string): string | undefined {
+  if (!userId) return undefined;
+  try {
+    const stored = JSON.parse(localStorage.getItem(LATEST_MANOR_CONVERSATION_KEY) || "null");
+    return stored?.user === userId && typeof stored.id === "string" && stored.id ? stored.id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function rememberLatestManorConversation(userId: string | undefined, conversationId: string) {
+  if (!userId) return;
+  try {
+    localStorage.setItem(
+      LATEST_MANOR_CONVERSATION_KEY,
+      JSON.stringify({ user: userId, id: conversationId }),
+    );
+  } catch {
+    // Storage may be full or blocked; Chat then waits for the list as before.
+  }
+}
+
 interface EmbeddedChatProps {
   conversationId: string;
   title: string;
@@ -302,6 +331,8 @@ interface EmbeddedChatProps {
   agents?: AgentInfo[];
   avatarUrl?: string; // DM agent avatar — if set, replaces ManorAvatar
   agentId?: string; // DM agent ID — ensures tools/prompt are resolved correctly
+  /** Who a message goes to. `title` is the conversation's own title once it has one. */
+  recipientName?: string;
   onConversationResolved?: (conversationId: string) => void;
   onNewConversation?: () => void;
   showWorkspaceIntro?: boolean;
@@ -6843,8 +6874,8 @@ export function deriveMessageArtifacts(
   });
 
   msg.attachments?.forEach((attachment, attachmentIndex) => {
-    // A published website has its own card, not an artifact.
-    if (isSiteAttachment(attachment)) return;
+    // A published website has its own card, not an artifact; so does a pull request.
+    if (isSiteAttachment(attachment) || isRepositoryAttachment(attachment)) return;
     // Persisted rows carry the snake_case FileRef; older rows camelCase.
     const ref = normalizeFileRef(attachment);
     const documentId = ref.document_id || "";
@@ -7082,57 +7113,7 @@ const DOC_THUMB_KINDS = new Set<OutputArtifact["kind"]>([
   "file",
 ]);
 
-function documentThumbnailCacheVersionForArtifact(doc: Document): string {
-  const updatedAt = (doc as Document & { updated_at?: string | null })
-    .updated_at;
-  return [
-    updatedAt || doc.created_at || "",
-    doc.file_size ?? "",
-    doc.vector_status || "",
-    (doc as Document & { status?: string | null }).status || "",
-  ].join(":");
-}
 
-function artifactThumbnailKind(
-  artifact: OutputArtifact,
-  doc?: Document | null,
-): OutputArtifact["kind"] {
-  if (artifact.kind !== "file") return artifact.kind;
-  const reference =
-    doc?.name ||
-    doc?.fs_path ||
-    doc?.file_type ||
-    doc?.mime_type ||
-    artifact.body ||
-    artifact.meta ||
-    artifact.href ||
-    artifact.title;
-  const inferred = inferArtifactKindFromPath(String(reference || ""));
-  if (inferred !== "file") return inferred;
-  const mime = String(doc?.mime_type || doc?.file_type || "").toLowerCase();
-  if (mime.startsWith("image/")) return "image";
-  if (mime.startsWith("video/")) return "video";
-  if (mime.startsWith("audio/")) return "audio";
-  return artifact.kind;
-}
-
-async function loadArtifactDocumentThumbnail(
-  artifact: OutputArtifact,
-  doc: Document,
-): Promise<string> {
-  const version = documentThumbnailCacheVersionForArtifact(doc);
-  const kind = artifactThumbnailKind(artifact, doc);
-  if (kind === "image")
-    return api.documents.imageThumbnail(doc.id, { cache: true, version });
-  if (kind === "video")
-    return api.documents.videoThumbnail(doc.id, { cache: true, version });
-  if (kind === "presentation")
-    return api.documents.presentationThumbnail(doc.id, {
-      cache: true,
-      version,
-    });
-  return api.documents.thumbnail(doc.id, { cache: true, version });
-}
 
 function roomArtifactPreviewTooLarge(artifact: OutputArtifact) {
   return Boolean(artifact.data?.room_id && artifact.data?.room_file_id
@@ -7141,46 +7122,21 @@ function roomArtifactPreviewTooLarge(artifact: OutputArtifact) {
 
 function ArtifactThumb({ artifact }: { artifact: OutputArtifact }) {
   const previewTooLarge = roomArtifactPreviewTooLarge(artifact);
-  const directSrc = previewTooLarge ? null : artifactThumbSrc(artifact);
-  const [docThumb, setDocThumb] = useState<string | null>(null);
+  const target = artifact.href ? resultFilePreviewTarget(artifact.href, window.location.origin) : null;
+  const documentId = artifactDocumentId(artifact) || (target && "documentId" in target ? target.documentId : "");
+  const name = artifactDownloadName(artifact);
+  const previewName = documentThumbnailKind(name) ? name
+    : artifact.kind === "image" ? "preview.jpg" : artifact.kind === "video" ? "preview.mp4"
+      : artifact.kind === "presentation" ? "preview.pptx" : "preview.pdf";
+  const thumbnail = useDocumentThumbnail(documentId, previewName, {
+    enabled: !previewTooLarge && DOC_THUMB_KINDS.has(artifact.kind),
+  });
   const [failed, setFailed] = useState(false);
-  const [failedDirect, setFailedDirect] = useState(false);
-
-  const wantsDocThumb = DOC_THUMB_KINDS.has(artifact.kind);
-
-  useEffect(() => {
-    if (!wantsDocThumb || previewTooLarge) return;
-    let cancelled = false;
-    (async () => {
-      try {
-        const doc = await findDocumentForArtifact(artifact);
-        if (!doc || cancelled) return;
-        const url = await loadArtifactDocumentThumbnail(artifact, doc);
-        if (!cancelled && url) setDocThumb(url);
-      } catch {
-        // No thumbnail (unsupported type / render failed) - keep the badge.
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [artifact.id, wantsDocThumb, previewTooLarge]);
-
-  const src = previewTooLarge ? null : directSrc && !failedDirect ? directSrc : docThumb;
+  useEffect(() => setFailed(false), [artifact.id]);
+  const src = previewTooLarge ? null : documentId ? thumbnail.src : artifactThumbSrc(artifact);
   if (!src || failed) return <ArtifactIcon kind={artifact.kind} />;
-  return (
-    <img
-      className="chat-artifact-thumb"
-      src={src}
-      alt=""
-      loading="lazy"
-      onError={() => {
-        if (directSrc && src === directSrc) setFailedDirect(true);
-        else setFailed(true);
-      }}
-    />
-  );
+  return <img className="chat-artifact-thumb" src={src} alt="" loading="lazy"
+    onError={documentId && thumbnail.onError ? thumbnail.onError : () => setFailed(true)} />;
 }
 
 function artifactDocumentId(artifact: OutputArtifact): string {
@@ -9058,6 +9014,7 @@ export default function EmbeddedChat({
   agents,
   avatarUrl,
   agentId,
+  recipientName,
   onConversationResolved,
   onNewConversation,
   showWorkspaceIntro = false,
@@ -9231,11 +9188,8 @@ export default function EmbeddedChat({
       : undefined,
   );
   const streamingConvId = currentSession?.convId;
-  const runtimeQueueStatus = currentSession?.runtimeQueue
-    ? formatRuntimeQueueStatus(currentSession.runtimeQueue)
-    : currentSession?.runtimeStatus === "queued"
-      ? t("component.chat_runtime_queue.waiting")
-      : undefined;
+  const runtimeWait = runtimeWaitPresentation(currentSession);
+  const runtimeQueueStatus = runtimeWait.status;
   const runtimeHumanInput =
     currentSession?.runtimeHumanInput && !currentSession.runtimeHumanInput.answered
       ? currentSession.runtimeHumanInput
@@ -9323,6 +9277,8 @@ export default function EmbeddedChat({
     () => visibleWorkflowMessageEntries.map(({ message }) => message),
     [visibleWorkflowMessageEntries],
   );
+  // Open approvals one card can approve together (a shared batch).
+  const openApprovalList = useMemo(() => openApprovals(visibleWorkflowMessages), [visibleWorkflowMessages]);
   const priorUserMessages = useMemo(
     () => priorMatchingEntries(messages, hasVisibleUserContent),
     [messages],
@@ -10228,16 +10184,33 @@ export default function EmbeddedChat({
     let cancelled = false;
     resumedRef.current = true;
     setConversationLoading(true);
+    /*
+     * The latest conversation is nearly always the one resumed last time, so
+     * its messages load alongside the list instead of after it. Loading it
+     * sets currentConvId, which cancels this effect: the list may still move
+     * the view to a newer conversation as long as the view has not left the
+     * remembered one (a new chat, another conversation).
+     */
+    const remembered = rememberedLatestManorConversation(currentUser?.id);
+    if (remembered) {
+      currentSessionKeyRef.current = remembered;
+      void loadConversationMessages(remembered, {
+        fallbackToAgent: false,
+        onlyIfStillCurrent: true,
+      });
+    }
     api.chat.listConversations()
       .then((convs) => {
-        if (cancelled) return undefined;
+        if (cancelled && (!remembered || currentSessionKeyRef.current !== remembered)) return undefined;
         const latest = (convs || []).find(
           (conv: any) => !conv.agent_id && !conv.workspace_id,
         );
         if (!latest) {
-          setConversationLoading(false);
+          if (!remembered) setConversationLoading(false);
           return undefined;
         }
+        rememberLatestManorConversation(currentUser?.id, latest.id);
+        if (latest.id === remembered) return undefined;
         currentSessionKeyRef.current = latest.id;
         setCurrentConvId(latest.id);
         return loadConversationMessages(latest.id, {
@@ -10246,12 +10219,12 @@ export default function EmbeddedChat({
         });
       })
       .catch(() => {
-        if (!cancelled) setConversationLoading(false);
+        if (!cancelled && !remembered) setConversationLoading(false);
       });
     return () => {
       cancelled = true;
     };
-  }, [conversationId, currentConvId, loadConversationMessages]);
+  }, [conversationId, currentConvId, currentUser?.id, loadConversationMessages]);
 
   /* ---- Send message (SSE streaming) ---- */
   const handleSend = useCallback(
@@ -11369,15 +11342,10 @@ export default function EmbeddedChat({
 
                     {/* HITL Cards
                      *
-                     * Approval-type HITLs render a description here for
-                     * scrollback context, but the Approve/Reject buttons live
-                     * in the sticky <ApprovalActionBar> below — one place,
-                     * no scroll-hunting when LinkedIn forces a re-approval
-                     * round. Other HITL kinds (human_input, etc.) keep their
-                     * inline ChatActionCard since their resolution is more
-                     * than a binary yes/no. Resolved approvals also keep
-                     * their inline card so the resolution badge is visible
-                     * in scrollback. */}
+                     * Decisions live in the conversation: an open approval
+                     * is decided in this bubble with the same card every chat
+                     * surface uses. A decided one keeps its resolved card so
+                     * the choice stays readable in scrollback. */}
                     {msg.hitl_requests && msg.hitl_requests.length > 0 && (
                       <div className="chat-hitl-cards">
                         {msg.hitl_requests.map((hitl) => {
@@ -11388,7 +11356,15 @@ export default function EmbeddedChat({
                               key={hitl.id}
                               className={`chat-hitl-card ${hitl.type === "approval" ? "chat-hitl-card--approval" : ""}`}
                             >
-                              {hitl.type === "approval" ? (
+                              {isUnresolvedApproval ? (
+                                <ApprovalDecisionCard
+                                  hitl={hitl}
+                                  disabled={assistantWorking}
+                                  onResolve={handleHITLAction}
+                                  sourceAnchorId={messageAnchorId}
+                                  batch={approvalBatch(hitl, openApprovalList)}
+                                />
+                              ) : hitl.type === "approval" ? (
                                 <ApprovalSummary
                                   prompt={hitl.prompt}
                                   action={hitl.action}
@@ -11398,6 +11374,7 @@ export default function EmbeddedChat({
                                   content={hitl.content}
                                   argsPreview={hitl.args_preview}
                                   operation={hitl.operation}
+                                  review={hitl.review}
                                 />
                               ) : (
                                 <p className="chat-hitl-prompt">
@@ -11475,6 +11452,8 @@ export default function EmbeddedChat({
                           streaming={assistantWorking && i === messages.length - 1}
                           hideProcess={isSimple}
                           queueStatus={messageQueueStatus}
+                          queueActivity={messageQueueStatus ? runtimeWait.activity : undefined}
+                          queueFeed={messageQueueStatus ? runtimeWait.feed : undefined}
                           returnTo={messageReturnTo}
                           onResponseSurfaceSubmit={handleResponseSurfaceSubmit}
                           sourceMessageId={msg.id || ""}
@@ -11680,19 +11659,6 @@ export default function EmbeddedChat({
             />
           </div>
 
-          {/* Sticky approval bar — surfaces the oldest unresolved
-            approval-style HITL with its human description and
-            Approve/Reject. Hidden when nothing is pending. The
-            `variant` keeps width / padding in lockstep with the
-            composer below — when OutputPanel opens, the composer
-            narrows from 920→820px and the bar follows. */}
-          <ApprovalActionBar
-            messages={visibleWorkflowMessages}
-            disabled={assistantWorking}
-            onResolve={handleHITLAction}
-            variant={outputOpen ? "embedded-output-open" : "embedded"}
-          />
-
           <WorkflowRunHost
             conversationId={currentConvId || streamingConvId}
             groups={workflowRunGroups}
@@ -11742,7 +11708,7 @@ export default function EmbeddedChat({
                   ? t("component.embedded_chat.idea_generation.placeholder")
                 : messages.length === 0 && welcomeMoreOpen
                 ? activeCapabilityConfig.placeholder
-                : t("component.chat_input_footer.message_agent_placeholder", { agent: title })
+                : t("component.chat_input_footer.message_agent_placeholder", { agent: recipientName || title })
             }
             approvalSlot={<ApprovalModeTrigger scope={{ kind: "personal" }} />}
             modeSlot={

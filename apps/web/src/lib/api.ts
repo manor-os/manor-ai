@@ -45,6 +45,7 @@ import type {
   OrderItem,
   OrderStats,
   DocGenFormat,
+  StaffAccountSetup,
   StaffDepartment,
   StaffSchedule,
   StaffScheduleException,
@@ -114,12 +115,49 @@ import {
 } from "./authToken";
 import { captureClientError } from "./clientErrors";
 import { downloadRoomFile } from "./roomFileDownload";
-import { fetchCachedFile, invalidateCachedFiles } from "./persistentFileCache";
+import { fetchCachedFile, invalidateCachedFiles, keepCachedFilesAt } from "./persistentFileCache";
+import { createConcurrencyLimit } from "./concurrencyLimit";
 
 const API_BASE = "/api/v1";
 
+/** A sign-in whose first factor passed but which still needs the account's 2FA code. */
+export interface TwoFactorChallenge {
+  requires_2fa: true;
+  user_id: string;
+  /** Present when the first factor cannot be resubmitted; complete with `auth.complete2faLogin`. */
+  mfa_token?: string;
+  purpose?: "confirm_google_link";
+}
+
+export function isTwoFactorChallenge(value: unknown): value is TwoFactorChallenge {
+  return Boolean(value && typeof value === "object" && (value as { requires_2fa?: unknown }).requires_2fa === true);
+}
+
 export type ConnectionKind = "integration" | "oauth_account";
 /** A coding agent (public OAuth client) signed in as the current user. */
+/** A saved BYOK chat key for one provider (masked). */
+export interface ProviderKeySummary {
+  provider: string;
+  display_name: string;
+  masked: string;
+  base_url: string;
+  /** The key goes through a third-party relay at ``base_url``. */
+  relay?: boolean;
+  /** "legacy_role": saved on a model role before keys were stored per provider. */
+  source: "provider" | "legacy_role";
+  updated_at?: string | null;
+  legacy_roles: string[];
+}
+
+/** A saved OpenAI-compatible endpoint (base URL + masked key) a chat role can pick. */
+export interface CustomEndpointSummary {
+  id: string;
+  name: string;
+  base_url: string;
+  masked: string;
+  updated_at?: string | null;
+}
+
 export interface OAuthConnection {
   /** "oauth": an app's sign-in (id = refresh-token family); "personal_token": an access key. */
   kind: "oauth" | "personal_token";
@@ -136,6 +174,8 @@ export interface OAuthConnection {
   scope?: string | null;
   /** Access keys only: the key's first characters, to recognise it. */
   token_prefix?: string | null;
+  /** Access keys only: set when the key reaches only this one Workspace. */
+  workspace_id?: string | null;
 }
 export interface PersonalAccessTokenCreated extends OAuthConnection {
   /** The key itself; returned once and never again. */
@@ -174,6 +214,39 @@ export enum ConversationSurfaceKind {
 const RATE_LIMIT_TOAST_ID = "api-rate-limit";
 let rateLimitUntil = 0;
 let backendUnavailableUntil = 0;
+// Opening a page asks for dozens of things at once; each read costs the API a
+// database admission, so a tab starts only a few reads at a time. A read holds
+// its slot until its response headers arrive or READ_SLOT_MAX_HOLD_MS passes;
+// writes, streams and file downloads never wait.
+const apiReadSlot = createConcurrencyLimit(6);
+const READ_SLOT_MAX_HOLD_MS = 1_500;
+
+/** Settles when `answer` does or READ_SLOT_MAX_HOLD_MS passes, whichever is first. */
+async function heldUntilAnsweredOrLate(answer: Promise<unknown>) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      answer.catch(() => undefined),
+      new Promise<void>((resolve) => { timer = setTimeout(resolve, READ_SLOT_MAX_HOLD_MS); }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function sharedReadCooldownActive() {
+  return Math.max(rateLimitUntil, backendUnavailableUntil) > Date.now();
+}
+
+/** A busy or unreachable server's pause holds back every read in this tab. */
+function recordBackendPause(response: Response) {
+  backendUnavailableUntil = Math.max(backendUnavailableUntil, Date.now() + responseRetryAfterMs(response, 2_000));
+}
+
+/** Whether a response asks every read to pause, known from its headers before its slot frees. */
+function busyResponse(response: Response) {
+  return [502, 503, 504].includes(response.status) && response.headers.has("Retry-After");
+}
 
 export type TaskBoardPreferences = {
   mode: "kanban" | "list";
@@ -192,6 +265,15 @@ export type WorkspaceAttentionReminder = {
   /** The run that waits on this card, and the run hosting it (a sub-flow's parent). */
   workflow_run_id?: string | null;
   workflow_host_run_id?: string | null;
+  display_context?: AttentionDisplayContext | null;
+};
+
+export type AttentionDisplayContext = {
+  subject_title: string;
+  subject_subtitle?: string | null;
+  action_label: string;
+  requested_at: string | null;
+  time_source: "request" | "run_start";
 };
 
 type PaginatedMessagesResponse<T> = {
@@ -226,6 +308,8 @@ export type WorkspaceChatEntrypoint = {
   placeholder: string;
   order: number;
   intent_enabled: boolean;
+  /** False: startable by agents and the % picker, but not offered as an empty-chat starter. */
+  starter?: boolean;
   inputs: Array<{
     key: string;
     label: string;
@@ -252,6 +336,8 @@ export type WorkspaceAppFormField = {
   required: boolean;
   placeholder: string;
   options: string[];
+  /** The answer the question starts with (one of its options for a select or picture choice). */
+  default?: string;
   /** picture_choice only: the name shown for each option, in option order. */
   option_labels?: string[];
   /** picture_choice only: the page picture for each option (a /blueprints/… path), in option order. */
@@ -264,10 +350,15 @@ export type WorkspaceAppDataBlockType = "progress" | "records" | "documents" | "
 export type WorkspaceAppSummaryField = {
   label: string;
   field: string[];
+  /** Collect current provider values from a declared related-project source. */
+  source?: string;
   format?: WorkspaceAppFieldFormat;
   /** The currency a money field reads in (CNY, USD). */
   currency?: string | null;
   hide_when_empty?: boolean;
+  /** The project stages the field shows at (``stages``) or is left out at (``exclude_stages``); applied by the server. */
+  stages?: string[];
+  exclude_stages?: string[];
   labels?: Record<string, string>;
   /** Fallback paths shown beside the value, e.g. the account of a provider. */
   secondary?: string[][];
@@ -285,6 +376,8 @@ export type WorkspaceAppSummaryField = {
   copy?: boolean;
   /** A number drawn as a bar in its cell, as long as its share of the column's largest. */
   bar?: boolean;
+  /** A progress item shows this field only once its Details are opened. */
+  fold?: boolean;
 };
 
 /** A Workspace record a `record` field names: its id and name (null when it has none to show). */
@@ -347,6 +440,8 @@ export type WorkspaceAppDataBlock = {
   /** A packs block's plan: its cards follow the plan's order, a planned child a card before it starts. */
   plan?: string;
   /** One App action per pack, scheduled item or summarised project, opened with it filling ``input``; only in ``stages`` when given. */
+  /** Stop and remove one related project within the selected context. */
+  dismiss?: { label: string; description: string; completed?: { stages: string[]; label: string; description: string }; remove_empty_context?: boolean };
   item_action?: WorkspaceAppCardAction;
   /** More buttons on the same card (edit this dish, take it off the menu), after ``item_action``. */
   item_actions?: WorkspaceAppCardAction[];
@@ -472,6 +567,10 @@ export type WorkspaceAppDataDisplay = {
   groups?: Array<{ key: string; title: string; blocks: string[] }>;
   hidden?: boolean;
   hidden_blocks?: string[];
+  /** What the view says when it has nothing to show (no project to pick yet, every block empty), instead of "Awaiting data". */
+  empty_message?: string;
+  /** The view leaves the page while it has nothing to show. */
+  hide_when_empty?: boolean;
   /** Opt-in projection for date-based project collections such as schedules. */
   calendar?: {
     block: string;
@@ -490,12 +589,14 @@ export type WorkspaceAppDataDisplay = {
     span?: "month" | "week";
     /** Lays a week out as a schedule: a row per value of this field (a platform), a column per day. */
     lane_field?: string[];
+    /** Whether a scheduled item can be moved to another time from its calendar card. Absent means no. */
+    reschedule?: { enabled: boolean };
   };
 };
 
 /** How an App field shows its value: ``money`` with its ``currency``, ``rating`` as 0–5 stars, ``boolean`` as yes/no or its labels,
  *  ``percent`` a 0–1 share, ``duration`` seconds, ``file_size`` bytes, ``progress`` a bar out of ``max``, ``date_range`` its value to ``end``. */
-export type WorkspaceAppFieldFormat = "text" | "status" | "date" | "link" | "link_list" | "document" | "provider" | "image"
+export type WorkspaceAppFieldFormat = "text" | "status" | "date" | "link" | "link_list" | "document" | "provider" | "provider_list" | "image"
   | "record" | "number" | "money" | "boolean" | "rating" | "video" | "percent" | "duration" | "date_range" | "phone" | "email"
   | "address" | "tags" | "progress" | "member" | "file_size" | "color" | "audio" | "images" | "code" | "clips" | "timeline"
   | "sparkline";
@@ -520,6 +621,7 @@ export type WorkspaceAppPresentedField = {
   links?: Array<{ label: string; href: string }>;
   /** Raw provider key of a `provider` field; the value is its display label. */
   provider?: string | null;
+  providers?: Array<{ provider: string; label: string }>;
   secondary?: string | null;
   /** An `image`, `video` or `audio` field's file: a readable Document, or (an image) a public address. */
   document_id?: string | null;
@@ -548,6 +650,7 @@ export type WorkspaceAppPresentedField = {
   /** A ``sparkline`` field's numbers, oldest first. */
   points?: number[];
   bar?: boolean;
+  fold?: boolean;
   /** A ``timeline`` field's segments, in seconds. */
   segments?: Array<{ start: number; end: number; label?: string; track?: string }>;
   /** What a picture or clip is shown against: the reference, the version before. */
@@ -569,6 +672,8 @@ export type WorkspaceAppCardAction = {
   prefill?: Record<string, string[]>;
   /** The question asked before it runs (Take this dish off the menu?); it then runs in place. */
   confirm?: string;
+  /** The Flow's own yes/no confirmation (confirm deletion), answered yes by that question. */
+  confirm_input?: string;
   /** On a gallery's file: the inputs that get the moment, or the span, picked on its player (seconds). */
   time_input?: string;
   start_input?: string;
@@ -585,10 +690,12 @@ export type WorkspaceAppDataComponent = {
     kind: WorkspaceAppDataContextKind;
     source?: string;
     label?: string | null;
-    /** Pick projects from cards instead of a list; ``cover`` and ``progress`` name the blocks a card shows. */
+    /** Pick projects from cards; cover, progress and summary name the blocks a card shows. */
     display?: "select" | "cards";
     cover?: string;
     progress?: string;
+    summary?: string;
+    dismiss?: { label: string; description: string };
   };
   blocks: WorkspaceAppDataBlock[];
   display?: WorkspaceAppDataDisplay;
@@ -608,6 +715,8 @@ export type WorkspaceAppDataContext = {
   project_type?: string | null;
   execution?: WorkspaceAppDataItem["execution"];
   summary?: WorkspaceAppDataContextSummary;
+  /** Fields from the project's configured summary block, shown on its card. */
+  card_fields?: WorkspaceAppDataItem["fields"];
   /** On a card: the project's first image reference and how many of its children are done. */
   cover?: { document_id: string; title?: string | null; thumbnail_url?: string | null };
   progress?: { done: number; total: number; label: string };
@@ -685,21 +794,37 @@ export type WorkspaceAppMediaFile = {
   details?: { source?: string; model?: string; provider?: string; prompt?: string; created_at?: string };
 };
 
+/** Another scheduled post that a move must not overlap: its time, the end of what it holds, and the label to name it by. */
+export type WorkflowProjectBusyInterval = {
+  project_id: string;
+  due_at: string;
+  publication_deadline_at?: string | null;
+  label: string;
+};
+
 export type WorkspaceAppDataItem = WorkspaceAppDataMetric & {
   /** What each card action fills its form with from this record, by entry key. */
   action_values?: Record<string, Record<string, unknown>>;
   calendar_at?: string | null;
+  /** The calendar block this item came from (its own block or one of ``extra_blocks``); set by the calendar view. */
+  calendar_block?: string;
   /** A schedule's row: the item's value of the calendar's ``lane_field``, and the platform it names. */
   calendar_lane?: string;
   calendar_lane_platform?: WorkspaceAppPreviewPlatform;
   /** The post this record will be, on a block with ``preview``. */
   preview?: WorkspaceAppPostPreview;
+  /** A scheduled item's workflow revision (sent back as ``expected_revision`` when it is moved) and its schedule's other times. */
+  revision?: number | null;
+  prepare_at?: string | null;
+  publication_deadline_at?: string | null;
   /** The words a project's Workflow gave where it stands (its ``display.status``). */
   status_label?: string | null;
   /** The project this related item belongs to (a publish time's campaign); an item action may act on it. */
   parent_id?: string | null;
   /** A gallery card's result: the run that made the version shown, which opens it. */
   run_id?: string | null;
+  /** The shown run delivered a verified file collection, downloadable as one ZIP. */
+  downloadable?: boolean;
   /** How far a result still being made is, 1–99. */
   progress_percent?: number;
   workflow_id?: string | null;
@@ -736,8 +861,13 @@ export type WorkspaceAppDataItem = WorkspaceAppDataMetric & {
     /** The step as its workflow names it; a sub-flow's step leads with the sub-flow's name. */
     current_step_label?: string | null;
     error?: string | null;
+    /** What a completed run declared when it stopped for a person (needs_input, revision_required); a failed
+     * sub-flow that stopped to ask for input reads needs_input too. */
+    outcome?: string | null;
+    /** With needs_input: what the person should do. */
+    ask?: string | null;
     href?: string | null;
-    /** A paused sub-flow waiting for a person: the run that holds the decision. */
+    /** A sub-flow waiting for a person: paused on a decision, or failed asking for input (continued there). */
     waiting_run?: { run_id: string; status: string; current_step_id?: string | null; href?: string | null } | null;
   } | null;
   total?: number;
@@ -827,6 +957,7 @@ export type WorkspaceAppDataContextsResponse = {
 
 export type WorkspaceAppDataResponse = {
   component_key: string;
+  can_dismiss?: boolean;
   visible?: boolean;
   context: { kind: WorkspaceAppDataContextKind; id: string };
   status: "ready" | "empty" | "waiting" | "stale" | "error" | string;
@@ -867,6 +998,8 @@ export type WorkspaceAppAction = {
   /** Rules across the Flow's inputs (choose at least one platform), checked before it starts. */
   input_rules?: import("../components/workflows/workflowSchema").WorkflowInputSchema[];
   inputs?: WorkspaceAppActionInput[] | WorkspaceAppFormField[];
+  /** A chat entry whose form asks every question on one page (app_view.one_page_forms). */
+  one_page?: boolean;
 };
 
 export type WorkspaceAppViewConfig = {
@@ -889,6 +1022,8 @@ export type WorkspaceAppViewConfig = {
   asks?: Record<string, string[]>;
   /** A glyph per entry; absent when the page sets none. */
   icons?: Record<string, WorkspaceAppEntryIcon>;
+  /** Chat entries whose form asks every question on one page; absent when none does. */
+  one_page_forms?: string[];
   /** The Workspace's own templates for an entry's free-text inputs, by action key then input key. */
   choices?: Record<string, Record<string, Array<{
     value: string; label?: string; description?: string; image?: string; presets?: Record<string, string>;
@@ -947,6 +1082,8 @@ export type WorkspaceAppSectionConfig = {
   limit: number | null;
   /** A metrics section's chosen numbers (stat:<key>, goal:<key>), in order; absent shows them all. */
   items?: string[];
+  /** An outputs section of the Workspace's own files: only these media types (image/gif), each file one output. */
+  mime_types?: string[];
   /** The section's heading instead of its source's name; absent uses the source's. */
   title?: string;
 };
@@ -964,11 +1101,13 @@ export type WorkspaceAppOutputFile = {
   fs_path?: string;
   open_url?: string;
   mime?: string;
+  /** Signed manor-media thumbnail; absent means load it through the API. */
+  thumbnail_url?: string | null;
 };
 
 export type WorkspaceAppOutputRun = {
-  /** "chat": a request an App entry sent to an Agent; it opens at its reply in chat. */
-  kind?: "chat";
+  /** "chat": a request an App entry sent to an Agent; it opens at its reply in chat. "file": one file the Workspace kept. */
+  kind?: "chat" | "file";
   /** For a chat request: the chat message to open (its reply, or the request until one exists). */
   message_id?: string;
   run_id: string;
@@ -981,6 +1120,8 @@ export type WorkspaceAppOutputRun = {
   /** What came out: the result's own title and line. */
   result_title?: string | null;
   result_summary?: string | null;
+  /** For a kept file with several saved versions: whether this is the newest one. */
+  version?: "latest" | "earlier" | null;
   status: string;
   business_outcome: string | null;
   trigger_source: string | null;
@@ -1026,6 +1167,8 @@ export type WorkspaceAppMetric = {
   freshness_status: string;
   /** "agent_review" when an agent assesses the value from evidence. */
   collector_type: string | null;
+  /** A figure made up for a plan's page, shown before anything is measured. */
+  sample?: boolean;
   /** What the last assessment could not verify. */
   gaps: string[];
   next_assessment_at: string | null;
@@ -1747,6 +1890,65 @@ export interface WorkspaceDraftMessage {
   question?: RecommendedQuestion & { question?: string; answer_as?: string };
 }
 
+/** Where a draft whose plan is confirmed before it is built stands. */
+export interface WorkspaceDraftPlan {
+  phase: "plan" | "building" | "built" | "created";
+  confirmed: boolean;
+  /** The plan is complete and can be confirmed now. */
+  ready: boolean;
+  missing: string[];
+  /** The build ran out of attempts; the operators were told and nothing is the person's to do. */
+  delayed?: boolean;
+  /** Built, and its Workflows are being tried with sample values before the Workspace is created. */
+  trying?: boolean;
+  /** The App page shown beside the plan: the one Create approves with it. */
+  page?: WorkspaceDraftPage | null;
+}
+
+/** One change a person would notice between two versions of a draft's page. */
+export interface WorkspaceDraftPageChange {
+  what: "page" | "action" | "section" | "view";
+  key: string;
+  change: "added" | "removed" | "moved" | "changed";
+  title: string;
+}
+
+export interface WorkspaceDraftPage {
+  version: number;
+  changes: WorkspaceDraftPageChange[];
+  /** What the person asked to change, when this version answers them. */
+  asked?: string;
+  /** The build had to change the page they approved; they approve it again. */
+  from_build?: boolean;
+  versions: number[];
+}
+
+/** Everything the App page reads, for a draft's page with sample records (read once, nothing kept). */
+export interface WorkspaceDraftPagePreview {
+  view: WorkspaceAppView;
+  sections: Record<string, WorkspaceAppSectionData>;
+  contexts: Record<string, WorkspaceAppDataContextsResponse>;
+  /** By ``component|contextKind|contextId``: the first page each view reads. */
+  data: Record<string, WorkspaceAppDataResponse>;
+  sampled: string[];
+}
+
+// A draft's page is drawn by the App page itself. Its reads come from the one preview
+// the server made (under the id of a Workspace that no longer exists), never the network.
+const draftPages = new Map<string, WorkspaceDraftPagePreview>();
+
+export function showDraftPage(preview: WorkspaceDraftPagePreview): string {
+  draftPages.set(preview.view.workspace_id, preview);
+  return preview.view.workspace_id;
+}
+
+function draftPageRead<T>(id: string, read: (preview: WorkspaceDraftPagePreview) => T | undefined): Promise<T> | null {
+  const preview = draftPages.get(id);
+  if (!preview) return null;
+  const value = read(preview);
+  return value === undefined ? Promise.reject(new Error("Not part of this page preview")) : Promise.resolve(value);
+}
+
 export interface WorkspaceDraft {
   id: string;
   entity_id: string;
@@ -1758,6 +1960,12 @@ export interface WorkspaceDraft {
   ready: boolean;
   /** The Architect is answering on the server (a running or recovered turn). */
   working?: boolean;
+  /** Set for a draft that is planned first; absent for one built as it is drafted. */
+  plan?: WorkspaceDraftPlan | null;
+  /** Each part of a larger build: pending, candidate, accepted, skipped or lead. */
+  build_progress?: Record<string, string>;
+  /** While a turn runs on the server: its steps so far (the build after Create, a reloaded page). */
+  activity?: WorkspaceArchitectToolEvent[];
   suggested_blueprint: WorkspaceDraftBlueprintSuggestion | null;
   applied_blueprint_id: string | null;
   finalized_workspace_id: string | null;
@@ -1909,6 +2117,8 @@ export interface UpdateBlueprintRequest {
 }
 
 export interface ExportBlueprintPayloadRequest {
+  /** With its own server: each installing company gets its own, or everyone uses this Workspace's. */
+  server_mode?: "per_install" | "author_hosted";
   title?: string;
   summary?: string;
   description?: string;
@@ -2067,6 +2277,308 @@ export interface WorkspaceTimelineResponse {
   executions?: Record<string, TimelineEventDigest[]>;
 }
 
+export interface WorkspaceDatabaseTable {
+  name: string;
+  rows: number;
+  /** False for a large table, where the number is Postgres's estimate. */
+  rows_exact: boolean;
+  bytes: number;
+  columns: { name: string; type: string; nullable: boolean }[];
+}
+
+export interface WorkspaceDatabaseState {
+  exists: boolean;
+  status: string | null;
+  level: number;
+  schema_version: number;
+  tables: WorkspaceDatabaseTable[];
+  used_bytes: number;
+  max_bytes: number;
+  migrations: { version: number; name: string; applied_at: string; applied_by: string | null }[];
+}
+
+export interface WorkspaceServiceEndpoint {
+  name: string;
+  method: string;
+  path: string;
+  effect: "read" | "write" | "external";
+  summary: string;
+}
+
+export interface WorkspaceServiceState {
+  available: boolean;
+  unavailable_reason: string | null;
+  version: number | null;
+  awake: boolean;
+  endpoints: WorkspaceServiceEndpoint[];
+  files: string[];
+  requirements: string[];
+  /** The only internet domains the service in use may reach; empty = none. */
+  outbound: string[];
+  releases: { version: number; note: string | null; created_at: string; created_by: string | null; endpoints: number; outbound: string[] }[];
+}
+
+export interface AuditLogEntry {
+  id: string;
+  user_id: string | null;
+  user_name: string | null;
+  user_email: string | null;
+  /** "ai" when an AI tool did it; the person above is who it worked for. */
+  actor: "person" | "ai";
+  agent_id: string | null;
+  agent_name: string | null;
+  action: string;
+  resource_type: string | null;
+  resource_id: string | null;
+  details: Record<string, unknown>;
+  ip_address: string | null;
+  created_at: string;
+}
+export interface AuditLogFilters {
+  action?: string;
+  user_id?: string;
+  by?: "ai" | "person";
+  since?: string;
+  until?: string;
+}
+export interface CompanyRules {
+  rules: { allowed_models: string[] | null; max_workspace_level: number | null };
+  levels: Record<string, string>;
+  models_outside: string[];
+  workspaces_above_level: string[];
+}
+export interface CompanyRunOverviewRow {
+  workspace_id: string;
+  name: string;
+  level: number;
+  runs: number;
+  completed: number;
+  failed: number;
+  failure_rate: number | null;
+  credits: number;
+  unattended_rate: number | null;
+  revision_rate: number | null;
+  cost_p90: number | null;
+  limits_broken: number;
+}
+export interface CompanyRunOverview {
+  days: number;
+  complete: boolean;
+  workspaces: CompanyRunOverviewRow[];
+  total: { runs: number; completed: number; failed: number; credits: number; limits_broken: number; failure_rate: number | null };
+}
+export interface SsoSettings {
+  configured: boolean;
+  enabled: boolean;
+  idp_entity_id: string | null;
+  idp_sso_url: string | null;
+  idp_certificate: string | null;
+  sp_entity_id: string;
+  acs_url: string;
+  metadata_url: string;
+  entity_slug: string | null;
+}
+
+function auditQuery(filters: AuditLogFilters, extra: Record<string, string> = {}): string {
+  const q = new URLSearchParams(extra);
+  for (const [key, value] of Object.entries(filters)) if (value) q.set(key, value);
+  return q.toString();
+}
+
+/** A Stat that sets a limit on one of the Flow numbers, and whether its last value keeps it. */
+/** A Workspace's independent server: the version in use and its releases. */
+export interface WorkspaceServerState {
+  version: number | null;
+  awake: boolean;
+  /** Installed from a Blueprint whose author runs the server for everyone. */
+  hosted_by_author?: boolean;
+  env_names: string[];
+  entry: WorkspaceServerEntry | null;
+  releases: { version: number; build_id: string; image: string; note: string | null; created_at: string;
+    settings: { port: number; health_path: string; outbound: string[]; migrate_command: string | null } }[];
+}
+/** The server's public address: a site that passes every request to it. */
+export interface WorkspaceServerEntry {
+  site_id: string;
+  url: string;
+  platform_url: string;
+  access: "members" | "public";
+  online: boolean;
+  custom_domain: string | null;
+  domain_status: "pending" | "active" | null;
+  dns_target: string;
+}
+/** Where a server build takes its code from. */
+export interface WorkspaceServerBuildSource {
+  kind: "github" | "project" | "blueprint";
+  repo?: string;
+  ref?: string;
+  sha?: string;
+  project_id?: string;
+  name?: string;
+  /** A folder of the repository built on its own. */
+  path?: string;
+}
+
+export interface WorkspaceRepositoryFound {
+  blueprint: { kind: "source" | "json" | "package"; path: string } | null;
+  server: { how: "dockerfile" | "node" | "python"; settings_path?: string } | null;
+  code_without_server: boolean;
+  /** Read with a person's GitHub connection (a private repository). */
+  private?: boolean;
+}
+
+export interface WorkspaceRepositoryCommit {
+  message?: string;
+  author?: string;
+  committed_at?: string | null;
+}
+
+export type WorkspaceRepositoryStepKey = "read" | "build" | "server" | "publish" | "update" | "switch";
+
+export interface WorkspaceRepositoryDeploy {
+  deploy_id: string;
+  repo: string;
+  branch: string;
+  path: string;
+  sha: string;
+  trigger: "link" | "push" | "manual" | "rollback";
+  status: "queued" | "running" | "deployed" | "failed";
+  commit: WorkspaceRepositoryCommit;
+  found: WorkspaceRepositoryFound | null;
+  steps: { key: WorkspaceRepositoryStepKey; status: "pending" | "running" | "done" | "skipped" | "failed"; detail?: string }[];
+  error: string | null;
+  error_code: string | null;
+  build_id: string | null;
+  server_version: number | null;
+  blueprint_version: string | null;
+  requested_by: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+}
+
+export interface WorkspaceRepositoryState {
+  repository: {
+    repo: string;
+    branch: string;
+    path: string;
+    auto: boolean;
+    url: string;
+    linked_by: string;
+    last_seen_sha: string | null;
+    /** When GitHub last sent a signed push signal for this link. */
+    last_signal_at: string | null;
+    /** Where GitHub sends its push signal; the secret only for the Workspace's managers. */
+    /** `managed`: Manor added the webhook on GitHub. Otherwise `problem` says why not and a person adds it. */
+    hook: {
+      url: string; content_type: string; events: string[]; secret?: string; managed: boolean;
+      problem?: "github_not_connected" | "not_admin" | "repository_archived" | "address_not_public" | "github_unreachable" | null;
+    };
+  } | null;
+  deploys: WorkspaceRepositoryDeploy[];
+  in_use: string | null;
+  /** Whether the viewer has a GitHub connection Manor can link with (reads private repositories, adds the webhook). */
+  github_connected?: boolean;
+}
+
+export interface WorkspaceRepositoryInspection {
+  repo: string;
+  branch: string;
+  default_branch: string;
+  path: string;
+  sha: string;
+  /** Read with the asking person's GitHub connection. */
+  private: boolean;
+  found: WorkspaceRepositoryFound;
+  commit: WorkspaceRepositoryCommit;
+}
+
+/** One build of a Workspace's independent code server. */
+export interface WorkspaceServerBuild {
+  build_id: string;
+  status: "queued" | "fetching" | "building" | "pushing" | "succeeded" | "failed";
+  source: WorkspaceServerBuildSource;
+  dockerfile: string;
+  image: { ref: string; id: string; size_bytes: number; archive_bytes: number; digest?: string | null } | null;
+  error: string | null;
+  error_code: string | null;
+  refused: { host: string; why: string }[];
+  generated_dockerfile: string | null;
+  created_at: string;
+  started_at: string | null;
+  finished_at: string | null;
+  log_tail?: string;
+  /** How it is to be released (a deploy's or a Blueprint's settings) and what came of it. */
+  release_plan?: {
+    settings?: Record<string, unknown>;
+    auto?: boolean;
+    env?: string[];
+    outcome?: { released?: number; error?: string; message?: string };
+  } | null;
+}
+
+export interface FlowQualityLimit {
+  stat_id: string;
+  key: string;
+  name: string;
+  measures: "unattended_rate" | "revision_rate" | "cost_p90";
+  value: number | null;
+  value_updated_at: string | null;
+  value_limit: { at_least?: number; at_most?: number };
+  value_limit_state: "kept" | "broken" | "unknown" | null;
+}
+export interface FlowQualityNumbers {
+  runs: number;
+  judged: number;
+  unattended_rate: number | null;
+  reviewed: number;
+  revision_rate: number | null;
+  cost_median: number | null;
+  cost_p90: number | null;
+  costed_runs: number;
+  cost_complete: boolean;
+  limits: FlowQualityLimit[];
+}
+export interface FlowQualityReport {
+  days: number;
+  complete: boolean;
+  flows: (FlowQualityNumbers & { workflow_id: string; name: string; slug: string })[];
+  workspace: FlowQualityNumbers;
+  hard_rules: { measured: boolean; note: string };
+}
+export interface WorkspaceRehearsal {
+  id: string;
+  cause: "structure_change" | "service_release" | "service_switch" | string;
+  passed: boolean;
+  with_data: boolean;
+  steps: { name: string; ok: boolean; detail?: string; status?: number }[];
+  started_at: string;
+  finished_at: string | null;
+}
+
+export interface WorkspaceServiceLogLine {
+  ts?: number;
+  event?: string;
+  endpoint?: string | null;
+  method?: string;
+  path?: string;
+  status?: number;
+  ms?: number;
+  text?: string | null;
+  run?: string | null;
+  version?: number | null;
+}
+
+export interface WorkspaceDatabasePage {
+  table: string;
+  columns: string[];
+  rows: unknown[][];
+  truncated: boolean;
+  limit: number;
+  offset: number;
+}
+
 export interface AutomationHealthEntry {
   id: string;
   name: string;
@@ -2176,7 +2688,8 @@ export interface InstallBlueprintRequest {
 }
 
 export interface BlueprintInstallPreflightRequirement {
-  kind: "integration" | "channel" | "browser_session";
+  /** runtime: the plan or company rules refuse the Workspace's own database, service or server; provider is the code. */
+  kind: "integration" | "channel" | "browser_session" | "runtime";
   provider: string;
   label: string;
   required: boolean;
@@ -3026,16 +3539,94 @@ function cacheBustUrl(url: string): string {
   return `${url}${url.includes("?") ? "&" : "?"}v=${Date.now()}`;
 }
 
+// A document changes without this browser saving it: an Agent rewrites it, a
+// teammate edits it, the person does on another device. So its local copies
+// are kept only while the server's version of it is the one they were saved
+// at. That costs one small read when a document is opened; its bytes are
+// downloaded again only when it changed.
+const DOCUMENT_COPY_CHECK_REUSE_MS = 3_000;
+type DocumentCopyCheck = { done: Promise<Response | undefined>; settledAt: number | null };
+const documentCopyChecks = new Map<string, DocumentCopyCheck>();
+const documentCopyCheckSlot = createConcurrencyLimit(4);
+
+/** Resolves to the server's answer when it refused the document, so the read that follows need not ask again. */
+function keepDocumentCopiesCurrent(id: string): Promise<Response | undefined> {
+  const key = `${authPrincipalKey(getAuthToken())}:${id}`;
+  const now = Date.now();
+  const recent = documentCopyChecks.get(key);
+  // Everything one open reads (details, preview, download) shares one check.
+  if (recent && (recent.settledAt === null || now - recent.settledAt < DOCUMENT_COPY_CHECK_REUSE_MS)) return recent.done;
+  if (documentCopyChecks.size > 200) {
+    for (const [other, check] of documentCopyChecks) {
+      if (check.settledAt !== null && now - check.settledAt >= DOCUMENT_COPY_CHECK_REUSE_MS) documentCopyChecks.delete(other);
+    }
+  }
+  const prefix = `${API_BASE}/documents/${id}`;
+  const check: DocumentCopyCheck = {
+    settledAt: null,
+    done: documentCopyCheckSlot(async () => {
+      let response: Response;
+      try {
+        const token = await getReadyAuthToken();
+        response = await fetch(prefix, { cache: "no-store", headers: token ? { Authorization: `Bearer ${token}` } : {} });
+      } catch {
+        return undefined; // The server cannot be reached: the local copy is what there is.
+      }
+      if ([403, 404, 410].includes(response.status)) {
+        // No longer this person's to read: no local copy stands in for it.
+        await invalidateDocumentDownloadCache(id);
+        return response;
+      }
+      if (!response.ok) return undefined; // A busy or failing server says nothing about the file.
+      const details = await response.text().catch(() => "");
+      let current: Pick<Document, "updated_at" | "file_size"> | null = null;
+      try { current = JSON.parse(details); } catch { /* not the document's details */ }
+      if (!current || typeof current !== "object") return undefined;
+      const kept = await keepCachedFilesAt(prefix, JSON.stringify([current.updated_at ?? null, current.file_size ?? null]));
+      // The details just read are the current ones: the open that follows need not ask for them again.
+      if (!kept) {
+        await fetchCachedFile(prefix, { force: true }, async () => new Response(details, {
+          headers: { "Content-Type": response.headers.get("Content-Type") || "application/json" },
+        }));
+      }
+      return undefined;
+    }).catch(() => undefined).finally(() => { check.settledAt = Date.now(); }),
+  };
+  documentCopyChecks.set(key, check);
+  return check.done;
+}
+
+/** A document's details (no `action`) or a file made from it: the local copy
+ * when it is still the current one. `accept` sees each answer from the server. */
+async function fetchCachedDocumentFile(
+  id: string,
+  action: string,
+  options: { signal?: AbortSignal; force?: boolean },
+  accept: (response: Response) => Response = (response) => response,
+): Promise<Response> {
+  const refused = options.force ? undefined : await keepDocumentCopiesCurrent(id);
+  options.signal?.throwIfAborted();
+  return fetchCachedFile(`${API_BASE}/documents/${id}${action ? `/${action}` : ""}`, options, async (url, init) => (
+    // The check asked for the details and was refused: that is the answer.
+    accept(refused && !action ? refused.clone() : await fetchWithBusyRetry(url, init))
+  ));
+}
+
 async function fetchProtectedDocumentBlob(
-  _cacheKey: string,
-  path: string,
+  id: string,
+  action: string,
   options: DocumentBlobOptions = {},
 ): Promise<Blob> {
+  return (await fetchCachedDocumentFile(id, action, { ...options, force: options.force || options.cache === false })).blob();
+}
+
+/** A local copy read as it is, for a caller that already knows which version it wants. */
+async function fetchLocalFileBlob(path: string, options: DocumentBlobOptions = {}): Promise<Blob> {
   return (await fetchCachedFile(`${API_BASE}${path}`, { ...options, force: options.force || options.cache === false }, fetchWithBusyRetry)).blob();
 }
 
 async function fetchDocumentBlob(id: string, options: DocumentBlobOptions = {}): Promise<Blob> {
-  return fetchProtectedDocumentBlob(`download:${id}`, `/documents/${id}/download`, options);
+  return fetchProtectedDocumentBlob(id, "download", options);
 }
 
 async function fetchDocumentResponse(
@@ -3045,13 +3636,55 @@ async function fetchDocumentResponse(
 ): Promise<Response> {
   // Editable source reads retain their fresh-download contract. Preview and
   // download share persistent local copies, including response MIME/filename.
-  return fetchCachedFile(`${API_BASE}/documents/${id}/${action}`, {
+  return fetchCachedDocumentFile(id, action, {
     ...options, force: options.force || action === "editable-file",
-  }, fetchWithBusyRetry);
+  });
 }
 
-async function fetchDocumentThumbnailBlob(id: string, options: DocumentBlobOptions = {}): Promise<Blob> {
-  return fetchProtectedDocumentBlob(`thumbnail:${id}`, `/documents/${id}/thumbnail`, options);
+// A page of tiles asks for its pictures together; through the API each costs a
+// database admission, so at most a few are in flight per tab.
+const thumbnailFetchSlot = createConcurrencyLimit(4);
+
+/** The HTTP status a file read failed with, when the server answered. */
+function fileErrorStatus(error: unknown): number | null {
+  const status = (error as { status?: unknown } | null)?.status;
+  return typeof status === "number" ? status : null;
+}
+
+/**
+ * A thumbnail worth asking for again: the file changed while it was being
+ * made (409), the API is unreachable (502), or a 503 that says when to ask
+ * again (``database_busy``, Office render slots). A 503 without
+ * ``Retry-After`` says this server cannot make it at all (no ffmpeg, no Office
+ * converter), as a 504 says its renderer ran out of time on this file.
+ */
+function fileErrorBusy(error: unknown): boolean {
+  const status = fileErrorStatus(error);
+  if (status === 409 || status === 502) return true;
+  return status === 503 && Boolean((error as { retryAfter?: unknown } | null)?.retryAfter);
+}
+
+/**
+ * Whether the server said it cannot make this thumbnail (no source, a format it
+ * does not render, no renderer, a video it cannot read in time), so one may be
+ * made from the file itself. A busy, refused or unreachable server is not asked
+ * for the whole file instead.
+ */
+function thumbnailUnavailable(error: unknown): boolean {
+  const status = fileErrorStatus(error);
+  return status !== null && ![401, 403, 408, 429].includes(status) && !fileErrorBusy(error);
+}
+
+/** A busy thumbnail may be asked for again later; anything else will answer the same. */
+export function thumbnailRetryable(error: unknown): boolean {
+  return fileErrorBusy(error);
+}
+
+async function fetchDocumentThumbnailBlob(id: string, options: DocumentThumbnailOptions = {}): Promise<Blob> {
+  // A page of tiles does not ask the server about each file: the listing that
+  // drew the tile names the file's version, and the local copy is kept under it.
+  const version = options.version ? `?v=${encodeURIComponent(options.version)}` : "";
+  return thumbnailFetchSlot(() => fetchLocalFileBlob(`/documents/${id}/thumbnail${version}`, options));
 }
 
 async function fetchDocumentThumbnailUrl(id: string, options: DocumentThumbnailOptions = {}): Promise<string> {
@@ -3167,12 +3800,13 @@ async function fetchDocumentVideoThumbnailUrl(id: string, options: DocumentThumb
   // full video unless the user actually opens it.
   try {
     return await fetchDocumentThumbnailUrl(id, options);
-  } catch {
+  } catch (error) {
     // Remote/legacy videos without a server-renderable source retain the
     // browser capture fallback below.
+    if (!thumbnailUnavailable(error)) throw error;
   }
 
-  const blob = await fetchProtectedDocumentBlob(`preview:${id}`, `/documents/${id}/preview/content`, options);
+  const blob = await thumbnailFetchSlot(() => fetchProtectedDocumentBlob(id, "preview/content", options));
   const videoUrl = URL.createObjectURL(blob);
   try {
     const dataUrl = await captureDocumentVideoFrame(videoUrl);
@@ -3227,12 +3861,13 @@ async function fetchDocumentImageThumbnailUrl(id: string, options: DocumentThumb
   // original multi-megabyte image just to paint a small Knowledge card.
   try {
     return await fetchDocumentThumbnailUrl(id, options);
-  } catch {
+  } catch (error) {
     // SVG/remote formats that the server cannot rasterize use the existing
     // client-side fallback.
+    if (!thumbnailUnavailable(error)) throw error;
   }
 
-  const blob = await fetchProtectedDocumentBlob(`preview:${id}`, `/documents/${id}/preview/content`, options);
+  const blob = await thumbnailFetchSlot(() => fetchProtectedDocumentBlob(id, "preview/content", options));
   if (usePersistentCache) {
     const captured = await captureDocumentImageThumbnail(blob).catch(() => null);
     const dataUrl = captured
@@ -3271,18 +3906,15 @@ async function fetchDocumentPresentationThumbnailUrl(id: string, options: Docume
 
   try {
     return await fetchDocumentThumbnailUrl(id, options);
-  } catch {
+  } catch (error) {
     // Keep the slide endpoint fallback for legacy presentations.
+    if (!thumbnailUnavailable(error)) throw error;
   }
 
   const slideData = await requestSlideListWhileRenderBusy(id);
   const firstSlide = slideData.slides?.[0];
   if (!firstSlide?.url) throw new ApiError(404, "Presentation thumbnail unavailable");
-  const blob = await fetchProtectedDocumentBlob(
-    `slide-thumbnail:${id}:${firstSlide.index}`,
-    firstSlide.url,
-    options,
-  );
+  const blob = await thumbnailFetchSlot(() => fetchLocalFileBlob(firstSlide.url, options));
   if (usePersistentCache) {
     const dataUrl = await writePersistentThumbnailBlob(id, options.version, blob);
     if (dataUrl) return dataUrl;
@@ -3441,7 +4073,7 @@ async function requestUncoalesced<T>(
   if (routeReportsItsOwnFailures) delete headers[ROUTE_REPORTS_ITS_OWN_FAILURES];
 
   const isRead = ["GET", "HEAD"].includes((options.method || "GET").toUpperCase());
-  if (isRead && Math.max(rateLimitUntil, backendUnavailableUntil) > Date.now()) {
+  if (isRead && sharedReadCooldownActive()) {
     await waitForRateLimit(options.signal);
     if (!isSameAuthIdentity(sessionToken, getAuthToken())) {
       throw new DOMException("Session changed while waiting", "AbortError");
@@ -3450,13 +4082,28 @@ async function requestUncoalesced<T>(
     return requestUncoalesced<T>(path, options, authTokenOverride, rateLimitAttempt, sessionRecoveryAttempted);
   }
 
-  let res: Response;
+  let res: Response | null;
   try {
-    res = await fetch(`${API_BASE}${path}`, {
+    const send = () => fetch(`${API_BASE}${path}`, {
       ...options,
       headers,
       cache: options.cache ?? "no-store",
     });
+    res = isRead
+      ? await (await apiReadSlot(async () => {
+        options.signal?.throwIfAborted();
+        if (sharedReadCooldownActive()) return { response: Promise.resolve(null) };
+        // Reads queued behind this one must see its pause before its slot frees.
+        const response = send().then((answer) => {
+          if (!routeReportsItsOwnFailures && busyResponse(answer)) recordBackendPause(answer);
+          return answer;
+        });
+        // The slot only paces a burst: a slow read (a render, a large plan)
+        // gives it up after a moment instead of holding back every other read.
+        await heldUntilAnsweredOrLate(response);
+        return { response };
+      })).response
+      : await send();
   } catch (error) {
     if (isAbortError(error)) throw error;
     if (!suppressErrorToast) markBackendUnavailable();
@@ -3472,6 +4119,8 @@ async function requestUncoalesced<T>(
     // show the message get a plain one, and ones that retry still see a TypeError.
     throw new TypeError(t("lib.api.connection_lost"), { cause: error });
   }
+  // A read that waited for a slot while the server asked for a pause goes back to wait it out.
+  if (!res) return requestUncoalesced<T>(path, options, authTokenOverride, rateLimitAttempt, sessionRecoveryAttempted);
   const tokenIsCurrent = () => token === getAuthToken();
 
   if (!res.ok) {
@@ -3488,7 +4137,7 @@ async function requestUncoalesced<T>(
       err.vars = coded.vars;
       if (typeof detail === "object" && detail !== null) err.detail = detail;
       if ([502, 503, 504].includes(res.status) || res.headers.has("Retry-After")) {
-        backendUnavailableUntil = Math.max(backendUnavailableUntil, Date.now() + responseRetryAfterMs(res, 2_000));
+        recordBackendPause(res);
         err.retryAfterMs = Math.max(0, backendUnavailableUntil - Date.now());
       }
       // Server/edge metrics own availability failures. Posting a client error
@@ -3602,10 +4251,10 @@ function documentUploadResponseBody(xhr: XMLHttpRequest): Record<string, any> {
 }
 
 function documentUploadHttpError(
-  xhr: XMLHttpRequest,
+  xhr: Pick<XMLHttpRequest, "status" | "statusText">,
   path: string,
   requestToken: string | null,
-  body = documentUploadResponseBody(xhr),
+  body = documentUploadResponseBody(xhr as XMLHttpRequest),
 ): ApiError {
   const detail = body.detail;
   const message =
@@ -3722,6 +4371,332 @@ async function lookupDocumentUploadReceipt(
   }
 }
 
+/**
+ * A proxy can synthesize a 5xx, or corrupt a successful response, before a
+ * committed receipt is visible. Reconcile for a bounded window; one negative
+ * read is not proof that the server rolled the upload back.
+ */
+function reconcileFailedDocumentUpload(
+  originalError: unknown,
+  idempotencyKey: string,
+  timeoutMs: number,
+  signal: AbortSignal | undefined,
+  expectedPrincipalKey: string,
+): Promise<Document> {
+  return reconcileDocumentUploadReceipt(idempotencyKey, timeoutMs, signal, expectedPrincipalKey).catch(
+    (reconciliationError) => {
+      if (
+        reconciliationError instanceof DocumentUploadAuthChangedError
+        || reconciliationError instanceof DOMException
+        || (originalError instanceof ApiError
+          && originalError.code === "document_upload_commit_uncertain")
+      ) {
+        throw reconciliationError;
+      }
+      throw originalError;
+    },
+  );
+}
+
+// A proxy in front of the API can refuse one request body far below the
+// server's upload limit (Cloudflare: 100 MiB), and a browser reports that
+// refusal only after it has sent the whole body. A file that needs more than
+// one part therefore goes up part by part, each request well under any proxy
+// limit, and the server stores the parts as one document.
+const DOCUMENT_UPLOAD_SINGLE_REQUEST_MAX_BYTES = 16 * 1024 * 1024;
+const DOCUMENT_UPLOAD_PART_ATTEMPTS = 4;
+
+type ChunkedDocumentUploadState = {
+  part_size: number;
+  part_count: number;
+  received_parts: number[];
+  completed: boolean;
+};
+
+type ChunkedDocumentUploadOutcome = {
+  document: Document | null;
+  error: { status: number; detail: unknown } | null;
+  storing: boolean;
+};
+
+// Storing a large file can outlast the time a proxy waits for an answer
+// (Cloudflare gives up after about 100 seconds, and its error page pauses
+// every read in this tab). The answer to "complete" is therefore awaited only
+// this long; after that the outcome is asked for, which answers at once.
+const DOCUMENT_UPLOAD_COMPLETE_ANSWER_WAIT_MS = 30_000;
+
+/**
+ * Ask what became of a completed upload until the server reports the stored
+ * document or the reason it refused the file.
+ */
+async function awaitChunkedDocumentUploadOutcome(
+  base: string,
+  completeError: unknown,
+  options: { deadline: number; graceMs: number; signal?: AbortSignal; principalKey: string },
+): Promise<Document> {
+  let pauseMs = 1_000;
+  // How long nothing has been known: the outcome is out of reach, or the
+  // server has no completion on record.
+  let unknownSince: number | null = null;
+  while (true) {
+    if (options.signal?.aborted) throw new DOMException("Upload cancelled", "AbortError");
+    if (authPrincipalKey(getAuthToken()) !== options.principalKey) throw new DocumentUploadAuthChangedError();
+    let outcome: ChunkedDocumentUploadOutcome | null = null;
+    try {
+      outcome = await request<ChunkedDocumentUploadOutcome>(base, {
+        signal: options.signal,
+        headers: { "X-Silent-Error": "1" },
+      });
+    } catch (error) {
+      if (isAbortError(error)) throw error;
+      // One failed look says nothing about the upload.
+      const transient = !(error instanceof ApiError) || error.status === 429 || error.status >= 500;
+      if (!transient) throw completeError ?? error;
+    }
+    if (outcome?.document) return outcome.document;
+    if (outcome?.error) {
+      throw documentUploadHttpError(
+        { status: outcome.error.status, statusText: "" },
+        base,
+        getAuthToken(),
+        { detail: outcome.error.detail },
+      );
+    }
+    if (outcome?.storing) {
+      unknownSince = null;
+      if (Date.now() >= options.deadline) throw new DocumentUploadStalledError("processing");
+    } else {
+      // The completion may not have reached the server at all.
+      unknownSince ??= Date.now();
+      if (Date.now() - unknownSince >= options.graceMs) {
+        throw completeError ?? new DocumentUploadStalledError("processing");
+      }
+    }
+    await documentUploadReceiptPause(pauseMs, options.signal);
+    pauseMs = Math.min(pauseMs * 2, 4_000);
+  }
+}
+
+/** Send one part. Resolves with the finished request whatever its status. */
+function sendDocumentUploadPart(
+  path: string,
+  part: Blob,
+  token: string | null,
+  options: {
+    signal?: AbortSignal;
+    stallTimeoutMs: number;
+    onProgress: (loaded: number) => void;
+  },
+): Promise<XMLHttpRequest> {
+  return new Promise<XMLHttpRequest>((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new DOMException("Upload cancelled", "AbortError"));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    let stalled = false;
+    let stallTimer: ReturnType<typeof setTimeout> | null = null;
+    // Staging a part is quick, so the same timer bounds the wait for the answer.
+    const armStallTimer = () => {
+      if (stallTimer !== null) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => {
+        stalled = true;
+        xhr.abort();
+      }, options.stallTimeoutMs);
+    };
+    const abortRequest = () => xhr.abort();
+    const cleanup = () => {
+      if (stallTimer !== null) clearTimeout(stallTimer);
+      options.signal?.removeEventListener("abort", abortRequest);
+    };
+
+    xhr.open("PUT", `${API_BASE}${path}`);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    xhr.setRequestHeader("X-Language", getStoredLocale());
+    if (token) xhr.setRequestHeader("Authorization", `Bearer ${token}`);
+    xhr.upload.addEventListener("loadstart", armStallTimer);
+    xhr.upload.addEventListener("progress", (event) => {
+      armStallTimer();
+      options.onProgress(Math.min(event.loaded, part.size));
+    });
+    xhr.upload.addEventListener("load", armStallTimer);
+    xhr.addEventListener("load", () => {
+      cleanup();
+      resolve(xhr);
+    });
+    xhr.addEventListener("error", () => {
+      cleanup();
+      reject(new TypeError(t("lib.api.connection_lost")));
+    });
+    xhr.addEventListener("abort", () => {
+      cleanup();
+      reject(stalled
+        ? new DocumentUploadStalledError("uploading")
+        : new DOMException("Upload cancelled", "AbortError"));
+    });
+    options.signal?.addEventListener("abort", abortRequest, { once: true });
+    xhr.send(part);
+  });
+}
+
+/**
+ * Upload a file as parts. Resolves with the stored document, or null when the
+ * server cannot stage parts and the caller should send one request instead.
+ */
+async function uploadDocumentInParts(
+  file: File,
+  folderId: string | null | undefined,
+  query: string,
+  idempotencyKey: string,
+  requestOptions: DocumentUploadRequestOptions,
+  limits: { stallTimeoutMs: number; processingTimeoutMs: number; receiptReconcileTimeoutMs: number },
+): Promise<Document | null> {
+  const { signal, onProgress } = requestOptions;
+  const principalKey = authPrincipalKey(getAuthToken());
+  const base = `/documents/chunked-uploads/${encodeURIComponent(idempotencyKey)}`;
+  const silent = { "X-Silent-Error": "1" };
+  const requirePrincipal = () => {
+    if (authPrincipalKey(getAuthToken()) !== principalKey) throw new DocumentUploadAuthChangedError();
+  };
+
+  const sendPart = async (partNumber: number, part: Blob, sentBefore: number) => {
+    const path = `${base}/parts/${partNumber}`;
+    for (let attempt = 1; ; attempt += 1) {
+      // A large file can outlast the access token; renew between parts.
+      let token = getAuthToken();
+      if (accessTokenExpired(token)) token = await getReadyAuthToken();
+      requirePrincipal();
+      const retriesLeft = attempt < DOCUMENT_UPLOAD_PART_ATTEMPTS;
+      let xhr: XMLHttpRequest;
+      try {
+        xhr = await sendDocumentUploadPart(path, part, token, {
+          signal,
+          stallTimeoutMs: limits.stallTimeoutMs,
+          onProgress: (loaded) => {
+            const sent = sentBefore + loaded;
+            onProgress?.({
+              phase: "uploading",
+              loaded: sent,
+              total: file.size,
+              percent: Math.min(100, Math.round((sent / file.size) * 100)),
+            });
+          },
+        });
+      } catch (error) {
+        // A dropped connection or a stalled part costs one part, not the file.
+        if (isAbortError(error) || !retriesLeft) throw error;
+        await documentUploadReceiptPause(1_000 * attempt, signal);
+        continue;
+      }
+      if (xhr.status >= 200 && xhr.status < 300) {
+        markBackendAvailable();
+        return;
+      }
+      const renewedToken = getAuthToken();
+      const tokenWasRenewed = xhr.status === 401 && Boolean(renewedToken) && renewedToken !== token
+        && authPrincipalKey(renewedToken) === principalKey;
+      const transient = xhr.status === 423 || xhr.status === 429 || xhr.status >= 500;
+      if (retriesLeft && (tokenWasRenewed || transient)) {
+        if (transient) await documentUploadReceiptPause(1_000 * attempt, signal);
+        continue;
+      }
+      throw documentUploadHttpError(xhr, path, token);
+    }
+  };
+
+  const describe = JSON.stringify({ filename: file.name, size: file.size, folder_id: folderId || null });
+  try {
+    // The second round resends parts the server no longer holds, once.
+    for (let round = 0; ; round += 1) {
+      let state: ChunkedDocumentUploadState;
+      try {
+        state = await request<ChunkedDocumentUploadState>(base, {
+          method: "POST",
+          body: describe,
+          signal,
+          headers: silent,
+        });
+      } catch (error) {
+        if (error instanceof ApiError && error.code === "document_chunked_upload_unavailable") return null;
+        throw error;
+      }
+      requirePrincipal();
+
+      if (!state.completed) {
+        const received = new Set(state.received_parts);
+        const partBytes = (partNumber: number) => Math.min(
+          state.part_size,
+          file.size - (partNumber - 1) * state.part_size,
+        );
+        let sent = 0;
+        for (const partNumber of received) sent += partBytes(partNumber);
+        onProgress?.({
+          phase: "uploading",
+          loaded: sent,
+          total: file.size,
+          percent: Math.min(100, Math.round((sent / file.size) * 100)),
+        });
+        for (let partNumber = 1; partNumber <= state.part_count; partNumber += 1) {
+          if (received.has(partNumber)) continue;
+          const start = (partNumber - 1) * state.part_size;
+          await sendPart(partNumber, file.slice(start, start + state.part_size), sent);
+          sent += partBytes(partNumber);
+        }
+      }
+      onProgress?.({ phase: "processing", loaded: file.size, total: file.size, percent: 100 });
+
+      const deadline = Date.now() + limits.processingTimeoutMs;
+      const answer = new AbortController();
+      const stopWaiting = () => answer.abort();
+      signal?.addEventListener("abort", stopWaiting, { once: true });
+      const answerTimer = setTimeout(
+        stopWaiting,
+        Math.min(DOCUMENT_UPLOAD_COMPLETE_ANSWER_WAIT_MS, limits.processingTimeoutMs),
+      );
+      try {
+        let document: Document;
+        try {
+          document = await request<Document>(`${base}/complete${query ? `?${query}` : ""}`, {
+            method: "POST",
+            body: JSON.stringify({ filename: file.name, size: file.size, content_type: file.type || null }),
+            signal: answer.signal,
+            headers: silent,
+          });
+        } catch (error) {
+          if (signal?.aborted || error instanceof DocumentUploadAuthChangedError) throw error;
+          const stoppedWaiting = isAbortError(error);
+          // No answer, or one a failing proxy made up: the server may be storing the file.
+          if (!stoppedWaiting && error instanceof ApiError && error.status < 500) throw error;
+          document = await awaitChunkedDocumentUploadOutcome(base, stoppedWaiting ? null : error, {
+            deadline,
+            graceMs: limits.receiptReconcileTimeoutMs,
+            signal,
+            principalKey,
+          });
+        }
+        requirePrincipal();
+        return document;
+      } catch (error) {
+        if (
+          round === 0
+          && error instanceof ApiError
+          && error.code === "document_upload_parts_incomplete"
+        ) continue;
+        throw error;
+      } finally {
+        clearTimeout(answerTimer);
+        signal?.removeEventListener("abort", stopWaiting);
+      }
+    }
+  } catch (error) {
+    if (signal?.aborted) {
+      // Cancelled by the person: free the parts now instead of at expiry.
+      void request<void>(base, { method: "DELETE", headers: silent }).catch(() => undefined);
+    }
+    throw error;
+  }
+}
+
 async function uploadDocumentRequest(
   file: File,
   folderId?: string | null,
@@ -3757,6 +4732,14 @@ async function uploadDocumentRequest(
       ?? DEFAULT_DOCUMENT_UPLOAD_RECEIPT_RECONCILE_TIMEOUT_MS,
   );
   const idempotencyKey = requestOptions.idempotencyKey || createDocumentUploadIdempotencyKey();
+  if (requestAttempt === 0 && file.size > DOCUMENT_UPLOAD_SINGLE_REQUEST_MAX_BYTES) {
+    const stored = await uploadDocumentInParts(file, folderId, query, idempotencyKey, requestOptions, {
+      stallTimeoutMs,
+      processingTimeoutMs,
+      receiptReconcileTimeoutMs,
+    });
+    if (stored) return stored;
+  }
   let token = getAuthToken();
   const requestPrincipalKey = expectedPrincipalKey ?? authPrincipalKey(token);
   if (accessTokenExpired(token)) token = await getReadyAuthToken();
@@ -3858,29 +4841,13 @@ async function uploadDocumentRequest(
       if (settled) return;
       settled = true;
       cleanup();
-      // A proxy can synthesize a 5xx, or corrupt a successful response, before
-      // a committed receipt is visible. Reconcile for a bounded window; one
-      // negative read is not proof that the server rolled the upload back.
-      reconcileDocumentUploadReceipt(
+      reconcileFailedDocumentUpload(
+        originalError,
         idempotencyKey,
         receiptReconcileTimeoutMs,
         requestOptions.signal,
         requestPrincipalKey,
-      ).then(
-        resolve,
-        (reconciliationError) => {
-          if (
-            reconciliationError instanceof DocumentUploadAuthChangedError
-            || reconciliationError instanceof DOMException
-            || (originalError instanceof ApiError
-              && originalError.code === "document_upload_commit_uncertain")
-          ) {
-            reject(reconciliationError);
-          } else {
-            reject(originalError);
-          }
-        },
-      );
+      ).then(resolve, reject);
     };
     const abortRequest = () => xhr.abort();
 
@@ -4016,7 +4983,8 @@ async function requestStreamResponse(
         mechanism: "api.network",
         tags: { method: "POST", path },
       });
-      throw error;
+      // The reply bubble shows this message, so it must not be the browser's "Failed to fetch".
+      throw new TypeError(t("lib.api.connection_lost"), { cause: error });
     }
 
     if (response.ok) {
@@ -4047,7 +5015,12 @@ async function requestStreamResponse(
       throw err;
     }
 
-    const responseBody = await response.json().catch(() => ({ detail: response.statusText }));
+    const responseBody = await response.json().catch(() => ({
+      // A proxy in front of the API refuses an oversized body with its own page.
+      detail: response.status === 413
+        ? { code: "lib.api.chat_request_too_large", message: "This message is too large to send." }
+        : response.statusText,
+    }));
     const detail = responseBody.detail;
     if (response.status === 402) {
       const limitDetail = normalizePlanLimitDetail(
@@ -4262,8 +5235,10 @@ export interface WorkspaceArchitectToolEvent {
   step: number;
   name: string;
   args?: Record<string, unknown>;
-  ok?: boolean;
+  ok?: boolean | null;
   summary?: Record<string, unknown>;
+  /** Set on a part designer's step: the part it designs (one row per part, its latest step). */
+  part?: string;
 }
 
 export interface WorkspaceArchitectTurnMeta {
@@ -4276,10 +5251,43 @@ export interface WorkspaceArchitectTurnMeta {
   model?: string;
 }
 
+/** How a suggested Workspace would run once made, in four short phrases. */
+export interface WorkspaceRecommendationOutline {
+  work: string;
+  crew: string;
+  know: string;
+  ask: string;
+}
+
+export interface WorkspaceRecommendation {
+  blueprint_id: string | null;
+  title: string;
+  reason: string;
+  brief: string;
+  outline?: WorkspaceRecommendationOutline;
+}
+
+/** User preference holding the goal the person picked for their business; "" when unset. */
+export const BUSINESS_GOAL_PREFERENCE = "business_goal";
+
 export interface WorkspaceRecommendations {
+  /** "pending" also while suggestions for a newly picked goal are being made. */
   status: "pending" | "ready";
-  items: { blueprint_id: string | null; title: string; reason: string; brief: string }[];
+  items: WorkspaceRecommendation[];
   sources: string[];
+  /** A guess at the person's business for a new account's first question; null without evidence. */
+  business?: {
+    category: "food" | "ecommerce" | "creator" | "local" | "other";
+    label: string;
+    /** What is specific about it, from the evidence; "" when nothing was found. */
+    detail?: string;
+    /** How the person might start describing it, unfinished, for the composer. */
+    prompt: string;
+  } | null;
+  /** The goal the suggestions are for, as the person picked it; "" when unset. */
+  goal?: string;
+  /** Goals this business commonly has, to pick with one tap. */
+  goal_options?: string[];
 }
 
 export interface WorkspaceDraftStreamHandlers {
@@ -4595,6 +5603,9 @@ export interface WorkspaceStatDefinition {
   last_assessment?: { observation_id: string; status: string; observed_at: string; evidence?: { gaps?: string[]; reasoning?: string } } | null;
   assessment_runtime?: { workflow_id: string; binding_id: string; job_id?: string; run_id: string | null; run_status: string | null; next_run_at: string | null };
   freshness_status: "fresh" | "stale" | "no_data" | "collection_error" | "paused" | string;
+  /** The value this Stat must stay within, if any. */
+  value_limit?: { at_least?: number; at_most?: number } | null;
+  value_limit_state?: "kept" | "broken" | "unknown" | null;
   revision: number;
   created_at: string;
   updated_at: string | null;
@@ -4925,9 +5936,15 @@ export const api = {
       }),
     logout: () => request<void>("/auth/logout", { method: "POST" }),
     verifyEmail: (email: string, code: string, rememberMe = false) =>
-      request<{ access_token: string; user_id: string; entity_id: string; role: string }>("/auth/verify-email", {
+      request<{ access_token: string; user_id: string; entity_id: string; role: string } | TwoFactorChallenge>("/auth/verify-email", {
         method: "POST",
         body: JSON.stringify({ email, code, remember_me: rememberMe }),
+      }),
+    /** Finish a sign-in that answered `requires_2fa` with an `mfa_token`. */
+    complete2faLogin: (mfaToken: string, code: string) =>
+      request<{ access_token: string; user_id: string; entity_id: string; role: string }>("/auth/2fa/login", {
+        method: "POST",
+        body: JSON.stringify({ mfa_token: mfaToken, code }),
       }),
     resendVerification: (email: string) =>
       request<{ message: string }>("/auth/resend-verification", {
@@ -4954,7 +5971,11 @@ export const api = {
       request<User>("/auth/me", { method: "PUT", body: JSON.stringify(data) }),
     deleteAccount: () =>
       request<{ user_id: string; entity_cascaded: boolean; oauth_revoked: number; grace_days: number }>(
-        "/auth/me", { method: "DELETE" },
+        "/auth/me/including-owned-knowledge", { method: "DELETE" },
+      ),
+    transferMyKnowledge: (entityId: string) =>
+      request<{ documents_transferred: number; folders_transferred: number }>(
+        "/auth/me/transfer-knowledge", { method: "POST", body: JSON.stringify({ entity_id: entityId }) },
       ),
     restoreAccount: (data: { email: string; password: string }) =>
       request<{ access_token: string; user_id: string }>(
@@ -4983,26 +6004,55 @@ export const api = {
         role_model_limits?: Record<string, { model: string; context_window_tokens?: number; max_output_tokens?: number }>;
         byok_allowed?: boolean;
         byok_effective?: boolean;
+        provider_keys?: ProviderKeySummary[];
+        provider_key_options?: { provider: string; display_name: string; endpoints: string[]; chat?: boolean }[];
+        role_provider_keys?: Record<string, { provider: string; masked: string }>;
+        custom_endpoints?: CustomEndpointSummary[];
+        /** The saved key a role picked for its model: "provider:<p>" or "endpoint:<id>". */
+        role_keys?: Record<string, { key: string; model: string }>;
+        can_manage_byok?: boolean;
       }>("/auth/me/llm-config"),
-    saveLlmApiKey: (llmApiKey: string, role?: string) =>
-      request<{ detail: string; masked: string }>("/auth/me/llm-api-key", {
-        method: "PUT", body: JSON.stringify({ llm_api_key: llmApiKey, role }),
-      }),
-    saveLlmBaseUrl: (llmBaseUrl: string, role?: string) =>
-      request<{ detail: string }>("/auth/me/llm-base-url", {
-        method: "PUT", body: JSON.stringify({ llm_base_url: llmBaseUrl, role }),
-      }),
-    testMyModel: (data: { role: string; model: string; api_key?: string; use_saved_api_key?: boolean; base_url?: string }) =>
-      request<{ ok: boolean; detail: string; provider?: string | null; latency_ms?: number | null; test_token?: string | null }>("/auth/me/models/test", {
+    testCustomEndpoint: (data: { name: string; base_url: string; api_key: string }) =>
+      request<{ ok: boolean; detail: string; test_token: string }>("/auth/me/model-endpoints/test", {
         method: "POST", body: JSON.stringify(data),
+        // The panel shows the failure next to the endpoint.
+        headers: { "X-Silent-Error": "1" },
       }),
-    saveCustomModel: (data: { role: string; model: string; api_key?: string; use_saved_api_key?: boolean; base_url?: string; test_token?: string | null; context_window_tokens?: number; max_output_tokens?: number }) =>
-      request<{ detail: string; models: Record<string, string>; masked: string }>("/auth/me/models/custom", {
+    saveCustomEndpoint: (id: string, data: { name: string; base_url: string; api_key: string; test_token: string }) =>
+      request<{ detail: string; id: string; masked: string }>(`/auth/me/model-endpoints/${encodeURIComponent(id)}`, {
         method: "PUT", body: JSON.stringify(data),
+        headers: { "X-Silent-Error": "1" },
       }),
-    saveCatalogModel: (data: { role: string; model: string; api_key?: string; use_saved_api_key?: boolean; clear_api_key?: boolean; base_url?: string; test_token?: string | null }) =>
-      request<{ detail: string; models: Record<string, string>; masked: string }>("/auth/me/models/catalog", {
+    deleteCustomEndpoint: (id: string) =>
+      request<{ detail: string; id: string }>(`/auth/me/model-endpoints/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }),
+    testRoleKeyModel: (data: { role: string; model: string; key: string; context_window_tokens?: number; max_output_tokens?: number }) =>
+      request<{ ok: boolean; detail: string; latency_ms?: number | null; test_token: string }>("/auth/me/models/role-key/test", {
+        method: "POST", body: JSON.stringify(data),
+        // The role panel shows the failure under its buttons.
+        headers: { "X-Silent-Error": "1" },
+      }),
+    saveRoleKeyModel: (data: { role: string; model: string; key: string; test_token: string; context_window_tokens?: number; max_output_tokens?: number }) =>
+      request<{ detail: string; models: Record<string, string> }>("/auth/me/models/role-key", {
         method: "PUT", body: JSON.stringify(data),
+        headers: { "X-Silent-Error": "1" },
+      }),
+    testProviderKey: (data: { provider: string; api_key: string; base_url?: string; model?: string }) =>
+      request<{ ok: boolean; detail: string; provider: string; model: string; latency_ms?: number | null; test_token: string }>("/auth/me/provider-keys/test", {
+        method: "POST", body: JSON.stringify(data),
+        // The panel shows the failure next to the key.
+        headers: { "X-Silent-Error": "1" },
+      }),
+    saveProviderKey: (provider: string, data: { api_key: string; base_url?: string; test_token: string }) =>
+      request<{ detail: string; provider: string; masked: string }>(`/auth/me/provider-keys/${encodeURIComponent(provider)}`, {
+        method: "PUT", body: JSON.stringify(data),
+        // The panel shows the failure next to the key.
+        headers: { "X-Silent-Error": "1" },
+      }),
+    deleteProviderKey: (provider: string) =>
+      request<{ detail: string; provider: string }>(`/auth/me/provider-keys/${encodeURIComponent(provider)}`, {
+        method: "DELETE",
       }),
     getModelCatalog: () =>
       request<{ catalog: Record<string, any[]>; defaults: Record<string, string> }>("/auth/models/catalog"),
@@ -5018,6 +6068,7 @@ export const api = {
     oauthGoogle: (opts: {
       code?: string;
       redirectUri: string;
+      state?: string;
       invitationCode?: string;
       teamInviteToken?: string;
       chatInviteToken?: string;
@@ -5025,11 +6076,12 @@ export const api = {
       publicChatToken?: string;
       rememberMe?: boolean;
     }) =>
-      request<{ access_token: string; user: User; is_new?: boolean }>("/auth/oauth/google", {
+      request<{ access_token: string; user: User; is_new?: boolean } | TwoFactorChallenge>("/auth/oauth/google", {
         method: "POST",
         body: JSON.stringify({
           code: opts.code,
           redirect_uri: opts.redirectUri,
+          ...(opts.state ? { state: opts.state } : {}),
           ...(opts.invitationCode ? { invitation_code: opts.invitationCode } : {}),
           ...(opts.teamInviteToken ? { team_invite_token: opts.teamInviteToken } : {}),
           ...(opts.chatInviteToken ? { chat_invite_token: opts.chatInviteToken } : {}),
@@ -5040,6 +6092,12 @@ export const api = {
       }),
     googleOAuthConfig: () =>
       request<{ enabled: boolean; client_id: string | null }>("/auth/oauth/google/config"),
+    /** Bind a fresh Google sign-in state to this browser; the server validates the redirect URI. */
+    startGoogleOAuth: (redirectUri: string) =>
+      request<{ state: string; client_id: string; redirect_uri: string; authorization_url: string }>(
+        "/auth/oauth/google/start",
+        { method: "POST", body: JSON.stringify({ redirect_uri: redirectUri }) },
+      ),
     forgotPassword: (email: string) =>
       request<any>("/auth/forgot-password", {
         method: "POST",
@@ -5052,7 +6110,13 @@ export const api = {
         body: JSON.stringify({ token, new_password: newPassword }),
       }),
     inviteInfo: (token: string) =>
-      request<{ email: string; name?: string | null; entity_name: string }>(
+      request<{
+        invite_id: string;
+        email: string;
+        name?: string | null;
+        entity_name: string;
+        expires_at?: string | null;
+      }>(
         `/auth/invite-info?${new URLSearchParams({ token }).toString()}`,
       ),
     changePassword: (oldPassword: string, newPassword: string) =>
@@ -5588,8 +6652,7 @@ export const api = {
     get: (id: string, signal?: AbortSignal) => request<Document>(`/documents/${id}`, { signal }),
     // Preview metadata is a local snapshot, not authorization for server writes.
     getForPreview: async (id: string, options: DocumentResponseOptions = {}): Promise<Document> => {
-      const response = await fetchCachedFile(`${API_BASE}/documents/${id}`, options, async (url, init) => {
-        const result = await fetchWithBusyRetry(url, init);
+      const response = await fetchCachedDocumentFile(id, "", options, (result) => {
         if (!result.ok) throw new ApiError(result.status, result.status >= 500 ? t("lib.api.backend_unavailable") : "Failed to load document");
         return result;
       });
@@ -5692,13 +6755,16 @@ export const api = {
     downloadResponse: (id: string, options?: DocumentResponseOptions): Promise<Response> =>
       fetchDocumentResponse(id, options),
     preview: async (id: string, options?: DocumentBlobOptions): Promise<string> =>
-      URL.createObjectURL(await fetchProtectedDocumentBlob(`preview:${id}`, `/documents/${id}/preview/content`, options)),
+      URL.createObjectURL(await fetchProtectedDocumentBlob(id, "preview/content", options)),
     previewBlob: (id: string, options?: DocumentBlobOptions): Promise<Blob> =>
-      fetchProtectedDocumentBlob(`preview:${id}`, `/documents/${id}/preview/content`, options),
+      fetchProtectedDocumentBlob(id, "preview/content", options),
     /** An address a `<video>`/`<audio>` plays from while it downloads; access is checked on every range. */
     streamUrl: (id: string): Promise<string> => documentStreamUrl(id),
     previewResponse: (id: string, options?: DocumentResponseOptions): Promise<Response> =>
       fetchDocumentResponse(id, options, "preview/content"),
+    mediaUrls: (documentIds: string[]) => request<{
+      items: Array<{ document_id: string; url: string; expires_at: number }>; unavailable: string[];
+    }>("/documents/media-urls", { method: "POST", body: JSON.stringify({ document_ids: documentIds }) }),
     thumbnail: (id: string, options?: DocumentThumbnailOptions): Promise<string> => fetchDocumentThumbnailUrl(id, options),
     imageThumbnail: (id: string, options?: DocumentThumbnailOptions): Promise<string> => fetchDocumentImageThumbnailUrl(id, options),
     localImageThumbnail: (file: Blob): Promise<string> => captureDocumentImageThumbnail(file),
@@ -5722,11 +6788,7 @@ export const api = {
       objectId: string,
       signal?: AbortSignal,
     ): Promise<Blob> =>
-      fetchProtectedDocumentBlob(
-        `presentation-object:${id}:${slideIndex}:${objectId}`,
-        `/documents/${id}/slides/${slideIndex}/objects/${encodeURIComponent(objectId)}`,
-        { signal },
-      ),
+      fetchProtectedDocumentBlob(id, `slides/${slideIndex}/objects/${encodeURIComponent(objectId)}`, { signal }),
     getPages: (id: string, signal?: AbortSignal) =>
       request<{
         pages: { index: number; url: string; width: number | null; height: number | null }[];
@@ -5767,18 +6829,16 @@ export const api = {
     reindex: () => request<{ count: number }>("/documents/reindex", { method: "POST" }),
     reindexOne: (id: string) => request<{ status: string }>(`/documents/${id}/reindex`, { method: "POST" }),
     cancelIndex: (id: string) => request<{ status: string }>(`/documents/${id}/cancel-index`, { method: "POST" }),
+    /** Import a Drive file with the person's connected Google Drive (read server-side). */
     uploadFromGoogleDrive: (data: {
-      file_id: string; name: string; mime_type?: string;
-      file_size?: number; modified_time?: string; access_token: string;
+      file_id: string;
       folder_id?: string | null;
+      connection_id?: string | null;
     }) =>
       request<Document>("/documents/from-google-drive", {
         method: "POST", body: JSON.stringify(data),
       }),
-    syncGoogleDrive: async (docId: string, data: {
-      file_id: string; name: string; mime_type?: string;
-      file_size?: number; modified_time?: string; access_token: string;
-    }) => {
+    syncGoogleDrive: async (docId: string, data: { connection_id?: string | null } = {}) => {
       const result = await request<{ status: string }>(`/documents/${docId}/sync-google-drive`, {
         method: "POST", body: JSON.stringify(data),
       });
@@ -6220,20 +7280,12 @@ export const api = {
   },
 
   users: {
-    list: () => request<User[]>("/auth/users"),
     directory: () => request<UserSummary[]>("/auth/users/directory"),
     invite: (email: string, role: string = "member") =>
       request<User>("/auth/users/invite", {
         method: "POST",
         body: JSON.stringify({ email, role }),
       }),
-    updateRole: (userId: string, role: string) =>
-      request<User>(`/auth/users/${userId}/role`, {
-        method: "PUT",
-        body: JSON.stringify({ role }),
-      }),
-    deactivate: (userId: string) =>
-      request<void>(`/auth/users/${userId}`, { method: "DELETE" }),
 
     // ── Permission-v1 directory lookups (no admin role required) ──
     // Used by ShareDialog to resolve email <-> user_id and display
@@ -6271,7 +7323,8 @@ export const api = {
     change: (workspaceId: string, id: string, action: "authorize" | "revoke" | "update", data?: CollaborationInvite) => request<CollaborationGrant>(`/workspaces/${workspaceId}/collaboration/${id}/${action}`, { method: "POST", ...(data ? { body: JSON.stringify(data) } : {}) }),
     linkGroup: (workspaceId: string, groupId: string | null) => request<CollaborationCommunication>(`/workspaces/${workspaceId}/collaboration-group`, { method: "PUT", body: JSON.stringify({ group_id: groupId }) }),
     // `provider` is required on accept while the provider's trial grant is live.
-    phase: (workspaceId: string, action: "request_acceptance" | "accept", note: string, provider?: "keep" | "remove") => request(`/workspaces/${workspaceId}/delivery-phase`, { method: "POST", body: JSON.stringify({ action, note, ...(provider ? { provider } : {}) }) }),
+    phase: (workspaceId: string, action: "request_acceptance" | "accept", note: string, provider?: "keep" | "remove", expected_revision?: string) => request(`/workspaces/${workspaceId}/delivery-phase`, { method: "POST", body: JSON.stringify({ action, note, expected_revision, ...(provider ? { provider } : {}) }) }),
+    autoSync: (workspaceId: string, enabled: boolean) => request<DeliveryAutoSync>(`/workspaces/${workspaceId}/delivery-auto-sync`, { method: "PUT", body: JSON.stringify({ enabled }) }),
     portal: (id: string, signal?: AbortSignal) => request<CollaborationPortal>(`/workspace-collaborations/${id}`, { signal }),
     accept: (id: string) => request<CollaborationGrant>(`/workspace-collaborations/${id}/accept`, { method: "POST" }),
     /** A scoped session for the embedded frame of a granted Workspace; the caller stays in their own company. */
@@ -6292,7 +7345,8 @@ export const api = {
     editContact: (client: string, id: string, data: ClientContactInput) => request<ClientContactRecord>(`/clients/${client}/contacts/${id}`, { method: "PUT", body: JSON.stringify(data) }),
     removeContact: (client: string, id: string) => request<void>(`/clients/${client}/contacts/${id}`, { method: "DELETE" }),
     deliveries: (id: string, signal?: AbortSignal) => request<ClientDeliveryReceipt[]>(`/clients/${id}/deliveries`, { signal }),
-    prepareDelivery: (id: string, data: { contact_id: string; workspace_id: string; phase?: "trial" | "delivered"; knowledge_document_ids?: string[] }) => request<ClientDeliveryReceipt>(`/clients/${id}/deliveries`, { method: "POST", body: JSON.stringify(data) }),
+    prepareDelivery: (id: string, data: { contact_id: string; workspace_id: string; phase?: "trial" | "delivered"; auto_follow?: boolean; knowledge_document_ids?: string[] }) => request<ClientDeliveryReceipt>(`/clients/${id}/deliveries`, { method: "POST", body: JSON.stringify(data) }),
+    autoSync: (clientId: string, deliveryId: string, enabled: boolean) => request<ClientDeliveryReceipt>(`/clients/${clientId}/deliveries/${deliveryId}/auto-sync`, { method: "PUT", body: JSON.stringify({ enabled }) }),
     requestMaintenance: (clientId: string, deliveryId: string) => request<CollaborationGrant>(`/clients/${clientId}/deliveries/${deliveryId}/maintenance/request`, { method: "POST" }),
     publishDeliveryUpdate: (clientId: string, deliveryId: string, data: { release_notes?: string }) => request<ClientDeliveryReceipt & { published: boolean; offered?: { workspace_id: string; version: string } | null }>(`/clients/${clientId}/deliveries/${deliveryId}/publish-update`, { method: "POST", body: JSON.stringify(data) }),
     // A Blueprint built elsewhere (git, staging) as the delivery's next release; dry_run previews it.
@@ -6305,7 +7359,7 @@ export const api = {
     },
     changeInvite: (clientId: string, deliveryId: string, action: "rotate" | "revoke") => request<ClientDeliveryReceipt>(`/clients/${clientId}/deliveries/${deliveryId}/${action}`, { method: "POST" }),
     invitation: (token: string) => request<ClientDeliveryReceipt>(`/client-deliveries/invites/${encodeURIComponent(token)}`),
-    acceptDelivery: (token: string) => request<ClientDeliveryReceipt>(`/client-deliveries/invites/${encodeURIComponent(token)}/accept`, { method: "POST", body: JSON.stringify({}) }),
+    acceptDelivery: (token: string, auto_follow = false) => request<ClientDeliveryReceipt>(`/client-deliveries/invites/${encodeURIComponent(token)}/accept`, { method: "POST", body: JSON.stringify({ auto_follow }) }),
   },
 
   people: {
@@ -6336,12 +7390,16 @@ export const api = {
     get: (id: string, signal?: AbortSignal) => request<Workspace>(`/workspaces/${id}`, { signal }),
     // ``draftId`` reads the page an open design draft stages instead of the saved one: its preview.
     appView: (id: string, options?: { includeCatalog?: boolean; draftId?: string | null; signal?: AbortSignal }) => {
+      const shown = draftPageRead(id, (preview) => preview.view);
+      if (shown) return shown;
       const params = new URLSearchParams();
       if (options?.includeCatalog === false) params.set("include_catalog", "false");
       if (options?.draftId) params.set("draft_id", options.draftId);
       return request<WorkspaceAppView>(`/workspaces/${id}/app-view${params.size ? `?${params}` : ""}`, { signal: options?.signal });
     },
     appViewContexts: (id: string, componentKey: string, options?: { cursor?: string; limit?: number; draftId?: string | null; signal?: AbortSignal }) => {
+      const shown = draftPageRead(id, (preview) => options?.cursor ? undefined : preview.contexts[componentKey]);
+      if (shown) return shown;
       const params = new URLSearchParams();
       if (options?.cursor) params.set("cursor", options.cursor);
       if (options?.limit) params.set("limit", String(options.limit));
@@ -6368,6 +7426,9 @@ export const api = {
       level?: number;
       signal?: AbortSignal;
     }) => {
+      const shown = draftPageRead(id, (preview) => options.cursor || options.parent
+        ? undefined : preview.data[`${componentKey}|${options.contextKind}|${options.contextId}`]);
+      if (shown) return shown;
       const params = new URLSearchParams({ context_kind: options.contextKind, context_id: options.contextId });
       if (options.block) params.set("block", options.block);
       if (options.parent) params.set("parent", options.parent);
@@ -6383,10 +7444,15 @@ export const api = {
         { signal: options.signal },
       );
     },
-    appViewSection: (id: string, sectionId: string, signal?: AbortSignal, draftId?: string | null) => request<WorkspaceAppSectionData>(
-      `/workspaces/${id}/app-view/sections/${encodeURIComponent(sectionId)}${draftId ? `?draft_id=${encodeURIComponent(draftId)}` : ""}`,
-      { signal },
+    dismissAppViewProject: (id: string, componentKey: string, projectId: string, item?: { block: string; contextId: string }) => request<{ project_id: string; status: string; removed_context_id?: string }>(
+      `/workspaces/${id}/app-view/components/${encodeURIComponent(componentKey)}/contexts/${encodeURIComponent(projectId)}/dismiss${item ? `?${new URLSearchParams({ block: item.block, context_id: item.contextId })}` : ""}`,
+      { method: "POST" },
     ),
+    appViewSection: (id: string, sectionId: string, signal?: AbortSignal, draftId?: string | null) =>
+      draftPageRead(id, (preview) => preview.sections[sectionId]) ?? request<WorkspaceAppSectionData>(
+        `/workspaces/${id}/app-view/sections/${encodeURIComponent(sectionId)}${draftId ? `?draft_id=${encodeURIComponent(draftId)}` : ""}`,
+        { signal },
+      ),
     saveAppView: async (id: string, config: WorkspaceAppViewConfig, previous: WorkspaceAppViewConfig) => {
       const path = `/workspaces/${id}/operation/drafts`;
       const entries = Object.fromEntries(
@@ -6481,7 +7547,11 @@ export const api = {
         baseline_known: boolean;
         synchronization_status?: "current" | "customized";
         can_revert: boolean;
-        restore_point?: { applied_at: string; blueprint_version?: string | null } | null;
+        restore_point?: {
+          applied_at: string; blueprint_version?: string | null;
+          /** Present when undoing would also undo database structure changes. */
+          database?: { before: number | null; after: number };
+        } | null;
         /** The release this Workspace runs, the one the preview moves it to, and the latest. */
         installed_version?: string | null;
         current_version?: string | null;
@@ -6507,6 +7577,8 @@ export const api = {
         /** Releases newer than the installed one, oldest first. */
         changelog?: Array<{ version: string; changelog: string | null; published_at: string | null }>;
         active_runs: Array<{ id: string; name: string; kind: string; status: string }>;
+        /** Workflow runs that only wait for a person: the update leaves them on their current configuration. */
+        waiting_runs?: Array<{ id: string; name: string; kind: string; status: string }>;
         setup_preflight: BlueprintInstallPreflight;
         kept_setup_preflight?: BlueprintInstallPreflight;
         setup_preview: BlueprintSetupPreview;
@@ -6726,6 +7798,67 @@ export const api = {
         request<StrategyReviewDetail>(`/workspaces/${wsId}/strategy/reviews/${reviewId}`),
       automationHealth: (wsId: string) =>
         request<{ automations: AutomationHealthEntry[] }>(`/workspaces/${wsId}/automation-health`),
+      /** The Workspace's own database: its tables and structure changes. */
+      database: (wsId: string) => request<WorkspaceDatabaseState>(`/workspaces/${wsId}/database`),
+      createDatabase: (wsId: string) =>
+        request<WorkspaceDatabaseState>(`/workspaces/${wsId}/database`, { method: "POST" }),
+      databaseRows: (wsId: string, table: string, limit: number, offset: number) =>
+        request<WorkspaceDatabasePage>(
+          `/workspaces/${wsId}/database/tables/${encodeURIComponent(table)}/rows?limit=${limit}&offset=${offset}`,
+        ),
+      /** The Workspace's own service: version, endpoints, releases, whether it is awake. */
+      service: (wsId: string) => request<WorkspaceServiceState>(`/workspaces/${wsId}/service`),
+      serviceLog: (wsId: string, limit = 100) =>
+        request<{ lines: WorkspaceServiceLogLine[] }>(`/workspaces/${wsId}/service/log?limit=${limit}`),
+      switchService: (wsId: string, version: number) =>
+        request<WorkspaceServiceState>(`/workspaces/${wsId}/service/switch`, {
+          method: "POST", body: JSON.stringify({ version }),
+        }),
+      flowQuality: (wsId: string, days = 30) =>
+        request<FlowQualityReport>(`/workspaces/${wsId}/flow-quality?days=${days}`),
+      server: (wsId: string) => request<WorkspaceServerState>(`/workspaces/${wsId}/server`),
+      releaseServer: (wsId: string, body: { build_id: string; port?: number; health_path?: string; note?: string }) =>
+        request<WorkspaceServerState & { released: number }>(`/workspaces/${wsId}/server/releases`, {
+          method: "POST", body: JSON.stringify(body),
+        }),
+      switchServer: (wsId: string, version: number) =>
+        request<WorkspaceServerState>(`/workspaces/${wsId}/server/switch`, { method: "POST", body: JSON.stringify({ version }) }),
+      setServerEnv: (wsId: string, values: Record<string, string | null>) =>
+        request<{ env_names: string[] }>(`/workspaces/${wsId}/server/env`, { method: "PUT", body: JSON.stringify({ values }) }),
+      setServerEntry: (wsId: string, body: { access?: "members" | "public"; online?: boolean; custom_domain?: string }) =>
+        request<WorkspaceServerEntry>(`/workspaces/${wsId}/server/entry`, { method: "PUT", body: JSON.stringify(body) }),
+      checkServerDomain: (wsId: string) =>
+        request<WorkspaceServerEntry>(`/workspaces/${wsId}/server/entry/domain-check`, { method: "POST" }),
+      serverBuilds: (wsId: string, limit = 20) =>
+        request<{ builds: WorkspaceServerBuild[] }>(`/workspaces/${wsId}/server/builds?limit=${limit}`),
+      buildServer: (wsId: string, body: { source: WorkspaceServerBuildSource; dockerfile?: string }) =>
+        request<WorkspaceServerBuild>(`/workspaces/${wsId}/server/builds`, { method: "POST", body: JSON.stringify(body) }),
+      repository: (wsId: string) =>
+        request<WorkspaceRepositoryState>(`/workspaces/${wsId}/repository`),
+      inspectRepository: (wsId: string, body: { url: string; branch?: string; path?: string }) =>
+        request<WorkspaceRepositoryInspection>(`/workspaces/${wsId}/repository/inspect`, { method: "POST", body: JSON.stringify(body) }),
+      linkRepository: (wsId: string, body: { url: string; branch?: string; path?: string }) =>
+        request<WorkspaceRepositoryState>(`/workspaces/${wsId}/repository`, { method: "PUT", body: JSON.stringify(body) }),
+      setRepositoryAuto: (wsId: string, auto: boolean) =>
+        request<WorkspaceRepositoryState>(`/workspaces/${wsId}/repository`, { method: "PATCH", body: JSON.stringify({ auto }) }),
+      unlinkRepository: (wsId: string) =>
+        request<WorkspaceRepositoryState & { hook_left?: string | null }>(`/workspaces/${wsId}/repository`, { method: "DELETE" }),
+      deployRepository: (wsId: string, sha?: string) =>
+        request<WorkspaceRepositoryDeploy>(`/workspaces/${wsId}/repository/deploys`, { method: "POST", body: JSON.stringify(sha ? { sha } : {}) }),
+      rollbackRepository: (wsId: string, deployId: string) =>
+        request<WorkspaceRepositoryDeploy>(`/workspaces/${wsId}/repository/deploys/${deployId}/rollback`, { method: "POST" }),
+      rehearsals: (wsId: string, limit = 10) =>
+        request<{ rehearsals: WorkspaceRehearsal[] }>(`/workspaces/${wsId}/rehearsals?limit=${limit}`),
+      sleepService: (wsId: string) =>
+        request<WorkspaceServiceState>(`/workspaces/${wsId}/service/sleep`, { method: "POST" }),
+      exportDatabaseTable: async (wsId: string, table: string) => {
+        const token = await getReadyAuthToken();
+        const res = await fetch(`${API_BASE}/workspaces/${wsId}/database/tables/${encodeURIComponent(table)}/export`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        if (!res.ok) throw new ApiError(res.status, `Export failed (${res.status})`);
+        return res.blob();
+      },
       taskProvenance: (wsId: string, taskId: string) =>
         request<TaskProvenanceResponse>(`/workspaces/${wsId}/tasks/${taskId}/provenance`),
     },
@@ -7053,6 +8186,9 @@ export const api = {
       );
     },
     get: (id: string, signal?: AbortSignal) => request<WorkspaceDraft>(`/workspace-drafts/${id}`, { signal }),
+    /** The App page the draft's plan gives, read with sample records; draw it with ``showDraftPage``. */
+    pagePreview: (id: string, signal?: AbortSignal) =>
+      request<WorkspaceDraftPagePreview>(`/workspace-drafts/${id}/page-preview`, { signal }),
     updateFields: (id: string, fields: Record<string, any>) =>
       request<WorkspaceDraft>(`/workspace-drafts/${id}/fields`, { method: "PATCH", body: JSON.stringify(fields) }),
     create: (data: { initial_brief?: string } = {}) =>
@@ -7096,6 +8232,10 @@ export const api = {
         method: "POST",
         body: JSON.stringify({ blueprint_id }),
       }),
+    /** Confirm the draft's plan; it is built on the server and the Workspace
+     *  is created when the build is done. Follow it by reading the draft. */
+    build: (id: string) =>
+      request<WorkspaceDraft>(`/workspace-drafts/${id}/build`, { method: "POST" }),
     finalize: (id: string) =>
       request<WorkspaceDraftFinalize>(`/workspace-drafts/${id}/finalize`, {
         method: "POST",
@@ -7278,6 +8418,22 @@ export const api = {
 
 
   admin: {
+    auditLogs: (filters: AuditLogFilters = {}, limit = 50, offset = 0) =>
+      request<{ items: AuditLogEntry[]; total: number }>(
+        `/admin/audit-logs?${auditQuery(filters, { limit: String(limit), offset: String(offset) })}`,
+      ),
+    exportAuditLogs: async (filters: AuditLogFilters = {}) => {
+      const token = await getReadyAuthToken();
+      const res = await fetch(`${API_BASE}/admin/audit-logs/export?${auditQuery(filters)}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!res.ok) throw new ApiError(res.status, `Export failed (${res.status})`);
+      return { blob: await res.blob(), truncatedFrom: Number(res.headers.get("X-Manor-Truncated") || 0) || null };
+    },
+    companyRules: () => request<CompanyRules>("/admin/company-rules"),
+    updateCompanyRules: (rules: CompanyRules["rules"]) =>
+      request<CompanyRules>("/admin/company-rules", { method: "PUT", body: JSON.stringify(rules) }),
+    runOverview: (days = 30) => request<CompanyRunOverview>(`/admin/run-overview?days=${days}`),
     // Settings/preferences have dynamic shape per entity, so we use Record<string, any>
     getSettings: () => request<Record<string, any>>("/admin/settings"),
     updateSettings: (data: Record<string, any>) =>
@@ -7328,22 +8484,6 @@ export const api = {
           status_code: number | null;
           detail: string;
         }>(`/admin/oauth-clients/${serverKey}/health`),
-    },
-  },
-
-  activity: {
-    feed: (limit = 20) => request<any[]>(`/activity/feed?limit=${limit}`),
-    events: (params?: {
-      event_type?: string;
-      limit?: number;
-      offset?: number;
-    }) => {
-      const q = new URLSearchParams();
-      if (params?.event_type) q.set("event_type", params.event_type);
-      if (params?.limit) q.set("limit", String(params.limit));
-      return request<{ items: any[]; total: number }>(
-        `/activity/events?${q}`,
-      );
     },
   },
 
@@ -7425,7 +8565,9 @@ export const api = {
     list: () => request<OAuthConnection[]>("/oauth/connections"),
     revoke: (id: string) =>
       request<void>(`/oauth/connections/${encodeURIComponent(id)}`, { method: "DELETE" }),
-    createAccessKey: (body: { name: string; scope: "mcp" | "mcp:read"; expires_in_days: number | null }) =>
+    createAccessKey: (body: {
+      name: string; scope: "mcp" | "mcp:read"; expires_in_days: number | null; workspace_id?: string | null;
+    }) =>
       request<PersonalAccessTokenCreated>("/oauth/personal-tokens", { method: "POST", body: JSON.stringify(body) }),
   },
 
@@ -7471,7 +8613,7 @@ export const api = {
     leaveTeam: () =>
       request<{ staff_id: string; status: string }>("/staff/me/leave", { method: "POST" }),
     createAccount: (staffId: string) =>
-      request<{ staff_id: string; user_id: string; email: string; password: string }>(
+      request<StaffAccountSetup>(
         `/staff/${staffId}/create-account`,
         { method: "POST" },
       ),
@@ -7480,12 +8622,13 @@ export const api = {
         staff_id: string;
         invite_token: string;
         invite_url: string;
+        expires_at: string;
         email: string;
         status: string;
         email_sent: boolean;
       }>(`/staff/${staffId}/resend-invite`, { method: "POST" }),
     resetAccountPassword: (staffId: string) =>
-      request<{ staff_id: string; user_id: string; email: string; password: string }>(
+      request<StaffAccountSetup>(
         `/staff/${staffId}/reset-password`,
         { method: "POST" },
       ),
@@ -7534,6 +8677,20 @@ export const api = {
       request<void>(`/messages/threads/${threadId}/read`, { method: "POST" }),
   },
 
+  workflowProjects: {
+    /** Moves a scheduled item to a new due time. ``expected_revision`` is the revision the item was read at. No notification is sent. */
+    reschedule: (projectId: string, body: { expected_revision: number; due_at: string }) =>
+      request<{ project_id: string; revision: number; due_at: string; prepare_at: string | null; publication_deadline_at: string | null }>(
+        // The dialog explains each refusal itself; a global toast would repeat it as a raw code.
+        `/workflow-projects/${encodeURIComponent(projectId)}/reschedule`,
+        { method: "POST", body: JSON.stringify(body), headers: { "X-Silent-Error": "1" } },
+      ),
+    /** The other posts on this item's channel and account that overlap a window, excluding this item. */
+    rescheduleAvailability: (projectId: string, range: { start: string; end: string }) =>
+      request<WorkflowProjectBusyInterval[]>(
+        `/workflow-projects/${encodeURIComponent(projectId)}/reschedule-availability?${new URLSearchParams(range).toString()}`,
+      ),
+  },
   jobs: {
     list: (params?: {
       enabled_only?: boolean;
@@ -8174,6 +9331,17 @@ export const api = {
         source: "db" | "env";
       }>(`/integrations/oauth/${serverKey}/start${q.toString() ? `?${q}` : ""}`);
     },
+    /** Short-lived Google access token of the person's connected Google Drive, for the Picker. */
+    googleDrivePickerToken: (connectionId?: string) =>
+      request<{
+        access_token: string;
+        token_type: string;
+        expires_at: string | null;
+        connection_id: string;
+      }>(
+        `/integrations/google-drive/picker-token${connectionId ? `?connection_id=${encodeURIComponent(connectionId)}` : ""}`,
+        { method: "POST" },
+      ),
     setOAuthConfig: (
       serverKey: string,
       data: { client_id: string; client_secret: string; scopes?: string },
@@ -8577,6 +9745,12 @@ export const api = {
         method: "POST",
         body: JSON.stringify({ domain }),
       }),
+    /** A one-time pass to a members-only site, and the address on the site's host that takes it. */
+    pass: (id: string, host: string, next: string) =>
+      request<{ url: string; name: string }>(`/sites/${id}/pass`, {
+        method: "POST",
+        body: JSON.stringify({ host, next }),
+      }),
     checkDomain: (id: string, signal?: AbortSignal) =>
       request<SiteInfo>(`/sites/${id}/domain/check`, { method: "POST", signal }),
     unbindDomain: (id: string) =>
@@ -8666,6 +9840,8 @@ export interface WorkspacePackageRelease {
   current_version?: string | null;
   version?: string | null;
   would_publish?: boolean;
+  /** This file is already a release the Workspace has not applied yet. */
+  awaiting_upgrade?: boolean;
   published?: boolean;
   level?: "patch" | "minor" | "major" | null;
   reasons?: string[];
@@ -8686,7 +9862,15 @@ export type ClientDeliveryUpdatePreview = ClientDeliveryReceipt & {
   components?: { added: string[]; removed: string[]; changed: string[] };
 };
 
+export interface DeliveryAutoSync {
+  requested?: boolean; enabled?: boolean; consented?: boolean;
+  state?: "idle" | "pending" | "synced" | "waiting" | "retrying" | "needs_attention" | "failed" | "paused";
+  reason?: string | null; source_version?: string | null; applied_version?: string | null; target_version?: string | null;
+  requirements?: { label: string; reason: string }[];
+}
+
 export interface ClientDeliveryReceipt {
+  auto_sync?: DeliveryAutoSync;
   id: string; client_id: string; contact_id: string; source_workspace_id: string; title: string;
   recipient_email: string; status: string; expires_at: string; invite_path?: string;
   target_workspace_id?: string; target_entity_id?: string; provider_access: "none" | "trial" | "maintainer"; can_manage?: boolean;
@@ -8723,9 +9907,10 @@ export interface CollaborationInvite { email: string; role: "tester" | "maintain
 export interface CollaborationGrant { id: string; workspace_id: string; delivery_id?: string; email: string; role: "tester" | "maintainer" | "provider_trial"; status: string; expires_at: string | null; share_configuration: boolean; path: string; team?: boolean; }
 export interface ProviderTeamMember { grant_id: string; email: string; user_id?: string | null; role: CollaborationGrant["role"]; accepted_at?: string | null; }
 export interface ProviderTeam { delivery_id: string; access: "trial" | "maintainer" | "none"; members: ProviderTeamMember[]; }
-export interface CollaborationManagement { workspace_id: string; title: string; status: string; phase?: string; acceptance?: Record<string, unknown>; grants: CollaborationGrant[]; communication: CollaborationCommunication; group_options: CollaborationGroup[]; provider_team?: ProviderTeam | null; }
+export interface CollaborationManagement { workspace_id: string; title: string; status: string; phase?: string; acceptance?: Record<string, unknown>; auto_sync?: DeliveryAutoSync; grants: CollaborationGrant[]; communication: CollaborationCommunication; group_options: CollaborationGroup[]; provider_team?: ProviderTeam | null; }
 /** A delivery the provider team can open from its source Workspace (GET /workspaces/{id}/client-trials). */
 export interface ClientTrial {
+  auto_sync?: DeliveryAutoSync;
   delivery_id: string; client_id: string; client_name: string | null; customer_name: string | null; title: string | null;
   phase: string; access: "trial" | "maintainer"; target_workspace_id: string; target_entity_id: string; accepted_at: string | null;
 }

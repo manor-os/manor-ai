@@ -22,6 +22,12 @@ export interface WorkflowInputSchema {
   "x-enum-descriptions"?: string[];
   /** A picture of each ``enum`` option, in the same order: the options are then picked as pictures. */
   "x-enum-images"?: string[];
+  /**
+   * What each ``enum`` option makes, in the same order (null for none): a short clip that
+   * plays on its picture, and the pictures it starts from (``before``) next to the result
+   * (``after``). Site paths or https URLs.
+   */
+  "x-enum-previews"?: Array<WorkflowSchemaPreview | null>;
   /** A rule's own words for what is missing, shown on the inputs it names. */
   "x-message"?: string;
   /** Per ``enum`` option, the other inputs (same level) it sets when picked: a template. */
@@ -32,6 +38,11 @@ export interface WorkflowInputSchema {
    * Per value of a sibling field (e.g. the kind of deck): the options that suit
    * it, shown first, and pictures of options made for it.
    */
+  /**
+   * Per value of a sibling field (e.g. the picked template): the help shown under this
+   * field instead of ``description``, such as who goes in which photo.
+   */
+  "x-description-cases"?: { field: string; descriptions: Record<string, string> };
   "x-enum-cases"?: {
     field: string;
     cases: Record<string, { recommended?: string[]; images?: Record<string, string> }>;
@@ -80,6 +91,11 @@ export interface WorkflowInputSchema {
     /** "audio_clip": the shortest and longest part that may be picked, in seconds (5 and 60 when unset). */
     min_seconds?: number;
     max_seconds?: number;
+    /**
+     * "audio_clip": the sibling input that sets the part's length (seconds, or a number as text such as "30").
+     * While it holds a length, the window keeps it and only moves; otherwise min/max apply.
+     */
+    length_field?: string;
     /** "audio_clip": also offer letting the AI pick the part; the value then holds ``auto: true``. */
     allow_auto?: boolean;
     /**
@@ -389,6 +405,18 @@ export function workflowSchemaCompactDocuments(schema: WorkflowInputSchema): boo
   )).length >= 2;
 }
 
+/** The field with the help its sibling's current value names (``x-description-cases``), if any. */
+export function workflowSchemaWithCaseDescription(
+  schema: WorkflowInputSchema,
+  level: unknown,
+): WorkflowInputSchema {
+  const cases = schema["x-description-cases"];
+  if (!cases?.field || !cases.descriptions || !level || typeof level !== "object") return schema;
+  const sibling = (level as Record<string, unknown>)[cases.field];
+  const text = typeof sibling === "string" ? cases.descriptions[sibling] : undefined;
+  return typeof text === "string" && text.trim() ? { ...schema, description: text.trim() } : schema;
+}
+
 export function workflowSchemaEntries(
   schema: WorkflowInputSchema,
 ): [string, WorkflowInputSchema][] {
@@ -528,6 +556,13 @@ export function workflowSchemaOptionLabel(
   return typeof label === "string" && label.trim() ? label : fallback(String(option));
 }
 
+/** What a picked option makes: a clip, or the pictures it starts from and the result. */
+export interface WorkflowSchemaPreview {
+  video?: string;
+  before?: string[];
+  after?: string;
+}
+
 export interface WorkflowSchemaSuggestion {
   value: string;
   label: string;
@@ -539,6 +574,8 @@ export interface WorkflowSchemaSuggestion {
   group?: string;
   /** What it sounds like, when the field offers a sample. */
   sample?: string;
+  /** What it makes, when the option shows a preview. */
+  preview?: WorkflowSchemaPreview;
 }
 
 /** Only a site path or an https URL is shown as a picture or played as a sample. */
@@ -546,6 +583,19 @@ function exampleUrl(value: unknown): string | undefined {
   if (typeof value !== "string") return undefined;
   const url = value.trim();
   return /^\/(?!\/)/.test(url) || /^https:\/\//i.test(url) ? url : undefined;
+}
+
+/** An option's preview with only the usable addresses; none when nothing is left. */
+function optionPreview(value: unknown): WorkflowSchemaPreview | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const raw = value as Record<string, unknown>;
+  const video = exampleUrl(raw.video);
+  const after = exampleUrl(raw.after);
+  const before = (Array.isArray(raw.before) ? raw.before : []).map(exampleUrl).filter((url): url is string => Boolean(url));
+  // A before alone shows nothing it makes; it needs the result (a clip or a picture) beside it.
+  const preview = { ...(video ? { video } : {}), ...(after ? { after } : {}),
+    ...((video || after) && before.length ? { before } : {}) };
+  return Object.keys(preview).length ? preview : undefined;
 }
 
 /** A free-text field's suggested values, each with its short name when one is declared. */
@@ -583,15 +633,17 @@ export function workflowSchemaPictureChoices(
   if (!schema?.enum || !Array.isArray(schema["x-enum-images"])) return [];
   const images = schema["x-enum-images"];
   const descriptions = Array.isArray(schema["x-enum-descriptions"]) ? schema["x-enum-descriptions"] : [];
+  const previews = Array.isArray(schema["x-enum-previews"]) ? schema["x-enum-previews"] : [];
   const variant = typeof caseValue === "string" && caseValue ? schema["x-enum-cases"]?.cases?.[caseValue] : undefined;
   const recommended = (variant?.recommended || []).map(String);
   const choices = schema.enum.map((option, index) => {
     const value = `${option ?? ""}`;
     const image = exampleUrl(variant?.images?.[value]) || exampleUrl(images[index]);
     const detail = typeof descriptions[index] === "string" ? descriptions[index].trim() : "";
+    const preview = optionPreview(previews[index]);
     return {
       value, label: workflowSchemaOptionLabel(schema, option, fallback), detail,
-      ...(image ? { image } : {}), ...(recommended.includes(value) ? { recommended: true } : {}),
+      ...(image ? { image } : {}), ...(preview ? { preview } : {}), ...(recommended.includes(value) ? { recommended: true } : {}),
     };
   });
   if (!choices.every((choice) => choice.image)) return [];
@@ -1018,7 +1070,9 @@ export function parseWorkflowSchemaDraft(
     return parsed;
   }
   if (schemaType === "array") {
-    const valueIsPresent = arrayValueIsPresent(draft);
+    // Clearing a checkbox group submits [], so its minItems still applies.
+    // An omitted optional field already returned above.
+    const valueIsPresent = Boolean(workflowSchemaChoices(schema)) || arrayValueIsPresent(draft);
     if (workflowSchemaType(schema.items) === "string") {
       const values = (Array.isArray(draft) ? draft : String(draft || "").split(/\r?\n/))
         .map((item) => String(item || "").trim())

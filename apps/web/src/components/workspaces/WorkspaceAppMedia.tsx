@@ -18,7 +18,7 @@ import { IconChevronLeft, IconChevronRight, IconComment, IconDocument, IconDownl
 import AudioWaveform from "../ui/AudioWaveform";
 import Button from "../ui/Button";
 import TabSwitcher from "../ui/TabSwitcher";
-import { useSignedMediaUrl } from "../ui/useSignedMediaUrl";
+import { useDocumentThumbnail } from "../ui/useDocumentThumbnail";
 import { formatDuration, formatFileSize } from "./workspaceAppFieldFormat";
 import {
   activeCueIndex, aspectRatioCss, clockLabel, fileActionValues, mayAnimate, mediaAnchor, parseCaptions, pixelSizeLabel,
@@ -39,29 +39,18 @@ export function PackCover({ documentId, label, video = false, thumbnailUrl, onMe
   /** The loaded picture's natural size: its shape, for a frame that follows the file. */
   onMeasure?: (width: number, height: number) => void;
 }) {
-  const signed = useSignedMediaUrl(thumbnailUrl);
-  const thumbnail = useQuery({
-    queryKey: ["workspace-app-pack-cover", documentId, video],
-    queryFn: () => video
-      ? api.documents.videoThumbnail(documentId!, { cache: true })
-      : api.documents.imageThumbnail(documentId!, { cache: true }),
-    // A signed URL loads in the browser itself; the API path is the fallback.
-    enabled: Boolean(documentId) && !signed.src && !signed.waiting,
-    staleTime: Infinity,
-    retry: false,
-  });
+  const thumbnail = useDocumentThumbnail(documentId, video ? "preview.mp4" : "preview.jpg", { thumbnailUrl });
   const measure = onMeasure ? (event: { currentTarget: HTMLImageElement }) => {
     const { naturalWidth, naturalHeight } = event.currentTarget;
     if (naturalWidth && naturalHeight) onMeasure(naturalWidth, naturalHeight);
   } : undefined;
-  if (signed.src) return <img src={signed.src} alt="" loading="lazy" decoding="async" onError={signed.onError} onLoad={measure} />;
-  return thumbnail.data
-    ? <img src={thumbnail.data} alt="" onLoad={measure} />
+  return thumbnail.src
+    ? <img src={thumbnail.src} alt="" loading="lazy" decoding="async" onError={thumbnail.onError} onLoad={measure} />
     : <span className="workspace-app-data__pack-placeholder" aria-hidden="true">{label.slice(0, 3)}</span>;
 }
 
 /** The file itself (a moving GIF, a picture at full size): an object URL, released when it is no longer shown. */
-function useOriginal(documentId: string | null | undefined, enabled: boolean) {
+export function useOriginal(documentId: string | null | undefined, enabled: boolean) {
   const query = useQuery({
     queryKey: ["workspace-app-media-original", documentId],
     queryFn: () => api.documents.preview(documentId!, { cache: true }),
@@ -131,7 +120,7 @@ export function MediaFrame({ file, label, aspect, transparent = false, sizeLabel
 
 /** A recording that plays here, and tells where it is: a transcript, chapters and a picked span follow it. */
 export function MediaPlayer({ file, label, kind, seek, onTime, cues, autoStart = false }: {
-  file: { document_id: string }; label: string; kind: "video" | "audio";
+  file: { document_id: string; thumbnail_url?: string | null }; label: string; kind: "video" | "audio";
   seek?: { at: number; n: number } | null; onTime?: (seconds: number) => void;
   /** Captions shown over the video as it plays. */
   cues?: MediaCue[];
@@ -162,7 +151,7 @@ export function MediaPlayer({ file, label, kind, seek, onTime, cues, autoStart =
   if (!stream.data) {
     return <button type="button" className="workspace-app-media__start" onClick={() => setRequested(true)} disabled={stream.isFetching}
       aria-label={t("component.workflow_review.play", { name: label })} aria-busy={stream.isFetching}>
-      <MediaFrame file={{ document_id: file.document_id, title: label, mime_type: "video/mp4" }} label={label} aspect="auto" />
+      <MediaFrame file={{ ...file, title: label, mime_type: "video/mp4" }} label={label} aspect="auto" />
       {stream.isError && <span role="alert">{t("component.workflow_review.play_failed")}</span>}
     </button>;
   }
