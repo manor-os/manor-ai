@@ -178,8 +178,10 @@ export default function WorkspaceAppCalendarView({ workspaceId, component, previ
   }, [visible, preview, context, dataQuery.hasNextPage, dataQuery.isFetching, dataQuery.isError, dataQuery.data?.pages.length, eventError, dataQuery.fetchNextPage]);
   // A publish time at a hidden stage gives way to its own items (its platform posts), which join the calendar by date.
   const hiddenStages = new Set(calendar.hide_stages || []);
+  // Each item keeps the block it came from: its card offers that block's actions, not the calendar block's.
   const schedule = useMemo(() => calendarItemsByDay(eventPages.flatMap((block) => (block.key === calendar.block
-    ? block.items.filter((item) => !hiddenStages.has(item.status || "")) : block.items)), timeZone), [eventPages, timeZone, calendar.block, hiddenStages]);
+    ? block.items.filter((item) => !hiddenStages.has(item.status || "")) : block.items)
+    .map((item) => ({ ...item, calendar_block: block.key }))), timeZone), [eventPages, timeZone, calendar.block, hiddenStages]);
   const scheduleReady = Boolean(eventPages.length) && !eventError && !dataQuery.hasNextPage && !dataQuery.isError;
   const rollup = firstBlocks?.find((block) => block.key === calendar.rollup_block);
   const summary = rollup?.status === "ready" ? rollup.items[0] : undefined;
