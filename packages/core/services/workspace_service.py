@@ -15,6 +15,7 @@ from packages.core.models.workspace import (
     Workspace,
     WorkspaceActivity,
 )
+from packages.core.services.agent_runtime_config import agent_runtime_config_for
 from packages.core.services.entity_service import get_workspace
 from packages.core.services.reusable_resource_locks import (
     RESOURCE_AGENT,
@@ -381,6 +382,8 @@ async def get_workspace_agent_mappings(
                 "avatar_seed": str(
                     (agent.config or {}).get("source_agent_id") or agent.id
                 ),
+                # None = the Agent runs on the team model.
+                "model": agent_runtime_config_for(agent).model,
             }
             if agent is not None
             else None

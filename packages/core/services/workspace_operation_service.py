@@ -50,6 +50,11 @@ from packages.core.services.reusable_resource_locks import (
     lock_reusable_resource_references,
     reusable_skill_ids_from_runtime_state,
 )
+from packages.core.services.agent_service import (
+    AGENT_MODEL_INHERIT,
+    AgentModelChangeError,
+    agent_model_problem,
+)
 from packages.core.services.provider_keys import canonical_provider_key
 from packages.core.services.workspace_app_view import _ACTION_KEY
 from packages.core.services.workspace_operation_validation import (
@@ -2718,6 +2723,22 @@ async def _collect_operation_draft_issues(
             })
         if "config" in mapping and not isinstance(mapping["config"], dict):
             errors.append({"path": f"agent_mappings[{idx}].config", "message": "subscription config must be an object"})
+        if "agent_model" in mapping and mapping not in current_mappings:
+            raw_model = mapping["agent_model"]
+            if not isinstance(raw_model, str):
+                errors.append({
+                    "path": f"agent_mappings[{idx}].agent_model",
+                    "message": "agent_model must be a model id or 'inherit'",
+                })
+            elif raw_model.strip() and raw_model.strip() != AGENT_MODEL_INHERIT:
+
+                problem = await agent_model_problem(
+                    db,
+                    getattr(draft, "entity_id", None),
+                    {"model_mode": "fixed", "model": raw_model.strip()},
+                )
+                if problem:
+                    errors.append({"path": f"agent_mappings[{idx}].agent_model", "message": problem})
         if "create_agent_draft" in mapping and not isinstance(mapping["create_agent_draft"], dict):
             errors.append({"path": f"agent_mappings[{idx}].create_agent_draft", "message": "create_agent_draft must be an object"})
         create_draft = _as_dict(mapping.get("create_agent_draft"))
@@ -3425,6 +3446,7 @@ async def _sync_agent_mappings_from_operation_state(
     skipped = 0
     desired_service_keys: set[str] = set()
     custom_agent_cache: dict[str, tuple[str, str]] = {}
+    provisioned_agent_ids: set[str] = set()
     untouched = [row for row in _as_list(unchanged_mappings) if isinstance(row, dict)]
     active_per_service: dict[str, int] = {}
     for sub in existing_subs:
@@ -3537,9 +3559,26 @@ async def _sync_agent_mappings_from_operation_state(
                     requester_user_id=requester_user_id,
                 )
                 custom_agent_cache[cache_key] = (agent_id, _agent_name)
+                provisioned_agent_ids.add(agent_id)
                 custom_agents += 1
         if not agent_id:
             raise ValueError(f"Service {service_key!r} has no materializable Agent")
+        model_changed = False
+        # A runtime repair re-reads persisted rows; it never changes an Agent's model.
+        if "agent_model" in mapping and not preserve_existing_deployments:
+            from packages.core.services.agent_service import set_mapped_agent_model
+
+            try:
+                model_changed = await set_mapped_agent_model(
+                    db,
+                    workspace.entity_id,
+                    agent_id,
+                    mapping["agent_model"],
+                    requester_user_id=requester_user_id,
+                    created_here=agent_id in provisioned_agent_ids,
+                )
+            except AgentModelChangeError as exc:
+                raise ValueError(str(exc)) from exc
 
         existing = existing_by_service.get(service_key)
         before_agent_id = existing.agent_id if existing else None
@@ -3570,7 +3609,10 @@ async def _sync_agent_mappings_from_operation_state(
             sub.config = _json_safe(mapping["config"])
         if existing is None:
             created += 1
-        elif before_agent_id != agent_id or before_custom_prompt != custom_prompt or before_config != sub.config:
+        elif (
+            model_changed or before_agent_id != agent_id
+            or before_custom_prompt != custom_prompt or before_config != sub.config
+        ):
             updated += 1
         else:
             unchanged += 1

@@ -1256,6 +1256,7 @@ async def finalize_setup(
     # two services that happen to choose the same display name but need
     # different tools, skills, MCP servers, or instructions.
     custom_agent_cache: dict[str, tuple[str, str]] = {}
+    created_agent_ids: set[str] = set()
     total_agents = len(agent_mappings)
     custom_count = sum(1 for m in agent_mappings if m.get("strategy") == "create_custom")
     _report("provisioning_agents_started", total=total_agents, custom=custom_count)
@@ -1301,6 +1302,7 @@ async def finalize_setup(
                     mapping=mapping,
                 )
                 custom_agent_cache[design_cache_key] = (agent_id, agent_name)
+                created_agent_ids.add(agent_id)
             except Exception as exc:
                 logger.exception(
                     "Failed to provision custom agent for service %s",
@@ -1344,6 +1346,22 @@ async def finalize_setup(
             )
             agent_id = resolved_agent.id
         agent_name = resolved_agent.name
+        if "agent_model" in mapping:
+            from packages.core.services.agent_service import AgentModelChangeError, set_mapped_agent_model
+
+            try:
+                await set_mapped_agent_model(
+                    db,
+                    session.entity_id,
+                    agent_id,
+                    mapping["agent_model"],
+                    requester_user_id=session.user_id or None,
+                    created_here=agent_id in created_agent_ids,
+                )
+            except AgentModelChangeError as exc:
+                raise WorkspaceProvisioningError(
+                    f"Could not set the model for service {mapping.get('service_key')!r}: {exc}"
+                ) from exc
 
         # AgentSubscription carries the workspace-specific framing so
         # the Agent itself stays a general worker. The custom_prompt

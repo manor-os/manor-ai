@@ -29,6 +29,7 @@ from packages.core.services.workspace_access import (
 from packages.core.services.agent_service import (
     AgentMCPActionToolIdFactory,
     AgentHasActiveWorkspaceMappingsError,
+    AgentModelUnavailableError,
     list_agents, get_agent, create_agent,
     update_agent, delete_agent, subscribe_agent, list_subscriptions,
     unsubscribe_agent, bind_tools, unbind_tools, get_agent_tools,
@@ -682,16 +683,19 @@ async def create_new_agent(
             "catalog_ids": list(capability_plan.selected_catalog_ids),
             "source": "agent_ai" if req.source == "llm-generated" else "agent_create",
         }
-    agent = await create_agent(
-        db, user.entity_id,
-        name=req.name, description=req.description,
-        system_prompt=req.system_prompt, avatar_url=req.avatar_url,
-        category=req.category, tags=req.tags,
-        config=config, source=req.source,
-        owner_user_id=user.id,
-        workspace_id=req.workspace_id,
-        visibility=req.visibility,
-    )
+    try:
+        agent = await create_agent(
+            db, user.entity_id,
+            name=req.name, description=req.description,
+            system_prompt=req.system_prompt, avatar_url=req.avatar_url,
+            category=req.category, tags=req.tags,
+            config=config, source=req.source,
+            owner_user_id=user.id,
+            workspace_id=req.workspace_id,
+            visibility=req.visibility,
+        )
+    except AgentModelUnavailableError as exc:
+        raise HTTPException(422, str(exc)) from exc
     tool_count = 0
     skill_count = 0
     if capability_plan is not None:
@@ -985,7 +989,10 @@ async def update_one_agent(
             for workspace_id in sorted(workspaces)
         ]):
             raise CollaboratorScopeError()
-    agent = await update_agent(db, agent_id, user.entity_id, **req.model_dump(exclude_none=True))
+    try:
+        agent = await update_agent(db, agent_id, user.entity_id, **req.model_dump(exclude_none=True))
+    except AgentModelUnavailableError as exc:
+        raise HTTPException(422, str(exc)) from exc
     if not agent:
         raise HTTPException(404, "Agent not found")
     tool_counts, skill_counts = await _agent_binding_counts(db, [agent.id])
