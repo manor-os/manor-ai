@@ -783,6 +783,310 @@ async def test_upload_document_rejects_invalid_idempotency_key(client: AsyncClie
 
 
 @pytest.mark.asyncio
+async def test_chunked_upload_resumes_and_stores_one_document(
+    client: AsyncClient,
+    db_session,
+    monkeypatch,
+    tmp_path,
+):
+    """A file sent as parts becomes one document; a missing part is named, and
+    the upload key stays the receipt of the stored file."""
+    from apps.api.routers import documents
+    from packages.core.models.document import Document
+
+    monkeypatch.setattr(documents.settings, "MANOR_FS_ENABLED", True)
+    monkeypatch.setattr(documents.settings, "MANOR_FS_ROOT", str(tmp_path))
+    monkeypatch.setattr(documents.settings, "DEPLOYMENT_MODE", "oss")
+    monkeypatch.setattr(documents.settings, "MANOR_UPLOAD_PART_MB", 1)
+    headers = await _auth(client, "docchunkedupload")
+    mib = 1024 * 1024
+    content = b"a" * mib + b"b" * mib + b"tail of the recording"
+    base = "/api/v1/documents/chunked-uploads/chunked-upload-0001"
+    describe = {"filename": "recording.txt", "size": len(content)}
+
+    begin = await client.post(base, headers=headers, json=describe)
+    assert begin.status_code == 200, begin.text
+    assert begin.json() == {
+        "part_size": mib,
+        "part_count": 3,
+        "received_parts": [],
+        "completed": False,
+    }
+
+    for number in (1, 3):
+        part = await client.put(
+            f"{base}/parts/{number}",
+            headers=headers,
+            content=content[(number - 1) * mib:number * mib],
+        )
+        assert part.status_code == 200, part.text
+    resumed = await client.post(base, headers=headers, json=describe)
+    assert resumed.json()["received_parts"] == [1, 3]
+
+    incomplete = await client.post(f"{base}/complete", headers=headers, json=describe)
+    assert incomplete.status_code == 409, incomplete.text
+    assert incomplete.json()["detail"]["code"] == "document_upload_parts_incomplete"
+    assert incomplete.json()["detail"]["vars"] == {"missing_parts": [2]}
+
+    await client.put(f"{base}/parts/2", headers=headers, content=content[mib:2 * mib])
+    stored = await client.post(
+        f"{base}/complete",
+        headers=headers,
+        json={**describe, "content_type": "text/plain"},
+    )
+    assert stored.status_code == 201, stored.text
+    document = stored.json()
+    assert document["name"] == "recording.txt"
+    assert document["file_size"] == len(content)
+    entity_root = tmp_path / document["entity_id"]
+    assert (entity_root / document["fs_path"]).read_bytes() == content
+    assert not list(entity_root.rglob("*.part"))
+
+    # The parts are gone, so a repeated complete and the receipt both answer
+    # from the stored document instead of storing it twice.
+    again = await client.post(f"{base}/complete", headers=headers, json=describe)
+    receipt = await client.get(
+        "/api/v1/documents/upload-receipts/chunked-upload-0001",
+        headers=headers,
+    )
+    restarted = await client.post(base, headers=headers, json=describe)
+    assert again.status_code == 201, again.text
+    assert again.json()["id"] == receipt.json()["id"] == document["id"]
+    assert restarted.json()["completed"] is True
+    rows = (
+        await db_session.execute(
+            select(Document).where(Document.upload_idempotency_key == "chunked-upload-0001")
+        )
+    ).scalars().all()
+    assert [row.id for row in rows] == [document["id"]]
+
+
+@pytest.mark.asyncio
+async def test_chunked_upload_outcome_reports_a_failed_then_a_stored_completion(
+    client: AsyncClient,
+    monkeypatch,
+    tmp_path,
+):
+    """A client that lost the answer of ``complete`` learns from the outcome
+    route why the file was refused, and gets the document once it is stored."""
+    from apps.api.routers import documents
+    from packages.core.services.document_upload_parts import record_completion
+
+    monkeypatch.setattr(documents.settings, "MANOR_FS_ENABLED", True)
+    monkeypatch.setattr(documents.settings, "MANOR_FS_ROOT", str(tmp_path))
+    monkeypatch.setattr(documents.settings, "DEPLOYMENT_MODE", "oss")
+    headers = await _auth(client, "docchunkedoutcome")
+    me = (await client.get("/api/v1/auth/me", headers=headers)).json()
+    base = "/api/v1/documents/chunked-uploads/chunked-outcome-0001"
+    describe = {"filename": "scan.pdf", "size": 22}
+
+    unknown = await client.get(base, headers=headers)
+    assert unknown.status_code == 200, unknown.text
+    assert unknown.json() == {"document": None, "error": None, "storing": False}
+
+    # The bytes are not a PDF, which the server finds only while storing them.
+    await client.put(f"{base}/parts/1", headers=headers, content=b"not a pdf, only words.")
+    refused = await client.post(f"{base}/complete", headers=headers, json=describe)
+    assert refused.status_code == 400, refused.text
+    failed = await client.get(base, headers=headers)
+    assert failed.json() == {
+        "document": None,
+        "error": {"status": 400, "detail": refused.json()["detail"]},
+        "storing": False,
+    }
+    other_user = await client.get(base, headers=await _auth(client, "docchunkedoutcomeother"))
+    assert other_user.json() == {"document": None, "error": None, "storing": False}
+
+    # While a completion runs, the route says so instead of repeating the old failure.
+    record_completion(me["entity_id"], me["id"], "chunked-outcome-0001", {"storing": True})
+    assert (await client.get(base, headers=headers)).json()["storing"] is True
+
+    await client.put(f"{base}/parts/1", headers=headers, content=b"%PDF-1.4\n%%EOF\n" + b" " * 7)
+    stored = await client.post(
+        f"{base}/complete",
+        headers=headers,
+        json={**describe, "content_type": "application/pdf"},
+    )
+    assert stored.status_code == 201, stored.text
+    outcome = await client.get(base, headers=headers)
+    assert outcome.json()["document"]["id"] == stored.json()["id"]
+    assert outcome.json()["error"] is None
+    assert not list(tmp_path.rglob("*.completion"))
+
+
+@pytest.mark.asyncio
+async def test_chunked_upload_refuses_oversized_input_before_staging(
+    client: AsyncClient,
+    monkeypatch,
+    tmp_path,
+):
+    from apps.api.routers import documents
+
+    monkeypatch.setattr(documents.settings, "MANOR_FS_ENABLED", True)
+    monkeypatch.setattr(documents.settings, "MANOR_FS_ROOT", str(tmp_path))
+    monkeypatch.setattr(documents.settings, "DEPLOYMENT_MODE", "oss")
+    monkeypatch.setattr(documents.settings, "MANOR_UPLOAD_PART_MB", 1)
+    monkeypatch.setattr(documents.settings, "MANOR_MAX_UPLOAD_MB", 2)
+    headers = await _auth(client, "docchunkedlimit")
+    mib = 1024 * 1024
+    base = "/api/v1/documents/chunked-uploads/chunked-limit-0001"
+
+    too_large = await client.post(
+        base,
+        headers=headers,
+        json={"filename": "huge.mp4", "size": 2 * mib + 1},
+    )
+    unsupported_type = await client.post(
+        base,
+        headers=headers,
+        json={"filename": "installer.exe", "size": mib},
+    )
+    oversized_part = await client.put(
+        f"{base}/parts/1",
+        headers=headers,
+        content=b"x" * (mib + 1),
+    )
+    beyond_last_part = await client.put(f"{base}/parts/3", headers=headers, content=b"x")
+    unauthenticated = await client.put(f"{base}/parts/1", content=b"x")
+
+    assert too_large.status_code == 413, too_large.text
+    assert too_large.json()["detail"] == {
+        "code": "page.knowledge.file_too_large_max_mb",
+        "message": "File too large. Max 2MB",
+        "vars": {"max": 2},
+    }
+    assert unsupported_type.status_code == 400, unsupported_type.text
+    assert unsupported_type.json()["detail"] == "Unsupported upload file type: .exe"
+    assert oversized_part.status_code == 413, oversized_part.text
+    assert beyond_last_part.status_code == 400, beyond_last_part.text
+    assert unauthenticated.status_code == 401, unauthenticated.text
+    assert not list(tmp_path.rglob("*.part"))
+
+
+@pytest.mark.asyncio
+async def test_chunked_upload_abort_and_expiry_remove_staged_parts(
+    client: AsyncClient,
+    monkeypatch,
+    tmp_path,
+):
+    from apps.api.routers import documents
+    from packages.core.services.document_upload_parts import cleanup_expired_parts
+
+    monkeypatch.setattr(documents.settings, "MANOR_FS_ENABLED", True)
+    monkeypatch.setattr(documents.settings, "MANOR_FS_ROOT", str(tmp_path))
+    monkeypatch.setattr(documents.settings, "DEPLOYMENT_MODE", "oss")
+    headers = await _auth(client, "docchunkedcleanup")
+    base = "/api/v1/documents/chunked-uploads"
+
+    for key in ("chunked-cancelled-0001", "chunked-abandoned-0001", "chunked-active-0001"):
+        part = await client.put(f"{base}/{key}/parts/1", headers=headers, content=b"staged")
+        assert part.status_code == 200, part.text
+    assert len(list(tmp_path.rglob("*.part"))) == 3
+
+    aborted = await client.delete(f"{base}/chunked-cancelled-0001", headers=headers)
+    assert aborted.status_code == 204, aborted.text
+    remaining = sorted(tmp_path.rglob("*.part"), key=lambda path: path.stat().st_mtime_ns)
+    assert len(remaining) == 2
+    os.utime(remaining[0], (0, 0))
+
+    report = cleanup_expired_parts(now=2 * 86400)
+
+    assert report == {"examined": 1, "removed": 1, "failed": 0}
+    assert list(tmp_path.rglob("*.part")) == [remaining[1]]
+
+
+@pytest.mark.asyncio
+async def test_chunked_parts_share_the_entity_storage_budget(monkeypatch, tmp_path):
+    from starlette.requests import Request
+
+    from apps.api.routers import documents
+    from packages.core.services import plan_gate
+    from packages.core.services.document_service import StorageLimitExceeded
+
+    monkeypatch.setattr(documents.settings, "MANOR_FS_ENABLED", True)
+    monkeypatch.setattr(documents.settings, "MANOR_FS_ROOT", str(tmp_path))
+    checked_amounts = []
+
+    async def allow(*_args, **_kwargs):
+        pass
+
+    async def storage_gate(_db, entity_id, resource, *, amount=0, **_kwargs):
+        assert entity_id == "staging-budget-entity"
+        assert resource == "storage_mb"
+        checked_amounts.append(round(amount * 1024 * 1024))
+        await asyncio.sleep(0)  # Let competing admissions reach the same boundary.
+        return plan_gate.GateResult(allowed=amount * 1024 * 1024 <= 10, limit=10 / (1024 * 1024))
+
+    monkeypatch.setattr(documents, "_require_document_upload", allow)
+    monkeypatch.setattr(documents, "_require_upload_folder_access", allow)
+    monkeypatch.setattr(documents, "_find_idempotent_document_upload", allow)
+    monkeypatch.setattr(documents, "release_read_transaction", allow)
+    monkeypatch.setattr(plan_gate, "check", storage_gate)
+
+    async def send(owner, key, data):
+        async def receive():
+            return {"type": "http.request", "body": data, "more_body": False}
+
+        return await documents.upload_chunked_document_part(
+            key, 1,
+            Request({"type": "http", "method": "PUT", "path": "/", "headers": []}, receive),
+            SimpleNamespace(id=owner, entity_id="staging-budget-entity"),
+            object(),
+        )
+
+    # PUT must enforce the budget even when the client never called begin.
+    await send("owner-a", "staging-budget-a", b"123456")
+    # An identical retry replaces its own bytes, without charging them twice.
+    await send("owner-a", "staging-budget-a", b"123456")
+    # Another uploader/key shares the same entity budget.
+    with pytest.raises(StorageLimitExceeded):
+        await documents.begin_chunked_document_upload(
+            "staging-budget-b",
+            documents.ChunkedUploadBeginRequest(filename="notes.txt", size=5),
+            SimpleNamespace(id="owner-b", entity_id="staging-budget-entity"),
+            object(),
+        )
+    with pytest.raises(StorageLimitExceeded):
+        await send("owner-b", "staging-budget-b", b"12345")
+    assert checked_amounts == [6, 6, 11, 11]
+    assert [part.read_bytes() for part in tmp_path.rglob("*.part")] == [b"123456"]
+
+    from packages.core.services.document_upload_parts import remove_parts
+
+    remove_parts("staging-budget-entity", "owner-a", "staging-budget-a")
+    competing = await asyncio.gather(
+        send("owner-a", "staging-race-a", b"123456"),
+        send("owner-b", "staging-race-b", b"123456"),
+        return_exceptions=True,
+    )
+    assert sum(isinstance(result, StorageLimitExceeded) for result in competing) == 1
+    assert sum(isinstance(result, documents.ChunkedUploadPartResponse) for result in competing) == 1
+    assert checked_amounts[-2:] == [6, 12]
+    assert len(list(tmp_path.rglob("*.part"))) == 1
+
+
+@pytest.mark.asyncio
+async def test_chunked_upload_is_unavailable_without_shared_filesystem(
+    client: AsyncClient,
+    monkeypatch,
+):
+    from apps.api.routers import documents
+
+    monkeypatch.setattr(documents.settings, "MANOR_FS_ENABLED", False)
+    headers = await _auth(client, "docchunkednofs")
+
+    response = await client.post(
+        "/api/v1/documents/chunked-uploads/chunked-nofs-0001",
+        headers=headers,
+        json={"filename": "video.mp4", "size": 64 * 1024 * 1024},
+    )
+
+    # The web client reads this code and keeps to the single-request route.
+    assert response.status_code == 409, response.text
+    assert response.json()["detail"]["code"] == "document_chunked_upload_unavailable"
+
+
+@pytest.mark.asyncio
 async def test_upload_document_into_current_folder(client: AsyncClient):
     headers = await _auth(client, "docfolderupload")
     folder_resp = await client.post(
@@ -3043,6 +3347,161 @@ async def test_generate_image_thumbnail_is_bounded_jpeg(tmp_path):
         assert thumbnail.format == "JPEG"
         assert thumbnail.width <= 640
         assert thumbnail.height <= 640
+
+
+@pytest.fixture
+def remote_document_http(monkeypatch, tmp_path):
+    """Fake only DNS/TCP responses for remote artifact download boundaries."""
+    import httpx
+    from apps.api.routers import documents
+    from packages.core.services import dashboard_http
+
+    state = SimpleNamespace(
+        calls=[], read_chunks=0, closed=0, oversized=False,
+        chunks=[b"public ", b"artifact"], cancel_after_first=False,
+        target=tmp_path / "remote-thumbnail-source.pdf",
+    )
+    original_client = httpx.AsyncClient
+
+    class Body(httpx.AsyncByteStream):
+        async def __aiter__(self):
+            for chunk in state.chunks:
+                if state.cancel_after_first and state.read_chunks:
+                    raise asyncio.CancelledError
+                state.read_chunks += 1
+                yield chunk
+
+        async def aclose(self):
+            state.closed += 1
+
+    def respond(request):
+        state.calls.append(request)
+        if request.url.host == "redirect.example":
+            return httpx.Response(302, headers={"location": "http://169.254.169.254/private.pdf"})
+        return httpx.Response(
+            200, headers={"content-type": "application/pdf", **({"content-length": str(2 * 1024 * 1024)} if state.oversized else {})},
+            stream=Body(),
+        )
+
+    def client(*args, **kwargs):
+        kwargs["transport"] = httpx.MockTransport(respond)
+        return original_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", client)
+    monkeypatch.setattr(dashboard_http.socket, "getaddrinfo", lambda host, port, **kwargs: [
+        (None, None, None, None, ("93.184.216.34", port)),
+    ])
+    monkeypatch.setattr(documents.settings, "MANOR_MAX_UPLOAD_MB", 1)
+
+    async def read(mode, url):
+        if mode == "thumbnail":
+            await documents._download_remote_thumbnail_source(url, str(state.target))
+            return state.target.read_bytes()
+        response = await documents._remote_document_stream_response(url, filename="artifact.pdf", media_type=None)
+        assert state.read_chunks == 0  # Preserve lazy streaming, not a whole-file buffer.
+        return b"".join([chunk async for chunk in response.body_iterator])
+
+    state.read = read
+    return state
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["download", "thumbnail"])
+@pytest.mark.parametrize("url", ["http://169.254.169.254/private.pdf", "https://redirect.example/artifact.pdf"])
+async def test_remote_document_fallback_rejects_private_artifact_url(remote_document_http, mode, url):
+    # A built-in provider's explicit artifact contract can carry an arbitrary
+    # model output URL; it must not become authority to fetch internal hosts.
+    from packages.core.ai.mcp.file_registrar import _extract_explicit_knowledge_urls
+    from packages.core.ai.mcp.replicate import _format_output
+    from packages.core.ai.tools.mcp_builtin import _trusted_knowledge_artifacts
+
+    result = _format_output({"output": url}, "generic")
+    urls = _extract_explicit_knowledge_urls(_trusted_knowledge_artifacts(
+        result, transport="builtin", integration_scope="entity",
+    ))
+    assert urls == [url]
+    with pytest.raises(HTTPException) as error:
+        await remote_document_http.read(mode, urls[0])
+    assert error.value.status_code == 502
+    assert all(request.url.host == "redirect.example" for request in remote_document_http.calls)
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["download", "thumbnail"])
+async def test_remote_document_fallback_streams_public_artifact(remote_document_http, mode):
+    assert await remote_document_http.read(mode, "https://files.example/artifact.pdf") == b"public artifact"
+    assert remote_document_http.read_chunks == 2
+    assert remote_document_http.closed == 1
+    assert len(remote_document_http.calls) == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["download", "thumbnail"])
+async def test_remote_document_fallback_rejects_oversized_response_before_read(remote_document_http, mode):
+    remote_document_http.oversized = True
+    with pytest.raises(HTTPException) as error:
+        await remote_document_http.read(mode, "https://files.example/artifact.pdf")
+    assert error.value.status_code == 413
+    assert remote_document_http.read_chunks == 0
+    assert remote_document_http.closed == 1
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure_at", ["http.response.start", "http.response.body", None])
+async def test_remote_document_fallback_closes_upstream_after_asgi_send(remote_document_http, failure_at):
+    from apps.api.routers import documents
+    from starlette.requests import ClientDisconnect
+
+    response = await documents._remote_document_stream_response(
+        "https://files.example/artifact.pdf", filename="artifact.pdf", media_type=None,
+    )
+    sent = []
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        sent.append(message)
+        if message["type"] == failure_at:
+            raise OSError("Synthetic client disconnected")
+
+    scope = {"type": "http", "asgi": {"spec_version": "2.4"}}
+    if failure_at:
+        with pytest.raises(ClientDisconnect):
+            await response(scope, receive, send)
+    else:
+        await response(scope, receive, send)
+        assert sent[0]["status"] == 200
+        assert b"".join(message.get("body", b"") for message in sent) == b"public artifact"
+    assert remote_document_http.closed == 1
+    assert remote_document_http.read_chunks == ({"http.response.start": 0, "http.response.body": 1, None: 2}[failure_at])
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+async def test_remote_document_fallback_thumbnail_cancellation_removes_partial_file(remote_document_http):
+    remote_document_http.cancel_after_first = True
+    with pytest.raises(asyncio.CancelledError):
+        await remote_document_http.read("thumbnail", "https://files.example/artifact.pdf")
+    assert remote_document_http.closed == 1
+    assert not remote_document_http.target.exists()
+
+
+@pytest.mark.unit
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["download", "thumbnail"])
+async def test_remote_document_fallback_stream_limit_closes_partial_response(remote_document_http, mode):
+    from packages.core.services.web_fetch import FetchSizeError
+
+    remote_document_http.chunks = [b"a" * (1024 * 1024), b"z"]
+    with pytest.raises(HTTPException if mode == "thumbnail" else FetchSizeError):
+        await remote_document_http.read(mode, "https://files.example/artifact.pdf")
+    assert remote_document_http.closed == 1
+    assert not remote_document_http.target.exists()
 
 
 @pytest.mark.asyncio

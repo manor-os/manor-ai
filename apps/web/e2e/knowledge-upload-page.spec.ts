@@ -131,6 +131,153 @@ test("Knowledge uses the server-provided upload size limit", async ({ page }) =>
   expect(uploads).toHaveLength(0);
 });
 
+const chunkedDocument = { id: "chunked-document", name: "interview.mp4", classification: "internal" };
+
+async function mockChunkedUploadApi(
+  page: Page,
+  begin: { status?: number; json: unknown },
+  // What "complete" answers ("never": the proxy in front gives no answer in
+  // time), and what the outcome route then reports, one entry per look.
+  after: { complete?: "never" | { status: number; body: string }; outcomes?: unknown[] } = {},
+) {
+  const calls: string[] = [];
+  const partBytes: Record<string, number> = {};
+  const outcomes = [...(after.outcomes ?? [])];
+  await page.route("**/api/v1/documents/chunked-uploads/**", async (route) => {
+    const request = route.request();
+    const step = new URL(request.url()).pathname.replace(/^.*\/chunked-uploads\/[^/]+/, "") || "/";
+    calls.push(`${request.method()} ${step}`);
+    if (step === "/" && request.method() === "GET") {
+      await route.fulfill({ json: outcomes.shift() ?? { document: null, error: null, storing: true } });
+      return;
+    }
+    if (step === "/") {
+      await route.fulfill(begin);
+      return;
+    }
+    if (step.startsWith("/parts/")) {
+      partBytes[step] = request.postDataBuffer()?.length ?? 0;
+      await route.fulfill({ json: { part_number: Number(step.split("/").pop()), size: partBytes[step] } });
+      return;
+    }
+    if (after.complete === "never") return;
+    if (after.complete) {
+      await route.fulfill({ ...after.complete, contentType: "text/html" });
+      return;
+    }
+    await route.fulfill({ status: 201, json: chunkedDocument });
+  });
+  return { calls, partBytes };
+}
+
+async function uploadLargeFile(page: Page) {
+  await page.getByLabel("Choose upload file").setInputFiles({
+    name: "interview.mp4",
+    mimeType: "video/mp4",
+    buffer: Buffer.alloc(17 * 1024 * 1024, 1),
+  });
+  await page.getByRole("button", { name: "Use defaults" }).click();
+}
+
+test("a file too large for one request goes up in parts and skips staged ones", async ({ page }) => {
+  const mib = 1024 * 1024;
+  await page.addInitScript(() => localStorage.setItem("manor_locale", "en"));
+  const singleRequestUploads = await mockKnowledgeApi(page);
+  const { calls, partBytes } = await mockChunkedUploadApi(page, {
+    json: { part_size: 8 * mib, part_count: 3, received_parts: [2], completed: false },
+  });
+  await page.goto(fixtureUrl);
+
+  await page.getByLabel("Choose upload file").setInputFiles({
+    name: "interview.mp4",
+    mimeType: "video/mp4",
+    buffer: Buffer.alloc(17 * mib, 1),
+  });
+  await page.getByRole("button", { name: "Use defaults" }).click();
+
+  await expect(page.getByText("Document uploaded", { exact: true })).toBeVisible();
+  expect(calls).toEqual(["POST /", "PUT /parts/1", "PUT /parts/3", "POST /complete"]);
+  expect(partBytes).toEqual({ "/parts/1": 8 * mib, "/parts/3": mib });
+  expect(singleRequestUploads).toHaveLength(0);
+});
+
+test("a large file the server refuses is rejected before any bytes are sent", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("manor_locale", "en"));
+  const singleRequestUploads = await mockKnowledgeApi(page);
+  const { calls } = await mockChunkedUploadApi(page, {
+    status: 413,
+    json: {
+      detail: {
+        code: "page.knowledge.file_too_large_max_mb",
+        message: "File too large. Max 16MB",
+        vars: { max: 16 },
+      },
+    },
+  });
+  await page.goto(fixtureUrl);
+
+  await page.getByLabel("Choose upload file").setInputFiles({
+    name: "interview.mp4",
+    mimeType: "video/mp4",
+    buffer: Buffer.alloc(17 * 1024 * 1024, 1),
+  });
+  await page.getByRole("button", { name: "Use defaults" }).click();
+
+  await expect(page.getByText("File too large. Maximum upload size is 16MB.")).toBeVisible();
+  expect(calls).toEqual(["POST /"]);
+  expect(singleRequestUploads).toHaveLength(0);
+});
+
+test("a large file is stored although its completion outlasts the proxy", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("manor_locale", "en"));
+  await mockKnowledgeApi(page);
+  const { calls } = await mockChunkedUploadApi(
+    page,
+    { json: { part_size: 16 * 1024 * 1024, part_count: 2, received_parts: [1], completed: false } },
+    {
+      complete: "never",
+      outcomes: [
+        { document: null, error: null, storing: true },
+        { document: chunkedDocument, error: null, storing: false },
+      ],
+    },
+  );
+  await page.clock.install();
+  await page.goto(fixtureUrl);
+
+  await uploadLargeFile(page);
+  await expect.poll(() => calls).toContain("POST /complete");
+  await expect(page.getByText("Processing", { exact: true })).toBeVisible();
+  // The page stops waiting for the answer before a proxy would cut it off,
+  // and asks what became of the upload instead.
+  await page.clock.fastForward(30_000);
+
+  await expect(page.getByText("Document uploaded", { exact: true })).toBeVisible();
+  expect(calls).toEqual(["POST /", "PUT /parts/2", "POST /complete", "GET /", "GET /"]);
+});
+
+test("a large file refused after the proxy gave up fails without waiting on", async ({ page }) => {
+  await page.addInitScript(() => localStorage.setItem("manor_locale", "en"));
+  await mockKnowledgeApi(page);
+  const { calls } = await mockChunkedUploadApi(
+    page,
+    { json: { part_size: 16 * 1024 * 1024, part_count: 2, received_parts: [1], completed: false } },
+    {
+      complete: { status: 524, body: "<html>A timeout occurred</html>" },
+      outcomes: [
+        { document: null, error: null, storing: true },
+        { document: null, error: { status: 400, detail: "File content does not match .mp4" }, storing: false },
+      ],
+    },
+  );
+  await page.goto(fixtureUrl);
+
+  await uploadLargeFile(page);
+
+  await expect(page.locator("section").getByText("Upload failed", { exact: true })).toBeVisible();
+  expect(calls).toEqual(["POST /", "PUT /parts/2", "POST /complete", "GET /", "GET /"]);
+});
+
 test("server processing does not offer a cancellation the backend cannot honor", async ({ page }) => {
   await page.addInitScript(() => localStorage.setItem("manor_locale", "en"));
   await mockKnowledgeApi(page);
