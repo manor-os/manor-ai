@@ -6,7 +6,7 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, literal, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.core.database import get_db
@@ -537,28 +537,22 @@ async def _agent_binding_counts(
     if not agent_ids:
         return {}, {}
 
-    tools_result = await db.execute(
-        select(AgentToolBinding.agent_id, func.count().label("cnt"))
+    # Both counts in one statement, each row tagged with what it counts.
+    rows = await db.execute(union_all(
+        select(literal("tool").label("kind"), AgentToolBinding.agent_id, func.count().label("cnt"))
         .where(AgentToolBinding.agent_id.in_(agent_ids))
-        .group_by(AgentToolBinding.agent_id)
-    )
-    tool_counts: dict[str, int] = {
-        str(row.agent_id): int(row.cnt)
-        for row in tools_result
-    }
-
-    skills_result = await db.execute(
-        select(AgentSkillBinding.agent_id, func.count().label("cnt"))
+        .group_by(AgentToolBinding.agent_id),
+        select(literal("skill").label("kind"), AgentSkillBinding.agent_id, func.count().label("cnt"))
         .where(
             AgentSkillBinding.agent_id.in_(agent_ids),
             AgentSkillBinding.status == "active",
         )
-        .group_by(AgentSkillBinding.agent_id)
-    )
-    skill_counts: dict[str, int] = {
-        str(row.agent_id): int(row.cnt)
-        for row in skills_result
-    }
+        .group_by(AgentSkillBinding.agent_id),
+    ))
+    tool_counts: dict[str, int] = {}
+    skill_counts: dict[str, int] = {}
+    for row in rows:
+        (tool_counts if row.kind == "tool" else skill_counts)[str(row.agent_id)] = int(row.cnt)
     return tool_counts, skill_counts
 
 
