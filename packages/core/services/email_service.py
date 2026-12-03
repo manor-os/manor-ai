@@ -854,17 +854,22 @@ async def send_password_reset_email(to: str, reset_token: str, reset_url: str = 
     return await send_email(to, subject, html)
 
 
-async def send_invite_email(to: str, entity_name: str, inviter_name: str, temp_password: str) -> bool:
-    """Send an invitation email to a new user."""
-    app_url = os.getenv("APP_URL", "http://localhost:3010").rstrip("/")
-    subject = f"You've been invited to {entity_name} on Manor AI"
+async def send_account_setup_email(
+    to: str, *, entity_name: str, inviter_name: str, setup_url: str, expires_hours: int = 48,
+) -> bool:
+    """Send a one-time set-password link for an account someone else created or reset.
+
+    No password is ever generated or mailed: the link lets the account holder
+    choose their own.
+    """
+    subject = f"Set up your {entity_name or 'Manor AI'} account on Manor AI"
     html = _render(
         "invite",
-        inviter_name=inviter_name,
-        entity_name=entity_name,
+        inviter_name=inviter_name or "Your admin",
+        entity_name=entity_name or "your team",
         email=to,
-        temp_password=temp_password,
-        login_url=f"{app_url}/login",
+        setup_url=setup_url,
+        expires_hours=str(int(expires_hours)),
     )
     return await send_email(to, subject, html)
 
@@ -879,7 +884,8 @@ async def send_staff_invite_email(
     safe_invite_url = escape(invite_url, quote=True)
     content = (
         f"<p>{safe_inviter} invited you to join <strong>{safe_entity}</strong> on Manor AI.</p>"
-        "<p>Use the secure link below to create your account and join the team.</p>"
+        "<p>Use the secure link below to create your account and join the team. "
+        "It works once and expires in 48 hours.</p>"
         f"<p style='margin-top:20px;'>"
         f"<a href='{safe_invite_url}' style='background:#0d9488;color:#fff;text-decoration:none;"
         f"padding:10px 18px;border-radius:8px;display:inline-block;font-weight:600;'>"

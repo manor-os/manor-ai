@@ -3333,6 +3333,74 @@ async def delete_entity_account(
     await db.commit()
 
 
+# ── Google Drive Picker token ────────────────────────────────────────────────
+
+class GoogleDrivePickerTokenResponse(BaseModel):
+    access_token: str
+    token_type: str = "Bearer"
+    expires_at: datetime | None = None
+    connection_id: str
+
+
+_NO_STORE_HEADERS = {"Cache-Control": "no-store", "Pragma": "no-cache"}
+
+
+@router.post(
+    "/google-drive/picker-token",
+    response_model=GoogleDrivePickerTokenResponse,
+)
+async def google_drive_picker_token(
+    response: Response,
+    connection_id: str | None = Query(None, max_length=64),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Short-lived access token of the caller's connected Google Drive.
+
+    The Knowledge page's Google Picker runs in the browser and needs a Google
+    access token. It comes only from a ``google_drive`` connection the caller
+    owns, made with the server-side Authorization Code + PKCE flow; the
+    refresh token never leaves the server. A connection merely shared with
+    the caller (use grant) is refused with a coded 403, so the owner's token
+    never reaches another person's browser; server-side imports may still
+    use it. With no usable connection the response is a coded 409. In both
+    cases the page starts the normal connect flow
+    (``/api/v1/integrations/oauth/google_drive/start``).
+    """
+    from apps.api.errors import CodedError
+    from packages.core.services.oauth_access_tokens import (
+        OAuthAccessTokenUnavailable,
+        lease_fresh_oauth_access_token,
+    )
+
+    try:
+        token = await lease_fresh_oauth_access_token(
+            db,
+            user_id=user.id,
+            entity_id=user.entity_id,
+            provider="google_drive",
+            connection_id=connection_id,
+            reason="oauth.google_drive.picker",
+            owner_only=True,
+        )
+    except OAuthAccessTokenUnavailable as exc:
+        await db.rollback()
+        raise CodedError(
+            exc.status_code,
+            code=exc.code,
+            message=exc.message,
+            vars=exc.vars,
+            headers=_NO_STORE_HEADERS,
+        ) from None
+    await db.commit()
+    response.headers.update(_NO_STORE_HEADERS)
+    return GoogleDrivePickerTokenResponse(
+        access_token=token.access_token,
+        expires_at=token.expires_at,
+        connection_id=token.connection_id,
+    )
+
+
 # ── OAuth flow — start / callback ────────────────────────────────────────────
 
 class OAuthStartResponse(BaseModel):

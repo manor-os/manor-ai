@@ -142,11 +142,10 @@
         <section class="credentials-section">
             <div class="section-content">
                 <div class="credentials-box">
-                    <div class="credentials-label">Your Temporary Credentials</div>
+                    <div class="credentials-label">Your account</div>
                     <div class="credential-row"><strong>Email:</strong> {{ email }}</div>
-                    <div class="credential-row"><strong>Password:</strong> {{ temp_password }}</div>
                 </div>
-                <p class="change-password-note">Please change your password after logging in for the first time.</p>
+                <p class="change-password-note">This link works once and expires in {{ expires_hours }} hours. If it expires, ask {{ inviter_name }} to send a new one.</p>
             </div>
         </section>
 
@@ -154,10 +153,10 @@
             <div class="section-content">
                 <h2 class="cta-heading">Get Started</h2>
                 <p class="cta-description">
-                    Log in with your temporary credentials to join your team on Manor AI.
+                    Choose your own password to finish setting up your account.
                 </p>
-                <a href="{{ login_url }}" class="btn-primary" style="color: #ffffff !important;">
-                    Log In
+                <a href="{{ setup_url }}" class="btn-primary" style="color: #ffffff !important;">
+                    Set your password
                 </a>
             </div>
         </section>

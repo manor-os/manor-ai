@@ -6,7 +6,7 @@ Public functions:
   - verify_client_credentials(client_id, client_secret) -> OAuthClientApp | None
   - get_client_by_id(client_id) -> OAuthClientApp | None
   - validate_redirect_uri(client, redirect_uri) -> bool
-  - create_authorization_code(client, user, redirect_uri, scope, state) -> str
+  - create_authorization_code(client, user, redirect_uri, scope, state) -> IssuedAuthorizationCode
   - exchange_code_for_token(code, client_id, client_secret, redirect_uri) -> dict
   - refresh_access_token(refresh_token, client_id, client_secret) -> dict
   - revoke_refresh_token(token, client) -> None
@@ -373,9 +373,51 @@ def _verify_pkce(client: OAuthClientApp, code: OAuthAuthorizationCode, verifier:
 
 
 # ── Authorization code ──
+#
+# A code is ``secrets.token_urlsafe(32)``. Only its SHA-256 digest is stored
+# (``oauth_authorization_codes.code``); the plaintext goes to the client once in
+# the redirect. The refresh-token family minted at redemption takes the code
+# row's id as its ``family_id``, so a replay of a redeemed code (RFC 6749
+# §4.1.2) revokes every refresh token descended from it.
 
 def _generate_code() -> str:
     return secrets.token_urlsafe(32)
+
+
+def hash_authorization_code(code: str) -> str:
+    return hashlib.sha256((code or "").encode("utf-8")).hexdigest()
+
+
+@dataclass(frozen=True)
+class IssuedAuthorizationCode:
+    """A freshly minted code: ``code`` is the plaintext, shown to the client once."""
+
+    code: str
+    row: OAuthAuthorizationCode
+
+
+class AuthorizationCodeReplay(ValueError):
+    """A redeemed authorization code was presented again.
+
+    The refresh tokens issued from it are revoked; the caller must commit
+    (persist the revocation) before reporting invalid_grant.
+    """
+
+    def __init__(self):
+        super().__init__("invalid_grant")
+
+
+async def _revoke_tokens_from_code(db: AsyncSession, code_row: OAuthAuthorizationCode, now: datetime) -> None:
+    await db.execute(
+        update(OAuthRefreshToken)
+        .where(OAuthRefreshToken.family_id == code_row.id, OAuthRefreshToken.revoked_at.is_(None))
+        .values(revoked_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    logger.warning(
+        "OAuth authorization code replayed; revoked its refresh tokens (client_id=%s)",
+        code_row.client_id,
+    )
 
 
 async def create_authorization_code(
@@ -388,8 +430,11 @@ async def create_authorization_code(
     state: Optional[str],
     code_challenge: Optional[str] = None,
     code_challenge_method: Optional[str] = None,
-) -> OAuthAuthorizationCode:
-    """Mint a short-lived authorization code bound to (client, user, redirect_uri)."""
+) -> IssuedAuthorizationCode:
+    """Mint a short-lived authorization code bound to (client, user, redirect_uri).
+
+    Stores only the code's SHA-256 digest; the plaintext is returned once.
+    """
     if client.restricted_entity_id and client.restricted_entity_id != user.entity_id:
         raise PermissionError("User's entity is not permitted for this OAuth client")
 
@@ -404,7 +449,7 @@ async def create_authorization_code(
     # /authorize echoes client-owned state directly; code redemption does not use it.
     # Leave the legacy nullable column empty: opaque relay state can exceed 255 chars.
     code = OAuthAuthorizationCode(
-        code=code_str,
+        code=hash_authorization_code(code_str),
         client_id=client.client_id,
         user_id=user.id,
         entity_id=user.entity_id,
@@ -416,7 +461,7 @@ async def create_authorization_code(
     )
     db.add(code)
     await db.flush()
-    return code
+    return IssuedAuthorizationCode(code=code_str, row=code)
 
 
 async def exchange_code_for_token(
@@ -436,16 +481,22 @@ async def exchange_code_for_token(
     if not client:
         raise ValueError("invalid_client")
 
+    if not code or len(code) > 256:
+        raise ValueError("invalid_grant")
     result = await db.execute(
-        select(OAuthAuthorizationCode).where(OAuthAuthorizationCode.code == code)
+        select(OAuthAuthorizationCode).where(
+            OAuthAuthorizationCode.code == hash_authorization_code(code)
+        )
     )
     code_row: Optional[OAuthAuthorizationCode] = result.scalar_one_or_none()
     if not code_row:
         raise ValueError("invalid_grant")
 
-    # Single-use: reject already-redeemed codes
+    # Single-use: a redeemed code presented again means it leaked. Refuse it
+    # and revoke what was issued from it (RFC 6749 §4.1.2).
     if code_row.redeemed_at is not None:
-        raise ValueError("invalid_grant")
+        await _revoke_tokens_from_code(db, code_row, datetime.now(timezone.utc))
+        raise AuthorizationCodeReplay()
 
     # Must match the requesting client
     if code_row.client_id != client.client_id:
@@ -510,15 +561,26 @@ async def exchange_code_for_token(
         .execution_options(synchronize_session=False)
     )
     if redeemed.scalar_one_or_none() is None:
+        # A concurrent request won the redemption (its row lock made this
+        # UPDATE wait for that commit): this presentation is a replay.
+        replayed = (await db.execute(
+            select(OAuthAuthorizationCode.redeemed_at).where(OAuthAuthorizationCode.id == code_row.id)
+            .execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if replayed is not None:
+            await _revoke_tokens_from_code(db, code_row, now)
+            raise AuthorizationCodeReplay()
         raise ValueError("invalid_grant")
 
     result = _token_response(client, user, actor, code_row.scope or [])
     # Every client keeps its session with a rotating refresh token, whether or
     # not it asked for offline_access: hosts that don't ask would otherwise be
     # signed out when the hour-long access token expires.
+    # The family is named after the code, so a later replay of this code can
+    # revoke everything descended from it.
     result["refresh_token"] = await _issue_refresh_token(
         db, client=client, user=user, entity_id=actor.entity_id,
-        scope=code_row.scope or [], family_id=None,
+        scope=code_row.scope or [], family_id=code_row.id,
     )
     return result
 

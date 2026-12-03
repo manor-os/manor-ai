@@ -1,7 +1,20 @@
-"""Shared helpers for accepting staff invitation tokens."""
+"""Shared helpers for issuing and accepting staff invitation tokens.
+
+An invite token is ``secrets.token_urlsafe(32)``. Only its SHA-256 digest is
+stored (``Staff.meta["invite_token_hash"]``), with the moment it stops working
+(``Staff.meta["invite_expires_at"]``, 48 hours after issue). Lookup is by
+digest; the plaintext is shown once to the inviter and sent in the invite
+email, never persisted. Re-sending issues a fresh token and restarts the
+clock. A pending invite from before hashing (a plaintext
+``meta["invite_token"]`` with no digest) never matches and counts as expired:
+the inviter re-sends it.
+"""
 from __future__ import annotations
 
+import hashlib
+import secrets
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
 from sqlalchemy import func, or_, select
@@ -15,8 +28,6 @@ from packages.core.models.workspace import Workspace, WorkspaceStaff
 from packages.core.services.auth_service import (
     activate_user_membership,
     ensure_user_membership,
-    hash_password,
-    verify_password,
 )
 from packages.core.services.workspace_access import set_link_columns
 
@@ -30,31 +41,119 @@ class TeamInviteAcceptResult:
     staff: Staff
 
 
+INVITE_TOKEN_TTL = timedelta(hours=48)
+
+_INVITE_HASH_KEY = "invite_token_hash"
+_INVITE_EXPIRES_KEY = "invite_expires_at"
+_INVITE_ISSUED_KEY = "invite_issued_at"
+# Plaintext tokens written before invites were hashed. Never matched; removed
+# whenever the invite is re-issued, accepted, declined or redirected.
+_LEGACY_INVITE_TOKEN_KEY = "invite_token"
+_INVITE_KEYS = (_INVITE_HASH_KEY, _INVITE_EXPIRES_KEY, _INVITE_ISSUED_KEY, _LEGACY_INVITE_TOKEN_KEY)
+
+INVALID_INVITE_DETAIL = "Invalid or expired invite token."
+EXPIRED_INVITE_DETAIL = {
+    "code": "team_invite.expired",
+    "message": "This invitation has expired. Ask your team admin to send a new one.",
+}
+
+
 def _normalize_email(value: str | None) -> str:
     return (value or "").strip().lower()
 
 
+def invite_token_digest(token: str) -> str:
+    return hashlib.sha256((token or "").encode("utf-8")).hexdigest()
+
+
+def issue_invite_token(staff: Staff, *, now: datetime | None = None) -> tuple[str, datetime]:
+    """Give ``staff`` a fresh invite token; any earlier token stops working.
+
+    Returns the plaintext token (to show and send once) and its expiry. The
+    caller flushes.
+    """
+    issued = now or datetime.now(timezone.utc)
+    expires = issued + INVITE_TOKEN_TTL
+    token = secrets.token_urlsafe(32)
+    meta = clear_invite_token(dict(staff.meta or {}))
+    meta[_INVITE_HASH_KEY] = invite_token_digest(token)
+    meta[_INVITE_ISSUED_KEY] = issued.isoformat()
+    meta[_INVITE_EXPIRES_KEY] = expires.isoformat()
+    staff.meta = meta
+    return token, expires
+
+
+def clear_invite_token(meta: dict) -> dict:
+    """Drop every invite-token field (hashed or legacy plaintext) from ``meta``."""
+    for key in _INVITE_KEYS:
+        meta.pop(key, None)
+    return meta
+
+
+def invite_expires_at(staff: Staff) -> datetime | None:
+    raw = (staff.meta or {}).get(_INVITE_EXPIRES_KEY)
+    if not isinstance(raw, str):
+        return None
+    try:
+        value = datetime.fromisoformat(raw)
+    except ValueError:
+        return None
+    return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def invite_is_live(staff: Staff, *, now: datetime | None = None) -> bool:
+    """True while a pending invite has an unexpired hashed token."""
+    if staff.status != "invited" or staff.deleted_at is not None:
+        return False
+    if not (staff.meta or {}).get(_INVITE_HASH_KEY):
+        return False
+    expires = invite_expires_at(staff)
+    return expires is not None and expires > (now or datetime.now(timezone.utc))
+
+
+def require_live_invite(staff: Staff) -> Staff:
+    """Raise 410 for a pending invite whose token expired (or predates hashing)."""
+    if not invite_is_live(staff):
+        raise HTTPException(410, EXPIRED_INVITE_DETAIL)
+    return staff
+
+
 async def _pending_staff_for_token(db: AsyncSession, token: str) -> Staff:
-    candidate = await db.execute(
+    if not token or len(token) > 256:
+        raise HTTPException(400, INVALID_INVITE_DETAIL)
+    digest = invite_token_digest(token)
+    staff = (await db.execute(
         select(Staff).where(
             Staff.status == "invited",
             Staff.deleted_at.is_(None),
-        )
-    )
-    for row in candidate.scalars():
-        if (row.meta or {}).get("invite_token") == token:
-            return row
-    raise HTTPException(400, "Invalid or expired invite token.")
+            Staff.meta[_INVITE_HASH_KEY].astext == digest,
+        ).limit(1)
+    )).scalar_one_or_none()
+    stored = (staff.meta or {}).get(_INVITE_HASH_KEY) if staff is not None else None
+    if not isinstance(stored, str) or not secrets.compare_digest(stored, digest):
+        raise HTTPException(400, INVALID_INVITE_DETAIL)
+    return require_live_invite(staff)
 
 
 async def pending_staff_for_token(db: AsyncSession, token: str) -> Staff | None:
-    """Return the pending staff invite for a token without raising."""
+    """Return the live pending staff invite for a token without raising.
+
+    Unknown, expired and pre-hashing tokens all return ``None``.
+    """
     if not token:
         return None
     try:
         return await _pending_staff_for_token(db, token)
     except HTTPException:
         return None
+
+
+def _check_invite_email(staff: Staff, email: str | None) -> Staff:
+    if not staff.email:
+        raise HTTPException(400, "Invite has no email on file; cannot accept.")
+    if email and _normalize_email(email) != _normalize_email(staff.email):
+        raise HTTPException(400, "Invite email does not match.")
+    return staff
 
 
 async def _load_invited_staff(
@@ -64,11 +163,7 @@ async def _load_invited_staff(
     email: str | None,
 ) -> Staff:
     staff = await _pending_staff_for_token(db, token)
-    if not staff.email:
-        raise HTTPException(400, "Invite has no email on file; cannot accept.")
-    if email and _normalize_email(email) != _normalize_email(staff.email):
-        raise HTTPException(400, "Invite email does not match.")
-    return staff
+    return _check_invite_email(staff, email)
 
 
 async def _legacy_role_for_staff(db: AsyncSession, staff: Staff) -> str:
@@ -115,7 +210,7 @@ async def _activate_staff_membership(
     workspace_ids = meta.pop("workspace_ids", []) or []
     if not isinstance(workspace_ids, list):
         workspace_ids = []
-    meta.pop("invite_token", None)
+    clear_invite_token(meta)
     staff.meta = meta
 
     valid_workspace_ids: set[str] = set()
@@ -191,6 +286,11 @@ async def _activate_staff_membership(
     await activate_user_membership(db, user=user, membership=membership)
 
 
+async def load_pending_invite(db: AsyncSession, token: str) -> Staff:
+    """The live pending invite for ``token``: 400 when unknown, 410 when expired."""
+    return await _pending_staff_for_token(db, token)
+
+
 async def accept_team_invite_for_user(
     db: AsyncSession,
     *,
@@ -201,6 +301,24 @@ async def accept_team_invite_for_user(
 ) -> TeamInviteAcceptResult:
     """Consume a pending staff invite for an already-authenticated user."""
     staff = await _load_invited_staff(db, token=token, email=user.email)
+    return await accept_staff_invite_for_user(db, staff=staff, user=user, name=name, phone=phone)
+
+
+async def accept_staff_invite_for_user(
+    db: AsyncSession,
+    *,
+    staff: Staff,
+    user: User,
+    name: str | None = None,
+    phone: str | None = None,
+) -> TeamInviteAcceptResult:
+    """Accept a pending invite the signed-in invitee picked from their own list.
+
+    The invite is addressed to the user's own email, so no token is needed,
+    but it must still be live (unexpired).
+    """
+    require_live_invite(staff)
+    _check_invite_email(staff, user.email)
     if staff.user_id and staff.user_id != user.id:
         raise HTTPException(409, "Invite has already been accepted by another account.")
 
@@ -223,58 +341,28 @@ async def decline_team_invite_for_user(
 ) -> Staff:
     """Mark a pending invite as declined for the authenticated invitee."""
     staff = await _load_invited_staff(db, token=token, email=user.email)
+    return await decline_staff_invite_for_user(db, staff=staff, user=user)
+
+
+async def decline_staff_invite_for_user(
+    db: AsyncSession,
+    *,
+    staff: Staff,
+    user: User,
+) -> Staff:
+    """Decline a pending invite addressed to the signed-in user.
+
+    Declining needs no live token: an expired invite can still be dismissed.
+    """
+    if staff.status != "invited":
+        raise HTTPException(404, "Pending invite not found")
+    _check_invite_email(staff, user.email)
     if staff.user_id and staff.user_id != user.id:
         raise HTTPException(409, "Invite has already been accepted by another account.")
-    meta = dict(staff.meta or {})
-    meta.pop("invite_token", None)
-    staff.meta = meta
+    staff.meta = clear_invite_token(dict(staff.meta or {}))
     staff.status = "declined"
     await db.flush()
     return staff
-
-
-async def accept_team_invite_with_password(
-    db: AsyncSession,
-    *,
-    token: str,
-    password: str,
-    name: str | None = None,
-    phone: str | None = None,
-    email: str | None = None,
-) -> TeamInviteAcceptResult:
-    staff = await _load_invited_staff(db, token=token, email=email)
-    user = await _user_for_staff_email(db, staff)
-
-    if user is None:
-        user = User(
-            id=generate_ulid(),
-            entity_id=staff.entity_id,
-            email=staff.email,
-            password_hash=hash_password(password),
-            role=await _legacy_role_for_staff(db, staff),
-            display_name=name or staff.name,
-            status="active",
-        )
-        db.add(user)
-        await db.flush()
-    elif user.status == "invited":
-        user.password_hash = hash_password(password)
-        user.status = "active"
-        if name:
-            user.display_name = name
-        await db.flush()
-    elif not verify_password(password, user.password_hash):
-        raise HTTPException(401, "Invalid email or password.")
-
-    await _activate_staff_membership(
-        db,
-        staff=staff,
-        user=user,
-        name=name,
-        phone=phone,
-    )
-    await db.flush()
-    return TeamInviteAcceptResult(user=user, staff=staff)
 
 
 async def _upsert_oauth_account(

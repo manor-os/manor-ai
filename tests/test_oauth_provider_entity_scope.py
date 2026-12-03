@@ -108,7 +108,7 @@ async def test_redemption_uses_selected_entity_and_current_member_role(oauth_db,
     async with sessions() as db:
         user = await db.get(User, USER_ID)
         assert (user.entity_id, user.role) == (PRIMARY_ENTITY, "owner")
-        row = await db.scalar(select(OAuthAuthorizationCode).where(OAuthAuthorizationCode.code == code))
+        row = await db.scalar(select(OAuthAuthorizationCode).where(OAuthAuthorizationCode.code == svc.hash_authorization_code(code)))
         assert row.entity_id == SELECTED_ENTITY and row.redeemed_at is not None
         # The issued token must also pass the first-party admission boundary.
         admitted = await get_current_user(
@@ -154,7 +154,7 @@ async def test_redemption_rechecks_current_entity_admission(oauth_db, change):
     with pytest.raises(ValueError, match="^invalid_grant$"):
         await _redeem(oauth_db)
     async with sessions() as db:
-        row = await db.scalar(select(OAuthAuthorizationCode).where(OAuthAuthorizationCode.code == code))
+        row = await db.scalar(select(OAuthAuthorizationCode).where(OAuthAuthorizationCode.code == svc.hash_authorization_code(code)))
         assert row.redeemed_at is None
 
 
@@ -178,7 +178,7 @@ async def test_redemption_preserves_client_and_redirect_binding(oauth_db):
 async def test_expired_code_cannot_be_redeemed(oauth_db):
     sessions, code = oauth_db
     async with sessions.begin() as db:
-        await db.execute(update(OAuthAuthorizationCode).where(OAuthAuthorizationCode.code == code).values(
+        await db.execute(update(OAuthAuthorizationCode).where(OAuthAuthorizationCode.code == svc.hash_authorization_code(code)).values(
             expires_at=datetime.now(timezone.utc) - timedelta(seconds=1),
         ))
     with pytest.raises(ValueError, match="^invalid_grant$"):

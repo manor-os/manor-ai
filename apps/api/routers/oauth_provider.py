@@ -543,7 +543,7 @@ async def token(
         else:
             return _oauth_error("unsupported_grant_type", status.HTTP_400_BAD_REQUEST)
         await db.commit()
-    except svc.RefreshTokenReuse as e:
+    except (svc.RefreshTokenReuse, svc.AuthorizationCodeReplay) as e:
         await db.commit()  # persist the family revocation
         return _oauth_error(str(e), status.HTTP_400_BAD_REQUEST)
     except ValueError as e:

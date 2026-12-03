@@ -75,9 +75,22 @@ export interface PeopleMembership {
   can_manage_billing?: boolean;
 }
 
+/**
+ * A login account an admin created or reset. No password is generated: the
+ * person opens the single-use set-password link (valid 48 hours) to choose
+ * their own.
+ */
+export interface StaffAccountSetup {
+  staff_id: string;
+  user_id: string;
+  email: string;
+  set_password_url: string;
+  expires_at: string;
+  email_sent: boolean;
+}
+
 export interface PeopleInvite {
   invite_id: string;
-  invite_token?: string | null;
   entity_id: string;
   entity_name?: string | null;
   email: string;
@@ -85,6 +98,9 @@ export interface PeopleInvite {
   role_id?: string | null;
   role_name?: string | null;
   status: string;
+  /** The invite link stops working at this moment (48 hours after it was sent). */
+  expires_at?: string | null;
+  expired?: boolean;
   can_accept?: boolean;
   can_decline?: boolean;
 }

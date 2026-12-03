@@ -1286,6 +1286,24 @@ async def _persist_showcase_upload(
                 f"Showcase images must be at most "
                 f"{BLUEPRINT_SHOWCASE_IMAGE_MAX_BYTES // (1024 * 1024)} MB",
             )
+        from packages.core.services.upload_security import (
+            SHOWCASE_MEDIA_EXTENSIONS,
+            UploadSecurityError,
+            inspect_upload_path,
+        )
+
+        # The shared upload gate under the type the bytes were sniffed as:
+        # executable and signature checks, then the malware scan.
+        try:
+            await inspect_upload_path(
+                tmp_path,
+                filename=f"showcase{extension}",
+                declared_content_type=mime_type,
+                allowed_extensions=SHOWCASE_MEDIA_EXTENSIONS,
+                strict_signatures=True,
+            )
+        except UploadSecurityError as exc:
+            raise HTTPException(exc.status_code, str(exc)) from exc
 
         asset_id = generate_ulid()
         rel_path = _showcase_asset_relative_path(
@@ -3096,7 +3114,9 @@ class InstallPackageOptions(BaseModel):
 async def read_blueprint_package(file: UploadFile, entity_id: str) -> dict[str, Any]:
     """The package's payload with each carried file written into this entity
     and its new address in place of the placeholder."""
-    from packages.core.blueprints.package import MAX_PACKAGE_BYTES, PackageError, restore_assets, store_assets, unpack
+    from packages.core.blueprints.package import (
+        MAX_PACKAGE_BYTES, PackageAssetRejected, PackageError, restore_assets, store_assets, unpack,
+    )
 
     data = await file.read(MAX_PACKAGE_BYTES + 1)
     try:
@@ -3108,7 +3128,11 @@ async def read_blueprint_package(file: UploadFile, entity_id: str) -> dict[str, 
             assert_entity_filesystem_ready()
         except EntityFilesystemError as exc:
             raise HTTPException(503, f"File storage is unavailable: {exc}") from exc
-    return restore_assets(payload, await store_assets(entity_id, assets))
+    try:
+        addresses = await store_assets(entity_id, assets)
+    except PackageAssetRejected as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    return restore_assets(payload, addresses)
 
 
 @blueprint_router.post(

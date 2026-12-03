@@ -14,7 +14,7 @@ import Dropdown from "../../components/ui/Dropdown";
 import CompactCard from "../../components/ui/CompactCard";
 import { PageHeaderAddButton } from "../../components/ui/PageHeader";
 import { openDetail, closeDetail } from "../../stores/detail";
-import type { TeamActivityItem, TeamUsageMember } from "../../lib/types";
+import type { StaffAccountSetup, TeamActivityItem, TeamUsageMember } from "../../lib/types";
 import {
   IconBuilding,
   IconChecklist,
@@ -69,7 +69,9 @@ export default function TeamPeople() {
   const [createdAccount, setCreatedAccount] = useState<{
     name: string;
     email: string;
-    password: string;
+    setPasswordUrl: string;
+    expiresAt: string;
+    emailSent: boolean;
     mode: "created" | "reset";
   } | null>(null);
   const [deliveredInvite, setDeliveredInvite] = useState<{
@@ -163,22 +165,16 @@ export default function TeamPeople() {
   const createAccountMutation = useMutation({
     mutationFn: ({ staffId }: { staffId: string }) =>
       api.staff.createAccount(staffId),
-    onSuccess: (
-      data: {
-        staff_id: string;
-        user_id: string;
-        email: string;
-        password: string;
-      },
-      vars: { staffId: string },
-    ) => {
+    onSuccess: (data: StaffAccountSetup, vars: { staffId: string }) => {
       queryClient.invalidateQueries({ queryKey: ["staff"] });
       queryClient.invalidateQueries({ queryKey: ["team-usage"] });
       const member = staff.find((s: any) => s.id === vars.staffId);
       setCreatedAccount({
         name: member?.name || data.email,
         email: data.email,
-        password: data.password,
+        setPasswordUrl: data.set_password_url,
+        expiresAt: data.expires_at,
+        emailSent: data.email_sent,
         mode: "created",
       });
     },
@@ -187,21 +183,15 @@ export default function TeamPeople() {
   const resetPasswordMutation = useMutation({
     mutationFn: ({ staffId }: { staffId: string }) =>
       api.staff.resetAccountPassword(staffId),
-    onSuccess: (
-      data: {
-        staff_id: string;
-        user_id: string;
-        email: string;
-        password: string;
-      },
-      vars: { staffId: string },
-    ) => {
+    onSuccess: (data: StaffAccountSetup, vars: { staffId: string }) => {
       queryClient.invalidateQueries({ queryKey: ["team-usage"] });
       const member = staff.find((s: any) => s.id === vars.staffId);
       setCreatedAccount({
         name: member?.name || data.email,
         email: data.email,
-        password: data.password,
+        setPasswordUrl: data.set_password_url,
+        expiresAt: data.expires_at,
+        emailSent: data.email_sent,
         mode: "reset",
       });
     },
@@ -625,7 +615,9 @@ export default function TeamPeople() {
         <StaffAccountCreatedModal
           name={createdAccount.name}
           email={createdAccount.email}
-          password={createdAccount.password}
+          setPasswordUrl={createdAccount.setPasswordUrl}
+          expiresAt={createdAccount.expiresAt}
+          emailSent={createdAccount.emailSent}
           mode={createdAccount.mode}
           onClose={() => setCreatedAccount(null)}
         />
@@ -923,6 +915,9 @@ function InviteDeliveryModal({
           <label className="block text-xs font-semibold text-stone-500 mb-1.5">
             {t("page.team_people.invite_link")}
           </label>
+          <div className="mb-1.5 text-xs text-stone-500">
+            {t("page.team_people.invite_link_expiry_note")}
+          </div>
           <div className="flex gap-2">
             <input
               className="manor-input"
@@ -1229,25 +1224,22 @@ function StaffEditModal({
 function StaffAccountCreatedModal({
   name,
   email,
-  password,
+  setPasswordUrl,
+  expiresAt,
+  emailSent,
   mode,
   onClose,
 }: {
   name: string;
   email: string;
-  password: string;
+  setPasswordUrl: string;
+  expiresAt: string;
+  emailSent: boolean;
   mode: "created" | "reset";
   onClose: () => void;
 }) {
   const [copied, setCopied] = useState(false);
-  const [pwVisible, setPwVisible] = useState(false);
   const isReset = mode === "reset";
-
-  function copyAll() {
-    navigator.clipboard.writeText(`Email: ${email}\nPassword: ${password}`);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 2000);
-  }
 
   return (
     <Modal
@@ -1262,58 +1254,53 @@ function StaffAccountCreatedModal({
     >
       <div className="space-y-4">
         <div className="bg-manor-50 border border-manor-200 rounded-xl p-4 text-sm text-manor-800">
-          {isReset ? (
-            <>
-              {t("page.team_people.password_reset_for")} <strong>{name}</strong>. {t("page.team_people.credentials_note")}
-            </>
-          ) : (
-            <>
-              {t("page.team_people.account_created_for")} <strong>{name}</strong>. {t("page.team_people.credentials_note")}
-            </>
+          {isReset ? t("page.team_people.setup_link_reset_for") : t("page.team_people.setup_link_created_for")}{" "}
+          <strong>{name}</strong>. {t("page.team_people.setup_link_note")}
+          {emailSent && (
+            <div className="mt-1 break-words">
+              {t("page.team_people.setup_link_emailed")} {email}
+            </div>
           )}
         </div>
 
-        <div className="space-y-2">
-          <div>
-            <label className="block text-xs font-semibold text-stone-500 mb-1">
-              {t("page.team_people.email")}
-            </label>
-            <div className="manor-input bg-stone-50 select-all">
-              <span className="text-sm">{email}</span>
-            </div>
-          </div>
-
-          <div>
-            <label className="block text-xs font-semibold text-stone-500 mb-1">
-              {t("page.team_people.password")}
-            </label>
-            <div className="flex gap-2 items-center">
-              <div
-                className="manor-input bg-stone-50 flex-1 select-all"
-                style={{ letterSpacing: pwVisible ? "normal" : 2 }}
-              >
-                <span className="text-sm font-mono">
-                  {pwVisible ? password : "•".repeat(password.length)}
-                </span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setPwVisible((v) => !v)}
-                className="text-stone-400 hover:text-stone-600 text-xs px-2 py-1 border border-stone-200 rounded-lg"
-              >
-                  {pwVisible ? t("page.team_people.hide") : t("page.team_people.show")}
-              </button>
-            </div>
+        <div>
+          <label className="block text-xs font-semibold text-stone-500 mb-1">
+            {t("page.team_people.email")}
+          </label>
+          <div className="manor-input bg-stone-50 select-all">
+            <span className="text-sm">{email}</span>
           </div>
         </div>
 
-        <button
-          type="button"
-          onClick={copyAll}
-          className="w-full py-2 rounded-xl border border-stone-200 text-sm text-stone-600 hover:bg-stone-50 flex items-center justify-center gap-2"
-        >
-          {copied ? t("page.team_people.copied") : t("page.team_people.copy_credentials")}
-        </button>
+        <div>
+          <label className="block text-xs font-semibold text-stone-500 mb-1.5">
+            {t("page.team_people.setup_link_label")}
+          </label>
+          <div className="flex gap-2">
+            <input
+              className="manor-input"
+              readOnly
+              value={setPasswordUrl}
+              onFocus={(e) => e.currentTarget.select()}
+              style={{ minWidth: 0 }}
+            />
+            <Button
+              variant="outline"
+              onClick={async () => {
+                await navigator.clipboard?.writeText(setPasswordUrl);
+                setCopied(true);
+              }}
+              style={{ whiteSpace: "nowrap" }}
+            >
+              {copied ? t("page.team_people.invite_link_copied") : t("page.team_people.copy_invite_link")}
+            </Button>
+          </div>
+          {expiresAt && (
+            <div className="mt-1.5 text-xs text-stone-500">
+              {t("page.team_people.setup_link_expires")} {formatDateTime(expiresAt)}
+            </div>
+          )}
+        </div>
       </div>
     </Modal>
   );

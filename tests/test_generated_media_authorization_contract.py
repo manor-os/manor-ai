@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -113,9 +114,32 @@ def media_storage(monkeypatch, tmp_path):
         async def flush(self):
             return None
 
+    # Several modules bind ``async_session`` at import time
+    # (``from packages.core.database import async_session``). Point every
+    # copy already loaded, knowledge_sync included, at the fake through
+    # monkeypatch so it is restored, and the test sees the same session
+    # boundary whatever ran before it.
+    import packages.core.services.knowledge_sync  # noqa: F401  (load before patching)
+
+    real_session = database.async_session
+
+    def modules_bound_to(session):
+        return [
+            module for module in list(sys.modules.values())
+            if module is not database
+            and (getattr(module, "__dict__", None) or {}).get("async_session") is session
+        ]
+
+    for module in modules_bound_to(real_session):
+        monkeypatch.setattr(module, "async_session", Session)
     monkeypatch.setattr(database, "async_session", Session)
-    monkeypatch.setattr(extended_tools, "_bill_media", AsyncMock())
-    return tmp_path / ENTITY
+    monkeypatch.setattr(extended_tools, "_meter_media", AsyncMock())
+    yield tmp_path / ENTITY
+    # A module first imported during the test bound the fake at load time and
+    # monkeypatch does not know it; hand it the real session back so later
+    # tests in this process do not query this fake.
+    for module in modules_bound_to(Session):
+        module.async_session = real_session
 
 
 async def _approve(

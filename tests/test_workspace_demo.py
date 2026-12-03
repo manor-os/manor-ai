@@ -139,9 +139,14 @@ async def test_leasing_sandbox_demo_seeds_full_workspace_runtime(
     assert any((cfg.config or {}).get("public_token") for cfg in channel_configs)
     webchat = next(cfg for cfg in channel_configs if cfg.channel_type == "webchat")
     assert webchat.owner_user_id == creator_id
+    # The demo link opens a live webchat: random, not derivable from the Workspace id.
+    demo_token = webchat.config["public_token"]
+    assert workspace_id.lower() not in demo_token.lower() and len(demo_token) >= 43
 
     bindings = (await db_session.execute(select(Channel).where(Channel.workspace_id == workspace_id))).scalars().all()
-    assert next(binding for binding in bindings if binding.type == "webchat").user_id == webchat.owner_user_id
+    webchat_binding = next(binding for binding in bindings if binding.type == "webchat")
+    assert webchat_binding.user_id == webchat.owner_user_id
+    assert webchat_binding.config["public_token"] == demo_token
     assert {binding.type for binding in bindings} >= {"webchat", "internal_chat"}
     assert all(binding.agent_subscription_id for binding in bindings)
 

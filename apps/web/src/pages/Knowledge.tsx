@@ -9,8 +9,10 @@ import {
   api,
   DocumentUploadAuthChangedError,
   DocumentUploadStalledError,
+  translateApiError,
   type DocumentUploadProgress,
 } from "../lib/api";
+import IntegrationConnectRow from "../components/integrations/IntegrationConnectRow";
 import { useToastStore } from "../stores/toast";
 import { useDocumentDownload } from "../lib/useDocumentDownload";
 import { useUpgradeStore } from "../stores/upgrade";
@@ -101,6 +103,17 @@ function uploadLimitErrorMessage(error: unknown, maxUploadMb: number | null): st
     ? error.message
     : t("page.knowledge.upload_failed");
 }
+
+/**
+ * Server answers that mean "connect (or reconnect) your own Google Drive
+ * first". The shared-only answer covers a Drive a teammate shared: its token
+ * never reaches the browser.
+ */
+const GOOGLE_DRIVE_CONNECT_CODES = new Set([
+  "integrations.error.oauth_not_connected",
+  "integrations.error.oauth_reconnect_required",
+  "integrations.error.oauth_shared_connection_owner_only",
+]);
 
 function isExternalFileDrag(e: React.DragEvent): boolean {
   return Array.from(e.dataTransfer.types || []).includes("Files");
@@ -2652,6 +2665,8 @@ export default function Knowledge() {
   const uploadDialogOpen = pendingUploadFiles.length > 0;
 
   const [googleDriveLoading, setGoogleDriveLoading] = useState(false);
+  /** Why Google Drive must be connected first; set while the connect row is shown. */
+  const [googleDriveConnectHint, setGoogleDriveConnectHint] = useState<string | null>(null);
 
   const handleGoogleDrivePick = useCallback(async () => {
     if (!canUploadKnowledge) return;
@@ -2662,21 +2677,25 @@ export default function Knowledge() {
     }
     setGoogleDriveLoading(true);
     try {
-      const file = await pickFile();
+      // The Picker's token comes from the person's connected Google Drive;
+      // without one, the normal connect flow opens on this page.
+      const file = await pickFile(async () => (await api.integrations.googleDrivePickerToken()).access_token);
       if (!file) return; // user cancelled
       const doc = await api.documents.uploadFromGoogleDrive({
         file_id: file.id,
-        name: file.name,
-        mime_type: file.mimeType,
-        file_size: file.size,
-        modified_time: file.modifiedTime,
-        access_token: file.accessToken,
         folder_id: currentFolderId,
       });
       invalidateDocumentBrowseAndFolderTree();
       toast.success(`"${doc.name}" ${t("page.knowledge.added_from_google_drive")}`);
-    } catch (err: any) {
-      toast.error(err?.message || t("page.knowledge.failed_to_add_from_google_drive"));
+    } catch (err: unknown) {
+      if (err instanceof ApiError && err.code && GOOGLE_DRIVE_CONNECT_CODES.has(err.code)) {
+        // Not connected, needs reconnecting, or only a teammate's shared Drive
+        // (whose token stays on the server): ask for the person's own Google
+        // Drive with the shared connection row, saying why.
+        setGoogleDriveConnectHint(translateApiError(err));
+        return;
+      }
+      toast.error(translateApiError(err, t("page.knowledge.failed_to_add_from_google_drive")));
     } finally {
       setGoogleDriveLoading(false);
     }
@@ -4733,6 +4752,24 @@ export default function Knowledge() {
           ? createPortal(batchActionBar, document.body)
           : batchActionBar
       )}
+
+      {/* ── Google Drive connection ─────────────────── */}
+      <Modal
+        open={googleDriveConnectHint !== null}
+        onClose={() => setGoogleDriveConnectHint(null)}
+        title={t("page.knowledge.google_drive")}
+      >
+        {/* The same connection row as everywhere; once connected, the picker opens. */}
+        <IntegrationConnectRow
+          as="div"
+          requirement={{ kind: "integration", provider: "google_drive", label: t("page.knowledge.google_drive") }}
+          hint={googleDriveConnectHint || undefined}
+          onConnected={() => {
+            setGoogleDriveConnectHint(null);
+            void handleGoogleDrivePick();
+          }}
+        />
+      </Modal>
 
       {/* ── Rename Modal ───────────────────���────────── */}
       <Modal

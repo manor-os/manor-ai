@@ -945,7 +945,11 @@ async def _create_leasing_sandbox_workspace(
 
     webchat_cc_id = generate_ulid()
     internal_cc_id = generate_ulid()
-    public_token = f"demo_{workspace_id.lower()}"
+    # The token alone opens this live webchat to the Workspace's agent, so it
+    # is random rather than derived from the Workspace id.
+    from packages.core.services.workspace_channel_routes import new_public_channel_token
+
+    public_token = new_public_channel_token()
     lead_agent_id, lead_sub_id = subscriptions["lead_intake"]
     pipeline_agent_id, pipeline_sub_id = subscriptions["pipeline_tracking"]
     db.add(ChannelConfig(

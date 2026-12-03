@@ -32,14 +32,17 @@ async def _registration(db, monkeypatch, mode):
         entity = Entity(name="Inviting entity", settings={"approval_defaults": account_defaults()})
         db.add(entity)
         await db.flush()
-        req.invite_token = generate_ulid()
-        db.add(Staff(
+        from packages.core.services.team_invite_service import issue_invite_token
+
+        invite = Staff(
             entity_id=entity.id,
             name="Invited member",
             email=email,
             status="invited",
-            meta={"invite_token": req.invite_token},
-        ))
+            meta={},
+        )
+        req.invite_token, _ = issue_invite_token(invite)
+        db.add(invite)
         await db.commit()
     elif mode == "resend":
         user, _ = await register_user(db, email=email, password="old-password-123")
@@ -67,7 +70,7 @@ async def test_registration_commits_before_success_or_verification(db_session, m
             if mode == "staff_invite":
                 staff = await observer.scalar(select(Staff).where(Staff.email == req.email))
                 assert staff.user_id == user.id and staff.status == "active"
-                assert "invite_token" not in staff.meta
+                assert "invite_token_hash" not in staff.meta
 
     async def verification_after_commit(*_args, **_kwargs):
         await assert_committed()
@@ -109,4 +112,6 @@ async def test_registration_commit_failure_does_not_report_success(db_session, m
     if mode == "staff_invite":
         staff = await db_session.scalar(select(Staff).where(Staff.email == req.email))
         assert staff.status == "invited" and staff.user_id is None
-        assert staff.meta["invite_token"] == req.invite_token
+        from packages.core.services.team_invite_service import invite_token_digest
+
+        assert staff.meta["invite_token_hash"] == invite_token_digest(req.invite_token)

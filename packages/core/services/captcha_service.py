@@ -26,14 +26,24 @@ _VERIFY_URLS = {
 
 
 async def verify_captcha(token: str, remote_ip: str | None = None) -> bool:
-    """Verify captcha token. Returns True if valid or captcha disabled."""
-    if not CAPTCHA_ENABLED or not CAPTCHA_SECRET:
+    """Verify a captcha token. True only when the provider confirms it.
+
+    Returns True without a check only when captcha is disabled. Once enabled
+    it fails closed: a missing secret, an unknown provider, a provider error
+    or an unreadable answer all reject the request.
+    """
+    if not CAPTCHA_ENABLED:
         return True
+    if not CAPTCHA_SECRET:
+        logger.error("CAPTCHA_ENABLED is set but CAPTCHA_SECRET_KEY is empty; rejecting")
+        return False
 
     url = _VERIFY_URLS.get(CAPTCHA_PROVIDER)
     if not url:
-        logger.warning("Unknown captcha provider: %s", CAPTCHA_PROVIDER)
-        return True
+        logger.error("Unknown captcha provider %r; rejecting", CAPTCHA_PROVIDER)
+        return False
+    if not token:
+        return False
 
     data = {"secret": CAPTCHA_SECRET, "response": token}
     if remote_ip:
@@ -42,9 +52,11 @@ async def verify_captcha(token: str, remote_ip: str | None = None) -> bool:
     try:
         async with httpx.AsyncClient(timeout=10) as client:
             resp = await client.post(url, data=data)
-            result = resp.json()
-        return result.get("success", False)
+        if resp.status_code != 200:
+            logger.error("Captcha provider answered HTTP %s; rejecting", resp.status_code)
+            return False
+        result = resp.json()
     except Exception as exc:
-        logger.error("Captcha verification failed: %s", exc)
-        # Fail open — don't block users if the captcha service is down
-        return True
+        logger.error("Captcha verification failed (%s); rejecting", type(exc).__name__)
+        return False
+    return isinstance(result, dict) and result.get("success") is True

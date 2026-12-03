@@ -103,6 +103,7 @@ async def test_created_webchat_admits_speech_and_call_as_creator(
     assert config.owner_user_id == binding.user_id == owner["user_id"]
     assert config.owner_user_id != visitor_data["user_id"]
     token = config.config["public_token"]
+    assert len(token) >= 43  # 256 random bits, not a time-ordered ULID
     access_headers = visitor_headers if visitor == "other_entity" else {}
     session = await client.post(
         f"/api/v1/public/chat/{token}/session", headers=access_headers, json={},

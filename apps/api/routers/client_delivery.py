@@ -172,7 +172,7 @@ async def publish_update_file(
     """Send a Blueprint built elsewhere — a ``.manor`` package or its JSON
     payload, e.g. merged in git or exported from staging — as the delivery's
     next release, in place of re-exporting the source Workspace."""
-    from packages.core.blueprints.package import MAX_PACKAGE_BYTES, PackageError, is_package, unpack
+    from packages.core.blueprints.package import MAX_PACKAGE_BYTES, PackageAssetRejected, PackageError, is_package, unpack
 
     data = await file.read(MAX_PACKAGE_BYTES + 1)
     if len(data) > MAX_PACKAGE_BYTES:
@@ -194,6 +194,8 @@ async def publish_update_file(
             db, user=user, client_id=client_id, delivery_id=delivery_id,
             release_notes=release_notes or None, payload=payload, assets=assets, dry_run=dry_run,
         )
+    except PackageAssetRejected as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
     except (ExportError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
     await db.commit()

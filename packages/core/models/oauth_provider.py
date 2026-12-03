@@ -95,7 +95,8 @@ class OAuthAuthorizationCode(Base, TimestampMixin):
 
     id: Mapped[str] = mapped_column(String(26), primary_key=True, default=generate_ulid)
 
-    # The opaque code string (random, URL-safe). 10-minute lifetime.
+    # SHA-256 hex digest of the opaque code (the plaintext is never stored).
+    # 10-minute lifetime.
     code: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
 
     client_id: Mapped[str] = mapped_column(String(512), nullable=False)

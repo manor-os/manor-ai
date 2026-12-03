@@ -236,3 +236,68 @@ async def test_memory_isolation(client: AsyncClient):
     mems_b = resp_b.json()
     assert len(mems_b) == 1
     assert mems_b[0]["content"] == "Secret B info"
+
+
+@pytest.mark.asyncio
+async def test_memories_follow_their_agent_and_workspace_access(client: AsyncClient):
+    """Shared memories of a private Agent or a members-only Workspace stay
+    with the people who can read that Agent or Workspace."""
+    import packages.core.database as db_module
+    from packages.core.models.memory import AgentMemory
+    from packages.core.models.workspace import Agent
+    from tests.test_workspace_authz_holes import _members_only_with_viewer
+
+    seed = await _members_only_with_viewer(client, "memgate")
+    owner_me = (await client.get("/api/v1/auth/me", headers=seed["owner_headers"])).json()
+    owner_id = owner_me.get("user_id") or owner_me.get("id")
+    async with db_module.async_session() as db:
+        agent = Agent(
+            entity_id=seed["entity_id"], name="Owner's private agent",
+            owner_user_id=owner_id, visibility="private",
+        )
+        db.add(agent)
+        await db.flush()
+        agent_id = agent.id
+        rows = [
+            AgentMemory(
+                entity_id=seed["entity_id"], agent_id=agent_id, user_id=None,
+                memory_type="fact", content="Private agent note", status="active",
+            ),
+            AgentMemory(
+                entity_id=seed["entity_id"], workspace_id=seed["workspace_id"], user_id=None,
+                memory_type="fact", scope="guidance", content="Private workspace note",
+                status="active",
+            ),
+            AgentMemory(
+                entity_id=seed["entity_id"], user_id=None,
+                memory_type="fact", content="Company note", status="active",
+            ),
+        ]
+        db.add_all(rows)
+        await db.commit()
+        workspace_memory_id = rows[1].id
+
+    outsider = seed["outsider"]["headers"]
+    listed = await client.get("/api/v1/memories", headers=outsider)
+    assert listed.status_code == 200, listed.text
+    assert {m["content"] for m in listed.json()} == {"Company note"}
+
+    viewer_listed = await client.get("/api/v1/memories", headers=seed["viewer"]["headers"])
+    assert {m["content"] for m in viewer_listed.json()} == {"Company note", "Private workspace note"}
+
+    owner_listed = await client.get("/api/v1/memories", headers=seed["owner_headers"])
+    assert {m["content"] for m in owner_listed.json()} == {
+        "Company note", "Private workspace note", "Private agent note",
+    }
+
+    # The private Agent cannot be targeted by someone who cannot read it.
+    assert (await client.post(
+        "/api/v1/memories", headers=outsider,
+        json={"content": "Injected", "agent_id": agent_id},
+    )).status_code == 404
+    assert (await client.get(
+        "/api/v1/memories/context", headers=outsider, params={"agent_id": agent_id},
+    )).status_code == 404
+    assert (await client.post(
+        f"/api/v1/memories/{workspace_memory_id}/archive", headers=outsider,
+    )).status_code == 404

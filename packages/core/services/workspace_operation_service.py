@@ -92,6 +92,15 @@ class OperationValidationError(ValueError):
         )
         self.validation = validation
 
+    # HTTP status a router answers with for this validation failure.
+    http_status = 400
+
+
+class OperationTokenInUseError(OperationValidationError):
+    """A caller-chosen link token already opens another channel."""
+
+    http_status = 409
+
 
 # A model-facing message, not the full list: the rest stay in ``.validation``.
 _VALIDATION_ERROR_SUMMARY_LIMIT = 3
@@ -3707,6 +3716,50 @@ def _channel_config_match(
     return None
 
 
+async def _settle_operation_public_token(
+    db: AsyncSession,
+    *,
+    supplied: Any,
+    stored: str | None,
+    channel_config_id: str,
+    generate: bool,
+    path: str,
+) -> str:
+    """The webchat link token to store for one operation channel block.
+
+    The token alone opens the public chat. Omitted: the stored token stays or
+    a webchat gets a generated one. The stored token sent back (legacy ULIDs
+    included) is kept. A new value must be as strong as a generated token
+    (400) and not open another channel already (409).
+    """
+    from packages.core.services.url_secret_tokens import (
+        UrlSecretTokenInUseError,
+        WeakUrlSecretTokenError,
+    )
+    from packages.core.services.workspace_channel_routes import settle_public_channel_token
+
+    try:
+        return await settle_public_channel_token(
+            db,
+            supplied=supplied,
+            stored=stored,
+            channel_config_id=channel_config_id,
+            generate=generate,
+        ) or ""
+    except UrlSecretTokenInUseError as exc:
+        raise OperationTokenInUseError({
+            "valid": False,
+            "errors": [{"path": path, "code": "public_token_in_use", "message": str(exc)}],
+            "warnings": [],
+        }) from exc
+    except WeakUrlSecretTokenError as exc:
+        raise OperationValidationError({
+            "valid": False,
+            "errors": [{"path": path, "code": "weak_public_token", "message": str(exc)}],
+            "warnings": [],
+        }) from exc
+
+
 async def _sync_channels_from_operation_state(
     db: AsyncSession,
     workspace: Workspace,
@@ -3823,10 +3876,16 @@ async def _sync_channels_from_operation_state(
             getattr(config_row, "channel_type", "") or ""
         )
         config_payload = _as_dict(getattr(config_row, "config", None))
+        stored_token = config_payload.get("public_token")
         config_payload.update(_as_dict(block.get("config")))
-        public_token = str(block.get("public_token") or config_payload.get("public_token") or "").strip()
-        if channel_type == "webchat" and not public_token:
-            public_token = generate_ulid()
+        public_token = await _settle_operation_public_token(
+            db,
+            supplied=block.get("public_token") or _as_dict(block.get("config")).get("public_token"),
+            stored=stored_token if isinstance(stored_token, str) else None,
+            channel_config_id=str(getattr(config_row, "id", "") or ""),
+            generate=channel_type == "webchat",
+            path=f"channel_config.{role}.public_token",
+        )
         config_payload.update({
             "role": role,
             "purpose": block.get("purpose") or config_payload.get("purpose") or "",

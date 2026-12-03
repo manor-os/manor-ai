@@ -1,20 +1,6 @@
-/* Minimal type declarations for Google Picker API + GIS used by google-drive.ts */
+/* Minimal type declarations for the Google Picker API used by google-drive.ts */
 
 declare namespace google {
-  namespace accounts.oauth2 {
-    interface TokenClient {
-      callback: (response: any) => void;
-      requestAccessToken(opts?: { prompt?: string }): void;
-    }
-    function initTokenClient(config: {
-      client_id: string;
-      scope: string;
-      callback: (response: any) => void;
-      error_callback?: (error: any) => void;
-    }): TokenClient;
-    function revoke(token: string, cb: () => void): void;
-  }
-
   namespace picker {
     const Action: { PICKED: string; CANCEL: string };
     const ViewId: Record<string, any>;
@@ -45,15 +31,6 @@ interface Window {
       timeout?: number;
       ontimeout?: () => void;
     }): void;
-    client: {
-      load(url: string): Promise<void>;
-      drive: {
-        files: {
-          get(params: Record<string, any>): Promise<{ result: any }>;
-          list(params: Record<string, any>): Promise<{ result: any }>;
-        };
-      };
-    };
   };
   google: typeof google;
 }

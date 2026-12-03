@@ -36,6 +36,8 @@ RELEASE_WRITERS = {
 # ``payload`` attributes of unrelated models and objects.
 OTHER_PAYLOAD_WRITES = {
     "packages/core/ai/tools/bash_tool.py::_StagingRefused.__init__": "an exception's payload",
+    "packages/core/services/legacy_token_scrub.py::scrub_legacy_access_tokens":
+        "NotificationOutboxEvent.payload",
     "packages/core/services/notification_scheduler.py::_record_delivered_target":
         "NotificationOutboxEvent.payload",
     "packages/core/services/runtime_learning.py::_upsert_learning_candidate":

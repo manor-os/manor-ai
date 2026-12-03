@@ -1399,16 +1399,24 @@ async def _deploy_workflow(entity_id: str = "", user_id: str = "", **kwargs: Any
         config = dict(kwargs.get("trigger_config") or {})
         if trigger_type == "mcp" and kwargs.get("description"):
             config["description"] = str(kwargs["description"])
-        binding = await svc.create_workflow_binding(
-            db,
-            entity_id=entity_id,
-            workflow_id=wf.id,
-            workspace_id=workspace_id,
-            name=str(kwargs.get("name") or wf.name),
-            trigger_type=trigger_type,
-            trigger_config=config,
-            variables=kwargs.get("variables") if isinstance(kwargs.get("variables"), dict) else {},
+        from packages.core.services.url_secret_tokens import (
+            UrlSecretTokenInUseError,
+            WeakUrlSecretTokenError,
         )
+
+        try:
+            binding = await svc.create_workflow_binding(
+                db,
+                entity_id=entity_id,
+                workflow_id=wf.id,
+                workspace_id=workspace_id,
+                name=str(kwargs.get("name") or wf.name),
+                trigger_type=trigger_type,
+                trigger_config=config,
+                variables=kwargs.get("variables") if isinstance(kwargs.get("variables"), dict) else {},
+            )
+        except (WeakUrlSecretTokenError, UrlSecretTokenInUseError) as exc:
+            return _error(str(exc))
         await db.commit()
         return _dump({"ok": True, "created": True, "deployment": _binding_dict(binding), "validation": validation})
 

@@ -123,8 +123,8 @@ async def test_notification_email_escapes_plain_text_body(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_invite_email_template():
-    """Invite email delegates the MIME message to the shared transport."""
+async def test_account_setup_email_template():
+    """The account-setup email carries a set-password link, never a password."""
     import packages.core.services.email_service as email_mod
     from packages.core.services import smtp_transport
 
@@ -133,11 +133,12 @@ async def test_invite_email_template():
     smtp_transport.send_message_async = mock_send  # type: ignore[attr-defined]
     try:
         with patch.dict(os.environ, {"EMAIL_ENABLED": "true"}, clear=False):
-            result = await email_mod.send_invite_email(
-                to="newuser@example.com",
+            result = await email_mod.send_account_setup_email(
+                "newuser@example.com",
                 entity_name="Acme Corp",
                 inviter_name="Alice",
-                temp_password="tmp123",
+                setup_url="https://app.example.test/reset-password?token=one-time-token",
+                expires_hours=48,
             )
 
             assert result is True
@@ -147,6 +148,14 @@ async def test_invite_email_template():
             msg = call_args.args[0] if call_args.args else call_args.kwargs.get("message")
             assert msg["To"] == "newuser@example.com"
             assert "Acme Corp" in msg["Subject"]
+            body = "".join(
+                part.get_payload(decode=True).decode()
+                for part in msg.walk()
+                if part.get_content_type() == "text/html"
+            )
+            assert "https://app.example.test/reset-password?token=one-time-token" in body
+            assert "48 hours" in body
+            assert "Password:" not in body and "{{" not in body
     finally:
         if original_transport is None:
             delattr(smtp_transport, "send_message_async")

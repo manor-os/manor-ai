@@ -15,6 +15,7 @@ from packages.core.models.document import Channel
 from packages.core.models.workflow import WorkflowBinding, WorkflowDefinition
 from packages.core.models.workspace import Agent, AgentSubscription, Workspace
 from packages.core.services import site_publisher as sp
+from packages.core.services.workspace_channel_routes import new_public_channel_token
 
 
 async def workspace_webchat(
@@ -181,7 +182,7 @@ async def ensure_webchat(
         provider="webchat",
         name="Website Customer Service",
         config={
-            "public_token": generate_ulid(),
+            "public_token": new_public_channel_token(),
             "role": "primary_external",
             "purpose": "Public customer service for Workspace websites.",
             "linked_service_key": subscription.service_key or "website_customer_service",

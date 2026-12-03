@@ -182,6 +182,37 @@ def test_upload_gate_rejects_disguised_executables_and_bad_magic():
     ) == "image/png"
 
 
+def test_strict_upload_contexts_confirm_media_content_and_their_own_allowlist():
+    # Catches: a narrow context (package asset, showcase, recording) typing
+    # audio/video by name alone, or accepting types outside its allowlist.
+    from packages.core.services.upload_security import (
+        BLUEPRINT_ASSET_EXTENSIONS,
+        RECORDING_UPLOAD_EXTENSIONS,
+    )
+
+    mp4 = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41"
+    webm = b"\x1a\x45\xdf\xa3" + b"\x00" * 12
+    strict = {"allowed_extensions": BLUEPRINT_ASSET_EXTENSIONS, "strict_signatures": True}
+    assert validate_upload_header(filename="clip.mp4", header=mp4, **strict) == "video/mp4"
+    assert validate_upload_header(filename="take.wav", header=b"RIFF\x00\x00\x00\x00WAVEfmt ", **strict).startswith("audio/")
+    for filename, header in (
+        ("clip.mp4", b"<script>alert(1)</script>"),
+        ("take.mp3", b"#!/bin/sh\n"),
+        ("deck.ppt", b"PK\x03\x04"),
+    ):
+        with pytest.raises(UploadSecurityError, match="does not match"):
+            validate_upload_header(filename=filename, header=header, **strict)
+    with pytest.raises(UploadSecurityError, match="Unsupported"):
+        validate_upload_header(filename="page.html", header=b"<html>", **strict)
+    assert validate_upload_header(
+        filename="tab.webm", header=webm, allowed_extensions=RECORDING_UPLOAD_EXTENSIONS, strict_signatures=True,
+    ) == "video/webm"
+    with pytest.raises(UploadSecurityError, match="Unsupported"):
+        validate_upload_header(
+            filename="tab.mp4", header=mp4, allowed_extensions=RECORDING_UPLOAD_EXTENSIONS, strict_signatures=True,
+        )
+
+
 def test_upload_gate_accepts_valid_webp_without_system_mime_registration(monkeypatch):
     from packages.core.services import upload_security
 
@@ -436,6 +467,76 @@ def test_oauth_account_tokens_encrypt_and_clear_legacy_columns():
     assert account.credential_ref is None
     assert account.access_token is None
     assert account.refresh_token is None
+
+
+def test_totp_secrets_are_sealed_per_user_and_legacy_plaintext_still_reads():
+    from packages.core.credentials import CredentialDecryptError
+
+    service = CredentialService(
+        DevKeyProvider(key=Fernet.generate_key().decode("ascii")),
+        audit_sink=NullAuditSink(),
+    )
+    requester = Requester(kind="test", id="casa")
+    secret = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+    sealed = service.seal_user_totp_secret("user-1", secret)
+    assert sealed.startswith("enc:v1:dev_fernet:dev:v1:") and secret not in sealed
+    assert len(sealed) <= 255  # User.totp_secret is String(255)
+    assert service.open_user_totp_secret("user-1", sealed, requester=requester, reason="t") == secret
+    # A ciphertext copied onto another user's row does not open.
+    with pytest.raises(CredentialDecryptError):
+        service.open_user_totp_secret("user-2", sealed, requester=requester, reason="t")
+    assert service.open_user_totp_secret("user-1", secret, requester=requester, reason="t") == secret
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("secret", "provider", "answer"),
+    [
+        ("", "hcaptcha", {"success": True}),          # enabled without a secret
+        ("s3cret", "unknown", {"success": True}),     # unknown provider
+        ("s3cret", "hcaptcha", ConnectionError()),    # provider unreachable
+        ("s3cret", "hcaptcha", (503, {"success": True})),  # provider error status
+        ("s3cret", "hcaptcha", {"success": "yes"}),   # unreadable answer
+    ],
+    ids=["missing-secret", "unknown-provider", "provider-down", "provider-error", "malformed"],
+)
+async def test_enabled_captcha_fails_closed(monkeypatch, secret, provider, answer):
+    from packages.core.services import captcha_service
+
+    class _Response:
+        def __init__(self, status, payload):
+            self.status_code, self._payload = status, payload
+
+        def json(self):
+            return self._payload
+
+    class _Client:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *args):
+            return False
+
+        async def post(self, *args, **kwargs):
+            if isinstance(answer, Exception):
+                raise answer
+            status, payload = answer if isinstance(answer, tuple) else (200, answer)
+            return _Response(status, payload)
+
+    monkeypatch.setattr(captcha_service, "CAPTCHA_ENABLED", True)
+    monkeypatch.setattr(captcha_service, "CAPTCHA_SECRET", secret)
+    monkeypatch.setattr(captcha_service, "CAPTCHA_PROVIDER", provider)
+    monkeypatch.setattr(captcha_service.httpx, "AsyncClient", _Client)
+    assert await captcha_service.verify_captcha("token") is False
+
+    # The same setup with a confirmed answer passes, so the cases above fail for their reason.
+    answer = {"success": True}
+    monkeypatch.setattr(captcha_service, "CAPTCHA_SECRET", "s3cret")
+    monkeypatch.setattr(captcha_service, "CAPTCHA_PROVIDER", "hcaptcha")
+    assert await captcha_service.verify_captcha("token") is True
 
 
 @pytest.mark.asyncio

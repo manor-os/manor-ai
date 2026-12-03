@@ -73,10 +73,10 @@ export default function Login() {
         setGoogleLoading(false);
         return;
       }
-      const redirectUri = encodeURIComponent(window.location.origin + "/oauth/callback");
-      const scope = encodeURIComponent("openid email profile");
-      const state = crypto.randomUUID();
-      sessionStorage.setItem("oauth_state", state);
+      // The server checks the redirect URI and binds a fresh state to this browser;
+      // the callback refuses any answer that does not carry the same state.
+      const started = await api.auth.startGoogleOAuth(window.location.origin + "/oauth/callback");
+      sessionStorage.setItem("oauth_state", started.state);
       sessionStorage.setItem("oauth_next", inviteRedirectPath);
       sessionStorage.setItem("oauth_remember_me", rememberMe ? "1" : "0");
       if (teamInviteToken) {
@@ -94,7 +94,7 @@ export default function Login() {
           sessionStorage.removeItem("oauth_invitation_code");
         }
       }
-      window.location.href = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(clientId)}&redirect_uri=${redirectUri}&response_type=code&scope=${scope}&access_type=offline&prompt=consent&state=${state}`;
+      window.location.href = started.authorization_url;
     } catch {
       setError(t("page.login.could_not_start_google_sign_in_please_check_the"));
       setGoogleLoading(false);
@@ -145,6 +145,7 @@ export default function Login() {
     setLoading(true);
     try {
       await verifyEmail(pendingVerificationEmail!, verificationCode);
+      if (useAuthStore.getState().pending2fa) return;
       finishAuthNavigation();
     } catch (err) {
       if (err instanceof ApiError) {

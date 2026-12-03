@@ -23,8 +23,9 @@ Pure read-side queries over the existing fact tables — no new tables:
                            chain, the config revisions stamped on its
                            terminal event, and its root event chain.
 
-Auth matches the sibling governance/humans routers: the workspace must
-belong to the caller's entity (404 otherwise).
+Auth matches the sibling governance/humans routers: the caller must be able
+to read the Workspace — same entity and, for a members-only Workspace, an
+active member — or the route answers 404.
 """
 from __future__ import annotations
 
@@ -36,7 +37,7 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.deps import get_current_user
+from apps.api.deps import get_current_user, require_workspace_readable
 from packages.core.database import get_db
 from packages.core.experiments.controller import EXPERIMENT_OVERLAY_KEY
 from packages.core.ledger import event_types as et
@@ -64,10 +65,16 @@ _SMALL_PAYLOAD_MAX_CHARS = 600
 
 # ── helpers ───────────────────────────────────────────────────────────
 
-async def _require_workspace(db: AsyncSession, workspace_id: str, entity_id: str):
-    ws = await get_workspace(db, workspace_id, entity_id)
+async def _require_workspace(db: AsyncSession, workspace_id: str, user: User):
+    """The Workspace, when ``user`` may read it (404 otherwise).
+
+    Being in the same company is not enough: a members-only Workspace keeps
+    its timeline, reviews and automation health to its own members.
+    """
+    ws = await get_workspace(db, workspace_id, user.entity_id)
     if not ws:
         raise HTTPException(404, "Workspace not found")
+    await require_workspace_readable(db, user, workspace_id)
     return ws
 
 
@@ -202,7 +209,7 @@ async def get_timeline(
     db: AsyncSession = Depends(get_db),
 ):
     """Correlation-chain timeline. Exactly one selector is required."""
-    await _require_workspace(db, workspace_id, user.entity_id)
+    await _require_workspace(db, workspace_id, user)
 
     selectors = {
         "root_execution_id": root_execution_id,
@@ -335,7 +342,7 @@ async def list_strategy_reviews(
     db: AsyncSession = Depends(get_db),
 ):
     """Newest-first review digests with report + proposal-item aggregates."""
-    await _require_workspace(db, workspace_id, user.entity_id)
+    await _require_workspace(db, workspace_id, user)
 
     reviews = (await db.execute(
         select(ReviewRun).where(
@@ -420,7 +427,7 @@ async def get_strategy_review(
 ):
     """Full review detail: row + briefing as stored + full report rows +
     proposal with full items (payload / basis / decision)."""
-    await _require_workspace(db, workspace_id, user.entity_id)
+    await _require_workspace(db, workspace_id, user)
 
     review = (await db.execute(
         select(ReviewRun).where(
@@ -560,7 +567,7 @@ async def get_task_provenance(
 ):
     """Where did this task come from? — the M14 execution-provenance
     breadcrumb rendered above the task's execution timeline."""
-    await _require_workspace(db, workspace_id, user.entity_id)
+    await _require_workspace(db, workspace_id, user)
 
     task = (await db.execute(
         select(Task).where(
@@ -658,7 +665,7 @@ async def get_automation_health(
 ):
     """Per enabled automation: schedule digest, 30-day run counts from one
     grouped ledger aggregation, failure streak, revision, experiment."""
-    workspace = await _require_workspace(db, workspace_id, user.entity_id)
+    workspace = await _require_workspace(db, workspace_id, user)
     from packages.core.services.workspace_autonomy import (
         workspace_allows_configured_work,
     )

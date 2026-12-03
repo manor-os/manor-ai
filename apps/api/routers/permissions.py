@@ -13,16 +13,16 @@ permission vocabulary:
 """
 from __future__ import annotations
 
-import secrets
+from datetime import datetime
 from urllib.parse import urlencode
 from typing import Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.deps import get_current_user, require_plan
+from apps.api.deps import get_current_user, request_mfa_authenticated, require_plan
 from packages.core.database import get_db
 from packages.core.models.base import generate_ulid
 from packages.core.models.staff import Staff, StaffRole
@@ -39,6 +39,9 @@ from packages.core.services.auth_service import (
 )
 from packages.core.services.team_invite_service import (
     accept_team_invite_for_user,
+    invite_expires_at,
+    issue_invite_token,
+    load_pending_invite,
     pending_staff_for_token,
 )
 
@@ -311,8 +314,11 @@ class InviteRequest(BaseModel):
 
 class InviteResponse(BaseModel):
     staff_id: str
+    # Shown once: only its SHA-256 digest is stored.
     invite_token: str
     invite_url: str
+    # The link stops working 48 hours after it is issued.
+    expires_at: datetime
     email: str
     role_id: Optional[str]
     status: str  # "invited"
@@ -334,9 +340,11 @@ class AcceptInviteResponse(BaseModel):
 
 
 class InviteInfoResponse(BaseModel):
+    invite_id: str
     email: str
     name: Optional[str] = None
     entity_name: str
+    expires_at: Optional[datetime] = None
 
 
 @router.post("/staff/invite", response_model=InviteResponse, status_code=201)
@@ -382,8 +390,6 @@ async def invite_staff(
         if any(ws_id not in valid_workspace_ids for ws_id in workspace_ids):
             raise HTTPException(404, "Workspace not found")
 
-    token = secrets.token_urlsafe(32)
-
     staff = Staff(
         id=generate_ulid(),
         entity_id=user.entity_id,
@@ -392,8 +398,9 @@ async def invite_staff(
         email=invite_email,
         role_id=req.role_id,
         status="invited",
-        meta={"invite_token": token, "workspace_ids": workspace_ids},
+        meta={"workspace_ids": workspace_ids},
     )
+    token, expires_at = issue_invite_token(staff)
     db.add(staff)
     await db.flush()
 
@@ -412,7 +419,6 @@ async def invite_staff(
         entity_id=user.entity_id,
         user_id=user.id,
         invitee_email=invite_email,
-        invite_url=invite_url,
         email_sent=email_sent,
     )
     invitee_user = await _find_user_by_email(db, invite_email)
@@ -424,15 +430,15 @@ async def invite_staff(
             entity_name=entity_name,
             inviter_name=inviter_name,
             inviter_user_id=user.id,
-            invite_token=token,
+            invite_id=staff.id,
             invitee_email=invite_email,
-            invite_url=invite_url,
         )
 
     return InviteResponse(
         staff_id=staff.id,
         invite_token=token,
         invite_url=invite_url,
+        expires_at=expires_at,
         email=invite_email,
         role_id=req.role_id,
         status=staff.status,
@@ -451,18 +457,21 @@ async def invite_info(
     token: str,
     db: AsyncSession = Depends(get_db),
 ):
-    """Return public, non-sensitive context for the regular login/register flow."""
-    staff = await _find_pending_invite_staff(db, token)
-    if staff is None:
-        raise HTTPException(400, "Invalid or expired invite token.")
+    """Return public, non-sensitive context for the regular login/register flow.
+
+    400 for an unknown token, 410 once the invite has expired.
+    """
+    staff = await load_pending_invite(db, token)
     if not staff.email:
         raise HTTPException(400, "Invite has no email on file; cannot accept.")
 
     entity = await db.get(Entity, staff.entity_id)
     return InviteInfoResponse(
+        invite_id=staff.id,
         email=staff.email,
         name=staff.name,
         entity_name=entity.name if entity and entity.name else "your team",
+        expires_at=invite_expires_at(staff),
     )
 
 
@@ -473,6 +482,7 @@ async def _redeem_staff_invite_for_user(
     user: User,
     name: Optional[str] = None,
     phone: Optional[str] = None,
+    mfa_authenticated: bool = False,
 ) -> AcceptInviteResponse:
     """Link a pending staff invite to an already-created account.
 
@@ -492,6 +502,8 @@ async def _redeem_staff_invite_for_user(
         user.entity_id,
         user.role,
         token_version=user.token_version,
+        # An already signed-in invitee keeps a verified second factor.
+        mfa_authenticated=mfa_authenticated,
     )
 
     return AcceptInviteResponse(
@@ -506,6 +518,7 @@ async def _redeem_staff_invite_for_user(
 @router.post("/auth/accept-invite", response_model=AcceptInviteResponse)
 async def accept_invite(
     req: AcceptInviteRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -516,6 +529,7 @@ async def accept_invite(
         user=user,
         name=req.name,
         phone=req.phone,
+        mfa_authenticated=request_mfa_authenticated(request),
     )
 
 
@@ -542,13 +556,6 @@ def _build_invite_url(token: str, email: str | None = None) -> str:
     if email:
         params["email"] = email
     return f"{app_url}/login?{urlencode(params)}"
-
-
-def _build_invite_path(token: str, email: str | None = None) -> str:
-    params = {"invite_token": token, "next": "/team"}
-    if email:
-        params["email"] = email
-    return f"/login?{urlencode(params)}"
 
 
 async def _find_user_by_email(db: AsyncSession, email: str | None) -> User | None:
@@ -592,13 +599,17 @@ async def _notify_staff_invite_sent(
     entity_id: str,
     user_id: str,
     invitee_email: str,
-    invite_url: str,
     email_sent: bool,
 ) -> None:
+    # The invite link carries the token: it is shown once in the response and
+    # never stored, so this notification only says what happened.
     body = (
         f"Invitation email sent to {invitee_email}."
         if email_sent
-        else f"Invite created for {invitee_email}, but the email was not sent. Copy the invite link and send it manually."
+        else (
+            f"Invite created for {invitee_email}, but the email was not sent. "
+            "Copy the invite link shown when you sent it, or resend the invite from the Team page."
+        )
     )
     try:
         from packages.core.services.notification_service import create_notification
@@ -613,7 +624,6 @@ async def _notify_staff_invite_sent(
             link="/team",
             meta={
                 "invitee_email": invitee_email,
-                "invite_url": invite_url,
                 "email_sent": email_sent,
             },
         )
@@ -633,14 +643,14 @@ async def _notify_staff_invite_received(
     entity_name: str,
     inviter_name: str,
     inviter_user_id: str,
-    invite_token: str,
+    invite_id: str,
     invitee_email: str,
-    invite_url: str,
 ) -> None:
     """Notify an existing Manor account that a company invite is waiting.
 
     This deliberately does not create or activate a company membership. The
-    account is linked only when the invitee accepts the token.
+    account is linked only when the invitee accepts it from their account
+    page. The notification names the invite, never its token.
     """
     try:
         from packages.core.services.notification_service import create_notification
@@ -652,15 +662,14 @@ async def _notify_staff_invite_received(
             "team_invite_received",
             f"Invitation to join {entity_name}",
             body=f"{inviter_name} invited you to join {entity_name}.",
-            link=_build_invite_path(invite_token, invitee_email),
+            link=f"/account?{urlencode({'team_invite_id': invite_id})}",
             meta={
                 "entity_id": entity_id,
                 "entity_name": entity_name,
                 "inviter_name": inviter_name,
                 "inviter_user_id": inviter_user_id,
-                "invite_token": invite_token,
+                "invite_id": invite_id,
                 "invitee_email": invitee_email,
-                "invite_url": invite_url,
             },
         )
     except Exception:

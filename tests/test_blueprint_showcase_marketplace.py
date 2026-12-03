@@ -268,6 +268,35 @@ async def test_showcase_uploads_image_and_video_as_public_copies(
         )
         assert response.status_code == 200, response.text
         assert not any(stored.iterdir())
+
+        # The shared upload gate runs too: a file the malware scanner flags,
+        # or one it could not check, is never stored.
+        from packages.core.services import upload_security
+
+        real_scan = upload_security._clamav_scan
+
+        def scan(stream):
+            if b"EICAR" in stream.read():
+                raise upload_security.UploadSecurityError("Upload rejected by malware scanner")
+
+        monkeypatch.setattr(upload_security, "_clamav_scan", scan)
+        response = await client.post(
+            f"/api/v1/blueprints/{blueprint.id}/showcase-assets",
+            headers=headers,
+            files={"file": ("result.png", b"\x89PNG\r\n\x1a\nEICAR", "image/png")},
+        )
+        assert response.status_code == 400 and "malware" in response.text
+        # Required (as in cloud mode) with no scanner configured.
+        monkeypatch.setattr(upload_security, "_clamav_scan", real_scan)
+        monkeypatch.setattr(upload_security, "_av_required", lambda: True)
+        monkeypatch.delenv("CLAMAV_HOST", raising=False)
+        response = await client.post(
+            f"/api/v1/blueprints/{blueprint.id}/showcase-assets",
+            headers=headers,
+            files={"file": ("result.png", b"\x89PNG\r\n\x1a\nshowcase", "image/png")},
+        )
+        assert response.status_code == 503, response.text
+        assert not any(stored.iterdir())
     finally:
         settings.MANOR_FS_ENABLED = old_enabled
         settings.MANOR_FS_ROOT = old_root
