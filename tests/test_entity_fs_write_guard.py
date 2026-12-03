@@ -830,19 +830,21 @@ async def test_cancelled_entity_lock_attempt_releases_late_acquisition(
 ):
     from packages.core.services import entity_fs
 
-    attempt_started = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    attempt_started = asyncio.Event()
     finish_attempt = threading.Event()
-    lock_released = threading.Event()
+    lock_released = asyncio.Event()
     fake_handle = object()
 
     def delayed_attempt(_entity_root):
-        attempt_started.set()
-        finish_attempt.wait(timeout=1)
+        loop.call_soon_threadsafe(attempt_started.set)
+        finish_attempt.wait()
         return fake_handle
 
     def record_release(handle):
         assert handle is fake_handle
-        lock_released.set()
+        loop.call_soon_threadsafe(lock_released.set)
 
     monkeypatch.setattr(entity_fs, "_try_acquire_entity_mutation_lock", delayed_attempt)
     monkeypatch.setattr(entity_fs, "_release_entity_mutation_lock", record_release)
@@ -852,12 +854,18 @@ async def test_cancelled_entity_lock_attempt_releases_late_acquisition(
             raise AssertionError("a cancelled waiter must not enter")
 
     waiter = asyncio.create_task(wait_for_lock())
-    assert await asyncio.to_thread(attempt_started.wait, 1)
-    waiter.cancel()
-    finish_attempt.set()
-    with pytest.raises(asyncio.CancelledError):
-        await waiter
-    assert await asyncio.to_thread(lock_released.wait, 1)
+    try:
+        await asyncio.wait_for(attempt_started.wait(), timeout=1)
+        waiter.cancel()
+        finish_attempt.set()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        await asyncio.wait_for(lock_released.wait(), timeout=1)
+    finally:
+        finish_attempt.set()
+        if not waiter.done():
+            waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
 
 
 def test_all_filesystem_projection_mutations_use_shared_path_locks():
@@ -2352,19 +2360,21 @@ async def test_cancelled_path_lock_attempt_releases_late_acquisition(
 ):
     from apps.api.routers import filesystem
 
-    attempt_started = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    attempt_started = asyncio.Event()
     finish_attempt = threading.Event()
-    lock_released = threading.Event()
+    lock_released = asyncio.Event()
     fake_handle = object()
 
     def delayed_attempt(_root, _rel_path):
-        attempt_started.set()
-        finish_attempt.wait(timeout=1)
+        loop.call_soon_threadsafe(attempt_started.set)
+        finish_attempt.wait()
         return fake_handle
 
     def record_release(handle):
         assert handle is fake_handle
-        lock_released.set()
+        loop.call_soon_threadsafe(lock_released.set)
 
     monkeypatch.setattr(filesystem, "_try_acquire_path_write_lock", delayed_attempt)
     monkeypatch.setattr(filesystem, "_release_path_write_lock", record_release)
@@ -2373,12 +2383,18 @@ async def test_cancelled_path_lock_attempt_releases_late_acquisition(
         str(tmp_path),
         "site/app.ts",
     ))
-    assert await asyncio.to_thread(attempt_started.wait, 1)
-    waiter.cancel()
-    finish_attempt.set()
-    with pytest.raises(asyncio.CancelledError):
-        await waiter
-    assert await asyncio.to_thread(lock_released.wait, 1)
+    try:
+        await asyncio.wait_for(attempt_started.wait(), timeout=1)
+        waiter.cancel()
+        finish_attempt.set()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        await asyncio.wait_for(lock_released.wait(), timeout=1)
+    finally:
+        finish_attempt.set()
+        if not waiter.done():
+            waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
 
 
 @pytest.mark.asyncio
