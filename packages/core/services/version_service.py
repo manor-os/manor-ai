@@ -356,6 +356,16 @@ async def empty_trash(db: AsyncSession, entity_id: str) -> int:
             document_ids.append(document.id)
     if not document_ids:
         return 0
+    return await purge_documents(db, entity_id, document_ids)
+
+
+async def purge_documents(db: AsyncSession, entity_id: str, document_ids: list[str]) -> int:
+    """Permanently delete these rows and queue their files for removal.
+
+    Commits. A file another remaining Document still points at is kept.
+    """
+    if not document_ids:
+        return 0
 
     # Collect fs_paths before deleting records so we can clean up files
     trashed = await db.execute(
@@ -374,7 +384,9 @@ async def empty_trash(db: AsyncSession, entity_id: str) -> int:
         active_paths = await db.execute(
             select(Document.fs_path).where(
                 Document.entity_id == entity_id,
-                Document.is_trashed.is_(False),
+                # Every remaining row, not only ones with the same string:
+                # historical rows spell one path in several ways.
+                Document.id.not_in(document_ids),
                 Document.fs_path.is_not(None),
             )
         )

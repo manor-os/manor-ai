@@ -16,6 +16,15 @@ WORK_ARTIFACT_ROLES = frozenset({
 })
 
 
+#: Tools whose every output is a step on the way to a result: a loudness pass
+#: over one narration take, a timeline assembled for the next tool, frames
+#: sampled for a QA look. Once a run is over and nothing refers to such a file,
+#: it is removed after a retention period (see ``work_artifact_cleanup``).
+DISPOSABLE_WORK_TOOLS = frozenset({
+    "build_narration_timeline", "normalize_audio_loudness", "render_frame_samples",
+})
+
+
 def is_work_artifact(metadata: Any) -> bool:
     """Whether a Document's recorded artifact role marks it as a work file."""
     artifact = metadata.get("artifact") if isinstance(metadata, dict) else None
