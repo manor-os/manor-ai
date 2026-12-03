@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef } from "react";
 import { useNavigate, useSearchParams, Link } from "react-router-dom";
-import { api } from "../lib/api";
+import { api, isTwoFactorChallenge, type TwoFactorChallenge } from "../lib/api";
 import { navigateAfterAuth, safeAuthRedirect } from "../lib/authNavigation";
 import { useAuthStore } from "../stores/auth";
 import LoadingSpinner from "../components/ui/LoadingSpinner";
@@ -29,6 +29,19 @@ export default function OAuthCallback() {
   const publicChatTokenRef = useRef<string | null>(null);
   const rememberMeRef = useRef(false);
 
+  // The account has 2FA: Google proved the first factor only. The sign-in page
+  // asks for the code and completes this challenge, then continues to `next`.
+  const continueWithTwoFactor = (challenge: TwoFactorChallenge) => {
+    sessionStorage.removeItem("oauth_public_chat_token");
+    sessionStorage.removeItem("oauth_remember_me");
+    if (!challenge.mfa_token) {
+      setError(t("page.login.invalid_2fa_code"));
+      return;
+    }
+    useAuthStore.setState({ pending2fa: { mfaToken: challenge.mfa_token, rememberMe: rememberMeRef.current, purpose: challenge.purpose } });
+    navigate(`/login?next=${encodeURIComponent(consumeOAuthNext())}`, { replace: true });
+  };
+
   useEffect(() => {
     const code = searchParams.get("code");
     const state = searchParams.get("state");
@@ -37,12 +50,13 @@ export default function OAuthCallback() {
       return;
     }
 
+    // Fail closed: only the state this tab started with is accepted, and only once.
     const savedState = sessionStorage.getItem("oauth_state");
-    if (savedState && state !== savedState) {
+    sessionStorage.removeItem("oauth_state");
+    if (!savedState || !state || state !== savedState) {
       setError(t("page.oauth_callback.oauth_state_mismatch_possible_csrf_attack_please"));
       return;
     }
-    sessionStorage.removeItem("oauth_state");
 
     const savedInvite = sessionStorage.getItem("oauth_invitation_code") || undefined;
     sessionStorage.removeItem("oauth_invitation_code");
@@ -60,20 +74,23 @@ export default function OAuthCallback() {
       .oauthGoogle({
         code,
         redirectUri,
+        state,
         invitationCode: savedInvite,
         teamInviteToken: savedTeamInvite,
         chatInviteToken: savedChatInvite,
         publicChatToken: publicChatTokenRef.current || undefined,
         rememberMe: rememberMeRef.current,
       })
-      .then((res) => {
+      .then(async (res) => {
+        if (isTwoFactorChallenge(res)) {
+          continueWithTwoFactor(res);
+          return;
+        }
         localStorage.removeItem("manor_session_signed_out");
-      localStorage.setItem("manor_token", res.access_token);
+        localStorage.setItem("manor_token", res.access_token);
         sessionStorage.removeItem("oauth_public_chat_token");
         sessionStorage.removeItem("oauth_remember_me");
-        return checkAuth();
-      })
-      .then(() => {
+        await checkAuth();
         navigateAfterAuth(consumeOAuthNext(), navigate);
       })
       .catch((err: any) => {
@@ -115,6 +132,10 @@ export default function OAuthCallback() {
         publicChatToken: publicChatTokenRef.current || undefined,
         rememberMe: rememberMeRef.current,
       });
+      if (isTwoFactorChallenge(res)) {
+        continueWithTwoFactor(res);
+        return;
+      }
       localStorage.removeItem("manor_session_signed_out");
       localStorage.setItem("manor_token", res.access_token);
       sessionStorage.removeItem("oauth_public_chat_token");

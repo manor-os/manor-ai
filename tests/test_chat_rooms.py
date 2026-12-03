@@ -186,6 +186,7 @@ async def test_group_reply_and_other_sender_reactions_are_scoped(client: AsyncCl
     assert reply_view["sender_user_avatar_url"] == guest_avatar
     assert original_view["reactions"] == [{"emoji": "👍", "count": 1, "reacted_by_me": True}]
     assert reply_view["reply_to"] == {
+        "sender_user_id": owner["id"],
         "id": target_id, "sender_name": owner.get("display_name") or owner["email"], "content": "First message",
     }
     assert (await client.delete(f"{reaction_url}/%F0%9F%91%8D", headers=guest_headers)).status_code == 204
@@ -197,6 +198,72 @@ async def test_group_reply_and_other_sender_reactions_are_scoped(client: AsyncCl
         ]
         assert (await client.delete(f"{reaction_url}/{emoji}", headers=guest_headers)).status_code == 204
     assert (await db_session.execute(select(ChatRoomMessageReaction))).scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_account_purge_erases_authored_room_content_but_keeps_peer_reply_and_file(client, db_session, monkeypatch):
+    from hashlib import sha256
+
+    from packages.core.models.chat_room import ChatRoomFileChunk
+    from packages.core.services import user_lifecycle as lifecycle
+
+    peer_headers, peer = await _register(client, "purge_room_peer")
+    author_headers, author = await _register(client, "purge_room_author")
+    room = ChatRoom(id=generate_ulid(), kind="group", title="Shared room", owner_user_id=peer["id"])
+    db_session.add(room)
+    await db_session.flush()
+    for user, role in ((peer, "owner"), (author, "member")):
+        db_session.add(ChatRoomMember(room_id=room.id, user_id=user["id"], role=role,
+                                      visible_from=datetime.now(timezone.utc) - timedelta(minutes=1)))
+    await db_session.commit()
+    base = f"/api/v1/chat/rooms/{room.id}"
+    original = (await client.post(f"{base}/messages", headers=author_headers,
+                                  json={"content": "private purge marker"})).json()["id"]
+    reply = (await client.post(f"{base}/messages", headers=peer_headers,
+                               json={"content": "peer reply", "reply_to_message_id": original})).json()["id"]
+    removed_file, kept_file = generate_ulid(), generate_ulid()
+    db_session.add_all([
+        ChatRoomFile(id=removed_file, message_id=original, name="original.txt", mime_type="text/plain",
+                     size=5, chunk_count=1, content_sha256=sha256(b"owned").hexdigest()),
+        ChatRoomFile(id=kept_file, message_id=reply, name="peer.txt", mime_type="text/plain",
+                     size=4, content=b"peer"),
+    ])
+    await db_session.flush()
+    db_session.add(ChatRoomFileChunk(file_id=removed_file, chunk_index=0, content=b"owned"))
+    run = ChatRoomAgentRun(room_id=room.id, source_message_id=original, binding_id=generate_ulid(),
+                           agent_name="Test agent", audience_fingerprint="test", status="waiting_approval",
+                           checkpoint={"pending_reply": "private purge marker"})
+    peer_run = ChatRoomAgentRun(room_id=room.id, source_message_id=reply, binding_id=generate_ulid(),
+                                agent_name="Test agent", audience_fingerprint="test", status="waiting_approval",
+                                checkpoint={"messages": [{"role": "user", "content": "private purge marker"}]})
+    db_session.add_all([run, peer_run])
+    await db_session.commit()
+
+    assert (await client.delete("/api/v1/auth/me/including-owned-knowledge", headers=author_headers)).status_code == 200
+    assert not await lifecycle.purge_user(db_session, author["id"])
+    await db_session.rollback()  # release the worker's candidate lock
+    search = f"{base}/messages?q=private"
+    assert [item["id"] for item in (await client.get(search, headers=peer_headers)).json()] == [original]
+    assert (await client.get(f"{base}/files/{removed_file}", headers=peer_headers)).content == b"owned"
+    monkeypatch.setattr(lifecycle, "USER_PURGE_GRACE_DAYS", 0)
+    assert await lifecycle.purge_user(db_session, author["id"])
+    await db_session.commit()
+
+    history = {item["id"]: item for item in (await client.get(f"{base}/messages", headers=peer_headers)).json()}
+    assert history[original]["deleted_at"] and history[original]["content"] == ""
+    assert history[reply]["content"] == "peer reply" and history[reply]["reply_to"]["content"] == "Message removed"
+    assert (await client.post(f"{base}/message-retractions", headers=peer_headers,
+                              json={"message_ids": [original, reply]})).json() == {"message_ids": [original]}
+    assert (await client.get(search, headers=peer_headers)).json() == []
+    assert [item["id"] for item in (await client.get(f"{base}/files", headers=peer_headers)).json()] == [kept_file]
+    assert (await client.get(f"{base}/files/{removed_file}", headers=peer_headers)).status_code == 404
+    assert (await client.get(f"{base}/files/{kept_file}", headers=peer_headers)).content == b"peer"
+    assert await db_session.scalar(select(ChatRoomMessage.content).where(ChatRoomMessage.id == original)) == ""
+    assert not await db_session.get(ChatRoomFileChunk, (removed_file, 0))
+    await db_session.refresh(run)
+    assert run.status == "interrupted" and run.checkpoint is None
+    await db_session.refresh(peer_run)
+    assert peer_run.status == "interrupted" and peer_run.checkpoint is None
 
 
 @pytest.mark.asyncio
@@ -2523,11 +2590,15 @@ async def test_group_agent_turn_distinguishes_same_named_speakers(client: AsyncC
     assert accepted.status_code == 200, accepted.text
 
     messages_url = f"/api/v1/chat/rooms/{room_id}/messages"
+    ordinary = (await client.post(messages_url, headers=guest_headers, json={"content": "human-only note"})).json()
     for headers, content in ((owner_headers, "I prefer A"), (guest_headers, "I prefer B")):
-        sent = await client.post(messages_url, headers=headers, json={"content": content})
+        sent = await client.post(messages_url, headers=headers, json={
+            "content": content, "mentioned_agent_binding_ids": [binding_id],
+        })
         assert sent.status_code == 201, sent.text
     owner_question = await client.post(messages_url, headers=owner_headers, json={
         "content": "@Manor AI which option did I prefer?",
+        "reply_to_message_id": ordinary["id"],
         "mentioned_agent_binding_ids": [binding_id],
     })
     guest_question = await client.post(messages_url, headers=guest_headers, json={
@@ -2544,6 +2615,7 @@ async def test_group_agent_turn_distinguishes_same_named_speakers(client: AsyncC
         turns[run.source_message_id] = turn
 
     owner_turn = turns[owner_question.json()["id"]]
+    assert owner_turn.replied_message is None
     guest_turn = turns[guest_question.json()["id"]]
     owner_history = [json.loads(entry["content"]) for entry in owner_turn.history]
     guest_history = [json.loads(entry["content"]) for entry in guest_turn.history]
@@ -2581,6 +2653,7 @@ async def test_group_agent_history_budget_keeps_the_newest_messages(client: Asyn
     for index in range(6):
         sent = await client.post(messages_url, headers=owner_headers, json={
             "content": f"message {index} " + "x" * 200,
+            "mentioned_agent_binding_ids": [binding_id],
         })
         assert sent.status_code == 201, sent.text
     question = await client.post(messages_url, headers=owner_headers, json={
@@ -2588,7 +2661,9 @@ async def test_group_agent_history_budget_keeps_the_newest_messages(client: Asyn
         "mentioned_agent_binding_ids": [binding_id],
     })
     assert question.status_code == 201, question.text
-    run = (await db_session.execute(select(ChatRoomAgentRun))).scalar_one()
+    run = (await db_session.execute(select(ChatRoomAgentRun).where(
+        ChatRoomAgentRun.source_message_id == question.json()["id"],
+    ))).scalar_one()
     # Room for roughly three of the six messages.
     one_message = len((await room_agent_runtime._admit_run(db_session, run))[0].history[0]["content"])
     monkeypatch.setattr(room_agent_runtime, "_MAX_HISTORY_CHARS", one_message * 3 + 10)
@@ -3627,11 +3702,14 @@ async def test_group_agent_reads_its_previous_tool_output_and_forgets_retracted_
     room_id, binding_id = created.json()["id"], created.json()["agents"][0]["id"]
 
     first = await _mention_and_run(client, db_session, owner_headers, room_id, binding_id, "find an RV park")
+    assert (await client.post(f"/api/v1/chat/rooms/{room_id}/messages", headers=owner_headers,
+                              json={"content": "human-only transcript marker"})).status_code == 201
     await _mention_and_run(client, db_session, owner_headers, room_id, binding_id, "does it allow pets?")
 
     # The follow-up sees the earlier tool output, not just the published reply.
     assert ROOM_OUTPUT in seen[1]["initial_messages"] and ROOM_CALL in seen[1]["initial_messages"]
     assert "find an RV park" in json.dumps(seen[1]["initial_messages"], ensure_ascii=False)
+    assert "human-only transcript marker" not in json.dumps(seen[1]["initial_messages"])
 
     retracted = await client.delete(f"/api/v1/chat/rooms/{room_id}/messages/{first}", headers=owner_headers)
     assert retracted.status_code == 204, retracted.text

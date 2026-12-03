@@ -1159,6 +1159,7 @@ async def get_messages(
     reply_by_id = {
         target.id: {
             "id": target.id,
+            "sender_user_id": target.sender_user_id,
             "sender_name": target.sender_agent_name or ((sender.display_name or sender.email) if sender else "Deleted user"),
             "content": target.content[:160] if target.deleted_at is None else "Message removed",
         }
@@ -1491,6 +1492,7 @@ async def post_message(
     message = ChatRoomMessage(
         id=generate_ulid(), room_id=room_id, sender_user_id=user.id,
         content=content, mentioned_user_ids=mentioned,
+        ai_context_allowed=bool(body.mentioned_agent_binding_ids),
         reply_to_message_id=body.reply_to_message_id, created_at=now,
     )
     db.add(message)
@@ -1620,6 +1622,7 @@ async def _create_room_file_message(
     message = ChatRoomMessage(
         id=generate_ulid(), room_id=room_id, sender_user_id=user_id,
         content=content.strip(), mentioned_user_ids=mentioned,
+        ai_context_allowed=bool(mentioned_agent_binding_ids),
         reply_to_message_id=reply_to_message_id, created_at=now,
     )
     attachment = ChatRoomFile(

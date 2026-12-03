@@ -72,6 +72,34 @@ def _plain_text(message) -> str:
 
 
 @pytest.mark.asyncio
+async def test_room_report_respects_membership_history_and_retraction(client, db_session, sent_emails):
+    from datetime import datetime, timedelta, timezone
+    from packages.core.models.chat_room import ChatRoom, ChatRoomMember, ChatRoomMessage
+
+    headers, me = await _signed_in(client, "room_reporter")
+    other, author = await _signed_in(client, "room_author")
+    room = ChatRoom(id=generate_ulid(), kind="group", title="Private", owner_user_id=author["id"],
+                    created_by_user_id=author["id"], status="active")
+    db_session.add(room)
+    await db_session.flush()
+    now = datetime.now(timezone.utc)
+    db_session.add(ChatRoomMember(id=generate_ulid(), room_id=room.id, user_id=me["id"],
+                                  role="member", status="active", visible_from=now))
+    visible, prior, removed = (generate_ulid() for _ in range(3))
+    for mid, created, deleted in ((visible, now, None), (prior, now-timedelta(days=1), None), (removed, now, now)):
+        db_session.add(ChatRoomMessage(id=mid, room_id=room.id, sender_user_id=author["id"],
+                                       content="Report this", created_at=created, deleted_at=deleted))
+    await db_session.commit()
+    for actor, mid, expected in ((headers, prior, 404), (headers, removed, 404), (other, visible, 404),
+                                 (headers, visible, 201)):
+        res = await client.post("/api/v1/content-reports", headers=actor,
+                                json={"room_id": room.id, "message_id": mid, "reason": "spam"})
+        assert res.status_code == expected, res.text
+    [report] = sent_emails
+    assert f"Room id: {room.id}" in _plain_text(report)
+
+
+@pytest.mark.asyncio
 async def test_report_is_emailed_to_support_and_acknowledged(client: AsyncClient, db_session, sent_emails):
     headers, me = await _signed_in(client, "report_author")
     message_id = await _seed_workspace_message(client, db_session, headers, me, content="x" * 600)

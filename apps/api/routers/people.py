@@ -53,7 +53,7 @@ from packages.core.services.people_service import (
     list_staff, get_staff_member, create_staff_member, update_staff_member, delete_staff_member,
 )
 from packages.core.services.knowledge_ownership import (
-    transfer_departed_user_knowledge_to_entity,
+    transfer_user_knowledge_to_entity,
 )
 from apps.api.deps import get_current_user, request_mfa_authenticated
 
@@ -1310,7 +1310,7 @@ async def transfer_departed_staff_knowledge(
     ):
         raise HTTPException(409, "Knowledge can only be transferred after the staff member leaves")
 
-    result = await transfer_departed_user_knowledge_to_entity(
+    result = await transfer_user_knowledge_to_entity(
         db,
         entity_id=user.entity_id,
         departing_user_id=staff.user_id,

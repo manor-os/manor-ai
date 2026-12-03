@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select
+from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
@@ -45,12 +46,17 @@ from packages.core.services.auth_service import (
     validate_password_strength,
 )
 from packages.core.services.totp_service import (
+    TwoFactorUnavailableError,
+    consume_mfa_challenge,
+    create_mfa_challenge,
     disable_2fa,
+    load_mfa_challenge,
+    record_mfa_challenge_failure,
     setup_2fa,
-    verify_2fa_login,
     verify_and_enable_2fa,
+    verify_user_second_factor,
 )
-from apps.api.deps import get_current_user, require_plan, security
+from apps.api.deps import get_current_user, request_from_mcp_client, require_plan, security
 from packages.core.services import browser_session
 from packages.core.i18n import SUPPORTED_LOCALES, get_locale
 from packages.core.permissions import (
@@ -512,6 +518,13 @@ async def verify_email_endpoint(
     if not user:
         raise HTTPException(400, "User not found")
 
+    if user.totp_enabled:
+        # The email code proved the address; the session still needs the second factor.
+        await db.commit()
+        return await _mfa_challenge_response(
+            user, remember=req.remember_me, source="auth.verify_email",
+        )
+
     mark_user_login(user, source="auth.verify_email")
     await browser_session.issue_session(db, request, response, user, remember=req.remember_me)
     # Activation must be durable and visible before issuing a token or sending welcome.
@@ -704,7 +717,7 @@ async def login(req: LoginRequest, request: Request, response: Response, db: Asy
     if user.totp_enabled:
         if not req.totp_code:
             return {"requires_2fa": True, "user_id": user.id}
-        if not await verify_2fa_login(db, user.id, req.totp_code):
+        if not await _second_factor_ok(db, user, req.totp_code):
             await record_login_failure(login_id, resolved_client_ip)
             raise HTTPException(401, "Invalid 2FA code")
 
@@ -871,14 +884,19 @@ async def renew_session(
 @router.post("/mfa/step-up", response_model=TokenResponse)
 async def mfa_step_up(
     req: MfaStepUpRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Verify TOTP for the current session and mint an MFA-bound token."""
     if not user.totp_enabled:
         raise HTTPException(403, "TOTP is not enabled for this account")
-    if not await verify_2fa_login(db, user.id, req.totp_code):
+    resolved_client_ip = client_ip(request)
+    await _require_second_factor_budget(user, resolved_client_ip)
+    if not await _second_factor_ok(db, user, req.totp_code):
+        await record_login_failure(user.email, resolved_client_ip)
         raise HTTPException(401, "Invalid 2FA code")
+    await db.commit()
     token = create_access_token(
         user.id,
         user.entity_id,
@@ -924,6 +942,7 @@ async def me(
 @router.post("/entities/switch", response_model=TokenResponse)
 async def switch_entity(
     req: SwitchEntityRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -936,11 +955,14 @@ async def switch_entity(
     if membership.role == COLLABORATOR_ROLE:
         raise HTTPException(403, COLLABORATOR_NOT_SWITCHABLE)
     await activate_user_membership(db, user=user, membership=membership)
+    # A verified second factor survives a company switch, as it does /renew.
+    claims = getattr(request.state, "auth_claims", {}) or {}
     token = create_access_token(
         user.id,
         membership.entity_id,
         membership.role,
         token_version=user.token_version,
+        mfa_authenticated="mfa" in {str(method).strip().lower() for method in claims.get("amr", [])},
     )
     return TokenResponse(
         access_token=token,
@@ -3061,7 +3083,140 @@ class TwoFactorCodeRequest(BaseModel):
     code: str
 
 
+class TwoFactorLoginRequest(BaseModel):
+    """Completes a sign-in that answered ``requires_2fa`` with an ``mfa_token``."""
+
+    mfa_token: str = Field(min_length=1, max_length=256)
+    code: str = Field(min_length=1, max_length=64)
+
+
+# -- 2FA helpers --
+#
+# Password sign-in answers ``{"requires_2fa": true, "user_id"}`` and is
+# completed by resubmitting the password with ``totp_code``. Sign-in methods
+# whose first factor cannot be resubmitted (Google, Apple, SAML, email
+# verification) answer the same shape plus ``mfa_token`` and are completed by
+# ``POST /2fa/login``. Either way the token carries ``amr=["mfa"]`` only after
+# a valid second factor.
+
+_TWO_FACTOR_UNAVAILABLE = "Two-factor verification is temporarily unavailable. Please try again."
+_TWO_FACTOR_EXPIRED = "Two-factor sign-in expired. Please sign in again."
+
+
+def _two_factor_unavailable() -> HTTPException:
+    return HTTPException(503, _TWO_FACTOR_UNAVAILABLE, headers={"Retry-After": "5"})
+
+
+async def _second_factor_ok(db: AsyncSession, user: User, code: str) -> bool:
+    try:
+        return await verify_user_second_factor(db, user, code)
+    except TwoFactorUnavailableError:
+        raise _two_factor_unavailable() from None
+
+
+async def _require_second_factor_budget(user: User, resolved_client_ip: str | None) -> None:
+    """Second-factor guesses spend the account's sign-in failure budget."""
+    decision = await check_login_allowed(user.email, resolved_client_ip)
+    if not decision.allowed:
+        raise HTTPException(
+            429,
+            "Too many login attempts. Try again later.",
+            headers={"Retry-After": str(decision.retry_after)},
+        )
+
+
+async def _mfa_challenge_response(
+    user: User,
+    *,
+    remember: bool,
+    source: str,
+    entity_id: str | None = None,
+    role: str | None = None,
+    google_continuation: str | None = None,
+) -> dict:
+    """The ``requires_2fa`` answer for a sign-in whose first factor is spent."""
+    try:
+        token = await create_mfa_challenge(
+            user, remember=remember, source=source, entity_id=entity_id, role=role,
+            google_continuation=google_continuation,
+        )
+    except TwoFactorUnavailableError:
+        raise _two_factor_unavailable() from None
+    return {"requires_2fa": True, "user_id": user.id, "mfa_token": token}
+
+
 # -- 2FA Endpoints --
+
+@router.post("/2fa/login", response_model=TokenResponse)
+async def complete_two_factor_login(
+    req: TwoFactorLoginRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Exchange an ``mfa_token`` and a TOTP or backup code for a session."""
+    try:
+        challenge = await load_mfa_challenge(req.mfa_token)
+    except TwoFactorUnavailableError:
+        raise _two_factor_unavailable() from None
+    if challenge is None:
+        raise HTTPException(401, _TWO_FACTOR_EXPIRED)
+
+    user = await db.scalar(select(User).where(User.id == challenge.user_id).with_for_update())
+    if (
+        user is None
+        or user.deleted_at is not None
+        or user.status != "active"
+        or not user.totp_enabled
+        or int(user.token_version or 0) != challenge.token_version
+    ):
+        try:
+            await consume_mfa_challenge(challenge)
+        except TwoFactorUnavailableError:
+            pass
+        raise HTTPException(401, _TWO_FACTOR_EXPIRED)
+
+    resolved_client_ip = client_ip(request)
+    await _require_second_factor_budget(user, resolved_client_ip)
+    if not await _second_factor_ok(db, user, req.code):
+        await record_mfa_challenge_failure(challenge)
+        await record_login_failure(user.email, resolved_client_ip)
+        raise HTTPException(401, "Invalid 2FA code")
+    try:
+        consumed = await consume_mfa_challenge(challenge)
+    except TwoFactorUnavailableError:
+        raise _two_factor_unavailable() from None
+    if not consumed:
+        raise HTTPException(401, _TWO_FACTOR_EXPIRED)
+
+    if challenge.google_continuation:
+        await _complete_google_binding(db, user, challenge.google_continuation)
+
+    entity_id, role = user.entity_id, user.role
+    if challenge.entity_id != user.entity_id:
+        # SAML signs in to the company whose IdP asserted the identity.
+        membership = await get_user_membership(db, user=user, entity_id=challenge.entity_id)
+        if membership is None:
+            raise HTTPException(401, _TWO_FACTOR_EXPIRED)
+        entity_id, role = membership.entity_id, membership.role
+
+    await clear_login_failures(user.email)
+    mark_user_login(user, source=challenge.source)
+    if entity_id == user.entity_id:
+        await browser_session.issue_session(
+            db, request, response, user, remember=challenge.remember, mfa_authenticated=True,
+        )
+    await db.commit()
+    token = create_access_token(
+        user.id,
+        entity_id,
+        role,
+        remember=challenge.remember,
+        token_version=user.token_version,
+        mfa_authenticated=True,
+    )
+    return TokenResponse(access_token=token, user_id=user.id, entity_id=entity_id, role=role)
+
 
 @router.post("/2fa/setup")
 async def setup_2fa_endpoint(
@@ -3069,7 +3224,10 @@ async def setup_2fa_endpoint(
     db: AsyncSession = Depends(get_db),
 ):
     """Begin 2FA setup: generate secret and return QR URI."""
-    result = await setup_2fa(db, user.id)
+    try:
+        result = await setup_2fa(db, user.id)
+    except TwoFactorUnavailableError:
+        raise _two_factor_unavailable() from None
     if "error" in result:
         raise HTTPException(400, result["error"])
     return result
@@ -3082,7 +3240,10 @@ async def verify_2fa_endpoint(
     db: AsyncSession = Depends(get_db),
 ):
     """Verify TOTP, enable 2FA, and upgrade the current session to MFA."""
-    result = await verify_and_enable_2fa(db, user.id, req.code)
+    try:
+        result = await verify_and_enable_2fa(db, user.id, req.code)
+    except TwoFactorUnavailableError:
+        raise _two_factor_unavailable() from None
     if "error" in result:
         raise HTTPException(400, result["error"])
     token = create_access_token(
@@ -3105,12 +3266,21 @@ async def verify_2fa_endpoint(
 @router.post("/2fa/disable")
 async def disable_2fa_endpoint(
     req: TwoFactorCodeRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Disable 2FA after verifying current code."""
-    ok = await disable_2fa(db, user.id, req.code)
+    resolved_client_ip = client_ip(request)
+    if user.totp_enabled:
+        await _require_second_factor_budget(user, resolved_client_ip)
+    try:
+        ok = await disable_2fa(db, user.id, req.code)
+    except TwoFactorUnavailableError:
+        raise _two_factor_unavailable() from None
     if not ok:
+        if user.totp_enabled:
+            await record_login_failure(user.email, resolved_client_ip)
         raise HTTPException(400, "Invalid code or 2FA not enabled")
     return {"disabled": True}
 
@@ -3159,7 +3329,10 @@ async def get_locales():
 
 class OAuthGoogleRequest(BaseModel):
     code: str | None = None        # Google auth code (first call)
-    redirect_uri: str
+    # Required with ``code``: an allowlisted redirect URI and the ``state``
+    # issued by /oauth/google/start to this browser.
+    redirect_uri: str | None = None
+    state: str | None = None
     invitation_code: str | None = None
     team_invite_token: str | None = None
     chat_invite_token: str | None = None
@@ -3186,6 +3359,194 @@ async def oauth_google_config(db: AsyncSession = Depends(get_db)):
     return OAuthGoogleConfigResponse(enabled=True, client_id=cfg.client_id)
 
 
+# Google sign-in CSRF and redirect protection.
+#
+# /oauth/google/start validates the redirect URI against the deployment's
+# allowlist and returns a random ``state``. The browser also receives an
+# HttpOnly cookie holding an HMAC over (issued-at, state, redirect URI), so the
+# code exchange accepts only the state issued to that browser, for that
+# redirect URI, within ten minutes. The web client additionally keeps the state
+# in sessionStorage and refuses a callback whose state is missing or different.
+
+GOOGLE_OAUTH_STATE_COOKIE = "manor_google_oauth_state"
+GOOGLE_OAUTH_STATE_COOKIE_PATH = "/api/v1/auth/oauth/google"
+GOOGLE_OAUTH_STATE_TTL_SECONDS = 600
+GOOGLE_SIGN_IN_SCOPES = "openid email profile"
+# The native app signs in with an id_token; this placeholder is never forwarded to Google.
+GOOGLE_NATIVE_REDIRECT_URIS = frozenset({"manor://oauth"})
+
+
+def google_web_redirect_uris() -> frozenset[str]:
+    """Redirect URIs this deployment forwards to Google: {APP_URL}/oauth/callback plus configured extras."""
+    settings = get_settings()
+    base = (settings.APP_URL or settings.PUBLIC_BASE_URL or "").strip().rstrip("/")
+    uris = {f"{base}/oauth/callback"} if base else set()
+    uris.update(
+        uri.strip() for uri in (settings.GOOGLE_OAUTH_REDIRECT_URIS or "").split(",") if uri.strip()
+    )
+    return frozenset(uris)
+
+
+def _require_google_redirect_uri(redirect_uri: str | None, *, native: bool = False) -> str:
+    allowed = google_web_redirect_uris() | (GOOGLE_NATIVE_REDIRECT_URIS if native else frozenset())
+    if not redirect_uri or redirect_uri not in allowed:
+        raise HTTPException(400, "Invalid redirect_uri")
+    return redirect_uri
+
+
+def _google_state_mac(issued_at: int, state: str, redirect_uri: str) -> str:
+    message = f"google-oauth-state:v1:{issued_at}:{state}:{redirect_uri}"
+    return hmac.new(
+        get_settings().JWT_SECRET_KEY.encode(), message.encode(), hashlib.sha256,
+    ).hexdigest()
+
+
+def _google_state_cookie_secure(request: Request) -> bool:
+    # Same transport rule as the persistent-login cookie.
+    from urllib.parse import urlsplit
+
+    origin = urlsplit(request.headers.get("origin") or str(request.base_url))
+    cloud_tls_required = (
+        get_settings().DEPLOYMENT_MODE.strip().lower() == "cloud"
+    )
+    return cloud_tls_required or origin.scheme == "https"
+
+
+def _clear_google_state_cookie(response: Response) -> None:
+    response.delete_cookie(
+        GOOGLE_OAUTH_STATE_COOKIE, path=GOOGLE_OAUTH_STATE_COOKIE_PATH, httponly=True, samesite="lax",
+    )
+
+
+def _google_state_rejection() -> HTTPException:
+    cleared = Response()
+    _clear_google_state_cookie(cleared)
+    return HTTPException(
+        400, "Invalid or expired OAuth state. Please sign in with Google again.",
+        headers={"set-cookie": cleared.headers["set-cookie"]},
+    )
+
+
+def _verify_google_state(request: Request, state: str | None, redirect_uri: str) -> None:
+    """Accept only the state this browser was issued for this redirect URI."""
+    cookie = request.cookies.get(GOOGLE_OAUTH_STATE_COOKIE, "")
+    issued_raw, separator, mac = cookie.partition(".")
+    if not state or not separator or not issued_raw.isdigit() or len(state) > 256:
+        raise _google_state_rejection()
+    issued_at = int(issued_raw)
+    age = time.time() - issued_at
+    if age < -60 or age > GOOGLE_OAUTH_STATE_TTL_SECONDS:
+        raise _google_state_rejection()
+    if not hmac.compare_digest(mac, _google_state_mac(issued_at, state, redirect_uri)):
+        raise _google_state_rejection()
+
+
+class OAuthGoogleStartRequest(BaseModel):
+    redirect_uri: str = Field(min_length=1, max_length=2048)
+
+
+class OAuthGoogleStartResponse(BaseModel):
+    state: str
+    client_id: str
+    redirect_uri: str
+    authorization_url: str
+
+
+@router.post("/oauth/google/start", response_model=OAuthGoogleStartResponse)
+async def oauth_google_start(
+    req: OAuthGoogleStartRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Begin Google sign-in: validate the redirect URI and bind a fresh state to this browser."""
+    import secrets
+    from urllib.parse import urlencode
+
+    from packages.core.services.oauth_provider_config import resolve_oauth_config
+
+    redirect_uri = _require_google_redirect_uri(req.redirect_uri)
+    cfg = await resolve_oauth_config(db, "gmail")
+    if not cfg or not (cfg.client_id or "").strip():
+        raise HTTPException(503, "Google sign-in is not configured")
+
+    state = secrets.token_urlsafe(32)
+    issued_at = int(time.time())
+    response.set_cookie(
+        GOOGLE_OAUTH_STATE_COOKIE,
+        f"{issued_at}.{_google_state_mac(issued_at, state, redirect_uri)}",
+        max_age=GOOGLE_OAUTH_STATE_TTL_SECONDS,
+        path=GOOGLE_OAUTH_STATE_COOKIE_PATH,
+        httponly=True,
+        secure=_google_state_cookie_secure(request),
+        # The exchange is a same-origin POST from the callback page; Lax never
+        # sends this cookie on a cross-site POST.
+        samesite="lax",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    authorize_url = (cfg.authorize_url or "https://accounts.google.com/o/oauth2/v2/auth").strip()
+    query = urlencode({
+        "client_id": cfg.client_id.strip(),
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": GOOGLE_SIGN_IN_SCOPES,
+        "claims": '{"id_token":{"amr":{"essential":true}}}',
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+    })
+    return OAuthGoogleStartResponse(
+        state=state,
+        client_id=cfg.client_id.strip(),
+        redirect_uri=redirect_uri,
+        authorization_url=f"{authorize_url}?{query}",
+    )
+
+
+def _google_link(subject: str):
+    return select(OAuthAccount).where(
+        OAuthAccount.provider == "google", OAuthAccount.provider_user_id == subject,
+    )
+
+
+async def _google_binding_candidate(db: AsyncSession, email: str) -> User | None:
+    matches = await db.execute(
+        select(User).where(func.lower(User.email) == email.lower()).limit(2).with_for_update()
+    )
+    try:
+        return matches.scalar_one_or_none()
+    except MultipleResultsFound:
+        raise HTTPException(409, "Cannot link this Google account automatically. Contact support.") from None
+
+
+async def _complete_google_binding(db: AsyncSession, user: User, sealed: str) -> None:
+    from packages.core.credentials import get_credential_service
+    from packages.core.services.team_invite_service import accept_team_invite_with_oauth
+
+    data = get_credential_service().open_google_continuation(user.id, sealed)
+    args = data["account"]
+    link = await db.scalar(_google_link(args["provider_user_id"]).with_for_update())
+    if (
+        (link.id if link else None) != data["link_id"]
+        or (link is not None and link.user_id != user.id)
+        or (link is None and await _google_binding_candidate(db, args["email"]) is not user)
+    ):
+        raise HTTPException(401, _TWO_FACTOR_EXPIRED)
+    if data["team_invite"]:
+        result = await accept_team_invite_with_oauth(db, token=data["team_invite"], **args)
+        resolved = result.user
+        mark_email_verified(resolved, args["email"])
+    else:
+        if link is None:
+            # Provisioning matches the stored email spelling exactly.
+            args["email"] = user.email
+        resolved, _ = await get_or_create_oauth_user(db, email_verified=data["email_verified"], **args)
+    if resolved.id != user.id:
+        raise HTTPException(401, _TWO_FACTOR_EXPIRED)
+    link = await db.scalar(_google_link(args["provider_user_id"]))
+    link.mfa_confirmed_subject = args["provider_user_id"]
+
+
 @router.post("/oauth/google")
 async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
     """Exchange Google auth code for JWT. Creates or links user account.
@@ -3196,6 +3557,11 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
       2. Retry with `oauth_session` + `invitation_code` → creates user.
 
     Google already verifies the email, so OAuth users skip email verification.
+
+    The `code` step requires an allowlisted `redirect_uri` and the `state`
+    /oauth/google/start bound to this browser (400 otherwise). An account
+    with 2FA requires a Manor challenge on first binding and whenever Google
+    does not attest MFA for a previously confirmed subject.
     """
     import json
     import hashlib
@@ -3207,6 +3573,17 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
     cfg = await resolve_oauth_config(db, "gmail")
     if not cfg:
         raise HTTPException(500, "Google OAuth not configured")
+
+    native_id_token = getattr(req, "id_token", None)  # Cloud-only field
+    if req.oauth_session or native_id_token:
+        # Nothing is forwarded to Google on these paths; still refuse a foreign URI.
+        if req.redirect_uri is not None:
+            _require_google_redirect_uri(req.redirect_uri, native=bool(native_id_token))
+    else:
+        redirect_uri = _require_google_redirect_uri(req.redirect_uri)
+        _verify_google_state(request, req.state, redirect_uri)
+        # The state is spent with this exchange.
+        _clear_google_state_cookie(response)
 
     jwt_secret = get_settings().JWT_SECRET_KEY
 
@@ -3250,7 +3627,7 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
                     "code": req.code,
                     "client_id": cfg.client_id,
                     "client_secret": cfg.client_secret,
-                    "redirect_uri": req.redirect_uri,
+                    "redirect_uri": redirect_uri,
                     "grant_type": "authorization_code",
                 },
             )
@@ -3272,6 +3649,50 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
         raise HTTPException(400, "Google email is not verified")
 
     team_invite_token = (req.team_invite_token or "").strip()
+    from packages.core.credentials import get_credential_service
+    from packages.core.services.google_signin_mfa import has_google_mfa
+
+    # Lock user before link, like the challenge completion path.
+    owner_id = await db.scalar(_google_link(info["sub"]).with_only_columns(OAuthAccount.user_id))
+    if owner_id:
+        target = await db.scalar(select(User).where(User.id == owner_id).with_for_update())
+    else:
+        target = await _google_binding_candidate(db, info["email"])
+    link = await db.scalar(_google_link(info["sub"]).with_for_update())
+    if (link.user_id if link else None) != owner_id:
+        raise HTTPException(409, "Account changed. Please sign in again.")
+    verified_mfa = False
+    if target is not None and target.totp_enabled:
+        verified_email = provider_verified_claim(info.get("email_verified"))
+        if (not link or team_invite_token) and not verified_email:
+            raise HTTPException(400, "provider_email_verification_required")
+        if target.deleted_at is not None or target.status != "active":
+            raise HTTPException(401, "Account unavailable")
+        if team_invite_token and target.email.lower() != info["email"].lower():
+            raise HTTPException(403, "Invite email does not match account")
+        if link and link.mfa_confirmed_subject == info["sub"] and not req.oauth_session:
+            audiences = [cfg.client_id]
+            verified_mfa = await has_google_mfa(native_id_token or tokens.get("id_token"), audiences, info["sub"])
+        if not verified_mfa:
+            sealed = get_credential_service().seal_google_continuation(target.id, {
+                "link_id": link.id if link else None, "team_invite": team_invite_token,
+                "email_verified": verified_email,
+                "account": {
+                    "provider": "google", "provider_user_id": info["sub"], "email": info["email"],
+                    "display_name": info.get("name"), "first_name": info.get("given_name"),
+                    "last_name": info.get("family_name"), "avatar_url": info.get("picture"),
+                    "access_token": tokens.get("access_token"), "refresh_token": tokens.get("refresh_token"),
+                    "locale": get_locale(),
+                },
+            })
+            challenge = await _mfa_challenge_response(
+                target, remember=req.remember_me,
+                source="auth.oauth.google.team_invite" if team_invite_token else "auth.oauth.google",
+                google_continuation=sealed,
+            )
+            if not link or link.mfa_confirmed_subject != info["sub"]:
+                challenge["purpose"] = "confirm_google_link"
+            return challenge
     if team_invite_token:
         if not provider_verified_claim(info.get("email_verified")):
             raise HTTPException(400, "provider_email_verification_required")
@@ -3297,14 +3718,17 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
         )
         if provider_verified_claim(info.get("email_verified")):
             mark_email_verified(accepted.user, info["email"])
+        if accepted.user.totp_enabled and not (verified_mfa and accepted.user.id == target.id):
+            raise HTTPException(409, "Account changed. Please sign in again.")
         mark_user_login(accepted.user, source="auth.oauth.google.team_invite")
-        await browser_session.issue_session(db, request, response, accepted.user, remember=req.remember_me)
+        await browser_session.issue_session(db, request, response, accepted.user, remember=req.remember_me, mfa_authenticated=verified_mfa)
         token = create_access_token(
             accepted.user.id,
             accepted.user.entity_id,
             accepted.user.role,
             remember=req.remember_me,
             token_version=accepted.user.token_version,
+            mfa_authenticated=verified_mfa,
         )
         return TokenResponse(
             access_token=token,
@@ -3315,27 +3739,13 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
         )
 
     # ── Invitation code gate (only for NEW users) ──────────────────
-    from packages.core.models.user import OAuthAccount
-    existing = (await db.execute(
-        select(OAuthAccount).where(
-            OAuthAccount.provider == "google",
-            OAuthAccount.provider_user_id == info["sub"],
-        )
-    )).scalar_one_or_none()
-    if not existing:
-        existing_user = (await db.execute(
-            select(User).where(User.email == info.get("email", ""))
-        )).scalar_one_or_none()
-    else:
-        existing_user = True
-
-    if not existing and not provider_verified_claim(info.get("email_verified")):
+    if not link and not provider_verified_claim(info.get("email_verified")):
         raise HTTPException(400, "provider_email_verification_required")
 
     invite_row = None
     allow_public_customer_signup = False
     allow_chat_signup = False
-    if not existing and not existing_user:
+    if not link and target is None:
         from packages.core.services.invitation_codes import (
             InvitationCodeError,
             is_required as invite_required,
@@ -3382,7 +3792,7 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
         db,
         provider="google",
         provider_user_id=info["sub"],
-        email=info.get("email", ""),
+        email=target.email if target and not link else info["email"],
         email_verified=provider_verified_claim(info.get("email_verified")),
         display_name=info.get("name"),
         first_name=info.get("given_name"),
@@ -3406,8 +3816,11 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
         # so the user sees it and can retry. Silent failures = lost credits.
 
 
+    if user.totp_enabled and not (verified_mfa and target.id == user.id):
+        raise HTTPException(409, "Account changed. Please sign in again.")
+
     mark_user_login(user, source="auth.oauth.google")
-    await browser_session.issue_session(db, request, response, user, remember=req.remember_me)
+    await browser_session.issue_session(db, request, response, user, remember=req.remember_me, mfa_authenticated=verified_mfa)
     # Persist signup/login before waiting on the external welcome email.
     await db.commit()
 
@@ -3425,6 +3838,7 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
         user.role,
         remember=req.remember_me,
         token_version=user.token_version,
+        mfa_authenticated=verified_mfa,
     )
     return TokenResponse(
         access_token=token,
@@ -3682,11 +4096,57 @@ class DeleteAccountResponse(BaseModel):
     grace_days: int
 
 
-@router.delete("/me", response_model=DeleteAccountResponse)
-async def delete_my_account(
-    user: User = Depends(get_current_user),
+async def _account_holder(request: Request, user: User = Depends(get_current_user)) -> User:
+    if request.state.auth_client or request.state.impersonation or request_from_mcp_client(request):
+        raise HTTPException(403, "Sign in directly to manage your account")
+    return user
+
+
+class TransferMyKnowledgeRequest(BaseModel):
+    entity_id: str
+
+
+@router.post("/me/transfer-knowledge")
+async def transfer_my_knowledge(
+    req: TransferMyKnowledgeRequest,
+    user: User = Depends(_account_holder),
     db: AsyncSession = Depends(get_db),
 ):
+    """Account-holder action, not an agent or staff offboarding tool."""
+    if req.entity_id != user.entity_id:
+        raise HTTPException(403, "Switch to the intended company before transferring Knowledge")
+    active_id = await db.scalar(select(User.id).where(
+        User.id == user.id, User.deleted_at.is_(None), User.status == "active",
+    ).with_for_update())
+    membership = await db.scalar(select(UserMembership).where(
+        UserMembership.user_id == user.id, UserMembership.entity_id == req.entity_id,
+        UserMembership.deleted_at.is_(None), UserMembership.status == "active",
+    ).with_for_update())
+    if not active_id or not membership or membership.role not in {"owner", "admin", "member"}:
+        raise HTTPException(403, "Active company membership required")
+    from packages.core.services.knowledge_ownership import transfer_user_knowledge_to_entity
+    result = await transfer_user_knowledge_to_entity(
+        db, entity_id=req.entity_id, departing_user_id=user.id, actor_user_id=user.id,
+    )
+    return {"documents_transferred": result.document_count, "folders_transferred": result.folder_count}
+
+
+@router.delete("/me", response_model=DeleteAccountResponse)
+async def delete_my_account(
+    user: User = Depends(_account_holder),
+    db: AsyncSession = Depends(get_db),
+):
+    return await _delete_account(db, user, delete_owned_knowledge=False)
+
+
+@router.delete("/me/including-owned-knowledge", response_model=DeleteAccountResponse)
+async def delete_my_account_and_knowledge(
+    user: User = Depends(_account_holder), db: AsyncSession = Depends(get_db),
+):
+    return await _delete_account(db, user, delete_owned_knowledge=True)
+
+
+async def _delete_account(db: AsyncSession, user: User, *, delete_owned_knowledge: bool):
     """Soft-delete the authenticated user's account. Restorable for
     ``USER_PURGE_GRACE_DAYS`` days via the login flow.
 
@@ -3699,7 +4159,7 @@ async def delete_my_account(
     from packages.core.services.user_lifecycle import (
         USER_PURGE_GRACE_DAYS, soft_delete_user,
     )
-    summary = await soft_delete_user(db, user.id)
+    summary = await soft_delete_user(db, user.id, delete_owned_knowledge=delete_owned_knowledge)
     return DeleteAccountResponse(
         user_id=summary["user_id"],
         entity_cascaded=summary["entity_cascaded"],
@@ -3711,16 +4171,22 @@ async def delete_my_account(
 class RestoreAccountRequest(BaseModel):
     email: str
     password: str
+    totp_code: str | None = None
 
 
 @router.post("/me/restore")
 async def restore_my_account(
     req: RestoreAccountRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """Restore a soft-deleted account via email + password (no JWT —
     the user has logged out by this point). Behaves like a login: on
     success, the account is un-deleted and a new JWT is returned.
+
+    With 2FA enabled it answers ``{"requires_2fa": true, "user_id"}`` until
+    the request also carries a valid ``totp_code`` (the password-login
+    contract); nothing is restored before that.
 
     Returns 404 if the email isn't soft-deleted (or never existed).
     Password mismatch returns 401 to avoid leaking which emails are
@@ -3730,20 +4196,39 @@ async def restore_my_account(
         mark_user_login,
     )
     from packages.core.services.user_lifecycle import restore_user
+
+    login_id = (req.email or "").strip()
+    resolved_client_ip = client_ip(request)
+    rate_decision = await check_login_allowed(login_id, resolved_client_ip)
+    if not rate_decision.allowed:
+        raise HTTPException(
+            429,
+            "Too many login attempts. Try again later.",
+            headers={"Retry-After": str(rate_decision.retry_after)},
+        )
     user = await get_user_by_email_including_deleted(db, req.email)
     if not user or user.deleted_at is None:
         raise HTTPException(404, "No deleted account matches that email")
     if not verify_password(req.password, user.password_hash):
+        await record_login_failure(login_id, resolved_client_ip)
         raise HTTPException(401, "Invalid credentials")
+    if user.totp_enabled:
+        if not req.totp_code:
+            return {"requires_2fa": True, "user_id": user.id}
+        if not await _second_factor_ok(db, user, req.totp_code):
+            await record_login_failure(login_id, resolved_client_ip)
+            raise HTTPException(401, "Invalid 2FA code")
     restored = await restore_user(db, user.id)
     if not restored:
         raise HTTPException(410, "Account already purged — no longer recoverable")
+    await clear_login_failures(login_id)
     mark_user_login(restored, source="auth.restore")
     token = create_access_token(
         restored.id,
         restored.entity_id,
         restored.role,
         token_version=restored.token_version,
+        mfa_authenticated=bool(restored.totp_enabled),
     )
     return {"access_token": token, "user_id": restored.id}
 

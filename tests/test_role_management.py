@@ -81,7 +81,7 @@ async def _register_from_staff_invite(
     )
 
 
-def _mock_google_oauth(monkeypatch: pytest.MonkeyPatch, profile: dict) -> None:
+def _mock_google_oauth(monkeypatch: pytest.MonkeyPatch, profile: dict, *, id_token: str | None = None) -> None:
     async def fake_resolve_oauth_config(_db, server_key: str):
         assert server_key == "gmail"
         return OAuthProviderConfig(
@@ -115,6 +115,7 @@ def _mock_google_oauth(monkeypatch: pytest.MonkeyPatch, profile: dict) -> None:
                 {
                     "access_token": "google-access-token",
                     "refresh_token": "google-refresh-token",
+                    **({"id_token": id_token} if id_token else {}),
                 }
             )
 

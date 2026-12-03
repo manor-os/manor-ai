@@ -6,6 +6,7 @@ in unit tests at the service layer rather than re-asserting them here.
 """
 
 from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock, patch
 
 import pytest
 from httpx import AsyncClient
@@ -17,16 +18,18 @@ async def _register(
     *,
     username: str,
     entity_name: str = "Lifecycle Co",
+    password: str = "pass123",
 ) -> tuple[str, dict, dict]:
-    resp = await client.post(
-        "/api/v1/auth/register",
-        json={
-            "username": username,
-            "email": f"{username}@test.com",
-            "password": "pass123",
-            "entity_name": entity_name,
-        },
-    )
+    email = f"{username}@test.com"
+    with patch("apps.api.routers.auth.send_verification_email", new_callable=AsyncMock) as mailbox:
+        resp = await client.post(
+            "/api/v1/auth/register",
+            json={"username": username, "email": email, "password": password, "entity_name": entity_name},
+        )
+        if resp.status_code == 200 and resp.json().get("requires_verification"):
+            recipient, code = mailbox.await_args.args
+            assert recipient == email
+            resp = await client.post("/api/v1/auth/verify-email", json={"email": email, "code": code})
     assert resp.status_code == 200, resp.text
     body = resp.json()
     return body["access_token"], {"Authorization": f"Bearer {body['access_token']}"}, body
@@ -605,6 +608,119 @@ async def test_purge_last_user_deletes_unowned_entity_voice_sessions(db_session)
 
     assert await db_session.get(TwilioVoiceCallSession, legacy_session.id) is None
     assert await db_session.get(Entity, entity.id) is None
+
+
+@pytest.mark.asyncio
+async def test_confirmed_self_deletion_purges_owned_knowledge_only(client, db_session, monkeypatch):
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.document import Document, DocumentFolder
+    from packages.core.models.document_version import DocumentVersion
+    from packages.core.models.permission import ResourceGrant, ResourceType
+    from packages.core.models.user import User
+    from packages.core.services import user_lifecycle as lifecycle
+
+    _, headers, body = await _register(client, username="leaving_author", password="leaving-author-test-pass")
+    user_id, entity_id = body["user_id"], body["entity_id"]
+    peer = User(id=generate_ulid(), entity_id=entity_id, role="owner",
+                email="keeping_author@test.com", password_hash="unused")
+    folder = DocumentFolder(id=generate_ulid(), entity_id=entity_id, owner_id=user_id,
+                            name="Private records", classification="restricted")
+    private = Document(id=generate_ulid(), entity_id=entity_id, name="Shared by me",
+                       owner_id=user_id, fs_path="knowledge/shared.txt")
+    retained = Document(entity_id=entity_id, name="Company record", folder_id=folder.id,
+                        owner_id=None, created_by=user_id, visibility="entity", client_visible=True)
+    nested = DocumentFolder(entity_id=entity_id, parent_id=folder.id, owner_id=peer.id,
+                            name="Notes", visibility="entity")
+    shared = DocumentFolder(id=generate_ulid(), entity_id=entity_id, owner_id=user_id,
+                            name="Company shelf", visibility="entity", client_visible=True)
+    company_note = Document(entity_id=entity_id, name="Team handbook", folder_id=shared.id,
+                            owner_id=None, visibility="entity", client_visible=True)
+    db_session.add_all([peer, folder, private, retained, nested, shared, company_note,
+                        DocumentFolder(entity_id=entity_id, owner_id=peer.id, name="Notes"),
+                        DocumentVersion(document_id=private.id, version_number=1, name="Draft"),
+                        ResourceGrant(entity_id=entity_id, resource_type=ResourceType.DOCUMENT,
+                                      resource_id=private.id, subject_type="user", subject_id=peer.id,
+                                      capabilities=["view"], granted_at=datetime.now(timezone.utc))])
+    await db_session.commit()
+    delete = await client.delete("/api/v1/auth/me/including-owned-knowledge", headers=headers)
+    assert delete.status_code == 200, delete.text
+    user = await db_session.get(User, user_id, populate_existing=True)
+    assert user.deleted_at
+    assert not await lifecycle.purge_user(db_session, user_id)
+    assert await db_session.get(Document, private.id)
+    monkeypatch.setattr(lifecycle, "USER_PURGE_GRACE_DAYS", 0)
+    assert await lifecycle.purge_user(db_session, user_id)
+    await db_session.commit()
+    assert not await lifecycle.purge_user(db_session, user_id)
+    assert not await db_session.get(Document, private.id)
+    assert not await db_session.get(DocumentFolder, folder.id)
+    assert not await db_session.scalar(select(DocumentVersion.id).where(DocumentVersion.document_id == private.id))
+    assert not await db_session.scalar(select(ResourceGrant.id).where(ResourceGrant.resource_id == private.id))
+    await db_session.refresh(retained)
+    await db_session.refresh(nested)
+    assert (retained.owner_id, retained.folder_id, retained.visibility, retained.classification,
+            retained.client_visible) == (None, None, "private", "restricted", False)
+    assert nested.owner_id == peer.id and nested.parent_id is None and nested.name != "Notes"
+    await db_session.refresh(company_note)
+    assert (company_note.folder_id, company_note.visibility, company_note.client_visible) == (None, "entity", True)
+
+
+@pytest.mark.asyncio
+async def test_self_transfer_and_deletion_are_scoped_to_the_confirmed_action(client, db_session, monkeypatch):
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.document import Document, DocumentFolder
+    from packages.core.models.user import Entity, User, UserMembership
+    from packages.core.services import user_lifecycle as lifecycle
+
+    password = "transferring-author-test-pass"
+    _, headers, body = await _register(client, username="transferring_author", password=password)
+    uid, eid = body["user_id"], body["entity_id"]
+    other = Entity(id=generate_ulid(), name="Second company")
+    peer = User(id=generate_ulid(), entity_id=eid, email="transferring_peer@test.com", password_hash="unused", role="owner")
+    restricted = DocumentFolder(id=generate_ulid(), entity_id=eid, owner_id=peer.id, name="Restricted",
+                                classification="restricted")
+    company = Document(entity_id=eid, owner_id=uid, name="Hand over", created_by=uid,
+                       folder_id=restricted.id, client_visible=True)
+    personal = Document(entity_id=other.id, owner_id=uid, name="Do not hand over")
+    db_session.add_all([other, peer, restricted, company, personal, UserMembership(
+        entity_id=other.id, user_id=uid, role="member", status="active",
+    )])
+    await db_session.commit()
+    route = "/api/v1/auth/me/transfer-knowledge"
+    assert (await client.post(route, headers=headers, json={"entity_id": other.id})).status_code == 403
+    response = await client.post(route, headers=headers, json={"entity_id": eid})
+    assert response.status_code == 200, response.text
+    assert response.json() == {"documents_transferred": 1, "folders_transferred": 0}
+    await db_session.refresh(company)
+    await db_session.refresh(personal)
+    assert company.owner_id is None and company.created_by == uid
+    assert company.folder_id is None and company.classification == "restricted" and not company.client_visible
+    assert personal.owner_id == uid
+
+    deletion = "/api/v1/auth/me/including-owned-knowledge"
+    assert (await client.delete(deletion, headers=headers)).status_code == 200
+    old_request = (await db_session.get(User, uid, populate_existing=True)).deleted_at
+    async def restore():
+        result = await client.post("/api/v1/auth/me/restore", json={
+            "email": "transferring_author@test.com", "password": password,
+        })
+        assert result.status_code == 200, result.text
+        return {"Authorization": f"Bearer {result.json()['access_token']}"}
+
+    headers = await restore()
+    assert not await lifecycle.purge_user(db_session, uid, expected_deleted_at=old_request)
+    await db_session.rollback()  # worker releases its candidate row lock
+    assert (await client.delete("/api/v1/auth/me", headers=headers)).status_code == 200
+    monkeypatch.setattr(lifecycle, "USER_PURGE_GRACE_DAYS", 0)
+    assert not await lifecycle.purge_user(db_session, uid)
+    await db_session.rollback()
+    headers = await restore()
+    assert (await client.delete(deletion, headers=headers)).status_code == 200
+    assert not await lifecycle.purge_user(db_session, uid, expected_deleted_at=old_request)
+    assert await lifecycle.purge_user(db_session, uid)
+    await db_session.commit()
+    assert not await db_session.scalar(select(Document.id).where(Document.owner_id == uid))
+    assert await db_session.scalar(select(Document.id).where(Document.entity_id == eid, Document.name == "Hand over"))
 
 
 @pytest.mark.asyncio

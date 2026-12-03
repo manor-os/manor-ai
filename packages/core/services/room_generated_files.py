@@ -607,7 +607,7 @@ async def project_room_generated_document(
             sender_agent_name=run.agent_name,
             sender_agent_avatar_url=run.agent_avatar_url,
             reply_to_message_id=run.source_message_id,
-            content="Generated a file", created_at=now,
+            content="Generated a file", created_at=now, ai_context_allowed=True,
         )
         db.add(message)
         await db.flush()

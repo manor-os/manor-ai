@@ -127,7 +127,7 @@ async def _async_purge_users():
         ]
         for user_id, entity_id, deleted_at in candidates:
             try:
-                ok = await purge_user(db, user_id)
+                ok = await purge_user(db, user_id, expected_deleted_at=deleted_at)
                 if ok:
                     await db.commit()
                     purged += 1

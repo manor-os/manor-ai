@@ -209,7 +209,7 @@ export default function Login() {
             </h1>
             <p style={{ fontSize: 14, color: "var(--text-muted)", marginBottom: 28 }}>
               {pending2fa
-                ? t("page.login.two_factor_desc")
+                ? t("purpose" in pending2fa && pending2fa.purpose === "confirm_google_link" ? "page.login.confirm_google_link" : "page.login.two_factor_desc")
                 : pendingVerificationEmail
                 ? t("page.login.verify_email_desc")
                 : showForgotPassword

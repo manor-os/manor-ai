@@ -1,6 +1,6 @@
 import { accessTokenExpired, restorePersistentSession } from "../lib/persistentSession";
 import { create } from "zustand";
-import { api, ApiError } from "../lib/api";
+import { api, ApiError, isTwoFactorChallenge } from "../lib/api";
 import {
   clearAuthBrowserState,
   getAuthToken,
@@ -21,7 +21,14 @@ interface AuthState {
   isLoading: boolean;
   pendingVerificationEmail: string | null;
   pendingVerificationRememberMe: boolean;
-  pending2fa: { email: string; password: string; rememberMe?: boolean } | null;
+  /**
+   * A sign-in waiting for the 2FA code: a password login is resubmitted with
+   * the code; Google/Apple/SSO/email verification carry an `mfaToken` instead.
+   */
+  pending2fa:
+    | { email: string; password: string; rememberMe?: boolean }
+    | { mfaToken: string; rememberMe?: boolean; purpose?: "confirm_google_link" }
+    | null;
   login: (email: string, password: string, rememberMe?: boolean) => Promise<void>;
   login2fa: (totpCode: string) => Promise<void>;
   register: (
@@ -133,9 +140,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
 
   login2fa: async (totpCode) => {
     const state = useAuthStore.getState();
-    if (!state.pending2fa) throw new Error("No pending 2FA");
-    const { email, password, rememberMe } = state.pending2fa;
-    const res: any = await api.auth.login({ email, password, remember_me: rememberMe, totp_code: totpCode });
+    const pending = state.pending2fa;
+    if (!pending) throw new Error("No pending 2FA");
+    const res: any = "mfaToken" in pending
+      ? await api.auth.complete2faLogin(pending.mfaToken, totpCode)
+      : await api.auth.login({
+        email: pending.email, password: pending.password, remember_me: pending.rememberMe, totp_code: totpCode,
+      });
     if (res.requires_2fa) throw new Error("Invalid 2FA code");
     clearVolatileUserState();
     localStorage.removeItem("manor_session_signed_out");
@@ -201,7 +212,18 @@ export const useAuthStore = create<AuthState>((set, get) => ({
   },
 
   verifyEmail: async (email, code) => {
-    const res = await api.auth.verifyEmail(email, code, get().pendingVerificationRememberMe);
+    const rememberMe = get().pendingVerificationRememberMe;
+    const res = await api.auth.verifyEmail(email, code, rememberMe);
+    if (isTwoFactorChallenge(res)) {
+      // The address is verified; the session still needs the 2FA code.
+      if (!res.mfa_token) throw new Error("Invalid 2FA challenge");
+      set({
+        pending2fa: { mfaToken: res.mfa_token, rememberMe },
+        pendingVerificationEmail: null,
+        pendingVerificationRememberMe: false,
+      });
+      return;
+    }
     clearVolatileUserState();
     localStorage.removeItem("manor_session_signed_out");
     localStorage.setItem("manor_token", res.access_token);

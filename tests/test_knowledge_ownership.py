@@ -114,7 +114,7 @@ async def test_departed_user_knowledge_transfer_changes_ownership_not_authorship
     monkeypatch.setattr(knowledge_ownership, "log_action", _capture_audit)
     monkeypatch.setattr(knowledge_ownership, "bump_tool_cache_version", _skip_cache)
 
-    result = await knowledge_ownership.transfer_departed_user_knowledge_to_entity(
+    result = await knowledge_ownership.transfer_user_knowledge_to_entity(
         db,
         entity_id="entity-1",
         departing_user_id="departed-user",
@@ -167,7 +167,7 @@ async def test_departed_user_transfer_detaches_private_root_and_avoids_entity_na
     monkeypatch.setattr(knowledge_ownership, "log_action", _noop)
     monkeypatch.setattr(knowledge_ownership, "bump_tool_cache_version", _noop)
 
-    await knowledge_ownership.transfer_departed_user_knowledge_to_entity(
+    await knowledge_ownership.transfer_user_knowledge_to_entity(
         db,
         entity_id="entity-1",
         departing_user_id="departed-user",

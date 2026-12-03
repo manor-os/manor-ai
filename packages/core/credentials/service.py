@@ -84,6 +84,17 @@ class CredentialService:
         """Return the configured key provider's readiness state."""
         return self._kp.health()
 
+    def seal_google_continuation(self, user_id: str, data: dict) -> str:
+        """Keep provider credentials out of the plaintext MFA challenge in Redis."""
+        return self._kp.encrypt(json.dumps(data).encode(), {"kind": "google_signin", "user_id": user_id})
+
+    def open_google_continuation(self, user_id: str, ref: str) -> dict:
+        return self._lease(
+            scheme=self._kp.backend, ref=ref, legacy_plaintext=None,
+            context={"kind": "google_signin", "user_id": user_id},
+            requester=Requester(kind="user", id=user_id), reason="google_signin.complete_mfa",
+        )
+
     # ── Integration ──
 
     def lease_integration(

@@ -31,6 +31,7 @@ from packages.core.services.room_file_read_tools import (
     _extractable_type,
     _safe_office_archive,
     execute_room_file_tool,
+    find_named_room_file_source_ids,
     read_room_file_source_bytes,
     room_file_tool_schemas,
 )
@@ -73,11 +74,11 @@ async def test_room_file_tools_only_read_common_group_attachments(client: AsyncC
     ))
     old_message = ChatRoomMessage(
         id=generate_ulid(), room_id=room_id, sender_user_id=owner["id"],
-        content="old", created_at=now - timedelta(seconds=1),
+        content="old", ai_context_allowed=True, created_at=now - timedelta(seconds=1),
     )
     visible_message = ChatRoomMessage(
         id=generate_ulid(), room_id=room_id, sender_user_id=owner["id"],
-        content="shared", created_at=now + timedelta(seconds=1),
+        content="shared", ai_context_allowed=True, created_at=now + timedelta(seconds=1),
     )
     source = ChatRoomMessage(
         id=generate_ulid(), room_id=room_id, sender_user_id=owner["id"],
@@ -90,7 +91,7 @@ async def test_room_file_tools_only_read_common_group_attachments(client: AsyncC
     )
     foreign_message = ChatRoomMessage(
         id=generate_ulid(), room_id=foreign_room.id, sender_user_id=owner["id"],
-        content="foreign", created_at=now + timedelta(seconds=1),
+        content="foreign", ai_context_allowed=True, created_at=now + timedelta(seconds=1),
     )
     db_session.add_all([old_message, visible_message, source, foreign_room, foreign_message])
     await db_session.flush()
@@ -110,7 +111,13 @@ async def test_room_file_tools_only_read_common_group_attachments(client: AsyncC
         visible_file.content = None
         visible_file.chunk_count = 1
         visible_file.content_sha256 = sha256(b"shared evidence").hexdigest()
-    db_session.add_all([old_file, visible_file, foreign_file])
+    private_message = ChatRoomMessage(id=generate_ulid(), room_id=room_id, sender_user_id=guest["id"],
+                                      content="For people", created_at=now + timedelta(seconds=1))
+    db_session.add(private_message)
+    await db_session.flush()
+    private_file = ChatRoomFile(id=generate_ulid(), message_id=private_message.id, name="private.txt",
+                                mime_type="text/plain", size=4, content=b"note")
+    db_session.add_all([old_file, visible_file, foreign_file, private_file])
     await db_session.flush()
     if chunked:
         await store_room_file_chunks(db_session, visible_file, io.BytesIO(b"shared evidence"))
@@ -143,6 +150,13 @@ async def test_room_file_tools_only_read_common_group_attachments(client: AsyncC
     )
     assert source_bytes is not None
     assert source_bytes[1] == b"shared evidence"
+    assert await find_named_room_file_source_ids(
+        room_id=room_id, run_id=run.id, expected_execution_revision=1,
+        current_message="Compare private.txt and shared.txt",
+    ) == (visible_file.id,)
+    assert await read_room_file_source_bytes(
+        room_id=room_id, run_id=run.id, expected_execution_revision=1, file_id=private_file.id,
+    ) is None
     assert json.loads(await execute_room_file_tool(
         "room_read_file", {"file_id": visible_file.id, "offset": 6}, **scope,
     ))["content"] == " evidence"
@@ -155,7 +169,7 @@ async def test_room_file_tools_only_read_common_group_attachments(client: AsyncC
     assert await read_room_file_source_bytes(
         room_id=room_id, run_id=run.id, expected_execution_revision=1, file_id=visible_file.id,
     ) is None
-    for hidden_id in (old_file.id, foreign_file.id):
+    for hidden_id in (old_file.id, foreign_file.id, private_file.id):
         hidden = json.loads(await execute_room_file_tool(
             "room_read_file", {"file_id": hidden_id}, **scope,
         ))
@@ -265,7 +279,7 @@ async def test_room_file_preview_extracts_office_and_keeps_binary_metadata_only(
     now = datetime.now(timezone.utc)
     message = ChatRoomMessage(
         id=generate_ulid(), room_id=room_id, sender_user_id=owner["id"],
-        content="Attachments", created_at=now,
+        content="Attachments", ai_context_allowed=True, created_at=now,
     )
     source = ChatRoomMessage(
         id=generate_ulid(), room_id=room_id, sender_user_id=owner["id"],

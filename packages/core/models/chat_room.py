@@ -127,6 +127,7 @@ class ChatRoomMessage(Base):
     )
     agent_run_status: Mapped[Optional[str]] = mapped_column(String(16))
     content: Mapped[str] = mapped_column(Text, nullable=False)
+    ai_context_allowed: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=false())
     mentioned_user_ids: Mapped[list] = mapped_column(JSONB, nullable=False, server_default="[]")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))

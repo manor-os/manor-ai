@@ -587,15 +587,25 @@ async def purge_entity_knowledge(
     entity_id: str,
 ) -> None:
     """Delete all Entity Knowledge as part of terminal Entity deletion only."""
+    await _purge_knowledge(db, entity_id, owner_id=None)
 
-    document_rows = (await db.execute(
-        select(Document.id, Document.fs_path)
-        .where(
-            Document.entity_id == entity_id,
-        )
-        .order_by(Document.id)
-        .with_for_update()
-    )).all()
+
+async def purge_personal_knowledge(db: AsyncSession, entity_id: str, owner_id: str) -> None:
+    if not owner_id:
+        raise ValueError("A personal Knowledge purge requires an owner")
+    await _purge_knowledge(db, entity_id, owner_id=owner_id)
+    from packages.core.services.tool_cache_version import bump_tool_cache_version
+    await bump_tool_cache_version(entity_id, "documents")
+
+
+async def _purge_knowledge(db: AsyncSession, entity_id: str, *, owner_id: str | None) -> None:
+    folders = select(DocumentFolder.id).where(DocumentFolder.entity_id == entity_id)
+    documents = select(Document.id, Document.fs_path).where(Document.entity_id == entity_id)
+    if owner_id is not None:
+        folders = folders.where(DocumentFolder.owner_id == owner_id)
+        documents = documents.where(Document.owner_id == owner_id)
+    folder_ids = set(await db.scalars(folders.order_by(DocumentFolder.id).with_for_update()))
+    document_rows = (await db.execute(documents.order_by(Document.id).with_for_update())).all()
     document_ids = {row.id for row in document_rows}
     version_rows = (await db.execute(
         select(DocumentVersion.fs_path)
@@ -603,18 +613,15 @@ async def purge_entity_knowledge(
         .order_by(DocumentVersion.id)
         .with_for_update()
     )).all() if document_ids else []
-    folder_ids = set((await db.execute(
-        select(DocumentFolder.id)
-        .where(DocumentFolder.entity_id == entity_id)
-        .order_by(DocumentFolder.id)
-        .with_for_update()
-    )).scalars().all())
+    if owner_id is not None:
+        from packages.core.services.knowledge_ownership import detach_retained_knowledge
+        await detach_retained_knowledge(db, entity_id, owner_id, folder_ids)
     group_ids = set((await db.execute(
         select(DocumentGroup.id)
         .where(DocumentGroup.entity_id == entity_id)
         .order_by(DocumentGroup.id)
         .with_for_update()
-    )).scalars().all())
+    )).scalars().all()) if owner_id is None else set()
     document_source_bases = _validated_cleanup_bases(
         row.fs_path for row in document_rows if row.fs_path
     )

@@ -4,6 +4,10 @@
 // this file intentionally fall back to English through the resolver in
 // `../i18n.ts`, matching the existing progressive-locale contract.
 const fr: Record<string, string> = {
+  "page.account.delete_owned_knowledge": "Après le délai de grâce, les messages et pièces jointes que vous avez envoyés dans les discussions de groupe et privées, ainsi que les fichiers et dossiers de connaissances qui vous appartiennent encore dans chaque organisation sont définitivement supprimés, même s’ils sont partagés. Ceux de l’entreprise sont conservés sauf si l’organisation est supprimée. Si votre organisation principale n’a aucun autre administrateur, elle sera également supprimée.",
+  "page.account.transfer_title": "Transférer mes connaissances à l’entreprise",
+  "page.account.transfer_confirm": "Transférer maintenant à {company} tous vos fichiers et dossiers de connaissances dans cette entreprise, y compris les fichiers privés et ceux de la corbeille ? L’entreprise en deviendra propriétaire et pourra les consulter. Supprimer ou restaurer votre compte n’annulera pas ce transfert.",
+  "page.account.transfer_done": "Transfert effectué : {files} fichiers et {folders} dossiers.",
   "page.reset_password.placeholder_min12": "Au moins 12 caractères",
   "page.reset_password.password_must_be_at_least_12_characters": "Le mot de passe doit contenir au moins 12 caractères.",
   "component.workspace_attention.open": "Voir les actions en attente dans {name} ({count} en attente)",
