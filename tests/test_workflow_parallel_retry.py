@@ -517,3 +517,19 @@ async def test_retry_refuses_a_second_attempt_while_the_first_retry_runs(client,
         select(WorkflowRun.id).where(WorkflowRun.retry_of_run_id == original_id)
     )).all()
     assert attempts == [retry_id]
+
+
+@pytest.mark.parametrize(("change", "reusable"), [
+    ({"name": "Renamed", "next": ["elsewhere"], "config": {"prompt": "Draft", "error_next": ["handle"]}}, True),
+    ({"config": {"prompt": "Draft it shorter"}}, False),
+    ({"config": {"prompt": "Draft", "output_schema": {"type": "object"}}}, False),
+])
+def test_a_result_is_reused_only_for_the_step_that_made_it(change, reusable):
+    from packages.core.services.workflow_retry import receipt_reusable
+
+    made_by = {"id": "draft", "type": "agent", "config": {"prompt": "Draft"}, "next": ["check"]}
+    assert receipt_reusable(made_by, {**made_by, **change}) is reusable
+    # A start step's result is the run's inputs; an unknown maker is a legacy attempt.
+    start = {"id": "start", "type": "trigger", "config": {"run_inputs": []}}
+    assert receipt_reusable(start, {**start, "config": {"run_inputs": [{"key": "topic"}]}})
+    assert receipt_reusable(None, made_by)

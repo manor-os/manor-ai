@@ -380,6 +380,8 @@ RESUME_RUN_SCHEMA = _schema(
 RETRY_RUN_SCHEMA = _schema(
     "retry_workflow_run",
     "Start a new attempt of a failed or cancelled workflow run from its checkpoint. "
+    "Results of earlier steps are reused, except a step edited since its result was made: it runs "
+    "again, with everything after it. "
     "When its deliverable was already made elsewhere (for example a video made in this chat and "
     "saved as a Document), pass supplied_output to accept that work as the producing step's result: "
     "the step does not run again and every step after it, its QA and reviews included, runs as usual.",

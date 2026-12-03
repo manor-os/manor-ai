@@ -7397,6 +7397,44 @@ async def test_retry_of_a_run_its_flow_could_not_advance_starts_over_on_the_curr
 
 
 @pytest.mark.asyncio
+async def test_stalled_run_starts_over_on_the_flow_its_binding_moved_to(
+    client: AsyncClient, db_session,
+) -> None:
+    """An upgrade that copies a shared Flow moves the Workspace's binding to the copy;
+    the run's own Flow is left unchanged, and Retry starts over on the copy."""
+    from packages.core.models.workflow import WorkflowBinding, WorkflowRun
+
+    steps = [
+        {"id": "trigger", "type": "trigger", "config": {}, "next": ["end"]},
+        {"id": "end", "type": "end", "config": {}, "next": []},
+    ]
+    _, headers, _workspace, binding = await _seed_workspace_entrypoint(client, "stalled_moved", steps=steps)
+    started = await client.post(f"/api/v1/workflows/bindings/{binding['id']}/run", headers=headers, json={
+        "variables": {"request": "Three tips"}, "trigger_data": {"workspace_manual": True},
+    })
+    assert started.status_code == 201, started.text
+    run_id = started.json()["id"]
+    stalled = await db_session.get(WorkflowRun, run_id)
+    stalled.status = "failed"
+    stalled.current_step_id = "end"
+    stalled.error = "No runnable steps and workflow not complete (current step: end). Steps: end [end]: not run"
+    copy = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Workflow stalled_moved (upgraded)",
+        "steps": [{**steps[0], "next": ["finish"]}, {"id": "finish", "type": "end", "config": {}, "next": []}],
+    })).json()
+    (await db_session.get(WorkflowBinding, binding["id"])).workflow_id = copy["id"]
+    await db_session.commit()
+
+    restarted = await client.post(f"/api/v1/workflows/runs/{run_id}/retry", headers=headers, json={})
+    assert restarted.status_code == 201, restarted.text
+    db_session.expire_all()
+    fresh = await db_session.get(WorkflowRun, restarted.json()["id"])
+    assert fresh.workflow_id == copy["id"] and fresh.binding_id == binding["id"]
+    assert [node["id"] for node in fresh.definition_snapshot["nodes"]] == ["trigger", "finish"]
+    assert (await db_session.get(WorkflowRun, run_id)).trigger_data["_restarted_as_run_id"] == fresh.id
+
+
+@pytest.mark.asyncio
 async def test_a_run_started_from_a_workspace_flow_is_named_after_that_flow(client: AsyncClient) -> None:
     """Built-in definitions keep slug names; people see the Flow's own name."""
     _, headers, workspace, binding = await _seed_workspace_entrypoint(client, "flow-name")
