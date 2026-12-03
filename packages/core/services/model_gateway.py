@@ -44,6 +44,10 @@ class ModelGatewayRoute:
     provider: str | None
     source: str
     source_detail: str = ""
+    # The model id to send when it differs from the catalog id: a custom endpoint
+    # serves the model under the id it was saved and tested with (claude-opus-5-5,
+    # never anthropic/claude-opus-5.5).
+    wire_model: str = ""
 
     @property
     def is_byok(self) -> bool:

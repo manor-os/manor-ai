@@ -316,3 +316,27 @@ def test_byok_outage_stays_a_transient_signature_for_plan_steps():
         ),
     })
     assert auth is None
+
+
+def test_a_saved_reply_keeps_the_outage_sentence_its_typed_failure_carries():
+    # Live 2026-11-22: a relay answered 503 through every retry, the turn's typed failure said it was a
+    # temporary outage, yet Workspace chat showed "check your settings": the reply held only the code.
+    from packages.core.ai.runtime.output_policy import (
+        PUBLIC_BYOK_PROVIDER_FAILURE_MESSAGE,
+        PUBLIC_BYOK_PROVIDER_UNAVAILABLE_MESSAGE,
+        runtime_public_assistant_message_content,
+        runtime_public_byok_failure_message,
+    )
+
+    outage = runtime_public_byok_failure_message(
+        "HTTP 503 from relay.example.com (model anthropic/claude-opus-5.5) after 6 attempts over 56s",
+        transient=True,
+    )
+    meta = {"error": "byok_provider_error", "stop_reason": "error",
+            "limit_detail": {"code": "byok_provider_error", "message": outage, "transient": True}}
+    for content in ("byok_provider_error", "", PUBLIC_BYOK_PROVIDER_FAILURE_MESSAGE):
+        assert runtime_public_assistant_message_content(content, meta) == outage
+    assert outage.startswith(PUBLIC_BYOK_PROVIDER_UNAVAILABLE_MESSAGE)
+    # A settings failure keeps its own sentence.
+    settings = {**meta, "limit_detail": {"code": "byok_provider_error", "message": PUBLIC_BYOK_PROVIDER_FAILURE_MESSAGE}}
+    assert runtime_public_assistant_message_content("byok_provider_error", settings) == PUBLIC_BYOK_PROVIDER_FAILURE_MESSAGE
