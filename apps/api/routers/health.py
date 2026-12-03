@@ -13,6 +13,7 @@ from fastapi import APIRouter
 from sqlalchemy import text
 
 import packages.core.database as db_module
+from packages.core.config import get_settings
 from packages.core.database_runtime import DatabaseFailureKind
 from packages.core.constants.plans import ai_credit_limits_enabled
 from packages.core.service_role import normalize_service_role
@@ -116,6 +117,8 @@ async def client_config():
         "flows_available": _feature_available("FLOWS_AVAILABLE", environment),
         "flows_released": _feature_available("FLOWS_RELEASED", environment),
         "ai_credits_unlimited": not ai_credit_limits_enabled(),
+        # The composer refuses larger attachments before it starts the upload.
+        "chat_max_attachment_mb": get_settings().MANOR_CHAT_MAX_ATTACHMENT_MB,
     }
     return config
 
@@ -201,7 +204,7 @@ async def deep_health():
     # System info
     uptime_seconds = time.time() - _STARTUP_TIME
     system = {
-        "version": "0.2.1",
+        "version": "0.3.0",
         "python": platform.python_version(),
         "platform": platform.platform(),
         "uptime_seconds": round(uptime_seconds),

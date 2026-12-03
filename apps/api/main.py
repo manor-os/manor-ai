@@ -23,6 +23,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from apps.api.middleware import setup_middleware
+from apps.api.middleware.commit_before_response import CommitBeforeResponseMiddleware
 from apps.api.middleware.json_compression import JSONCompressionMiddleware
 from packages.core.observability.log_redaction import (
     SensitiveQueryStringFilter as SensitiveQueryStringFilter,
@@ -556,13 +557,17 @@ def create_app() -> FastAPI:
     app = FastAPI(
         title="Manor AI",
         description="The AI operating system for autonomous enterprise management",
-        version="0.2.1",
+        version="0.3.0",
         docs_url=None if cloud_mode else "/api/docs",
         redoc_url=None if cloud_mode else "/api/redoc",
         openapi_url=None if cloud_mode else "/api/openapi.json",
         openapi_tags=tags_metadata,
         lifespan=lifespan,
     )
+
+    # Innermost (added first): commits the request's session in the task that
+    # owns it, before a bounded response starts.
+    app.add_middleware(CommitBeforeResponseMiddleware)
 
     # CORS
     app.add_middleware(
@@ -596,6 +601,10 @@ def create_app() -> FastAPI:
     # Production middleware (request ID, logging, rate limiting, error handling)
     setup_middleware(app)
     app.add_middleware(JSONCompressionMiddleware)
+    from apps.api.middleware.change_origin import ChangeOriginScopeMiddleware
+
+    # One request's change origin never leaks into the next (in-process calls share a task).
+    app.add_middleware(ChangeOriginScopeMiddleware)
 
 
     # Global exception handler: CreditExhaustedError → 402
@@ -621,15 +630,7 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(StorageLimitExceeded)
     async def _storage_limit_handler(request, exc: StorageLimitExceeded):
-        return JSONResponse(status_code=402, content={
-            "detail": {
-                "message": exc.message,
-                "plan": exc.plan,
-                "limit": exc.limit,
-                "current": exc.current,
-                "kind": "storage",
-            }
-        })
+        return JSONResponse(status_code=402, content={"detail": exc.plan_limit_detail()})
 
     from packages.core.services.plan_gate import WorkspacePlanLimitError
 
@@ -651,7 +652,7 @@ def create_app() -> FastAPI:
         return JSONResponse(status_code=409, content={"detail": str(exc)})
 
     # ── Core routers (always loaded) ──
-    from apps.api.routers import llm_gateway, auth, health, entities, workspaces, workspace_stats, workspace_drafts, tasks, chat, chat_history, chat_rooms, messages, agents, agent_initiatives, documents, integrations, notifications, admin, admin_oauth, oauth_provider, people, usage, goals, workspace_chat, workers, scheduler, ws, search, dashboard, bulk, activity, webhooks, api_keys, templates, backup, skills, custom_fields, memories, comments, quotas, favorites, tags, presence, workflows, reports, portal, orders, docgen, browser, staff_management, calendar_settings, filesystem, nango_oauth, nango_webhooks, platform_public, audio, media, permissions as permissions_router, permissions_v1, document_permissions, folder_permissions, client_errors, sites
+    from apps.api.routers import llm_gateway, auth, health, entities, workspaces, workspace_stats, workspace_database, workspace_changes, workspace_drafts, tasks, chat, chat_history, chat_rooms, messages, agents, agent_initiatives, documents, integrations, notifications, admin, admin_oauth, oauth_provider, people, usage, goals, workspace_chat, workers, scheduler, ws, search, dashboard, bulk, activity, webhooks, api_keys, templates, backup, skills, custom_fields, memories, comments, quotas, favorites, tags, presence, workflows, reports, portal, orders, docgen, browser, staff_management, calendar_settings, filesystem, nango_oauth, nango_webhooks, platform_public, audio, media, permissions as permissions_router, permissions_v1, document_permissions, folder_permissions, client_errors, sites
     from apps.api.routers import internal_capacity
     from apps.api.routers import sandbox_cli
     from apps.api.routers.channels import wechat as wechat_channel
@@ -672,6 +673,10 @@ def create_app() -> FastAPI:
     app.include_router(entities.router)
     app.include_router(workspaces.router)
     app.include_router(workspace_stats.router)
+    app.include_router(workspace_database.router)
+    from apps.api.routers import company_admin
+    app.include_router(company_admin.router)
+    app.include_router(workspace_changes.router)
     app.include_router(workspace_drafts.router)
     app.include_router(nango_oauth.router)
     app.include_router(nango_webhooks.router)
@@ -749,6 +754,7 @@ def create_app() -> FastAPI:
     app.include_router(tags.router)
     app.include_router(presence.router)
     app.include_router(workflows.router)
+    app.include_router(workflows.project_router)
     app.include_router(reports.router)
     app.include_router(portal.router)
     app.include_router(orders.router)

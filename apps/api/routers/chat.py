@@ -8,6 +8,7 @@ from typing import Any, Literal
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
@@ -159,6 +160,8 @@ from packages.core.services.runtime_run_service import (
     RuntimeRunNotFoundError,
     cancel_runtime_run_resources,
     project_runtime_run_status,
+    runtime_wait_progress,
+    runtime_wait_progress_changes,
     request_runtime_run_cancel,
     create_runtime_run,
 )
@@ -220,6 +223,7 @@ _CHAT_MESSAGE_META_KEYS = (
 # failed turn reads as a finished answer with no retry.
 _CHAT_MESSAGE_PUBLIC_ERROR_CODES = frozenset({
     "final_response_validation_failed", "byok_provider_error", "llm_configuration_missing",
+    "company_model_not_allowed",
 })
 _RESPONSE_SURFACE_EVENT_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,95}$")
 _RESPONSE_SURFACE_ACTION_RE = re.compile(r"^[a-z][a-z0-9_.-]{0,63}$")
@@ -977,23 +981,29 @@ def _to_chat_message_response(
         response_meta["error"] = raw_meta["error"]
     if workflow_run_accessible is False:
         response_meta["workflow_run_accessible"] = False
+    from packages.core.i18n import get_locale
+    from packages.core.services.viewer_language import card_text_for, card_text_i18n_key, localize_card_texts
+
+    # A card a run made reads in the viewer's language (translated as it was made).
+    locale = get_locale()
     return MessageResponse(
         id=message.id,
         conversation_id=message.conversation_id,
         role=message.role,
-        content=_message_public_content(message),
+        content=card_text_for(_message_public_content(message), raw_meta.get(card_text_i18n_key("content")), locale),
         tool_calls=_message_public_tool_calls(message),
         assistant_blocks=_message_assistant_blocks(message),
         token_usage=message.token_usage,
         attachments=message.attachments,
-        hitl_requests=_message_hitl_requests(message),
+        hitl_requests=localize_card_texts(_message_hitl_requests(message), locale),
         message_kind=message.message_kind,
         refs=message.refs,
         meta=response_meta,
-        pending_action=(
+        pending_action=localize_card_texts(
             project_recommendation(message.pending_action)
             if isinstance(message.pending_action, dict) and message.pending_action.get("kind")
-            else None
+            else None,
+            locale,
         ),
         resolved_at=message.resolved_at.isoformat() if message.resolved_at else None,
         resolution=message.resolution,
@@ -1190,6 +1200,7 @@ def _chat_mode_blocked_tools(
             "cancel_workflow_run",
             "resume_workflow_run",
             "retry_workflow_run",
+            "revise_workflow_result",
         }
         return set(runtime_registered_tool_names()) - allowed
     return {"start_workspace_flow", "run_workflow"}
@@ -1267,7 +1278,7 @@ def _message_public_tool_calls(message):
 
 
 def _message_assistant_blocks(message) -> list[dict] | None:
-    from packages.core.services.assistant_blocks import project_browser_display_names, project_skill_display_names, project_failed_assistant_blocks, project_process_outcome
+    from packages.core.services.assistant_blocks import project_browser_display_names, project_skill_display_names, project_failed_assistant_blocks, project_process_outcome, project_tool_call_process
 
     meta = message.meta or {}
     calls, blocks = project_web_access_denials(
@@ -1283,6 +1294,8 @@ def _message_assistant_blocks(message) -> list[dict] | None:
             blocks, _message_public_content(message), tool_calls=calls,
             lifecycle="cancelled" if meta.get("stream_interrupted") is True or meta.get("stream_status") == "interrupted" else "failed",
         )
+    else:
+        blocks = project_tool_call_process(blocks, calls, meta)
     blocks = project_process_outcome(blocks, meta.get("outcome"))
     return (
         runtime_public_tool_payload(project_browser_display_names(
@@ -1407,6 +1420,37 @@ async def _get_accessible_conversation(
     if not conv or not await _can_access_conversation(db, conv, user):
         raise HTTPException(404, "Conversation not found")
     return conv
+
+
+async def _get_conversation_to_remove_or_publish(
+    db: AsyncSession,
+    user: User,
+    conversation_id: str,
+) -> Conversation:
+    """A conversation the user may delete or share outside the company.
+
+    Reading a Workspace's chat is open to everyone who can read the Workspace.
+    Deleting it, or publishing it by link, takes the Workspace's owner or a
+    company admin, or the member who started that conversation and can still
+    write in the Workspace.
+    """
+    conv = await _get_accessible_conversation(db, user, conversation_id)
+    if conv.workspace_id is None:
+        return conv
+    from packages.core.services.workspace_access import (
+        user_can_manage_workspace,
+        user_can_write_workspace_id,
+    )
+
+    if await user_can_manage_workspace(
+        db, workspace_id=conv.workspace_id, user_id=user.id, entity_role=user.role,
+    ):
+        return conv
+    if conv.user_id == user.id and await user_can_write_workspace_id(
+        db, workspace_id=conv.workspace_id, entity_id=user.entity_id, user_id=user.id, role=user.role,
+    ):
+        return conv
+    raise HTTPException(403, "Only the Workspace owner or a company admin can delete or share this conversation")
 
 
 def _require_user_managed_conversation(conv: Conversation) -> Conversation:
@@ -1583,7 +1627,7 @@ async def decide_chat_runtime_run_approval(
     """Approve or reject the approval a run is parked on; the run resumes."""
     from packages.core.services.runtime_human_input import decide_runtime_parked_approval
 
-    await _get_owned_runtime_run(db, run_id, user)
+    owned_run = await _get_owned_runtime_run(db, run_id, user)
     try:
         run = await decide_runtime_parked_approval(
             db,
@@ -1595,6 +1639,14 @@ async def decide_chat_runtime_run_approval(
         )
     except RuntimeHumanInputError as exc:
         status = {"run_not_found": 404, "not_allowed": 403}.get(exc.code, 409)
+        if status == 409 and owned_run.conversation_id:
+            from packages.core.services.hitl_requests import close_cards_of_settled_request
+
+            await close_cards_of_settled_request(
+                db, conversation_id=owned_run.conversation_id,
+                entity_id=user.entity_id, hitl_id=req.request_id,
+            )
+            await db.commit()
         raise HTTPException(status, exc.detail) from exc
     await db.commit()
     from packages.core.tasks.runtime_tasks import dispatch_runtime_outbox_once
@@ -1608,6 +1660,11 @@ async def decide_chat_runtime_run_approval(
         run,
         poll_after_seconds=get_settings().SANDBOX_QUEUE_POLL_SECONDS,
     )
+
+
+#: A parked turn's unchanged progress is still re-sent this often, so the
+#: client's "N min so far" keeps moving while the worker is silent.
+_WAIT_PROGRESS_REFRESH_SECONDS = 30.0
 
 
 async def _durable_runtime_event_stream(
@@ -1636,10 +1693,17 @@ async def _durable_runtime_event_stream(
 
         async with async_session() as db:
             initial_state["human_input"] = await human_input_projection(db, run)
+    elif run.status == RuntimeRunStatus.WAITING_RESOURCE.value:
+        # A reconnect to a turn someone is working on names the worker at once.
+        async with async_session() as db:
+            initial_state.update(await runtime_wait_progress(db, run))
+        initial_state["status_reason"] = run.status_reason
     yield format_sse("runtime_run", initial_state)
     cursor = after_id or "0-0"
     terminal_event_seen = False
     stream_end_seen = False
+    wait_progress_sent: dict[str, Any] = {}
+    wait_progress_sent_at = 0.0
     while True:
         frames = await read_runtime_sse_events(
             run.id,
@@ -1671,6 +1735,13 @@ async def _durable_runtime_event_stream(
             status = current.status if current is not None else RuntimeRunStatus.FAILED.value
             reason = current.status_reason if current is not None else "runtime_run_missing"
             terminal_frames: list[str] = []
+            # Someone working for a parked turn (an external agent) writes
+            # nothing to this stream; its progress is read here instead.
+            wait_progress = (
+                await runtime_wait_progress(db, current)
+                if current is not None and not frames
+                else {}
+            )
             if current is not None and status in {
                 RuntimeRunStatus.FAILED.value,
                 RuntimeRunStatus.CANCELLED.value,
@@ -1728,7 +1799,19 @@ async def _durable_runtime_event_stream(
                     yield frame
             return
         if not frames:
-            yield format_sse("keepalive", {"run_id": run.id})
+            now = time.monotonic()
+            if wait_progress and (
+                wait_progress != wait_progress_sent
+                or now - wait_progress_sent_at >= _WAIT_PROGRESS_REFRESH_SECONDS
+            ):
+                changes = runtime_wait_progress_changes(wait_progress, wait_progress_sent)
+                wait_progress_sent, wait_progress_sent_at = wait_progress, now
+                yield format_sse(
+                    "runtime_status",
+                    {"run_id": run.id, "status": status, "status_reason": reason, **changes},
+                )
+            else:
+                yield format_sse("keepalive", {"run_id": run.id})
 
 
 @router.get("/runs/{run_id}/events")
@@ -1907,6 +1990,20 @@ async def _build_attachments(
     user_id: str | None = None,
 ) -> RuntimeFileContextTurn:
     """Prepare upload/KB attachments through the Runtime file-context adapter."""
+
+    # Uploads are read into memory, so refuse an oversized turn before reading.
+    max_mb = get_settings().MANOR_CHAT_MAX_ATTACHMENT_MB
+    upload_bytes = sum(int(getattr(upload, "size", 0) or 0) for upload in files or [])
+    if upload_bytes > max_mb * 1024 * 1024:
+        raise CodedError(
+            413,
+            code="lib.api.chat_attachments_too_large",
+            message=(
+                f"Attachments are over the {max_mb} MB limit for one message. "
+                "Upload larger files to Knowledge and reference them from chat."
+            ),
+            vars={"max": max_mb},
+        )
 
     return await prepare_runtime_file_context_turn(
         message=message,
@@ -4414,7 +4511,7 @@ async def delete_one_conversation(
     db: AsyncSession = Depends(get_db),
 ):
     _require_deletable_conversation(
-        await _get_accessible_conversation(db, user, conversation_id)
+        await _get_conversation_to_remove_or_publish(db, user, conversation_id)
     )
     cancelled_runs: list[RuntimeRun] = []
     ok = await delete_conversation(
@@ -4910,7 +5007,7 @@ async def share_conversation(
 ):
     """Create a shareable link for a conversation."""
     _require_user_managed_conversation(
-        await _get_accessible_conversation(db, user, conversation_id)
+        await _get_conversation_to_remove_or_publish(db, user, conversation_id)
     )
     try:
         share = await create_share(

@@ -24,7 +24,8 @@ from asyncpg import PostgresError
 from fastapi.exceptions import HTTPException
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.datastructures import Headers, MutableHeaders, QueryParams
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from sqlalchemy.exc import DBAPIError, TimeoutError as SQLAlchemyTimeoutError
 
 from apps.api.chat_stream_routes import is_chat_stream_path
@@ -71,9 +72,13 @@ def _is_rate_limit_exempt(path: str) -> bool:
 
 
 def _is_streaming(request: Request) -> bool:
-    # BaseHTTPMiddleware buffers StreamingResponse bodies when it wraps call_next.
-    # Keep this tied to the chat role guard so every manor-chat SSE path skips it.
-    return _is_chat_stream_role_guard_path(request.url.path)
+    return _is_stream_path(request.url.path)
+
+
+def _is_stream_path(path: str) -> bool:
+    # Chat streams skip the request ID headers, request log and locale here.
+    # Keep this tied to the chat role guard so every manor-chat SSE path skips them.
+    return _is_chat_stream_role_guard_path(path)
 
 
 def _env_bool(name: str, default: str = "false") -> bool:
@@ -150,83 +155,122 @@ def _send_with_role_header(send, role: bytes):
 # Request ID Middleware
 # ---------------------------------------------------------------------------
 
-class RequestIDMiddleware(BaseHTTPMiddleware):
-    """Attach a unique request ID to every request/response."""
+def _on_response_start(send: Send, edit: Callable[[Message], None]) -> Send:
+    """``send`` that lets ``edit`` see (and change) the response's status line."""
+    async def send_edited(message: Message) -> None:
+        if message["type"] == "http.response.start":
+            edit(message)
+        await send(message)
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        rid = request.headers.get("x-request-id") or uuid.uuid4().hex
+    return send_edited
+
+
+class RequestIDMiddleware:
+    """Attach a unique request ID to every request/response.
+
+    The HTTP middleware here is plain ASGI: each Starlette
+    ``BaseHTTPMiddleware`` layer ran the rest of the request in its own task
+    with memory streams, about 0.2ms of CPU per layer on every request.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        rid = Headers(scope=scope).get("x-request-id") or uuid.uuid4().hex
         request_id_var.set(rid)
-        request.state.request_id = rid
+        scope.setdefault("state", {})["request_id"] = rid
         token = database_request_id.set(rid[:128])
         try:
-            if _is_streaming(request):
-                return await call_next(request)
+            if _is_stream_path(scope["path"]):
+                await self.app(scope, receive, send)
+                return
 
-            response = await call_next(request)
-            response.headers["X-Request-ID"] = rid
-            response.headers["X-API-Version"] = "0.2.1"
-            return response
+            def add_ids(message: Message) -> None:
+                headers = MutableHeaders(scope=message)
+                headers["X-Request-ID"] = rid
+                headers["X-API-Version"] = "0.3.0"
+
+            await self.app(scope, receive, _on_response_start(send, add_ids))
         finally:
             database_request_id.reset(token)
 
 
-class SecurityHeadersMiddleware(BaseHTTPMiddleware):
+class SecurityHeadersMiddleware:
     """Apply a conservative browser baseline to API responses."""
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        response = await call_next(request)
-        response.headers.setdefault("X-Content-Type-Options", "nosniff")
-        # A response whose own CSP names frame-ancestors has decided who may
-        # frame it; a blanket DENY would contradict that choice (and win in
-        # browsers that only understand X-Frame-Options).
-        if "frame-ancestors" not in response.headers.get("Content-Security-Policy", "").lower():
-            response.headers.setdefault("X-Frame-Options", "DENY")
-        response.headers.setdefault("Referrer-Policy", "no-referrer")
-        response.headers.setdefault(
-            "Permissions-Policy",
-            "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
-        )
-        if not request.url.path.startswith(("/api/docs", "/api/redoc", "/api/openapi.json")):
-            response.headers.setdefault(
-                "Content-Security-Policy",
-                "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        path = scope["path"]
+
+        def add_baseline(message: Message) -> None:
+            headers = MutableHeaders(scope=message)
+            headers.setdefault("X-Content-Type-Options", "nosniff")
+            # A response whose own CSP names frame-ancestors has decided who may
+            # frame it; a blanket DENY would contradict that choice (and win in
+            # browsers that only understand X-Frame-Options).
+            if "frame-ancestors" not in headers.get("Content-Security-Policy", "").lower():
+                headers.setdefault("X-Frame-Options", "DENY")
+            headers.setdefault("Referrer-Policy", "no-referrer")
+            headers.setdefault(
+                "Permissions-Policy",
+                "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
             )
-        if DEPLOYMENT_MODE.strip().lower() == "cloud":
-            hsts_value = f"max-age={_HSTS_MAX_AGE}"
-            if _HSTS_INCLUDE_SUBDOMAINS:
-                hsts_value += "; includeSubDomains"
-            response.headers.setdefault(
-                "Strict-Transport-Security",
-                hsts_value,
-            )
-        return response
+            if not path.startswith(("/api/docs", "/api/redoc", "/api/openapi.json")):
+                headers.setdefault(
+                    "Content-Security-Policy",
+                    "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+                )
+            if DEPLOYMENT_MODE.strip().lower() == "cloud":
+                hsts_value = f"max-age={_HSTS_MAX_AGE}"
+                if _HSTS_INCLUDE_SUBDOMAINS:
+                    hsts_value += "; includeSubDomains"
+                headers.setdefault(
+                    "Strict-Transport-Security",
+                    hsts_value,
+                )
+
+        await self.app(scope, receive, _on_response_start(send, add_baseline))
 
 
 # ---------------------------------------------------------------------------
 # Request Logging Middleware
 # ---------------------------------------------------------------------------
 
-class RequestLoggingMiddleware(BaseHTTPMiddleware):
-    """Log method, path, status, and duration for every request."""
+class RequestLoggingMiddleware:
+    """Log method, path, status, and time to the response's status line."""
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        if request.url.path in _HEALTH_PATHS or _is_streaming(request):
-            return await call_next(request)
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        path = scope.get("path") or ""
+        if scope["type"] != "http" or path in _HEALTH_PATHS or _is_stream_path(path):
+            await self.app(scope, receive, send)
+            return
 
         start = time.perf_counter()
-        response = await call_next(request)
-        duration_ms = (time.perf_counter() - start) * 1000
 
-        rid = getattr(request.state, "request_id", "")
-        logger.info(
-            "%s %s -> %d (%.0fms) [%s]",
-            request.method,
-            request.url.path,
-            response.status_code,
-            duration_ms,
-            rid,
-        )
-        return response
+        def log(message: Message) -> None:
+            duration_ms = (time.perf_counter() - start) * 1000
+            logger.info(
+                "%s %s -> %d (%.0fms) [%s]",
+                scope["method"],
+                path,
+                message["status"],
+                duration_ms,
+                (scope.get("state") or {}).get("request_id", ""),
+            )
+
+        await self.app(scope, receive, _on_response_start(send, log))
 
 
 # ---------------------------------------------------------------------------
@@ -287,47 +331,67 @@ def _parse_accept_language(header: str) -> str:
     return best_locale
 
 
-class LocaleMiddleware(BaseHTTPMiddleware):
+class LocaleMiddleware:
     """Detect request locale from query param, header, or Accept-Language.
 
     Priority: ?lang= > X-Language header > Accept-Language header > "en"
     """
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
-        if _is_streaming(request):
-            return await call_next(request)
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
 
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or _is_stream_path(scope["path"]):
+            await self.app(scope, receive, send)
+            return
+
+        headers = Headers(scope=scope)
         # 1. Query param
-        lang = request.query_params.get("lang", "").strip().lower()
+        lang = QueryParams(scope.get("query_string", b"")).get("lang", "").strip().lower()
         if lang and lang in SUPPORTED_LOCALES:
             set_locale(lang)
         else:
             # 2. Custom header
-            x_lang = request.headers.get("x-language", "").strip().lower()
+            x_lang = headers.get("x-language", "").strip().lower()
             if x_lang and x_lang in SUPPORTED_LOCALES:
                 set_locale(x_lang)
             else:
                 # 3. Accept-Language
-                accept = request.headers.get("accept-language", "")
+                accept = headers.get("accept-language", "")
                 set_locale(_parse_accept_language(accept))
 
-        return await call_next(request)
+        await self.app(scope, receive, send)
 
 
-class RateLimitMiddleware(BaseHTTPMiddleware):
+class RateLimitMiddleware:
     """Simple per-IP sliding-window rate limiter.
 
     Disabled by default. Enable with RATE_LIMIT_ENABLED=true in environment.
     """
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        response = self._limited(Request(scope))
+        if response is not None:
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    def _limited(request: Request) -> Response | None:
+        """The 429 response for a request over its IP's limit, else None."""
         if (
             not _RATE_LIMIT_ENABLED
             or request.url.path in _HEALTH_PATHS
             or _is_streaming(request)
             or _is_rate_limit_exempt(request.url.path)
         ):
-            return await call_next(request)
+            return None
 
         from apps.api.middleware.rate_limit import (
             CHAT_RATE_LIMIT_ENABLED,
@@ -338,7 +402,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
         # across pods. Counting them again against a per-pod IP bucket throttles
         # one user's open tabs and everyone behind the same office NAT.
         if CHAT_RATE_LIMIT_ENABLED and authenticated_user_id(request):
-            return await call_next(request)
+            return None
 
         global _last_cleanup
         now = time.time()
@@ -369,7 +433,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             )
 
         _buckets[ip].append(now)
-        return await call_next(request)
+        return None
 
 
 # ---------------------------------------------------------------------------

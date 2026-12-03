@@ -1,6 +1,7 @@
 """Workspace endpoints — CRUD, operating model, agent mappings, activity, setup."""
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from datetime import UTC, datetime
@@ -22,6 +23,7 @@ from packages.core.constants.execution import (
     ExecutionStepStatus,
 )
 from packages.core.database import get_db
+from packages.core.database_runtime import DatabaseBusyError, release_read_transaction
 from packages.core.models.user import Entity, OAuthAccount, User
 from packages.core.models.event import EventLog
 from packages.core.models.workspace import Workspace, WorkspaceStaff
@@ -102,6 +104,19 @@ _WEBCHAT_DOCUMENT_CURSOR_LIMIT = 1_000_000
 def _normalize_channel_language(value: Any) -> str:
     base = str(value or "").strip().lower().replace("_", "-").split("-", 1)[0]
     return base if base in _SUPPORTED_CHANNEL_LANGUAGES else "en"
+
+
+def _mirror_public_token(binding_config: dict[str, Any], channel_config: ChannelConfig) -> None:
+    """A binding shows its account's link token, never one the request named.
+
+    The account (ChannelConfig) holds the token the public chat is opened
+    with; this API does not let a caller choose it.
+    """
+    token = (channel_config.config or {}).get("public_token")
+    if token:
+        binding_config["public_token"] = token
+    else:
+        binding_config.pop("public_token", None)
 
 
 def _normalized_channel_config(config: dict[str, Any] | None) -> dict[str, Any]:
@@ -274,6 +289,10 @@ class WorkspaceResponse(BaseModel):
     #: Whether the blueprint this workspace was installed from has changed
     #: since. Detection only — applying an update is a deliberate act.
     blueprint_update: dict | None = None
+    #: For a Workspace installed from a client delivery, who delivered it
+    #: (``name``, ``email``, ``organization``), so its people can reach them.
+    #: Filled on the single-Workspace read only.
+    delivery_contact: dict | None = None
     # Extended fields
     longitude: float | None = None
     latitude: float | None = None
@@ -954,7 +973,9 @@ async def _require_workspace_read(
     return ws
 
 
-async def _require_workspace_manage(db: AsyncSession, workspace_id: str, user: User):
+async def _require_workspace_manage(
+    db: AsyncSession, workspace_id: str, user: User, *, lock: bool = True,
+):
     """Authorize a workspace-management action (settings update, staff
     add/remove).
 
@@ -964,15 +985,30 @@ async def _require_workspace_manage(db: AsyncSession, workspace_id: str, user: U
     rename a workspace or assign themselves as its owner. This closes that
     hole. Workspace creators are auto-enrolled as ``owner`` at create time
     so a non-admin creator is never locked out of their own workspace.
+
+    ``lock=False`` is for reads that only need the management check: they
+    write nothing, so they must not queue the Workspace's writers and other
+    readers behind an exclusive row lock held for the rest of the request.
     """
     # Management endpoints frequently read/merge/write the Workspace JSON
     # settings document. Lock before both authorization and the read so two
     # independent patches cannot restore a stale access_mode value.
-    ws = await lock_workspace_access_boundary(
-        db,
-        workspace_id=workspace_id,
-        entity_id=user.entity_id,
-    )
+    if lock:
+        ws = await lock_workspace_access_boundary(
+            db,
+            workspace_id=workspace_id,
+            entity_id=user.entity_id,
+        )
+    else:
+        # Re-read like the locking path: a Workspace this request already
+        # loaded (before an early read release) must not answer from the
+        # identity map with a stale deleted_at.
+        ws = (await db.execute(
+            select(Workspace).where(
+                Workspace.id == workspace_id,
+                Workspace.entity_id == user.entity_id,
+            ).execution_options(populate_existing=True)
+        )).scalar_one_or_none()
     if not ws or ws.deleted_at is not None:
         raise HTTPException(404, "Workspace not found")
     if await user_can_manage_workspace(
@@ -1068,7 +1104,7 @@ async def _apply_workspace_operation_patches(
                 "workspace_revision": int(workspace.operation_revision or 0),
                 "tasks_created": [],
             }
-        raise HTTPException(400, exc.validation) from exc
+        raise HTTPException(exc.http_status, exc.validation) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
 
@@ -1145,6 +1181,57 @@ async def _ensure_user_staff_id(db: AsyncSession, user: User) -> str:
 # Workspace. A Blueprint install record alone can run to tens of kilobytes per
 # Workspace; GET /workspaces/{id} still returns the full values.
 _LIST_SUMMARY_SETTINGS_KEYS = ("access_mode", "sandbox")
+# The settings the summary list reads besides those: who created a Workspace,
+# and the install record its Blueprint update badge compares.
+_LIST_SUMMARY_READ_SETTINGS_KEYS = (*_LIST_SUMMARY_SETTINGS_KEYS, "created_by_user_id", "_blueprint")
+# The install record's setup guide: most of its size, and no part of whether
+# an update is available.
+_INSTALL_GUIDE_RECORD_KEYS = ("live_setup_requirements", "usage_guide", "install_todos", "setup_monitor")
+
+
+def _workspace_list_summary_json_parts() -> dict[str, Any]:
+    """The parts of the two JSON columns the summary list reads, as SQL.
+
+    The rows are read with only these; the full documents stay in the database.
+    """
+    from sqlalchemy import String, case, cast, column, func, literal
+    from sqlalchemy.dialects.postgresql import ARRAY, JSONB, array
+
+    entry = func.jsonb_each(Workspace.settings).table_valued(
+        column("key", String), column("value", JSONB),
+    ).render_derived()
+    record_without_guide = entry.c.value.op("-", return_type=JSONB)(
+        array(_INSTALL_GUIDE_RECORD_KEYS, type_=ARRAY(String)),
+    )
+    read_settings = (
+        select(func.coalesce(
+            func.jsonb_object_agg(
+                entry.c.key,
+                case(
+                    (
+                        and_(entry.c.key == "_blueprint", func.jsonb_typeof(entry.c.value) == "object"),
+                        record_without_guide,
+                    ),
+                    else_=entry.c.value,
+                ),
+            ),
+            cast(literal("{}"), JSONB),
+        ))
+        .where(entry.c.key.in_(_LIST_SUMMARY_READ_SETTINGS_KEYS))
+        .scalar_subquery()
+    )
+    return {
+        # Only an object has keys to keep; anything else is read as stored.
+        "settings": case(
+            (func.jsonb_typeof(Workspace.settings) == "object", read_settings),
+            else_=Workspace.settings,
+        ).label("summary_settings"),
+        "operating_model": func.jsonb_build_object(
+            "app_view",
+            func.jsonb_build_object("open_as", Workspace.operating_model["app_view"]["open_as"]),
+            type_=JSONB,
+        ).label("summary_operating_model"),
+    }
 
 
 def _workspace_list_summary_columns(settings: Any, operating_model: Any) -> tuple[dict, dict]:
@@ -1171,7 +1258,12 @@ async def list_my_workspaces(
     from packages.core.models.workspace import AgentSubscription
 
     credential = AuthenticatedUserCredential.from_user(user)
-    workspaces = await list_workspaces(db, user.entity_id, initialize_artifact_folder=initialize)
+    workspaces = await list_workspaces(
+        db,
+        user.entity_id,
+        initialize_artifact_folder=initialize,
+        json_parts=_workspace_list_summary_json_parts() if view == "summary" else None,
+    )
     authorized = await ResourcePermissionGate.authorize_workspace_batch_read(
         db,
         credential=credential,
@@ -1223,73 +1315,81 @@ async def list_my_workspaces(
     )).all()) if ws_ids else {}
 
     if ws_ids:
+        from sqlalchemy import String, literal, union, union_all
+
+        from packages.core.governance.approvals import open_requests_by_workspace_query
+        from packages.core.models.execution import ExecutionPlan, ExecutionStep
+
+        # Every per-Workspace count in one statement: each is a round trip of
+        # its own otherwise, a few milliseconds apiece to a managed database.
+        def kind(name: str):
+            return literal(name, String).label("kind")
+
+        no_item = literal("", String).label("item")
         # Unified approval store: open requests per workspace — the truth the
         # cards/badge derive from, exposed directly so the UI can render an
         # approvals count that stale or duplicate cards cannot inflate.
-        # SAVEPOINT so a missing hitl_requests table (mid-rollout, replica
-        # behind on migrations) degrades to count=0 WITHOUT aborting the outer
-        # transaction — a bare try/except would poison every later query in
-        # this request and 500 the whole sidebar endpoint.
         # NOTE: the response key stays ``open_approval_requests`` — it is a
         # published API field name, and renaming it would break clients.
-        try:
-            from packages.core.governance.approvals import (
-                count_open_requests_by_workspace,
-            )
-
-            async with db.begin_nested():
-                counts = await count_open_requests_by_workspace(
-                    db, workspace_ids=ws_ids,
-                )
-            for wid, cnt in counts.items():
-                if wid in stats_map:
-                    stats_map[wid]["open_approval_requests"] = cnt
-        except Exception:
-            pass  # hitl_requests table may not exist yet mid-rollout
-
-        # Task counts
-        task_rows = (await db.execute(
-            select(Task.workspace_id, Task.status, func.count().label("cnt"))
-            .where(
+        approvals = open_requests_by_workspace_query(ws_ids).subquery()
+        # Tasks parked on the customer, whether or not they raised a card;
+        # UNION counts a Task waiting in both ways once.
+        waiting = union(
+            select(Task.workspace_id.label("workspace_id"), Task.id.label("task_id")).where(
                 Task.workspace_id.in_(ws_ids),
                 Task.entity_id == user.entity_id,
-            )
-            .group_by(Task.workspace_id, Task.status)
-        )).all()
-        for r in task_rows:
-            stats_map[r.workspace_id]["tasks"] += r.cnt
-            if r.status in ("pending", "in_progress"):
-                stats_map[r.workspace_id]["tasks_active"] += r.cnt
-
-        # Goal counts
-        goal_rows = (await db.execute(
-            select(Goal.workspace_id, func.count().label("cnt"))
+                Task.status == TaskStatus.WAITING_ON_CUSTOMER,
+            ),
+            select(ExecutionPlan.workspace_id, ExecutionPlan.task_id)
+            .select_from(ExecutionStep)
+            .join(ExecutionPlan, ExecutionPlan.id == ExecutionStep.plan_id)
+            .where(
+                ExecutionPlan.workspace_id.in_(ws_ids),
+                ExecutionPlan.entity_id == user.entity_id,
+                ExecutionStep.entity_id == user.entity_id,
+                ExecutionStep.step_status == ExecutionStepStatus.WAITING_HUMAN,
+                ExecutionPlan.task_id.isnot(None),
+            ),
+        ).subquery()
+        count_rows = (await db.execute(union_all(
+            select(kind("approvals"), approvals.c.workspace_id, no_item, approvals.c.count),
+            select(kind("tasks"), Task.workspace_id, Task.status, func.count())
+            .where(Task.workspace_id.in_(ws_ids), Task.entity_id == user.entity_id)
+            .group_by(Task.workspace_id, Task.status),
+            select(kind("goals"), Goal.workspace_id, no_item, func.count())
             .where(
                 Goal.workspace_id.in_(ws_ids),
                 Goal.entity_id == user.entity_id,
                 Goal.status == GoalStatus.ACTIVE.value,
             )
-            .group_by(Goal.workspace_id)
-        )).all()
-        for r in goal_rows:
-            stats_map[r.workspace_id]["goals"] = r.cnt
-
-        # Agent counts
-        agent_rows = (await db.execute(
-            select(AgentSubscription.workspace_id, func.count().label("cnt"))
+            .group_by(Goal.workspace_id),
+            select(kind("agents"), AgentSubscription.workspace_id, no_item, func.count())
             .where(
                 AgentSubscription.workspace_id.in_(ws_ids),
                 AgentSubscription.entity_id == user.entity_id,
                 AgentSubscription.status == "active",
             )
-            .group_by(AgentSubscription.workspace_id)
-        )).all()
-        for r in agent_rows:
-            stats_map[r.workspace_id]["agents"] = r.cnt
+            .group_by(AgentSubscription.workspace_id),
+            select(kind("waiting"), waiting.c.workspace_id, no_item, func.count())
+            .group_by(waiting.c.workspace_id),
+        ))).all()
+        for count_kind, wid, item, cnt in count_rows:
+            stats = stats_map.get(wid)
+            if stats is None:
+                continue
+            if count_kind == "tasks":
+                stats["tasks"] += cnt
+                if item in ("pending", "in_progress"):
+                    stats["tasks_active"] += cnt
+            elif count_kind == "approvals":
+                stats["open_approval_requests"] = cnt
+            elif count_kind == "waiting":
+                stats["hitl_tasks"] = cnt
+            else:
+                stats[count_kind] = cnt
 
         # Every count of what needs the person comes from one rule, the one
         # the Workspace chat and its badge use.
-        from packages.core.models.execution import ExecutionPlan, ExecutionStep
         from packages.core.workspace_chat.attention import workspace_attention
         from packages.core.workspace_chat.pending_actions import pending_action_total
 
@@ -1302,35 +1402,6 @@ async def list_my_workspaces(
         except Exception:
             # Degrading to 0 hides every badge in the sidebar, so say why.
             logger.warning("workspace pending-action stats failed", exc_info=True)
-
-        # Tasks parked on the customer, whether or not they raised a card.
-        hitl_task_ids: dict[str, set[str]] = {}
-        waiting_task_rows = (await db.execute(
-            select(Task.workspace_id, Task.id)
-            .where(
-                Task.workspace_id.in_(ws_ids),
-                Task.entity_id == user.entity_id,
-                Task.status == TaskStatus.WAITING_ON_CUSTOMER,
-            )
-        )).all()
-        for r in waiting_task_rows:
-            hitl_task_ids.setdefault(r.workspace_id, set()).add(r.id)
-        waiting_step_rows = (await db.execute(
-            select(ExecutionPlan.workspace_id, ExecutionPlan.task_id)
-            .select_from(ExecutionStep)
-            .join(ExecutionPlan, ExecutionPlan.id == ExecutionStep.plan_id)
-            .where(
-                ExecutionPlan.workspace_id.in_(ws_ids),
-                ExecutionPlan.entity_id == user.entity_id,
-                ExecutionStep.entity_id == user.entity_id,
-                ExecutionStep.step_status == ExecutionStepStatus.WAITING_HUMAN,
-                ExecutionPlan.task_id.isnot(None),
-            )
-        )).all()
-        for r in waiting_step_rows:
-            hitl_task_ids.setdefault(r.workspace_id, set()).add(r.task_id)
-        for wid, task_ids in hitl_task_ids.items():
-            stats_map[wid]["hitl_tasks"] = len(task_ids)
 
     creator_map = await _workspace_creator_summaries(db, workspaces)
     blueprint_payloads = await _blueprint_payloads_for(db, workspaces, digests=True)
@@ -1630,13 +1701,46 @@ async def get_one_workspace(
         user_id=final_authorized.actor.user_id,
         entity_role=final_authorized.actor.role,
     )
-    return _to_response(
+    response = _to_response(
         ws,
         creator=creator_map.get(ws.id),
         blueprint_payload=blueprint_payload,
         can_manage=can_manage,
         can_delete=can_manage and ws.id in await _deletable_workspace_ids(db, user, manageable_ids={ws.id}),
     )
+    response.delivery_contact = await _delivery_contact(db, ws)
+    return response
+
+
+async def _delivery_contact(db: AsyncSession, ws: Workspace) -> dict | None:
+    """The provider who delivered ``ws``, while that delivery still installs it."""
+    from packages.core.models.client_delivery import ClientWorkspaceDelivery
+
+    settings = ws.settings if isinstance(ws.settings, dict) else {}
+    marker = settings.get("client_delivery")
+    delivery_id = marker.get("delivery_id") if isinstance(marker, dict) else None
+    if not isinstance(delivery_id, str) or not delivery_id:
+        return None
+    row = await db.get(ClientWorkspaceDelivery, delivery_id)
+    # Bound to the Workspace it installed: a delivery id copied into another
+    # Workspace's settings names nobody.
+    if (
+        row is None
+        or row.target_workspace_id != ws.id
+        or row.target_entity_id != ws.entity_id
+        or row.status not in ("delivered", "needs_setup")
+    ):
+        return None
+    provider = await db.get(User, row.created_by)
+    if provider is None or provider.deleted_at is not None or provider.status != "active":
+        return None
+    organization = await db.get(Entity, row.entity_id)
+    full_name = " ".join(part for part in (provider.first_name, provider.last_name) if part)
+    return {
+        "name": provider.display_name or full_name or None,
+        "email": provider.email,
+        "organization": organization.name if organization is not None else None,
+    }
 
 
 async def _app_view_workspace(db: AsyncSession, workspace: Workspace, user: User, draft_id: str | None):
@@ -1648,7 +1752,7 @@ async def _app_view_workspace(db: AsyncSession, workspace: Workspace, user: User
 
     if not await user_can_manage_workspace(db, workspace_id=workspace.id, user_id=user.id, entity_role=user.role):
         raise HTTPException(403, "Only people who manage this Workspace can preview its page changes")
-    preview = await app_view_draft_preview(db, workspace, draft_id)
+    preview = await app_view_draft_preview(db, workspace, draft_id, translated=True)
     if preview is None:
         raise HTTPException(404, "App page draft not found")
     return preview
@@ -1764,14 +1868,90 @@ async def get_workspace_app_component_data(
 
         # Browser sessions get signed media thumbnails; other callers' payload is unchanged.
         with media_url_scope(signer_for_request(request, user)):
-            return await component_data(db, workspace, user=user, component_key=component_key,
+            result = await component_data(db, workspace, user=user, component_key=component_key,
                                         context_kind=context_kind, context_id=context_id,
                                         block_key=block, cursor=cursor, limit=limit, window=window,
                                         locale=get_locale(), filters=chosen, query=q,
                                         tree_parent=parent, tree_level=level)
+        result["can_dismiss"] = not draft_id and await user_can_manage_workspace(
+            db, workspace_id=workspace_id, user_id=user.id, entity_role=user.role,
+        )
+        return result
     except AppDataError as exc:
         raise HTTPException(404 if exc.code in {"component_not_found", "context_not_found"} else 422,
                             exc.payload()) from exc
+
+
+@router.post("/{workspace_id}/app-view/components/{component_key}/contexts/{project_id}/dismiss")
+async def dismiss_workspace_app_project(
+    workspace_id: str, component_key: str, project_id: str,
+    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+    block: str | None = None, context_id: str | None = None,
+):
+    """Stop a configured project's work and remove its App entry, retaining history."""
+    from apps.api.routers.workflows import cancel_run
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.services.workflow_run_control import active_subworkflow_descendant_ids
+    from packages.core.services.workflow_project_service import patch_workflow_project, WorkflowProjectConflict
+    from packages.core.services.workspace_app_data import (
+        AppDataError, dismissible_component_project, dismissible_context_is_empty,
+    )
+
+    async def resolve():
+        workspace = await _require_workspace_manage(db, workspace_id, user)
+        try:
+            return await dismissible_component_project(
+                db, workspace, user, component_key, project_id, block_key=block, context_id=context_id,
+            )
+        except AppDataError as exc:
+            raise HTTPException(404, exc.payload()) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+
+    project, run_id, dismiss = await resolve()
+    completed_stages = set((dismiss.get("completed") or {}).get("stages", []))
+    archived = project.current_stage in completed_stages or (
+        project.current_stage == "ended" and bool(completed_stages)
+    )
+    removed = project.current_stage == "cancelled" or (archived and project.current_stage == "ended")
+    # Use the normal cancellation entry: authority, retry family, descendants,
+    # execution claims, approvals and terminal effects all retain their gates.
+    # Cancellation commits independently. If removal fails, replay safely finishes it.
+    if run_id and not archived and not removed:
+        run = await db.get(WorkflowRun, run_id)
+        if run and run.status != "completed":
+            await cancel_run(run_id, user=user, db=db)
+        if run:
+            for child_id in await active_subworkflow_descendant_ids(db, run):
+                child = await db.get(WorkflowRun, child_id)
+                if child and child.status in {"pending", "running", "paused", "waiting"}:
+                    await cancel_run(child_id, user=user, db=db)
+    await db.refresh(project)
+    project, current_run_id, dismiss = await resolve()
+    if current_run_id != run_id:
+        raise HTTPException(409, "This project's execution changed. Refresh and try again.")
+    archived = project.current_stage in completed_stages or (project.current_stage == "ended" and bool(completed_stages))
+    removed = project.current_stage == "cancelled" or (archived and project.current_stage == "ended")
+    if not removed:
+        try:
+            await patch_workflow_project(
+                db, project_id=project.id, entity_id=user.entity_id, workspace_id=workspace_id,
+                expected_revision=project.revision, current_stage="ended" if archived else "cancelled",
+                state={**(project.state or {}), "app_removal": {
+                    "previous_stage": project.current_stage, "removed_by": user.id,
+                    "removed_at": datetime.now(UTC).isoformat(),
+                }},
+            )
+        except WorkflowProjectConflict as exc:
+            raise HTTPException(409, "This project changed. Refresh and try again.") from exc
+    await db.commit()
+    result = {"project_id": project_id, "status": "removed"}
+    if block and context_id and dismiss.get("remove_empty_context"):
+        workspace = await _require_workspace_manage(db, workspace_id, user)
+        if await dismissible_context_is_empty(db, workspace, user, component_key, block, context_id):
+            await dismiss_workspace_app_project(workspace_id, component_key, context_id, user=user, db=db)
+            result["removed_context_id"] = context_id
+    return result
 
 
 @router.get("/{workspace_id}/app-view/sections/{section_id}")
@@ -1779,17 +1959,21 @@ async def get_workspace_app_section(
     workspace_id: str,
     section_id: str,
     draft_id: str | None = Query(default=None, max_length=26),
+    request: Request = None,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """One App section's data; the section's source comes from the saved page."""
     workspace = await _app_view_workspace(db, await _require_workspace_read(db, workspace_id, user), user, draft_id)
+    from packages.core.services.media_urls import media_url_scope, signer_for_request
     from packages.core.services.workspace_app_sections import AppSectionNotFound, load_workspace_app_section
 
     try:
         from packages.core.i18n import get_locale
 
-        return await load_workspace_app_section(db, workspace, user=user, section_id=section_id, locale=get_locale())
+        # Browser sessions get signed output thumbnails; other callers' payload is unchanged.
+        with media_url_scope(signer_for_request(request, user)):
+            return await load_workspace_app_section(db, workspace, user=user, section_id=section_id, locale=get_locale())
     except AppSectionNotFound:
         raise HTTPException(404, "App section not found")
 
@@ -2535,7 +2719,7 @@ async def get_workspace_operation_current(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    await _require_workspace_manage(db, workspace_id, user)
+    await _require_workspace_manage(db, workspace_id, user, lock=False)
     from packages.core.services.workspace_operation_service import get_current_operation_state
 
     state = await get_current_operation_state(db, workspace_id, user.entity_id)
@@ -2555,6 +2739,7 @@ async def create_workspace_operation_draft(
     from packages.core.services.workspace_operation_service import (
         create_operation_draft,
         draft_to_dict,
+        public_source_event,
     )
 
     try:
@@ -2563,7 +2748,7 @@ async def create_workspace_operation_draft(
             workspace_id,
             user.entity_id,
             user_id=user.id,
-            source_event_id=req.source_event_id,
+            source_event_id=public_source_event(req.source_event_id),
             initial_patches=req.patches,
             allowed_patch_operations=req.allowed_patch_operations,
         )
@@ -2680,7 +2865,7 @@ async def apply_workspace_operation_draft(
     except OperationConflictError as exc:
         raise HTTPException(409, str(exc)) from exc
     except OperationValidationError as exc:
-        raise HTTPException(400, exc.validation) from exc
+        raise HTTPException(exc.http_status, exc.validation) from exc
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     if result is None:
@@ -2735,7 +2920,8 @@ async def design_workspace_app_view_endpoint(
         await db.rollback()
         raise HTTPException(422, {"error": result.get("error"), "design_notes": result.get("design_notes")})
     await db.commit()
-    return {key: result[key] for key in ("draft", "candidate", "recipes", "warnings", "design_notes", "self_check")}
+    return {key: result.get(key) for key in (
+        "draft", "candidate", "recipes", "warnings", "design_notes", "self_check", "page_shot")}
 
 
 @router.get("/{workspace_id}/app-view/test")
@@ -2849,7 +3035,7 @@ async def list_agent_mappings(
     db: AsyncSession = Depends(get_db),
 ):
     from packages.core.services.workspace_service import get_workspace_agent_mappings
-    await _require_workspace_manage(db, workspace_id, user)
+    await _require_workspace_manage(db, workspace_id, user, lock=False)
     return await get_workspace_agent_mappings(
         db,
         workspace_id,
@@ -3267,6 +3453,19 @@ async def list_workspace_attention_items(
         db, entity_id=user.entity_id, workspace_id=workspace_id, limit=limit,
     )
     return {"items": [serialize_attention_item(item) for item in items], "count": len(items)}
+
+
+@router.get("/{workspace_id}/tracking")
+async def get_workspace_tracking(
+    workspace_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """What this Workspace keeps an eye on, how often, and how much it says on its own."""
+    from packages.core.services.workspace_tracking import workspace_tracking
+
+    workspace = await _require_workspace_read(db, workspace_id, user)
+    return await workspace_tracking(db, workspace)
 
 
 # ── Activity ─────────────────────────────────────────────────────────────────
@@ -3995,7 +4194,7 @@ async def list_available_workspace_channels(
     """List existing ChannelConfigs that can be attached to this workspace."""
     from packages.core.models.document import Channel
 
-    await _require_workspace_manage(db, workspace_id, user)
+    await _require_workspace_manage(db, workspace_id, user, lock=False)
     bindings = (await db.execute(
         select(Channel).where(
             Channel.workspace_id == workspace_id,
@@ -4075,7 +4274,7 @@ async def list_webchat_workspace_resources(
     from packages.core.contracts.webchat_page import BrandModule
     from packages.core.services.webchat_page import public_workspace_name
 
-    workspace = await _require_workspace_manage(db, workspace_id, user)
+    workspace = await _require_workspace_manage(db, workspace_id, user, lock=False)
     entity = await db.get(Entity, user.entity_id)
     public_documents: list[dict[str, str]] = []
     next_document_cursor: int | None = document_cursor
@@ -4361,7 +4560,9 @@ async def attach_workspace_channel(
         channel_type = (req.channel_type or "webchat").strip()
         if channel_type != "webchat":
             raise HTTPException(400, "channel_config_id is required for external channels")
-        public_token = generate_ulid()
+        from packages.core.services.workspace_channel_routes import new_public_channel_token
+
+        public_token = new_public_channel_token()
         cfg = {key: value for key, value in request_config.items() if key != "resident_pms"}
         cfg.update({
             "public_token": public_token,
@@ -4401,6 +4602,7 @@ async def attach_workspace_channel(
             raise HTTPException(exc.status, {"code": exc.code, "message": exc.message}) from exc
     if request_config:
         binding_config.update(request_config)
+    _mirror_public_token(binding_config, channel_config)
     existing = (await db.execute(
         select(Channel).where(
             Channel.entity_id == user.entity_id,
@@ -4620,6 +4822,7 @@ async def update_workspace_channel(
             raise HTTPException(exc.status, {"code": exc.code, "message": exc.message}) from exc
     if req_config:
         binding_config.update(req_config)
+    _mirror_public_token(binding_config, channel_config)
 
     if req.name is not None:
         binding.name = req.name.strip() or binding.name
@@ -5140,6 +5343,22 @@ def _set_workspace_knowledge_policy(ws: Workspace, knowledge: dict[str, Any]) ->
     return True
 
 
+def _workspace_knowledge_settings(ws: Workspace) -> dict[str, Any]:
+    return dict((ws.operating_model or {}).get("knowledge") or {})
+
+
+async def _log_knowledge_settings_change(db: AsyncSession, ws: Workspace, previous: dict[str, Any]) -> None:
+    """One change row when a settings write moved the knowledge policy; it
+    commits with the caller. Document-group removal is not logged."""
+    from packages.core.change_log import record_operation_change
+
+    await record_operation_change(
+        db, ws, before={"knowledge_policy": previous},
+        after={"knowledge_policy": _workspace_knowledge_settings(ws)},
+        summary="Changed the Workspace's knowledge settings",
+    )
+
+
 def _remove_group_from_operating_model(ws: Workspace, group_id: str) -> bool:
     operating_model = dict(ws.operating_model or {})
     knowledge = dict(operating_model.get("knowledge") or {})
@@ -5368,6 +5587,8 @@ async def list_workspace_documents(
         default_group = await _ensure_default_workspace_collection(
             db, workspace_id=workspace_id, entity_id=user.entity_id,
         )
+        # Filling in the default collection is bookkeeping triggered by a
+        # read, not a person's settings change: it writes no change row.
         changed_default_ids = _ensure_group_default_in_operating_model(ws, default_group.id)
         # Release before the potentially large document/permission projection,
         # including when another request completed initialization first.
@@ -5550,7 +5771,9 @@ async def create_workspace_document_group(
             workspace_id=workspace_id,
             entity_id=user.entity_id,
         )
-        _ensure_group_default_in_operating_model(ws, existing.id)
+        previous_knowledge = _workspace_knowledge_settings(ws)
+        if _ensure_group_default_in_operating_model(ws, existing.id):
+            await _log_knowledge_settings_change(db, ws, previous_knowledge)
         await db.commit()
         await _mark_workspace_knowledge_changed(user.entity_id, workspace_id)
         return {
@@ -5623,7 +5846,9 @@ async def update_workspace_document_group(
     if req.purpose is not None:
         purpose = req.purpose.strip()
         settings["purpose"] = purpose
-        _set_group_purpose_in_operating_model(ws, group.id, purpose)
+        previous_knowledge = _workspace_knowledge_settings(ws)
+        if _set_group_purpose_in_operating_model(ws, group.id, purpose):
+            await _log_knowledge_settings_change(db, ws, previous_knowledge)
     if req.kind is not None and not settings.get("workspace_file_bucket") and not _is_workspace_default_collection(group):
         next_kind = req.kind.strip() or _WORKSPACE_GROUP_FOLDER_KIND
         settings["kind"] = (
@@ -6473,15 +6698,74 @@ async def _reconfiguration_payload(db, *, workspace, variable_values, target_ver
     return source, payload, usable, personalization, effective_values, version, source_id
 
 
+# How long a preview waits for the one running on this process before the
+# request answers 503 database_busy (Retry-After) instead.
+BLUEPRINT_PREVIEW_WAIT_SECONDS = 10.0
+
+
+def _blueprint_preview_gate() -> asyncio.Semaphore:
+    # Loop-local like the database admission gates (tests and workers run
+    # their own loops). A preview is seconds of Python planning between
+    # queries; one at a time per process keeps it to one admission slot.
+    loop = asyncio.get_running_loop()
+    gate = getattr(loop, "_manor_blueprint_preview_gate", None)
+    if gate is None:
+        gate = asyncio.Semaphore(1)
+        loop._manor_blueprint_preview_gate = gate
+    return gate
+
+
 async def _preview_blueprint_reconfiguration(*, workspace_id, variable_values, channel_config_ids, user, db,
-                                             target_version=None):
+                                             target_version=None, lock=False):
+    if lock:
+        # Applies in the same transaction under its locks; it is not a plain
+        # read and must not wait behind (or hold up) other previews.
+        return await _plan_blueprint_reconfiguration(
+            workspace_id=workspace_id, variable_values=variable_values,
+            channel_config_ids=channel_config_ids, user=user, db=db,
+            target_version=target_version, lock=True,
+        )
+    # Several previews at once (a page's update cards, the dialog) each held a
+    # database admission slot for their whole planning time and starved the
+    # page's other reads into 503s. Refuse a caller who may not manage the
+    # Workspace before it queues; waiting holds no transaction, and is bounded
+    # so a slow or stuck preview answers busy instead of holding requests.
+    await _require_workspace_manage(db, workspace_id, user, lock=False)
+    await release_read_transaction(db)
+    gate = _blueprint_preview_gate()
+    try:
+        async with asyncio.timeout(BLUEPRINT_PREVIEW_WAIT_SECONDS):
+            await gate.acquire()
+    except TimeoutError as exc:
+        raise DatabaseBusyError("Blueprint upgrade previews are busy on this server") from exc
+    try:
+        preview = await _plan_blueprint_reconfiguration(
+            workspace_id=workspace_id, variable_values=variable_values,
+            channel_config_ids=channel_config_ids, user=user, db=db,
+            target_version=target_version, lock=False,
+        )
+        # End the read here so the next preview does not overlap this one.
+        await release_read_transaction(db)
+        return preview
+    finally:
+        gate.release()
+
+
+async def _plan_blueprint_reconfiguration(*, workspace_id, variable_values, channel_config_ids, user, db,
+                                          target_version, lock):
     from apps.api.routers.blueprints import _payload_setup_preview
     from packages.core.blueprints.installer import InstallError
     from packages.core.blueprints.reconfigure import plan, public_plan, used_variable_payload, retained_runtime_payload
     from packages.core.services.reusable_resource_locks import lock_reusable_resource_lifecycle
 
-    await lock_reusable_resource_lifecycle(db, entity_id=user.entity_id)
-    ws = await _require_workspace_manage(db, workspace_id, user)
+    # A preview alone writes nothing, and apply re-plans under its own entity
+    # and Workspace locks and refuses a changed fingerprint, so a plain preview
+    # does not lock: that queued the entity's resource writers and this
+    # Workspace's readers behind seconds of planning. A caller that applies
+    # the preview in the same transaction locks first to keep it current.
+    if lock:
+        await lock_reusable_resource_lifecycle(db, entity_id=user.entity_id)
+    ws = await _require_workspace_manage(db, workspace_id, user, lock=lock)
     try:
         source, payload, usable, _personalization, values, version, source_id = await _reconfiguration_payload(
             db, workspace=ws, variable_values=variable_values, target_version=target_version,
@@ -6498,15 +6782,16 @@ async def _preview_blueprint_reconfiguration(*, workspace_id, variable_values, c
             for item in (usable or {}).get("contract", {}).get("variables", [])
             if item["key"] in values or "default" in item
         }
-        from packages.core.blueprints.reconfigure import _state, active_runs
+        from packages.core.blueprints.reconfigure import _state, open_runs
 
         state = await _state(db, ws)
         point = state.restore_point if state else None
+        blocking, waiting = await open_runs(db, workspace=ws)
         return {
             "upgrade_protocol_version": 3, "variables_ready": False,
             "setup_preview": _payload_setup_preview(usable).model_dump(),
             "setup_preflight": {"ready": True, "blocking_count": 0, "requirements": []},
-            "items": [], "active_runs": await active_runs(db, workspace=ws),
+            "items": [], "active_runs": blocking, "waiting_runs": waiting,
             "baseline_known": bool(state and state.baseline),
             "resolved_variable_values": effective_values, "can_revert": bool(point),
             "restore_point": {"applied_at": point.get("applied_at") or point.get("upgraded_at"),
@@ -6568,7 +6853,9 @@ async def apply_blueprint_reconfiguration(
 ):
     from packages.core.blueprints.reconfigure import apply, retained_runtime_payload, RUNTIME_KEY
     from packages.core.blueprints.installer import InstallError
-    from packages.core.blueprints.upgrade import BlueprintUpgradeAccessDeniedError
+    from packages.core.blueprints.upgrade import (
+        BlueprintUpgradeAccessDeniedError, BlueprintUpgradeRehearsalFailedError,
+    )
     from packages.core.services.reusable_resource_locks import lock_reusable_resource_lifecycle
 
     await lock_reusable_resource_lifecycle(db, entity_id=user.entity_id)
@@ -6607,6 +6894,10 @@ async def apply_blueprint_reconfiguration(
                 for item in preflight["requirements"] if item.get("requirement_key") and item.get("resource_id")
             } | req.channel_config_ids,
         )
+    except BlueprintUpgradeRehearsalFailedError as exc:
+        raise HTTPException(422, {
+            "code": "rehearsal_failed", "message": str(exc), "rehearsal": exc.rehearsal,
+        }) from exc
     except BlueprintUpgradeAccessDeniedError as exc:
         raise HTTPException(403, str(exc)) from exc
     except (ValueError, InstallError) as exc:
@@ -6640,39 +6931,43 @@ async def apply_recommended_blueprint_upgrade(
     variables to fill in) is a 409 ``upgrade_needs_review`` naming it, and the
     caller opens the upgrade dialog instead.
     """
-    from packages.core.services.workspace_update_offer import default_resolutions
+    from packages.core.blueprints.installer import InstallError
+    from packages.core.blueprints.recommended_upgrade import apply_recommended, UpgradeNeedsReview
+    from packages.core.blueprints.upgrade import (
+        BlueprintUpgradeAccessDeniedError, BlueprintUpgradeRehearsalFailedError,
+    )
+    from packages.core.services.reusable_resource_locks import lock_reusable_resource_lifecycle
+    from packages.core.services.workspace_update_offer import UPDATE_CHOICE, close_update_cards
 
-    preview = await _preview_blueprint_reconfiguration(
-        workspace_id=workspace_id, variable_values={}, channel_config_ids={}, user=user, db=db,
-        target_version=req.target_version,
-    )
-    items = preview.get("items") or []
-    resolutions = default_resolutions(items)
-    runtime = next((item for item in items if item["key"] == "runtime_requirements"), None)
-    keeps_runtime = runtime is not None and (
-        runtime["current_content"] != runtime["new_content"] if runtime["action"] == "unchanged"
-        else next(r["resolution"] for r in resolutions if r["key"] == runtime["key"]) == "keep_yours"
-    )
-    preflight = (preview.get("kept_setup_preflight") if keeps_runtime else None) or preview.get("setup_preflight") or {}
-    reason = (
-        "active_runs" if preview.get("active_runs")
-        else "variables" if not preview.get("variables_ready")
-        else "setup" if not preflight.get("ready")
-        else None
-    )
-    if reason:
+    await lock_reusable_resource_lifecycle(db, entity_id=user.entity_id)
+    ws = await _require_workspace_manage(db, workspace_id, user, lock=True)
+    resolved = await _blueprint_release_for(db, ws, req.target_version)
+    if resolved is None:
+        raise HTTPException(409, "The source Blueprint is no longer available.")
+    source, version, source_id = resolved
+    try:
+        result = await apply_recommended(db, workspace=ws, source=source, version=version,
+                                         source_id=source_id, actor=user)
+    except UpgradeNeedsReview as exc:
         raise HTTPException(409, {
-            "code": "upgrade_needs_review", "reason": reason,
-            "active_runs": preview.get("active_runs") or [],
-            "message": "This update needs a review before it can be applied.",
-        })
-    result = await apply_blueprint_reconfiguration(workspace_id, BlueprintReconfigurationApplyRequest(
-        target_version=req.target_version,
-        expected_blueprint_fingerprint=preview["blueprint_fingerprint"],
-        expected_plan_fingerprint=preview["plan_fingerprint"],
-        configuration_resolutions=resolutions,
-    ), user, db)
-    return {**result, "version": preview.get("current_version")}
+            "code": "upgrade_needs_review", "reason": exc.reason,
+            "active_runs": exc.active_runs, "message": str(exc),
+        }) from exc
+    except BlueprintUpgradeRehearsalFailedError as exc:
+        raise HTTPException(422, {
+            "code": "rehearsal_failed", "message": str(exc), "rehearsal": exc.rehearsal,
+        }) from exc
+    except BlueprintUpgradeAccessDeniedError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    except (ValueError, InstallError) as exc:  # the release cannot be installed here; nothing changed
+        raise HTTPException(409, str(exc)) from exc
+    await close_update_cards(db, entity_id=ws.entity_id, workspace_id=ws.id, user_id=user.id,
+                             resolution={"choice": UPDATE_CHOICE, "payload": {
+                                 "version": version, "updated": len(result.get("updated") or []),
+                                 "kept": len(result.get("kept_yours") or []), "can_revert": bool(result.get("can_revert")),
+                             }})
+    await db.commit()
+    return result
 
 
 async def _release_range_for(db: AsyncSession, ws, package_ref: str | None) -> dict[str, Any]:
@@ -7071,7 +7366,7 @@ async def publish_workspace_package_release(
     """
     import json
 
-    from packages.core.blueprints.freshness import installed_blueprint_record
+    from packages.core.blueprints.freshness import BLUEPRINT_VERSION_KEY, installed_blueprint_record
     from packages.core.blueprints.package import MAX_PACKAGE_BYTES, PackageError, is_package, restore_assets, store_assets, unpack
     from packages.core.blueprints.payload import PayloadError, validate_payload
     from packages.core.blueprints.freshness import blueprint_content_fingerprint
@@ -7139,6 +7434,12 @@ async def publish_workspace_package_release(
                 "dry_run": True, "package": {"ref": ref, "name": name},
                 "current_version": current.version if current else None,
                 "version": version, "would_publish": existing is None,
+                # Already released but not yet applied here (e.g. its upgrade review was closed):
+                # the Workspace can go straight back to that review.
+                "awaiting_upgrade": bool(
+                    linked and existing is not None
+                    and existing.version != record.get(BLUEPRINT_VERSION_KEY)
+                ),
                 "level": changes["min_bump"] if changes else None,
                 "reasons": changes["reasons"] if changes else [],
                 "components": changes["components"] if changes else None,
@@ -7159,6 +7460,8 @@ async def publish_workspace_package_release(
             )
     except (TeamPackageError, BlueprintVersionConflictError) as exc:
         raise HTTPException(422, str(exc)) from exc
+    except PackageError as exc:  # a carried file failed the upload security gate
+        raise HTTPException(getattr(exc, "status_code", 400), str(exc)) from exc
     await db.commit()
     return {
         "dry_run": False, "package": {"ref": ref, "name": name},
