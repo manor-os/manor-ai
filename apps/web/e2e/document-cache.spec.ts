@@ -1,6 +1,6 @@
 import { chromium, test, expect } from '@playwright/test';
 
-test('chat artifact metadata and image survive a browser restart without file API requests', async ({ baseURL }, testInfo) => {
+test('chat artifact metadata and image survive a browser restart with the server unreachable', async ({ baseURL }, testInfo) => {
   let metadata = 0, files = 0;
   const profile = testInfo.outputPath('artifact-profile');
   const portrait = Buffer.from('<svg xmlns="http://www.w3.org/2000/svg" width="900" height="1600"><rect width="900" height="1600" fill="#f7f6f3"/><text x="40" y="80" font-size="40">Top of portrait</text><text x="40" y="1550" font-size="40">Bottom of portrait</text></svg>');
@@ -39,7 +39,9 @@ test('chat artifact metadata and image survive a browser restart without file AP
       await dialog.getByRole('button', { name: 'Close', exact: true }).click();
     } finally { await context.close(); }
   }
-  expect(metadata).toBe(1);
+  // Each open asks the server which version the file is at; the second ask
+  // went unanswered and the local copy opened. The file itself was read once.
+  expect(metadata).toBe(2);
   expect(files).toBe(1);
 });
 
@@ -91,12 +93,41 @@ test('CSV retries metadata once, then opens from disk after a reload with APIs u
   unavailable=true;
   await page.reload();
   await expect(page.getByText('CacheProof',{exact:true})).toBeVisible();
-  expect(metadata).toBe(2); expect(files).toBe(1);
+  // One unanswered version check per open; nothing is read again.
+  expect(metadata).toBe(3); expect(files).toBe(1);
   // The application's legacy session reset must not delete persistent copies.
   await page.evaluate(()=> (window as any).cacheTestApi.documents.clearDownloadCache());
   await page.reload();
   await expect(page.getByText('CacheProof',{exact:true})).toBeVisible();
-  expect(metadata).toBe(2); expect(files).toBe(1);
+  expect(metadata).toBe(4); expect(files).toBe(1);
+});
+
+test('a file changed on the server opens as it is now; an unchanged file is not read again', async ({ page }) => {
+  let version = 1, files = 0;
+  await page.route('**/api/v1/**', async route => {
+    const path = new URL(route.request().url()).pathname;
+    if (path === '/api/v1/documents/cache-csv') {
+      return route.fulfill({ json: {
+        id: 'cache-csv', name: 'score.csv', file_type: 'csv', mime_type: 'text/csv',
+        file_size: 20 + version, updated_at: `2026-11-29T23:4${version}:00+00:00`,
+      } });
+    }
+    if (path.endsWith('/preview/content')) {
+      files++;
+      return route.fulfill({ contentType: 'text/csv', body: `name,value\nVersion${version},${version}` });
+    }
+    return route.fulfill({ json: [] });
+  });
+  await page.goto('/e2e/fixtures/document-cache.html');
+  await expect(page.getByText('Version1', { exact: true })).toBeVisible();
+  await page.reload();
+  await expect(page.getByText('Version1', { exact: true })).toBeVisible();
+  expect(files).toBe(1);
+  // Not saved in this browser: an Agent, a teammate or another device changed it.
+  version = 2;
+  await page.reload();
+  await expect(page.getByText('Version2', { exact: true })).toBeVisible();
+  expect(files).toBe(2);
 });
 
 test('an exhausted first-load failure offers Retry and a recovered server opens without page refresh', async ({page})=>{
@@ -112,11 +143,13 @@ test('an exhausted first-load failure offers Retry and a recovered server opens 
   });
   await page.goto('/e2e/fixtures/document-cache.html');
   await expect(page.getByRole('button',{name:'Retry',exact:true})).toBeVisible();
-  expect(calls).toBe(3);
+  // The version check, then the read and its two retries.
+  expect(calls).toBe(4);
   healthy=true;
   await page.getByRole('button',{name:'Retry',exact:true}).click();
   await expect(page.getByText('Recovered',{exact:true})).toBeVisible();
-  expect(calls).toBe(4);
+  // The answered version check carries the details the open needs.
+  expect(calls).toBe(5);
 });
 
 test('saving a document invalidates its cached metadata and preview',async({page})=>{

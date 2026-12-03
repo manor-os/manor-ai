@@ -42,6 +42,45 @@ export function invalidateCachedFiles(prefix: string): Promise<unknown> {
   }).catch(() => {});
 }
 
+// Where the version a resource's local copies were saved at is kept: under the
+// resource's own prefix, so invalidating the resource forgets it too.
+const VERSION_ENTRY = "/.copy-version";
+
+/** Keep the local copies under `prefix` only while they were saved at `version`.
+ * Copies of another version, or saved before versions were recorded, are
+ * dropped: the next read downloads the file as it is now. A save in this
+ * browser is not the only way a file changes (an Agent, a teammate, another
+ * device), so a caller that can reach the server asks it for the version.
+ * True when the copies were kept. */
+export async function keepCachedFilesAt(prefix: string, version: string): Promise<boolean> {
+  syncIdentity();
+  const token = getAuthToken();
+  const key = `${prefix}${VERSION_ENTRY}`;
+  await diskWrites;
+  const cache = await openFileCache(token);
+  let saved = await memoryFallback.get(key)?.blob.text();
+  if (saved === undefined && cache) {
+    try {
+      saved = await (await cache.match(key))?.text();
+    } catch {
+      // An unreadable record is an unknown version.
+    }
+  }
+  if (saved === version) return true;
+  await invalidateCachedFiles(prefix);
+  const record: LocalFile = { blob: new Blob([version]), headers: new Headers() };
+  if (cache) {
+    try {
+      await writeDisk(() => cache.put(key, new Response(record.blob)));
+      return false;
+    } catch {
+      // Storage being unavailable/full: remember the version for this page.
+    }
+  }
+  if (token) memoryFallback.set(key, record);
+  return false;
+}
+
 function syncIdentity() {
   const token = getAuthToken();
   if (!isSameAuthIdentity(cacheToken, token)) {
