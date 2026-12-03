@@ -281,6 +281,7 @@ VERCEL_MODEL_ALIASES: dict[str, str] = {
     "openai/gpt-4": "openai/gpt-4-turbo",
     "openai/gpt-5-image-mini": "openai/gpt-image-1-mini",
     "openai/gpt-5.4-image-2": "openai/gpt-image-2",
+    "qwen/qwen4-max": "alibaba/qwen4-max",
     "qwen/qwen3.8-max": "alibaba/qwen3.8-max",
     "qwen/qwen3.7-flash": "alibaba/qwen3.7-flash",
     "qwen/qwen3.6-plus": "alibaba/qwen3.6-plus",
