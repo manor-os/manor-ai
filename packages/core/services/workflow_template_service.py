@@ -71,7 +71,12 @@ def _standalone_service_agents(payload: dict[str, Any]) -> dict[str, dict[str, A
         tools: list[str] = []
         for binding in agent.get("mcp_bindings") or []:
             if isinstance(binding, dict):
-                tools.extend(str(name) for name in binding.get("allowed_tools") or [] if name)
+                # Agents may list a server's tools by bare name; a standalone run allows full tool names.
+                server = str(binding.get("server_slug") or binding.get("server_key") or binding.get("slug") or "").strip()
+                tools.extend(
+                    name if name.startswith("mcp__") or not server else f"mcp__{server}__{name}"
+                    for name in (str(item) for item in binding.get("allowed_tools") or [] if item)
+                )
         for binding in agent.get("tool_bindings") or []:
             name = binding.get("tool_name") if isinstance(binding, dict) else binding
             if name:
