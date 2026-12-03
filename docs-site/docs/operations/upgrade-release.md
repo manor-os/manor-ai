@@ -12,9 +12,9 @@ back up first, apply, verify, and keep a rollback path.
 1. Read the release notes / `CHANGELOG.md` for the range you are jumping.
 2. Back up PostgreSQL, MinIO, and Redis `/1` together
    ([Backup and Restore](backup-restore.md)).
-3. Pull the new source.
-4. Rebuild images and restart the stack — migrations apply on API startup.
-5. Watch API and worker logs until healthy.
+3. Fetch the release tags and check out the version you reviewed.
+4. Rebuild and restart the stack. The `manor-migration` service applies migrations.
+5. Check that `manor-migration` exited with code 0 and that the API and workers are running.
 
 Before upgrading a shared deployment, rehearse the exact installed revision to
 candidate revision in an isolated database restored from your backup. Check
@@ -23,18 +23,25 @@ in-progress run state. Experimental task engines stay off by default and
 upgrading does not switch the engine of an existing run.
 
 ```bash
-git pull
+git fetch --tags
+git checkout v0.3.0
 docker compose up --build -d
-docker compose logs api --tail=200
-docker compose logs worker --tail=200
+docker compose ps --all
+docker compose logs --tail=200 manor-migration manor-api manor-worker
 ```
 
 6. Verify: sign in, open a workspace, run a quick agent chat, and check
    `GET /health/deep` returns healthy.
 
-The `api`, `worker`, and `worker-work` services share one image; Compose
-rebuilds it once and recreates all three. Both workers must come back up —
-scheduling lives in `worker`, long plan steps in `worker-work`.
+Check `manor-beat` for scheduling, `manor-worker-control` for dispatch, and
+`manor-worker-heavy` if long-running work is queued but does not start.
+
+### Upgrading from 0.2.1 to 0.3.0 {#paused-jobs}
+
+The upgrade does not restart paused scheduled jobs. This includes jobs that
+the scheduler paused after repeated platform failures. Check the recent run
+history and confirm the failure is resolved before manually enabling a job.
+Leave intentionally paused jobs off.
 
 ## Rollback
 

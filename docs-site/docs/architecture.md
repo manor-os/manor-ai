@@ -48,17 +48,10 @@ directly with the API during local development.
 
 ## Worker Runtime
 
-Background execution is split across two Celery workers that share one image:
-
-- **Control plane** (`worker`): runs Celery beat, fires
-  [scheduled jobs](concepts/automations.md), dispatches work leases, and
-  monitors the deployment. Queue `celery`.
-- **Work queue** (`worker-work`): executes long agent plan steps and workflow
-  runs. Queue `work`.
-
-The split keeps a handful of long-running agent steps from stalling
-scheduling. Both workers mount the entity filesystem and share the API's
-codebase and configuration model.
+`manor-beat` enqueues [scheduled jobs](concepts/automations.md). Separate
+Celery workers handle control-plane tasks, interactive tasks, room agent runs
+and long-running work, so long agent steps do not block scheduling. See
+[worker roles](docker-compose.md#the-two-worker-split) for service and queue names.
 
 
 ## Isolation Boundaries

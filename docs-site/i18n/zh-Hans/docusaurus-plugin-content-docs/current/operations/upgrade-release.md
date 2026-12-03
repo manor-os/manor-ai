@@ -12,27 +12,33 @@ title: 升级与发布
 1. 阅读你要跨越的版本区间的发布说明 / `CHANGELOG.md`。
 2. 将 PostgreSQL、MinIO 和 Redis `/1` 一起备份
    （[备份与恢复](backup-restore.md)）。
-3. 拉取新的源码。
-4. 重新构建镜像并重启栈——迁移会在 API 启动时应用。
-5. 观察 API 和 worker 日志直到健康。
+3. 拉取发布标签，检出已审阅的目标版本。
+4. 重新构建镜像并启动服务。数据库迁移由 `manor-migration` 执行。
+5. 确认 `manor-migration` 的退出码是 0，且 API 和各 worker 均在运行。
 
 共享部署升级前，应从备份恢复到独立数据库，演练准确的已安装 revision 到候选
 revision。检查会话 transcript、工作区/任务数据、凭据引用及在途 run 状态。
 实验任务引擎维持默认关闭，升级不会切换既有 run 的引擎。
 
 ```bash
-git pull
+git fetch --tags
+git checkout v0.3.0
 docker compose up --build -d
-docker compose logs api --tail=200
-docker compose logs worker --tail=200
+docker compose ps --all
+docker compose logs --tail=200 manor-migration manor-api manor-worker
 ```
 
 6. 验证：登录、打开一个工作区、跑一次快速的 Agent 对话，并检查
    `GET /health/deep` 返回健康状态。
 
-`api`、`worker` 和 `worker-work` 服务共享同一个镜像；Compose 只构建
-一次并重建全部三个容器。两个 worker 都必须恢复运行——调度在
-`worker` 中，长计划步骤在 `worker-work` 中。
+定时任务没有触发时查看 `manor-beat`，没有派发时查看 `manor-worker-control`。
+耗时任务已经入队但未启动时查看 `manor-worker-heavy`。
+
+### 从 0.2.1 升级到 0.3.0 {#paused-jobs}
+
+升级不会重新启用已暂停的定时任务，包括因平台连续故障而被调度器暂停的任务。
+升级后请查看最近的运行记录，确认故障已排除，再手动启用仍需运行的任务。
+有意暂停的任务请保持原状。
 
 ## 回滚 {#rollback}
 

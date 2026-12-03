@@ -12,8 +12,7 @@ title: 故障排查
 
 ```bash
 docker compose ps
-docker compose logs web --tail=100
-docker compose logs api --tail=100
+docker compose logs --tail=100 manor-web manor-api
 ```
 
 确认 Web 应用可通过 `http://localhost:18080` 访问。如果 `web` 已启动
@@ -24,7 +23,7 @@ docker compose logs api --tail=100
 
 检查：
 
-- API 日志（`docker compose logs api --tail=200`）。
+- API 日志（`docker compose logs --tail=200 manor-api`）。
 - `JWT_SECRET_KEY` 已设置且自会话签发以来未变更（轮换它会使所有会话
   失效）。
 - 数据库迁移已完成（它们在 API 启动时运行——在 API 日志中查找
@@ -47,13 +46,11 @@ docker compose exec postgres pg_isready -U manor
 
 ```bash
 docker compose logs redis --tail=100
-docker compose logs worker --tail=200
-docker compose logs worker-work --tail=200
+docker compose logs --tail=200 manor-beat manor-worker-control manor-worker-heavy
 ```
 
-两个 worker 都必须在运行：`worker` 负责调度与分发（Celery beat），
-`worker-work` 执行长计划步骤。如果定时任务触发了但步骤始终不启动，
-要检查的是 `worker-work`。
+定时任务没有触发时，查看 `manor-beat`；未派发时，查看 `manor-worker-control`。
+耗时步骤已经入队却未启动时，查看 `manor-worker-heavy`。
 
 ## Agent 能回答但搜索一无所获 {#agent-answers-but-search-finds-nothing}
 
@@ -74,7 +71,7 @@ docker compose logs ollama-init --tail=50
 ```bash
 docker compose logs minio --tail=100
 docker compose logs juicefs-init --tail=100
-docker compose logs api --tail=200
+docker compose logs --tail=200 manor-api
 ```
 
 `juicefs-init` 必须已成功退出；API 和 worker 将文件系统挂载在
@@ -95,7 +92,7 @@ docker compose logs api --tail=200
 如果部署后 UI 立即报错，浏览器可能持有过期的资源包。强制刷新
 （`Cmd+Shift+R` / `Ctrl+Shift+R`）。自托管运维者应确认 `web` 镜像
 确实被重新构建了
-（`docker compose build web && docker compose up -d web`）。
+（`docker compose up --build -d manor-web`）。
 
 ## 紧急情况：部署过载 {#emergency-deployment-overloaded}
 

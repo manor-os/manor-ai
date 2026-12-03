@@ -87,9 +87,7 @@ BYOK(自带密钥);模型凭据只保存在你自己的部署中。
 
 ```bash
 docker compose ps
-docker compose logs api --tail=100
-docker compose logs worker --tail=100
-docker compose logs web --tail=100
+docker compose logs --tail=100 manor-api manor-worker manor-web
 ```
 
 预期的核心服务状态:
@@ -105,8 +103,8 @@ docker compose logs web --tail=100
 
 | 现象 | 排查方向 |
 | --- | --- |
-| 登录页打不开 | `docker compose ps`,然后 `docker compose logs web --tail=100` |
-| API 返回 500 | `docker compose logs api --tail=100` 与数据库健康状态 |
+| 登录页打不开 | `docker compose ps`，然后 `docker compose logs --tail=100 manor-web` |
+| API 返回 500 | `docker compose logs --tail=100 manor-api` 与数据库健康状态 |
 | Agent 不回答 | 模型提供商密钥、模型名称、提供商网络可达性 |
 | 文件或文档报错 | MinIO 凭据与存储配置 |
 | 沙箱工具失败 | Docker socket 权限与 `SANDBOX_SERVICE_URL` |

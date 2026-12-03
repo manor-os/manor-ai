@@ -89,9 +89,7 @@ not answer, check provider configuration first.
 
 ```bash
 docker compose ps
-docker compose logs api --tail=100
-docker compose logs worker --tail=100
-docker compose logs web --tail=100
+docker compose logs --tail=100 manor-api manor-worker manor-web
 ```
 
 Expected core services:
@@ -107,8 +105,8 @@ Expected core services:
 
 | Symptom | What to check |
 | --- | --- |
-| Login page does not load | `docker compose ps`, then `docker compose logs web --tail=100` |
-| API calls return 500 | `docker compose logs api --tail=100` and database health |
+| Login page does not load | `docker compose ps`, then `docker compose logs --tail=100 manor-web` |
+| API calls return 500 | `docker compose logs --tail=100 manor-api` and database health |
 | Agent does not answer | Model provider key, model name, and provider network access |
 | File or document errors | MinIO credentials and storage configuration |
 | Sandbox tool fails | Docker socket access and `SANDBOX_SERVICE_URL` |
