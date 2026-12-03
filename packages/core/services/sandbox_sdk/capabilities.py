@@ -57,6 +57,20 @@ EXEC_START_ENV = "exec_start_env"
 EXEC_SIDE_CHANNEL = "exec_side_channel"
 #: Built-in Skills baked into the image (``baked_skill`` on create/load).
 BAKED_SKILLS = "baked_skills"
+#: ``channels`` on create: no network, only runner-served channels (sandbox/channels.py).
+CHANNELS = "channels"
+#: Independent code servers run from images (sandbox/servers.py).
+SERVERS = "servers"
+#: POST /api/v1/servers/usage/collect: the seconds each server ran, for billing.
+SERVER_USAGE = "server_usage"
+#: Image builds (sandbox/builder.py): only machines configured as builders.
+BUILDER = "builder"
+#: POST /executions/{id}/extend: a started command's timeout is renewed while
+#: it runs, so it is bounded by how long it may go unrenewed, not by a total.
+EXEC_EXTEND = "exec_extend"
+#: A started command's ``timeout`` counts from its last sign of work, not from
+#: its start (an older runner ends it ``timeout`` seconds after it began).
+EXEC_QUIET_TIMEOUT = "exec_quiet_timeout"
 
 
 def _flag(health: Mapping[str, Any], name: str) -> bool:
@@ -106,7 +120,19 @@ CAPABILITIES: dict[str, tuple[str, Callable[[Mapping[str, Any]], bool]]] = {
         "built-in Skills baked into the image",
         lambda h: isinstance(h.get(BAKED_SKILLS), dict),
     ),
+    CHANNELS: ("no-network sandboxes with channels", lambda h: _flag(h, CHANNELS)),
+    SERVERS: ("independent code servers", lambda h: _flag(h, SERVERS)),
+    SERVER_USAGE: ("counting servers' running time", lambda h: _flag(h, SERVER_USAGE)),
+    BUILDER: ("building container images", lambda h: _flag(h, BUILDER)),
+    EXEC_EXTEND: ("renewing a running command's timeout", lambda h: _flag(h, EXEC_EXTEND)),
+    EXEC_QUIET_TIMEOUT: (
+        "not ending a command that is still working", lambda h: _flag(h, EXEC_QUIET_TIMEOUT),
+    ),
 }
+
+#: Capabilities that depend on what a machine is for, not on its version:
+#: only a runner configured as a builder builds images.
+ROLE_CAPABILITIES: frozenset[str] = frozenset({BUILDER})
 
 #: The /health keys a current runner reports so that it is recognised as
 #: having every capability (sandbox-service/main.py ``health``).
@@ -120,6 +146,11 @@ capability_flags: dict[str, Any] = {
     EXEC_ENV: True,
     EXEC_START_ENV: True,
     EXEC_SIDE_CHANNEL: True,
+    CHANNELS: True,
+    SERVERS: True,
+    SERVER_USAGE: True,
+    EXEC_EXTEND: True,
+    EXEC_QUIET_TIMEOUT: True,
 }
 
 #: An exec timeout above this needs LONG_EXEC_TIMEOUT.
@@ -254,6 +285,10 @@ _FILE_FIELDS: dict[str, Gate] = {
 }
 
 
+#: An older runner ignores ``channels`` and would give the sandbox a network:
+#: refused, even when the runner's /health could not be read.
+_CHANNELS_GATE = Gate(CHANNELS, REFUSE, lambda value: value is not None, requires_proof=True)
+
 _CREATE_FIELDS: dict[str, Gate] = {
     "baked_skill": Gate(BAKED_SKILLS, REFUSE, _nonempty),
 }
@@ -279,6 +314,9 @@ REQUEST_GATES: dict[tuple[str, str], dict[str, Gate]] = {
     ("POST", "/api/v1/sandbox/{sandbox_id}/files/read-base64"): _FILE_FIELDS,
     ("POST", "/api/v1/sandbox/{sandbox_id}/files/write"): _FILE_FIELDS,
     ("POST", "/api/v1/sandbox/{sandbox_id}/files/write-base64"): _FILE_FIELDS,
+    ("POST", "/api/v1/sandbox/create-from-files"): {
+        "channels": _CHANNELS_GATE,
+    },
     ("POST", "/api/v1/sandbox/create-from-builtin"): _CREATE_FIELDS,
     ("POST", "/api/v1/sandbox/{sandbox_id}/load-skill"): _LOAD_FIELDS,
 }
@@ -289,6 +327,18 @@ ROUTE_GATES: dict[tuple[str, str], str] = {
     ("GET", "/api/v1/sandbox/{sandbox_id}/executions/{execution_id}"): EXEC_START,
     ("POST", "/api/v1/sandbox/{sandbox_id}/executions/{execution_id}/responses"): EXEC_START,
     ("POST", "/api/v1/sandbox/{sandbox_id}/files/tail"): FILES_TAIL,
+    ("PUT", "/api/v1/builds/{build_id}/source"): BUILDER,
+    ("POST", "/api/v1/builds/{build_id}"): BUILDER,
+    ("GET", "/api/v1/builds/{build_id}"): BUILDER,
+    ("POST", "/api/v1/servers/{server_id}"): SERVERS,
+    ("POST", "/api/v1/servers/runs/{run_id}"): SERVERS,
+    ("GET", "/api/v1/servers/{server_id}"): SERVERS,
+    ("DELETE", "/api/v1/servers/{server_id}"): SERVERS,
+    ("GET", "/api/v1/servers/{server_id}/logs"): SERVERS,
+    ("POST", "/api/v1/servers/usage/collect"): SERVER_USAGE,
+    **{(method, "/api/v1/servers/{server_id}/http/{path:path}"): SERVERS
+       for method in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")},
+    ("POST", "/api/v1/sandbox/{sandbox_id}/executions/{execution_id}/extend"): EXEC_EXTEND,
 }
 
 #: Runner routes the control plane never calls, so nothing gates them.

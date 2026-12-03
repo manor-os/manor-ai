@@ -42,6 +42,7 @@ from packages.core.blueprints.exporter import (
 )
 from packages.core.blueprints.installer import InstallMode, install_blueprint
 from packages.core.blueprints.payload import validate_payload
+from packages.core.constants.agents import MANOR_AGENT_ID
 from packages.core.constants.blueprints import BLUEPRINT_KNOWLEDGE_MAX_DOCUMENT_BYTES
 from packages.core.models.base import generate_ulid
 from packages.core.models.blueprint import WorkspaceBlueprint
@@ -1657,6 +1658,87 @@ async def test_paused_scheduled_skill_round_trips_by_portable_component_key(
     assert installed_skill.config["scripts"] == {"run.py": "print('ok')"}
     assert installed_job.enabled is False
     assert installed_job.delete_after_run is True
+
+
+@pytest.mark.parametrize("execution_type", [None, "agent"])
+async def test_automation_run_by_the_main_agent_round_trips(
+    db_session: AsyncSession,
+    entity_id: str,
+    execution_type: str | None,
+):
+    """What chat saves for "remind me every Friday": a Job the Workspace's own
+    main Agent runs, with no service behind it."""
+    seeded = await _seed(db_session, entity_id)
+    workspace = seeded["workspace"]
+    source_job = ScheduledJob(
+        id=generate_ulid(),
+        job_id=f"agent-reminder-{entity_id}",
+        entity_id=entity_id,
+        workspace_id=workspace.id,
+        name="Friday reminder",
+        agent_id=MANOR_AGENT_ID,
+        execution_type=execution_type,
+        schedule_kind="cron",
+        cron_expr="0 16 * * 5",
+        timezone="America/Los_Angeles",
+        payload_message="Remind the requester to send this week's material.",
+        enabled=False,
+    )
+    db_session.add(source_job)
+    await db_session.commit()
+
+    payload = await export_workspace(db_session, workspace.id, title="Portable")
+
+    exported_job = next(
+        job for job in payload["recipe"]["scheduled_jobs"]
+        if job["job_id"] == source_job.job_id
+    )
+    assert exported_job["execution_target"] == {"main_agent": True}
+    assert "agent_id" not in exported_job
+
+    installed = await install_blueprint(
+        db_session,
+        entity_id=entity_id,
+        payload=payload,
+        mode=InstallMode.LIVE,
+        blueprint_id=generate_ulid(),
+        user_id=generate_ulid(),
+    )
+    installed_job = (await db_session.execute(select(ScheduledJob).where(
+        ScheduledJob.workspace_id == installed.workspace_id,
+        ScheduledJob.name == "Friday reminder",
+    ))).scalar_one()
+    assert installed_job.agent_id == MANOR_AGENT_ID
+    assert installed_job.execution_type == "agent"
+    assert "main_agent" not in (installed_job.execution_target or {})
+    assert installed_job.cron_expr == "0 16 * * 5"
+    assert installed_job.timezone == "America/Los_Angeles"
+    assert installed_job.enabled is False
+
+    # The installed copy exports the same way: the target survives a second trip.
+    again = await export_workspace(db_session, installed.workspace_id, title="Portable")
+    assert [job["execution_target"] for job in again["recipe"]["scheduled_jobs"]
+            if job["name"] == "Friday reminder"] == [{"main_agent": True}]
+
+
+async def test_a_payload_the_validator_refuses_is_an_export_error(
+    db_session: AsyncSession,
+    entity_id: str,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Callers answer ExportError with a readable refusal; anything else is a 500."""
+    from packages.core.blueprints import exporter
+    from packages.core.blueprints.payload import PayloadError
+
+    seeded = await _seed(db_session, entity_id)
+
+    def refuse(_payload):
+        raise PayloadError("recipe.scheduled_jobs[0] is not portable")
+
+    monkeypatch.setattr(exporter, "validate_payload", refuse)
+
+    with pytest.raises(ExportError, match="recipe.scheduled_jobs\\[0\\] is not portable"):
+        await export_workspace(db_session, seeded["workspace"].id, title="Refused")
 
 
 async def test_export_rejects_custom_scheduled_agent_without_portable_deployment(

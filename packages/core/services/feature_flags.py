@@ -75,6 +75,8 @@ class KnownFlag:
     default_enabled: bool = False
 
 
+WORKSPACE_DEVOPS_FLAG = "workspace_devops"
+
 KNOWN_FLAGS: tuple[KnownFlag, ...] = (
     KnownFlag(
         key="flows_preview_access",
@@ -102,6 +104,15 @@ KNOWN_FLAGS: tuple[KnownFlag, ...] = (
         default_enabled=False,
     ),
     KnownFlag(
+        key="workspace_attention_wake",
+        description=(
+            "On: a new Workspace watch finding wakes a review, within limits, and it "
+            "may tell people what it found. Off (default): reviews keep their cadence "
+            "and existing events."
+        ),
+        default_enabled=False,
+    ),
+    KnownFlag(
         key="attention_delivery",
         description=(
             "On: open attention items are told once per stage in Workspace chat "
@@ -124,6 +135,15 @@ KNOWN_FLAGS: tuple[KnownFlag, ...] = (
             "On: a Task agent loop's delegated agents run as durable child runs; "
             "frozen per run at its first delegating wake. Off (default): they run "
             "nested in the loop's worker."
+        ),
+        default_enabled=False,
+    ),
+    KnownFlag(
+        key=WORKSPACE_DEVOPS_FLAG,
+        description=(
+            "On: developer tools for Workspaces (change history and undo, drift, "
+            "releases, run traces, tests) work over MCP and REST. Off (default): "
+            "those tools are hidden and the routes answer 404."
         ),
         default_enabled=False,
     ),

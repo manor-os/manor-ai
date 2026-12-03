@@ -357,7 +357,9 @@ AGENTS_DESIGNER_TOOL_SCHEMAS = [
           {"agents": {"type": "array", "items": {"type": "object", "properties": {
               "service_key": _S, "existing_agent_id": _S, "agent_name": _S, "agent_description": _S,
               "system_prompt": {"type": "string", "description": "5-10 sentences: the Agent's capability, reusable "
-                                                                 "across Workspaces, ending with a scope guard"},
+                                                                 "across Workspaces, ending with a scope line that "
+                                                                 "hands other work to the Workspace's other agents, "
+                                                                 "never a refusal"},
               "missing_skill_specs": {"type": "array", "items": {"type": "object", "properties": {
                   "name": _S, "description": _S, "system_prompt": _S,
                   "source_ids": {"type": "array", "items": _S}}}},

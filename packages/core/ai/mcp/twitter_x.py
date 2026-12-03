@@ -623,11 +623,13 @@ async def _request(
     one inline token refresh on 401.
 
     Reads (GET): up to 3 retries on 429/5xx/network.
-    Writes (POST/DELETE): one retry only — write idempotency isn't
-    guaranteed by X, so we minimise the chance of a double-post.
+    Writes (POST/PUT/DELETE): never retry a transient outcome. X does not
+    provide an idempotency key here, so a timeout or 5xx can mean the write
+    already happened. The caller must record that result as unknown and verify
+    it before attempting another write.
     """
     is_write = method in ("POST", "PUT", "DELETE")
-    max_retries = 1 if is_write else 3
+    max_retries = 0 if is_write else 3
     refreshed_once = False
     backoff = 1.0
     current_token = token
@@ -900,6 +902,7 @@ async def _create_tweet(token: str, args: Dict) -> str:
 
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     tweet_id = data.get("id")
+    retrieval_verified = False
     if tweet_id:
         try:
             fetched_text = await _request(token, "GET", f"tweets/{tweet_id}", params={
@@ -909,9 +912,28 @@ async def _create_tweet(token: str, args: Dict) -> str:
             fetched_data = fetched.get("data") if isinstance(fetched.get("data"), dict) else {}
             if fetched_data:
                 payload["data"] = {**data, **fetched_data}
+                fetched_author_id = str(fetched_data.get("author_id") or "")
+                authenticated_author_id = await _resolve_user_id(token)
+                retrieval_verified = (
+                    str(fetched_data.get("id") or "") == str(tweet_id)
+                    and fetched_data.get("text") == args["text"]
+                    and bool(fetched_author_id)
+                    and fetched_author_id == authenticated_author_id
+                )
         except Exception:
             logger.warning("Twitter/X create_tweet publish metadata lookup failed", exc_info=True)
-    return json.dumps(_normalize_publish_payload(payload, fallback_text=args.get("text")), ensure_ascii=False)
+    return json.dumps(
+        _normalize_publish_payload(
+            payload,
+            fallback_text=args.get("text"),
+            provider_receipt=bool(tweet_id),
+            retrieval_verified=retrieval_verified,
+            # A credentialed API read proves retrieval, not public visibility:
+            # protected or otherwise held posts can still be readable here.
+            visibility_verified=False,
+        ),
+        ensure_ascii=False,
+    )
 
 
 async def _comment_tweet(token: str, args: Dict) -> str:
@@ -1086,7 +1108,14 @@ async def _resolve_target_user_id(token: str, args: Dict) -> str:
     raise _XApiError("Target X user is required. Provide target_user_id/user_id or username.")
 
 
-def _normalize_publish_payload(payload: Dict[str, Any], *, fallback_text: Any = None) -> Dict[str, Any]:
+def _normalize_publish_payload(
+    payload: Dict[str, Any],
+    *,
+    fallback_text: Any = None,
+    provider_receipt: Optional[bool] = None,
+    retrieval_verified: Optional[bool] = None,
+    visibility_verified: Optional[bool] = None,
+) -> Dict[str, Any]:
     data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
     tweet_id = payload.get("tweet_id") or data.get("id")
     if tweet_id:
@@ -1099,10 +1128,23 @@ def _normalize_publish_payload(payload: Dict[str, Any], *, fallback_text: Any = 
         payload["post_text"] = str(text)[:280]
 
     published_at = payload.get("published_at") or data.get("created_at")
-    if not published_at and tweet_id:
+    if not published_at and tweet_id and provider_receipt is None:
         published_at = _utc_now_iso()
     if published_at:
         payload["published_at"] = str(published_at)
+    if provider_receipt is not None:
+        payload["provider_receipt"] = provider_receipt
+    if retrieval_verified is not None:
+        payload["retrieval_verified"] = retrieval_verified
+    if visibility_verified is not None:
+        payload["visibility_verified"] = visibility_verified
+    if provider_receipt:
+        payload["publish_state"] = (
+            "publicly_verified" if visibility_verified
+            else "retrieved" if retrieval_verified
+            else "accepted"
+        )
+        payload["status"] = payload["publish_state"]
     return payload
 
 

@@ -564,6 +564,67 @@ async def test_blueprint_workflow_update_advances_version_and_revert_restores_it
     assert workflow.version == 9
 
 
+@pytest.mark.parametrize("installed_trigger", ["webhook", "manual"])
+async def test_upgrade_keeps_the_webhook_url_firing(
+    db_session,
+    payload,
+    installed_trigger,
+):
+    """A Blueprint never carries a binding's webhook token, so an upgrade
+    that replaced trigger_config outright silently broke the customer's URL.
+    The stored token survives; a binding that becomes a webhook gets one."""
+    from packages.core.services.workflow_service import dispatch_webhook
+
+    older = _single_workflow_payload(payload, version=9)
+    older_flow = older["recipe"]["workflows"][0]
+    # One plain step: the run starts without the original Flow's connections.
+    older_flow["steps"] = [{"id": "draft", "kind": "agent_call", "input": "Draft"}]
+    older_flow["trigger_type"] = installed_trigger
+    current = copy.deepcopy(older)
+    current_flow = current["recipe"]["workflows"][0]
+    current_flow["version"] = 11
+    current_flow["trigger_type"] = "webhook"
+    current_flow["trigger_config"] = {"event": "order.paid"}
+    workspace = await _workspace(
+        db_session,
+        generate_ulid(),
+        installed_from=older,
+    )
+    settings = copy.deepcopy(workspace.settings)
+    settings[BLUEPRINT_SETTINGS_KEY]["live_setup_requirements"] = []
+    workspace.settings = settings
+    await _installed_workflows(
+        db_session,
+        entity_id=workspace.entity_id,
+        workspace=workspace,
+        workflow_specs=older["recipe"]["workflows"],
+        source_blueprint_id=f"builtin:{SLUG}",
+    )
+    binding = (await db_session.execute(
+        select(WorkflowBinding).where(WorkflowBinding.workspace_id == workspace.id)
+    )).scalar_one()
+    installed_token = (binding.trigger_config or {}).get("webhook_token")
+    assert bool(installed_token) is (installed_trigger == "webhook")
+
+    result = await apply(
+        db_session,
+        workspace=workspace,
+        payload=current,
+        current_version="1.0.1",
+    )
+    await db_session.refresh(binding)
+
+    assert [item["kind"] for item in result["updated"]] == ["workflow"]
+    assert binding.trigger_type == "webhook"
+    assert binding.trigger_config["event"] == "order.paid"
+    token = binding.trigger_config.get("webhook_token")
+    assert token
+    if installed_token:
+        assert token == installed_token
+    runs = await dispatch_webhook(db_session, token, payload={"order": "1"})
+    assert [run.binding_id for run in runs] == [binding.id]
+
+
 async def test_blueprint_skill_update_reconciles_release_label_without_revision_bump(
     db_session,
     payload,
@@ -1533,6 +1594,53 @@ async def test_unbound_upgrade_http_endpoints_reject_without_persisted_mutation(
 
 
 @pytest.mark.asyncio
+async def test_management_reads_do_not_queue_behind_a_workspace_write(client):
+    """The upgrade preview and the agent list only read the Workspace.
+
+    They used to lock its row (and the preview the whole entity) for the rest
+    of the request, so one slow preview made every other read and write of the
+    Workspace wait on the database, holding admission slots while they did.
+    """
+    import asyncio
+
+    import packages.core.database as db_module
+
+    registration = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "management-read-locks",
+            "email": "management-read-locks@test.local",
+            "password": "pass123",
+            "entity_name": "Management read locks",
+        },
+    )
+    assert registration.status_code in (200, 201), registration.text
+    headers = {"Authorization": f"Bearer {registration.json()['access_token']}"}
+    created = await client.post(
+        "/api/v1/workspaces", headers=headers, json={"name": "Management read locks"},
+    )
+    assert created.status_code == 201, created.text
+    workspace_id = created.json()["id"]
+
+    async with db_module.async_session() as writer:
+        # What an in-progress settings update holds on the row.
+        await writer.execute(
+            select(Workspace.id).where(Workspace.id == workspace_id).with_for_update(key_share=True)
+        )
+        agents = await asyncio.wait_for(
+            client.get(f"/api/v1/workspaces/{workspace_id}/agents", headers=headers), timeout=10,
+        )
+        preview = await asyncio.wait_for(
+            client.get(f"/api/v1/workspaces/{workspace_id}/blueprint/upgrade/v3", headers=headers),
+            timeout=10,
+        )
+        await writer.rollback()
+    assert agents.status_code == 200, agents.text
+    # Not installed from a Blueprint: answered, rather than waiting on the row.
+    assert preview.status_code < 500, preview.text
+
+
+@pytest.mark.asyncio
 async def test_explicit_builtin_id_resolves_a_legacy_platform_row(
     db_session, opc_payload,
 ):
@@ -1997,6 +2105,16 @@ async def test_external_to_internal_workflow_removes_and_reverts_blueprint_bindi
     assert restored.workspace_id == scenario["workspace"].id
     assert restored.config["workspace_blueprint_workflow_slug"] == workflow_spec["slug"]
     assert restored.config["source"] == "blueprint"
+    # The removal and the put-back are both in the change log, in that order.
+    from packages.core.models.automation_revision import AutomationRevision
+
+    logged = list((await db_session.execute(
+        select(AutomationRevision).where(AutomationRevision.target_id == binding_id)
+        .order_by(AutomationRevision.revision)
+    )).scalars())
+    assert [row.operation for row in logged][-2:] == ["delete", "create"]
+    assert {row.source for row in logged[-2:]} == {"blueprint_upgrade"}
+    assert logged[-1].revision == restored.revision
 
 
 @pytest.mark.asyncio
@@ -2142,6 +2260,8 @@ async def test_applying_uses_locked_workspace_settings_instead_of_stale_preview(
     db = SimpleNamespace(
         get=AsyncMock(return_value=locked_workspace),
         execute=AsyncMock(return_value=SimpleNamespace(scalar_one_or_none=lambda: None)),
+        scalar=AsyncMock(return_value=None),
+        scalars=AsyncMock(return_value=SimpleNamespace(all=lambda: [])),
         flush=AsyncMock(),
     )
 
@@ -3714,3 +3834,104 @@ async def test_upgrade_http_collision_returns_conflict_and_rolls_back_prior_skil
     assert not list((await db_session.execute(
         select(DocumentGroupMember).where(DocumentGroupMember.document_id == occupant.id)
     )).scalars().all())
+
+
+@pytest.mark.asyncio
+async def test_concurrent_upgrade_previews_plan_one_at_a_time(client, monkeypatch):
+    """A page asks for the same upgrade preview several times at once. Each
+    plan is seconds of Python between queries, and every preview used to hold
+    a database admission slot for all of it, so a few of them starved the
+    page's other reads into 503s. Previews now plan one at a time per process."""
+    import asyncio
+
+    from apps.api.routers import workspaces as routes
+
+    registration = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "preview-gate",
+            "email": "preview-gate@test.local",
+            "password": "pass123",
+            "entity_name": "Preview gate",
+        },
+    )
+    assert registration.status_code in (200, 201), registration.text
+    headers = {"Authorization": f"Bearer {registration.json()['access_token']}"}
+    created = await client.post("/api/v1/workspaces", headers=headers, json={"name": "Preview gate"})
+    assert created.status_code == 201, created.text
+    url = f"/api/v1/workspaces/{created.json()['id']}/blueprint/upgrade/v3"
+
+    planning = 0
+    most = 0
+    first_entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_plan(db, **_kwargs):
+        nonlocal planning, most
+        planning += 1
+        most = max(most, planning)
+        first_entered.set()
+        try:
+            await release.wait()
+        finally:
+            planning -= 1
+        raise routes.HTTPException(409, "planned")
+
+    monkeypatch.setattr(routes, "_reconfiguration_payload", slow_plan)
+    first = asyncio.create_task(client.get(url, headers=headers))
+    await asyncio.wait_for(first_entered.wait(), timeout=10)
+    second = asyncio.create_task(client.get(url, headers=headers))
+    # Give the second request time to authenticate and reach planning if nothing stops it.
+    deadline = asyncio.get_running_loop().time() + 3
+    while asyncio.get_running_loop().time() < deadline and not second.done():
+        await asyncio.sleep(0.05)
+    assert planning == 1, "a second preview must wait for the first to finish planning"
+    release.set()
+    responses = await asyncio.wait_for(asyncio.gather(first, second), timeout=20)
+    assert [response.status_code for response in responses] == [409, 409]
+    assert most == 1
+
+
+@pytest.mark.asyncio
+async def test_a_queued_preview_answers_busy_and_outsiders_are_refused_first(client, monkeypatch):
+    """The preview gate must not hold requests indefinitely behind a slow plan,
+    and must not make a caller who cannot manage the Workspace wait at all."""
+    import asyncio
+
+    from apps.api.routers import workspaces as routes
+
+    async def register(name):
+        response = await client.post("/api/v1/auth/register", json={
+            "username": name, "email": f"{name}@test.local", "password": "pass123", "entity_name": name,
+        })
+        assert response.status_code in (200, 201), response.text
+        return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+    owner = await register("preview-gate-owner")
+    outsider = await register("preview-gate-outsider")
+    created = await client.post("/api/v1/workspaces", headers=owner, json={"name": "Preview gate bound"})
+    assert created.status_code == 201, created.text
+    url = f"/api/v1/workspaces/{created.json()['id']}/blueprint/upgrade/v3"
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_plan(db, **_kwargs):
+        entered.set()
+        await release.wait()
+        raise routes.HTTPException(409, "planned")
+
+    monkeypatch.setattr(routes, "_reconfiguration_payload", slow_plan)
+    monkeypatch.setattr(routes, "BLUEPRINT_PREVIEW_WAIT_SECONDS", 0.5)
+    first = asyncio.create_task(client.get(url, headers=owner))
+    await asyncio.wait_for(entered.wait(), timeout=10)
+    try:
+        refused = await asyncio.wait_for(client.get(url, headers=outsider), timeout=5)
+        assert refused.status_code in (403, 404), refused.text
+        queued = await asyncio.wait_for(client.get(url, headers=owner), timeout=10)
+        assert queued.status_code == 503, queued.text
+        assert queued.json()["detail"]["code"] == "database_busy"
+        assert queued.headers.get("Retry-After")
+    finally:
+        release.set()
+    assert (await asyncio.wait_for(first, timeout=10)).status_code == 409

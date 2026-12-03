@@ -12,8 +12,7 @@ service, and every service defines a healthcheck.
 
 ```bash
 docker compose ps
-docker compose logs web --tail=100
-docker compose logs api --tail=100
+docker compose logs --tail=100 manor-web manor-api
 ```
 
 Confirm the web app is available at `http://localhost:18080`. If `web` is up
@@ -24,12 +23,13 @@ web container proxies `/api` to the API container.
 
 Check:
 
-- API logs (`docker compose logs api --tail=200`).
+- API logs (`docker compose logs --tail=200 manor-api`).
 - `JWT_SECRET_KEY` is set and unchanged since sessions were issued (rotating
   it invalidates all sessions).
 - Database migrations completed (they run on API startup — look for Alembic
   lines in the API log).
-- Seed data exists for the local demo login (`demo@manor.local`).
+- On a fresh installation, register your own account first. The example
+  password policy rejects the legacy demo password.
 
 ## API Cannot Connect to Database
 
@@ -47,13 +47,12 @@ connection-sizing note in [Configuration](configuration#database).
 
 ```bash
 docker compose logs redis --tail=100
-docker compose logs worker --tail=200
-docker compose logs worker-work --tail=200
+docker compose logs --tail=200 manor-beat manor-worker-control manor-worker-heavy
 ```
 
-Both workers must be running: `worker` schedules and dispatches (Celery
-beat), `worker-work` executes long plan steps. If scheduled jobs fire but
-steps never start, `worker-work` is the one to check.
+Check `manor-beat` if no periodic jobs fire and `manor-worker-control` if
+they are not dispatched. Check `manor-worker-heavy` if long steps are queued
+but do not start.
 
 ## Agent Answers But Search Finds Nothing
 
@@ -75,7 +74,7 @@ Check MinIO and JuiceFS:
 ```bash
 docker compose logs minio --tail=100
 docker compose logs juicefs-init --tail=100
-docker compose logs api --tail=200
+docker compose logs --tail=200 manor-api
 ```
 
 `juicefs-init` must have exited successfully; the API and workers mount the
@@ -96,7 +95,7 @@ up as I/O errors in API/worker logs — restart the affected containers.
 If the UI errors right after a deploy, the browser may hold a stale bundle.
 Hard-refresh (`Cmd+Shift+R` / `Ctrl+Shift+R`). Self-hosted operators should
 confirm the `web` image was actually rebuilt
-(`docker compose build web && docker compose up -d web`).
+(`docker compose up --build -d manor-web`).
 
 ## Emergency: Deployment Overloaded
 

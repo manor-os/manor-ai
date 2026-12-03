@@ -304,6 +304,11 @@ async def resolve_chat_approval_turn(
             submitted_review=(hitl_payload or {}).get("review"),
         )
         if runtime_resolution:
+            from packages.core.services.hitl_requests import close_cards_of_settled_request
+
+            await close_cards_of_settled_request(
+                db, conversation_id=conversation_id, entity_id=entity_id, hitl_id=hitl_id,
+            )
             remains_pending = (
                 isinstance(runtime_resolution.runtime_metadata, dict)
                 and runtime_resolution.runtime_metadata.get("approval_outcome") == "pending"
@@ -373,6 +378,17 @@ async def resolve_chat_approval_turn(
             True,
             _chat_runtime_resolution_metadata(runtime_resolution),
         )
+    from packages.core.services.workflow_chat_approvals import resolve_pending_workflow_wait_from_reply
+
+    workflow_reply = await resolve_pending_workflow_wait_from_reply(
+        db,
+        conversation_id=conversation_id,
+        entity_id=entity_id,
+        user_id=user_id,
+        message=message,
+    )
+    if workflow_reply:
+        return workflow_reply, None, True, {"approval_kind": "workflow"}
     return None, None, True, None
 
 

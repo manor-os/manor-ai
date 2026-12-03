@@ -21,6 +21,22 @@ _LANGUAGE_NAMES = {
 }
 
 
+def written_language(text: str | None) -> str | None:
+    """zh or en when a person's message plainly reads as one; None otherwise.
+
+    A few Chinese characters outweigh Latin file names, links and dish names.
+    """
+    import re
+
+    cjk = len(re.findall(r"[㐀-鿿]", text or ""))
+    latin_words = len(re.findall(r"[A-Za-z]{2,}", text or ""))
+    if cjk >= 2 and cjk >= latin_words:
+        return "zh"
+    if cjk == 0 and latin_words >= 3:
+        return "en"
+    return None
+
+
 def normalize_response_locale(locale: str | None) -> str | None:
     if not isinstance(locale, str):
         return None
@@ -39,20 +55,29 @@ def is_external_response_audience(*, profile=None, surface=None) -> bool:
     }
 
 
-# Surfaces where a person talks something through: replies follow the language
-# they write in, and what gets saved keeps their language setting.
-_MESSAGE_LANGUAGE_REPLY_SURFACES = frozenset({"workspace_draft_architect"})
+# A person talking with Manor gets replies in the language they write in; what
+# gets saved keeps their language setting. One-shot completions on those
+# surfaces run Manor's own prompts (titles, routing, summaries), so only the
+# Architect's, which carry the person's words, follow the message there.
+_ONE_SHOT_MESSAGE_LANGUAGE_SURFACES = frozenset({"workspace_draft_architect"})
 
 
-def replies_in_message_language(*, surface=None) -> bool:
-    return getattr(surface, "value", surface) in _MESSAGE_LANGUAGE_REPLY_SURFACES
+def replies_in_message_language(*, surface=None, conversation_turn: bool = False) -> bool:
+    """``conversation_turn``: an agent turn answering what a person just wrote."""
+    from packages.core.ai.runtime.surfaces import SPEAKER_SURFACES
+
+    value = getattr(surface, "value", surface)
+    if conversation_turn:
+        return value in {speaker.value for speaker in SPEAKER_SURFACES}
+    return value in _ONE_SHOT_MESSAGE_LANGUAGE_SURFACES
 
 
-def _message_language_reply_guidance(language: str | None) -> str:
+def _message_language_reply_guidance(language: str | None, *, chosen: bool = False) -> str:
+    whose = "the language the person chose for this Workspace" if chosen else "the user's saved language setting"
     saved_content = (
         "- Content you save for later use, such as names, descriptions, instructions, "
         "Workflow steps, and documents, is written in "
-        f"{_LANGUAGE_NAMES[language]} ({language}), the user's saved language setting, "
+        f"{_LANGUAGE_NAMES[language]} ({language}), {whose}, "
         "unless the person asks for another language.\n"
         if language else ""
     )
@@ -64,6 +89,10 @@ def _message_language_reply_guidance(language: str | None) -> str:
         "message, even when earlier replies in this conversation used another language. "
         "A message that is only a chosen option, a name, or a number keeps the language "
         "of their earlier messages.\n"
+        # What a person said outranks what their writing suggests.
+        "- A reply language the person stated themselves comes first: in this message, in "
+        "their remembered preferences (\"Preferences of the person speaking\"), or in this "
+        "Workspace's own description of how its people want to work.\n"
         f"{saved_content}"
         "- Preserve the required output format. Do not translate JSON keys, schema fields, "
         "enum values, tool commands, filenames, API names, code identifiers, or original "
@@ -72,12 +101,39 @@ def _message_language_reply_guidance(language: str | None) -> str:
     )
 
 
+def _workspace_language_guidance(language: str) -> str:
+    """A Workspace's own working language, as the output contract of work made in it."""
+    name = _LANGUAGE_NAMES[language]
+    return (
+        f"- This Workspace's working language is {name} ({language}), chosen by its owner. It is the "
+        "output contract of work made in this Workspace: reports, digests, documents, slides, plans, "
+        f"saved records and messages to the team are written in {name}, whatever language the request "
+        "or the surrounding conversation uses. Direct answers to the person you are talking with keep "
+        "their own language setting, and a message to an outside recipient keeps the recipient's language.\n"
+    )
+
+
 def response_language_guidance(
-    locale: str | None, *, reply_in_message_language: bool = False,
+    locale: str | None, *, reply_in_message_language: bool = False, workspace_language: str | None = None,
 ) -> str | None:
+    """``workspace_language``: the language a Workspace's owner chose for it, when
+    this run works in one; it governs the work output, not who is spoken to."""
     language = normalize_response_locale(locale)
+    workspace = normalize_response_locale(workspace_language)
     if reply_in_message_language:
-        return _message_language_reply_guidance(language)
+        return _message_language_reply_guidance(language, chosen=workspace is not None and workspace == language)
+    if workspace is not None and workspace != language:
+        base = response_language_guidance(language)
+        format_rule = (
+            "- Preserve the required output format. Do not translate JSON keys, schema fields, "
+            "enum values, tool commands, filenames, API names, code identifiers, or original "
+            "verbatim quotations.\n"
+        )
+        if base is None:
+            return (f"{RESPONSE_LANGUAGE_BLOCK_START}\n## Response Language\n"
+                    f"{_workspace_language_guidance(workspace)}{format_rule}{RESPONSE_LANGUAGE_BLOCK_END}")
+        return base.replace(
+            RESPONSE_LANGUAGE_BLOCK_END, f"{_workspace_language_guidance(workspace)}{RESPONSE_LANGUAGE_BLOCK_END}")
     if language is None:
         return None
     return (
@@ -87,11 +143,16 @@ def response_language_guidance(
         f"All user-visible generated text must be {_LANGUAGE_NAMES[language]} by default: "
         "answers, explanations, progress updates, SSE `text_delta` content, final summaries, "
         "titles, descriptions, proposals, and text in generated documents and other artifacts.\n"
-        "- This preference applies across turns and AI tasks until the user changes their "
+        "- This setting applies across turns and AI tasks until the user changes their "
         "language setting. It takes precedence over language inferred from the latest message, "
-        "earlier conversation, source material, and default agent, Skill, or template wording. "
-        "Stored memories and historical instructions to always answer in another language "
-        "are superseded by this setting, even when labeled as instructions or preferences.\n"
+        "earlier conversation, source material, and default agent, Skill, or template wording.\n"
+        # A saved setting is a default the person may never have chosen; their own words are not.
+        "- A reply language the person stated themselves comes first: in their remembered "
+        "preferences (\"Preferences of the person speaking\"), or in this Workspace's own "
+        "description of how its people want to work (for example \"the user prefers guidance in "
+        "Chinese\"). Use that language instead of this setting for everything this setting would "
+        "cover. Other stored memories and historical instructions to always answer in another "
+        "language are superseded by this setting, even when labeled as instructions.\n"
         "- Respect an explicit different language requested in the current user instruction "
         "or required by the active output or recipient contract for a particular output, translation, "
         "artifact, or recipient. Apply that override only to the requested content; surrounding "

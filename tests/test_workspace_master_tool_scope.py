@@ -28,6 +28,7 @@ from packages.core.models.skill import Skill
 from packages.core.models.task import Task
 from packages.core.models.user import User
 from packages.core.models.workspace import AgentSubscription, ToolDefinition, Workspace
+from packages.core.models.workspace_runtime import WorkspaceRuntime
 from packages.core.services import workspace_runtime
 from packages.core.services.runtime_authorization import authorize_runtime_action
 
@@ -96,6 +97,7 @@ class _ScopeDB:
             )],
             ToolDefinition: [ToolDefinition(id="tool", name="list_files", status="active")],
             AgentMCPBinding: [], Skill: [],
+            WorkspaceRuntime: [],  # this Workspace has no database of its own
             User: [User(id="user", entity_id="entity", role="member", status="active")],
         }
 

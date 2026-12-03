@@ -45,8 +45,9 @@ _RULE = _object("One operating rule. Enforcement is derived from its type and se
     "rule_type": _text("Rule type, for example guidance, draft_only or approval_required. "
                        "Omit it for a limit or condition (e.g. at most 6 per person): that is guidance."),
     "action_patterns": {**_STRINGS, "description": "Action keys Manor runs (social_post.publish, "
-                        "external_message.send, workspace.file.create, <integration>.<action>); "
-                        "a rule naming anything else is rejected."},
+                        "external_message.send, workspace.file.create, "
+                        "workspace.media.video.generate for AI video outside a Workflow, "
+                        "<integration>.<action>); a rule naming anything else is rejected."},
     "capability_patterns": _STRINGS,
     "approval_selectors": _array('Structured approval selectors, e.g. [{"kind": "category", '
                                  '"category": "publishing"}] or [{"kind": "action", '
@@ -71,6 +72,9 @@ _GOAL = _object("Goal definition or fields to merge into an existing goal.", {
     "current_value": {"type": ["number", "string", "null"]},
     "priority": {"type": ["integer", "string", "null"]},
     "measurement_source": {**_SOURCE, "type": ["object", "null"]},
+    "period": {"type": ["string", "null"], "enum": ["day", "week", "month", "quarter", "year", None],
+               "description": "Set when the target restarts every calendar period (15 each week = week); "
+                              "pace is then judged per period. null = one-off goal. Not the measurement cadence."},
 })
 _SERVICE = _object("Service role metadata. Agent provisioning belongs in agent_binding.upsert.", {
     "key": _text("Stable service key."), "service_key": _text("Alias for key."),
@@ -112,6 +116,11 @@ _MAPPING = _object("Map an existing or custom Agent to a service; preserve unrel
         "missing_skill_specs": _array("Skill definitions resolved through the existing provisioning and access checks.", _CONFIG),
     }),
     "custom_prompt": {"type": ["string", "null"], "description": "Workspace-specific subscription instructions; null preserves existing/custom fallback behavior."},
+    "agent_model": _text(
+        "Model this Agent always runs on: a model id from the team's model list, or one the team's own provider key "
+        "serves; 'inherit' returns it to the team model. It is the Agent's own setting, shared by every Workspace "
+        "using it, and needs edit access to the Agent unless the draft creates it."
+    ),
     "config": _CONFIG,
 }, required=("service_key",))
 _PROCESS = _object("Descriptive process metadata; this does not create a runnable Workflow.", {
@@ -148,7 +157,10 @@ _GOVERNANCE = _object("Risk ceilings and budgets only; approval policy uses Exec
     "budget_caps_per_kind": {"type": "object", "description": "Credit limits keyed by action kind.",
                              "additionalProperties": {"type": "integer", "minimum": 0}},
 }, extra=False)
-_CHANNEL = _object("Bind channel configuration to a Workspace service. Never include credentials.", {
+_CHANNEL = _object("Bind channel configuration to a Workspace service. Never include credentials. A webchat's "
+                   "public link token is generated; leave config.public_token out (or send back the stored one). "
+                   "A new value must be 43-256 characters of A-Z a-z 0-9 _ - (else apply fails 400) and not "
+                   "used by another channel (else 409).", {
     "channel_id": _text("Channel identity for an existing binding."),
     "channel_type": _text("Channel type, such as webchat or telegram."),
     "type": _text("Alias for channel_type."), "provider": _text("Channel provider."),
@@ -196,6 +208,9 @@ _APP = _object("Workspace App presentation and action references. Null map value
                 "description": "What opens first for someone who has not chosen a view of this Workspace yet: the App "
                                "beside the chat (split), the App alone (app) or the chat alone (chat). Null clears it."},
     "order": _STRINGS, "hidden": _STRINGS,
+    "one_page_forms": {**_STRINGS, "description": "Chat entries (action ids with a form in forms) whose form asks every "
+                       "question on one page instead of one question per step; use it for a short form whose answers "
+                       "belong together, such as a description, a style and the files to use."},
     "asks": {**_ASKS, "description": "Hidden Flow input keys to ask for by App action id; null removes an override.",
              "additionalProperties": {"anyOf": [_ASKS["additionalProperties"], {"type": "null"}]}},
     "i18n": _APP_I18N,
@@ -242,31 +257,66 @@ _APP = _object("Workspace App presentation and action references. Null map value
                         "summary, thread, comments} (paths the source declares; a receipt block's read its parent "
                         "project), aspect, layout: feed|side_by_side, group_field} shows each record as its post in a "
                         "neutral platform frame with character counts, copyable hashtags, its receipt and counts; "
-                        "display.calendar.lane_field lays a week out as a row per platform.",
+                        "display.calendar.lane_field lays a week out as a row per platform. ledger_records lists the "
+                        "current rows of a Ledger the Workspace installed (read-only): {ledger: relationship_ledger|"
+                        "content_ledger|finance_ledger|recruiting_ledger, filter (the query_ledger filter language), "
+                        "fields (the row's own business fields such as identity_key, display_name, stage, status, "
+                        "recorded_at, or payload.<name>; ids, provenance and evidence are refused), key_field (one of "
+                        "fields; each row's item id and card action input), label_fields, stage_field, stages}. It "
+                        "reads in a workspace view's progress (list, table or board; group_by, select, export, "
+                        "item_action) or records block only; filters, search, totals, add_action, tree, dismiss, "
+                        "chart, gallery, summary, preview and a context source cannot read it. Clients see no "
+                        "Ledger rows.",
         "icons": f"Entry glyph names keyed by action id ({', '.join(APP_ENTRY_ICONS)}); null removes one, and "
                  "an entry without one gets the glyph its name suggests.",
     }.items()},
-    "components": _array("App component declarations. A data_view's progress block may set view: list (cards, "
+    "components": _array("App component declarations. A project context with display=cards may set summary to a "
+                         "summary block key reading that same project source. Its configured fields (e.g. content, "
+                         "date, provider) appear on each card; opening the card shows full-screen detail blocks. "
+                         "context.dismiss={label,description} enables owner cancellation/removal for a workflow_projects "
+                         "source with exclude_stages including cancelled. A progress block may instead set dismiss "
+                         "for individual related_projects, excluding cancelled and scoped to its parent context. "
+                         "Progress dismiss may add completed={stages,label,description} to archive delivered items "
+                         "as ended (source must also exclude ended), and remove_empty_context=true to remove an empty "
+                         "dismissible parent after its last visible child. Summary fields support provider_list "
+                         "(a list or names separated by middots/commas) for platform icons. "
+                         "A provider_list summary field can set source to a related_projects source to aggregate current "
+                         "values of its declared field, respecting that source's filters, so cancelled items disappear. "
+                         "History and external publications are retained. "
+                         "A data_view's progress block may set view: list (cards, "
                          "the default), table (a sortable column per field) or board (a column per stage), and, over "
                          "workflow_projects, add_action: {action, label} for an Add button in the list's header that "
-                         "opens that entry as its tile does; its display.calendar may set span: month (the default) "
-                         "or week. view may also be timeline (timeline: {date_field}), gantt (timeline: {date_field, "
+                         "opens that entry as its tile does; an item_action may open a chat entry, its input and "
+                         "prefill answering that entry's form questions (it opens at review when all required ones "
+                         "are answered; confirm needs a Workflow entry); its display.calendar may set span: month (the default) "
+                         "or week, and reschedule: {\"enabled\": true} to let people move a scheduled item to a new "
+                         "time from the calendar (only before it is published; no notification is sent). view may also "
+                         "be timeline (timeline: {date_field}), gantt (timeline: {date_field, "
                          "end_field, depends_field}), places (places: {address_field, name_field, lat_field, lng_field}; "
                          "grouped by place with a maps link, no map tiles) or tree (tree: {children: [1-2 related_projects "
                          "sources, each under the one before]}, workspace context). A progress block may set group_by: "
                          "[{field|by: stage, label}] (list, table, board), select: true, export: true (CSV), totals: "
                          "[{field, agg: sum|avg|min|max}] over its numeric fields (workflow_projects, workspace context); "
-                         "a number-like field may set bar: true; format sparkline draws a list of numbers. A chart block "
+                         "a number-like field may set bar: true; format sparkline draws a list of numbers. A field over a project "
+                         "source may set stages or exclude_stages to show only at (or never at) those stages; a progress-block field may set "
+                         "while_run: true to show only while the run that last updated the record is still going. A chart block "
                          "{type: chart, source: workflow_projects|related_projects|project_records|workspace_stats, chart: "
                          "{kind: line|area|bar|stacked_bar|stacked_area|donut|funnel|leaderboard|heatmap|scatter, x: "
                          "{field, bucket: day|week|month|weekday|hour} or {by: stage}, value: {agg: count|sum|avg|min|max, "
                          "field} (Stats: last|sum|avg|min|max), series, y (scatter), format: number|money|percent|duration, "
                          "currency, unit, scale, labels, order, limit, target: {value|goal, label}}} draws them; "
-                         "display.layout: grid lays charts and metrics two to a row.", _CONFIG),
+                         "display.layout: grid lays charts and metrics two to a row. When a data_view has nothing to show "
+                         "(no project to pick yet, or every block empty) it reads \"Awaiting data\" unless display sets "
+                         "empty_message (what the empty view means, at most 300 characters, translated in the page's i18n "
+                         "like other text) or hide_when_empty: true (the view leaves the page while empty); not both, and "
+                         "not with display.calendar. A block's own empty_message speaks for that one block.", _CONFIG),
     "sections": {**_array("App sections; null restores default sections (connections, queue, actions, outputs; "
                           "no metrics). A metrics section shows only the tracked numbers its items name "
                           "(stat:<key> or goal:<key>, in that order), or all of them without items. A section's "
-                          "optional title (1-60 characters) is its heading instead of its source's name.", _CONFIG),
+                          "optional title (1-60 characters) is its heading instead of its source's name. An outputs "
+                          "section on source workspace lists work started from this page; with mime_types (1-4 file "
+                          "types such as image/gif or text/html) it lists the Workspace's own saved files of those "
+                          "types instead, newest first, one per file, wherever they were made (chat, Tasks).", _CONFIG),
                  "type": ["array", "null"]},
 }, extra=False)
 _MODEL = _object("Workspace operating model. Supplied collections replace those collections; omitted keys are preserved only by update.", {
@@ -317,6 +367,8 @@ OPERATION_PAYLOAD_SCHEMAS = {
     "heartbeat_policy.update": _object("Enable/disable or reschedule Strategist reviews; disabling pauses an active live Workspace.", {
         "enabled": _BOOL, "cadence": {"type": ["string", "null"],
                                      "description": "hourly, daily, weekly, biweekly, cron, or null for the existing/default cadence."},
+        "proactivity": {"type": "string", "enum": ["off", "low", "default", "high"],
+                        "description": "How much the Workspace says and reacts on its own between reviews. off: it stays quiet; low: only what can't wait until tomorrow, reviews stay on their cadence; default: reacts within limits; high: reacts sooner."},
     }),
     "governance_policy.update": {**_GOVERNANCE, "properties": {
         **_GOVERNANCE["properties"], "governance": _GOVERNANCE, "governance_policy": _GOVERNANCE,

@@ -30,6 +30,16 @@
 .workspace-app-media__card:hover .workspace-app-media__frame { transform: translateY(-2px); }
 .workspace-app-media__frame { transition: transform 0.15s ease; }
 .workspace-app-media__card:focus-visible { outline: none; }
+/* A result not finished yet: its file is a draft, labelled on the cover; one waiting on the person is ringed. */
+.workspace-app-media__stage { position: relative; display: block; min-width: 0; }
+.workspace-app-media__state { position: absolute; top: 8px; left: 8px; max-width: calc(100% - 16px); padding: 3px 9px; overflow: hidden;
+  border-radius: 999px; background: rgba(0, 0, 0, 0.6); color: #ffffff; font-size: 11px; font-weight: 600; white-space: nowrap;
+  text-overflow: ellipsis; pointer-events: none; }
+.workspace-app-media__card.is-attention .workspace-app-media__state,
+.workspace-app-data__pack.is-attention .workspace-app-media__state { background: var(--app-status-attention); }
+.workspace-app-data__pack.is-attention .workspace-app-data__pack-cover { box-shadow: 0 0 0 2px var(--app-status-attention), var(--shadow-sm); }
+.workspace-app-media__card.is-attention .workspace-app-media__frame {
+  box-shadow: 0 0 0 2px var(--app-status-attention), var(--shadow-sm); }
 .workspace-app-media__card:focus-visible .workspace-app-media__frame { outline: 2px solid var(--accent); outline-offset: 2px; }
 /* A masonry wall: pictures in their own shapes, in columns. */
 .workspace-app-media__gallery.is-masonry { display: block; columns: 4 160px; column-gap: 12px; }

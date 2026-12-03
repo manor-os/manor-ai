@@ -2,32 +2,12 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass
 from typing import Any, Literal, Mapping
 
 from packages.core.ai.runtime.channel_tools import RUNTIME_CHANNEL_ATTACHMENT_TOOL_NAME
-from packages.core.ai.runtime.integration_skill_registry import (
-    integration_skill_route_for_message,
-)
 from packages.core.ai.runtime.profiles import RuntimeProfile
-from packages.core.ai.runtime.skill_routing import (
-    external_platform_action_intent,
-    external_platform_draft_intent,
-    linkedin_platform_operation_intent,
-    local_coding_cli_intent,
-    named_integration_operation_intent,
-    presentation_artifact_intent,
-    social_platform_action_intent,
-    youtube_platform_action_intent,
-)
 
 RuntimePromptGuidanceKind = Literal[
-    "local_coding_cli",
-    "external_integration",
-    "external_platform_draft",
-    "code_artifact",
-    "workspace_artifact",
-    "workspace_task_update",
     "workspace_agent_mode",
     "artifact_reference",
 ]
@@ -705,12 +685,6 @@ _WORKSPACE_ACTION_PROFILES = {
     RuntimeProfile.BACKGROUND_WORKER,
 }
 _GUIDANCE_PROFILE_ALLOWLIST: dict[RuntimePromptGuidanceKind, set[RuntimeProfile]] = {
-    "local_coding_cli": _INTERNAL_ACTION_PROFILES,
-    "external_integration": _INTERNAL_ACTION_PROFILES,
-    "external_platform_draft": _INTERNAL_ACTION_PROFILES,
-    "code_artifact": _INTERNAL_ACTION_PROFILES,
-    "workspace_artifact": _WORKSPACE_ACTION_PROFILES,
-    "workspace_task_update": _WORKSPACE_ACTION_PROFILES,
     "workspace_agent_mode": {RuntimeProfile.WORKSPACE_OPERATOR},
     # Any runtime that can produce a file must cite where it went.
     "artifact_reference": _INTERNAL_ACTION_PROFILES | _WORKSPACE_ACTION_PROFILES,
@@ -734,104 +708,6 @@ def runtime_allows_prompt_guidance(
         except ValueError:
             return False
     return profile in allowed
-
-
-_WORKSPACE_ARTIFACT_TERMS = (
-    "文件", "文档", "附件", "下载", "交付物", "产物", "资料包", "压缩包",
-    "pdf", "docx", "word", "ppt", "pptx", "powerpoint", "presentation", "slides", "deck",
-    "演示文稿", "幻灯片", "xlsx", "excel",
-    "csv", "表格", "图片", "图像", "配图", "视频", "音频", "海报", "封面",
-    "产品图", "参考图", "对标图", "改图", "修图", "设计图", "图纸", "效果图", "渲染图", "样图", "三视图", "多视角",
-    "尺寸标注", "标注图", "草图", "cad", "solidworks", "image", "visual",
-    "product image", "reference image", "image edit", "drawing", "render", "mockup", "sketch", "diagram", "file", "artifact",
-    "attachment", "download", "document", "spreadsheet", "video", "audio",
-    "代码", "源码", "网站", "网页", "页面", "前端", "html", "css", "javascript", "typescript", "react", "vue", "code", "website", "web app",
-)
-_WORKSPACE_ARTIFACT_CREATE_TERMS = (
-    "生成", "创建", "制作", "绘制", "导出", "输出", "产出", "保存", "打包",
-    "做成", "整理成", "给我", "调整", "修改", "编辑", "优化", "融合", "合成",
-    "参考", "结合", "换", "去掉", "增加", "generate", "create", "make", "draw", "render",
-    "produce", "export", "save", "package", "edit", "modify", "adjust", "refine",
-    "improve", "combine", "merge", "写", "编写", "开发", "实现", "build",
-)
-_WORKSPACE_ARTIFACT_LOOKUP_TERMS = (
-    "哪里", "在哪", "查看", "看", "找到", "打开", "下载", "发给我",
-    "where", "view", "find", "open", "download",
-)
-_WORKSPACE_ARTIFACT_EXISTING_TERMS = (
-    "上次", "之前", "刚才", "已经", "已有", "现有", "之前生成", "上次生成",
-    "previous", "existing", "already", "earlier", "last time",
-)
-
-_CODE_ARTIFACT_TERMS = (
-    "代码", "源码", "网站", "网页", "页面", "前端", "html", "css", "javascript",
-    "js", "typescript", "ts", "react", "vue", "svelte", "landing page",
-    "code", "website", "web app", "frontend",
-)
-_CODE_ARTIFACT_CREATE_TERMS = (
-    "写", "编写", "生成", "创建", "制作", "开发", "实现", "做", "打包",
-    "write", "generate", "create", "make", "build", "implement",
-)
-
-_WORKSPACE_IN_FLIGHT_TASK_UPDATE_TERMS = (
-    "中途追加", "追加角色", "追加要求", "追加任务", "新增角色", "新增流程",
-    "衔接现有", "现有运行任务", "正在运行", "继续运行", "不中断", "不重置",
-    "不推翻", "原有任务", "原有流程", "原有要求", "后续审核", "后续评估",
-    "回传", "闭环流程", "协作链路", "下游", "上游", "承接",
-    "in-flight", "in flight", "running task", "current task", "existing task",
-    "continue running", "do not interrupt", "do not reset", "append requirement",
-    "append requirements", "add role", "add roles", "downstream", "handoff",
-)
-
-
-@dataclass(frozen=True)
-class RuntimeWorkspaceArtifactIntent:
-    is_artifact: bool = False
-    is_creation_request: bool = False
-    is_existing_lookup: bool = False
-
-
-def runtime_workspace_artifact_intent(text: str | None) -> bool:
-    return runtime_workspace_artifact_intent_details(text).is_artifact
-
-
-def runtime_workspace_artifact_intent_details(
-    text: str | None,
-) -> RuntimeWorkspaceArtifactIntent:
-    if not text:
-        return RuntimeWorkspaceArtifactIntent()
-    lowered = text.lower()
-    has_artifact_term = any(term in lowered for term in _WORKSPACE_ARTIFACT_TERMS)
-    if not has_artifact_term:
-        return RuntimeWorkspaceArtifactIntent()
-    has_creation_term = any(term in lowered for term in _WORKSPACE_ARTIFACT_CREATE_TERMS)
-    has_lookup_term = any(term in lowered for term in _WORKSPACE_ARTIFACT_LOOKUP_TERMS)
-    has_existing_term = any(term in lowered for term in _WORKSPACE_ARTIFACT_EXISTING_TERMS)
-    is_artifact = has_creation_term or has_lookup_term
-    is_existing_lookup = has_lookup_term and (not has_creation_term or has_existing_term)
-    is_creation_request = has_creation_term and not is_existing_lookup
-    return RuntimeWorkspaceArtifactIntent(
-        is_artifact=is_artifact,
-        is_creation_request=is_creation_request,
-        is_existing_lookup=is_existing_lookup,
-    )
-
-
-def runtime_code_artifact_intent(text: str | None) -> bool:
-    """A prompt relevance hint, not an authoritative interpretation of intent."""
-    if not text:
-        return False
-    lowered = text.lower()
-    return any(term in lowered for term in _CODE_ARTIFACT_TERMS) and any(
-        term in lowered for term in _CODE_ARTIFACT_CREATE_TERMS
-    )
-
-
-def runtime_workspace_in_flight_task_update_intent(text: str | None) -> bool:
-    if not text:
-        return False
-    lowered = text.lower()
-    return any(term in lowered for term in _WORKSPACE_IN_FLIGHT_TASK_UPDATE_TERMS)
 
 
 def _tool_name_set(tool_names: Iterable[str] | None) -> set[str]:
@@ -887,12 +763,24 @@ def runtime_output_discipline_guidance() -> str:
         "- Never include more than one version of the same answer in a single reply. "
         "If you reconsidered your approach mid-turn, show only the final version — "
         "do not stack earlier drafts or repeated lead-ins above it.\n"
-        "- Keep it short. A status update, result summary or review note is one or two "
-        "plain sentences saying what the person now has and what, if anything, they need "
-        "to do. Leave out how it was checked (file sizes, exact durations, analysis "
-        "results, internal steps or IDs) and lists of things that did not happen, unless "
-        "the person asked for them. Files and links already shown as cards are not "
-        "described again in the text.\n"
+        "- Size the answer to the work it reports:\n"
+        "  - A quick question or lookup gets a short, direct answer.\n"
+        "  - A status update after an action is one or two plain sentences: what the "
+        "person now has and what, if anything, they need to do.\n"
+        "  - After making something (a file, a draft, a record), say what was made and "
+        "the main choices in a few short bullets; a link alone is not an answer.\n"
+        "  - Analysis, research, a plan or recommendations covering several items "
+        "(people, companies, meetings, deals, options) covers every item, with the "
+        "specific facts behind each conclusion, how it ties to the person's goals, and "
+        "concrete next steps. Use headings, tables or bullets so it is easy to scan. "
+        "Length is fine here; padding is not.\n"
+        "- Leave out internal mechanics (file sizes, durations, internal steps, IDs) and "
+        "lists of things that did not happen, unless the person asked. Keep the evidence "
+        "and reasoning the person needs to trust a conclusion. Files and links already "
+        "shown as cards are not described again in the text.\n"
+        "- Say what an action did as strongly as its result shows, no stronger: drafted, saved, "
+        "scheduled for a date, or sent to how many people. Something created or scheduled has "
+        "reached nobody yet: say when it will go out, never that it was published or sent.\n"
         + runtime_plain_failure_guidance()
     )
 
@@ -902,10 +790,10 @@ def runtime_plain_failure_guidance() -> str:
     return (
         "- Talk like a helpful person, not a system. Write so someone who knows nothing "
         "about software understands every word: everyday words, short sentences.\n"
-        "- Never put technical details in a reply, even when something failed or the "
-        "person asks why. That means no tool names, APIs, formats, encodings, headers, "
-        "length or size limits, error messages or codes, retries or internal paths, and "
-        "no talk of how the system works inside. Technical causes stay internal.\n"
+        "- Never put technical details in a reply: no tool names, APIs, formats, "
+        "encodings, headers, length or size limits, error messages or codes, retries or "
+        "internal paths, and no talk of how the system works inside. When something "
+        "failed and the person needs to know why, say the cause in everyday words.\n"
         "- When something did not work or is incomplete, first fix or retry it yourself. "
         "If it is still not done, say in plain words what the person has now, what is "
         "still missing, and what you will do next or the one thing they need to do. "
@@ -954,9 +842,10 @@ def runtime_tool_usage_guidance(
         "- Prefer a currently loaded tool when it directly fits the requested "
         "operation. For a specialized task without a suitable loaded capability, "
         "use `search_tools(mode='semantic')` with the user's full request; the "
-        "small Available Skills preview is not the full catalog. Use `mode='exact'` "
-        "for a known missing tool or `mode='provider'` with an exact provider_key "
-        "when that provider's method is missing. Use returned provider/Skill "
+        "small Available Skills preview is not the full catalog. A tool whose "
+        "exact name you know needs no search: call it (through call_tool if it is not in "
+        "your list); wrong arguments come back with its parameters. Use `mode='provider'` "
+        "with an exact provider_key when that provider's method is missing. Use returned provider/Skill "
         "metadata; do not route by application-side keyword lists. A setup result "
         "ends that provider path.\n"
         if "search_tools" in loaded_tools
@@ -964,7 +853,9 @@ def runtime_tool_usage_guidance(
     ) + (
         "- Tools that search_tools loads do not join your tool list. Their definitions "
         "appear under 'Tools callable through call_tool' in the turn context; call one "
-        "with `call_tool(name=<exact name>, arguments={...})`. Call tools in your own "
+        "with `call_tool(name=<exact name>, arguments={...})`. When you already know a "
+        "tool's exact name (a Skill's instructions or the tool index name it), call it "
+        "through call_tool directly, without search_tools first. Call tools in your own "
         "tool list directly.\n"
         if "call_tool" in loaded_tools
         else ""
@@ -1041,8 +932,25 @@ def runtime_tool_usage_guidance(
         "the deliverable in the same turn unless a step actually fails. A request for the user's "
         "approval or decision is theirs to answer: never write it on their behalf. Keep this "
         "reasoning private; it never replaces the progress sentence.\n"
-        "- During long multi-step tool work, add brief progress text only when the intent changes "
-        "meaningfully; do not narrate every low-level click, page read, or file read.\n"
+        "- Gather before you conclude. Start from the person's own data: their Knowledge files, "
+        "connected accounts (calendar, email, CRM, social), Manor records and memory. Add outside "
+        "sources such as web search when they help. Never draw a conclusion from data you have "
+        "not read.\n"
+        "- One empty source is not an answer. When a calendar, CRM, inbox or search comes back "
+        "empty, look in the person's other sources (search Knowledge for exports, notes or reports "
+        "on the topic) before saying the data does not exist. If you still cannot find it, say what "
+        "you checked and what is missing.\n"
+        "- When the request covers a set of things (people, companies, meetings, deals, "
+        "candidates), list them all first, then handle each one, and say why any item gets less "
+        "attention.\n"
+        "- Connect the sources: the same person or company across contacts, calendar, email, CRM "
+        "and notes; how each relates to the person's goals and stated rules; and where sources "
+        "conflict.\n"
+        "- Check before you report: computed numbers, dates and weekdays, counts, and any claim "
+        "that something was sent, saved or scheduled must match what you read or what the tools "
+        "returned.\n"
+        "- During long multi-step tool work, do not narrate every low-level click, page read, or "
+        "file read.\n"
         "- Tool execution failures use the `tool_error` contract: `tool`, `error` "
         "(code), `message`, and `details`. Read the diagnostics, compare the input "
         "with the tool schema, and correct your next call within this loop when "
@@ -1060,7 +968,6 @@ def runtime_tool_usage_guidance(
         "the action is blocked.\n"
         "- Treat the latest user message as the active intent — don't "
         "resume earlier tasks unless asked.\n"
-        "- Match response length to scope: short question → short answer.\n"
         "- Format citations from uploaded files, Knowledge, web_search and web_fetch "
         'consistently: use `[short source title](exact returned URL "source")` '
         "next to the supported claim (use the filename for file evidence), "
@@ -1151,6 +1058,21 @@ def runtime_workspace_agent_mode_guidance(
         "re-delegate the same goal via `delegate_service` while its blocker is "
         "open, and do not answer login-wall blockers with this tool. A bare retry "
         "request is not an answer to a blocker; explain the needed action instead.\n"
+        "- What this Workspace tracks and how often is the user's to change in plain words. "
+        "Read it with the Workspace `list_tracking` action. To watch something new on a rhythm, use "
+        "`manor(action='create_scheduled_job')`; to watch it more or less often, "
+        "`manor(action='update_scheduled_job')` on the existing job, never cancel and recreate; "
+        "to stop, `manor(action='toggle_scheduled_job')`. If the user wants fewer or more unprompted "
+        "messages ('stop bothering me', 'tell me sooner'), change it in the same turn rather than only "
+        "promising to: a Workspace `operation` draft with "
+        "`{op:'heartbeat_policy.update', payload:{proactivity:'low'}}` (off, low, default or high) and "
+        "nothing else in that draft: it takes effect at once, with no review. A rule does not change how "
+        "often Manor messages anyone, so never write this as a rule. Say in plain words what changed and "
+        "what it means, without cron or setting names.\n"
+        "- One message often asks for several things ('launch it, and stop bothering me'). "
+        "Carry out each of them in this turn before you reply, and say only what you did: "
+        "a promise in your reply ('I will only contact you for big things') must already be "
+        "a change you made.\n"
         "- Long or multi-step work runs as a Task, not in this Chat turn: making, "
         "editing or rendering video or other media, a long sandbox or script run, "
         "research or a document with several stages, anything an Agent cannot finish "
@@ -1268,577 +1190,6 @@ def runtime_workspace_agent_mode_guidance(
         "- External publishing/sending and user-visible file mutations are governed "
         "by the runtime policy gate. Call the intended tool once and respect the "
         "returned approval workflow; never bypass or silently weaken guardrails."
-    )
-
-
-def runtime_local_coding_cli_routing_guidance(
-    *,
-    envelope,
-    active_user_message: str | None,
-    tool_names: Iterable[str] | None,
-    manual_skill_selected: bool = False,
-) -> str | None:
-    if not runtime_allows_prompt_guidance(envelope, "local_coding_cli"):
-        return None
-    if manual_skill_selected or not local_coding_cli_intent(active_user_message):
-        return None
-    loaded_tools = _tool_name_set(tool_names)
-    if not {"search_tools", "invoke_skill"}.intersection(loaded_tools):
-        return None
-    return (
-        "## Local Coding CLI Routing\n"
-        "- The latest user message asks to use a local coding CLI or modify/review "
-        "files in a local project directory. Treat this as a local coding task, "
-        "not a browser, social media, public web, Knowledge, generic bash, or "
-        "`generate_file` workflow.\n"
-        "- When the internal `platform-development` / `local-coding-operations` Skill is listed in "
-        "Available Skills, call `invoke_skill(skill_id=<ID of platform-development in Available Skills>, "
-        "input=<latest user request>)` as the primary route; the resolved child "
-        "route is `local-coding-operations`. That Skill owns "
-        "provider choice, path confirmation, check_path, run/review, session "
-        "continuation, and async dispatch behavior.\n"
-        "- Only fall back to direct MCP discovery with `search_tools` when the "
-        "`platform-development` Skill is unavailable. Never recommend or "
-        "install a Marketplace coding Skill. In the fallback, load only the "
-        "explicitly requested provider's current `mcp__<provider>__*` tools, "
-        "then call `check_path` (for example `mcp__codex_cli__check_path`) only when there is no active confirmed target "
-        "and the user is asking to work in an existing local project/path. For "
-        "new scratch coding work without a user-specified path, call `run` "
-        "without `cwd`; the runtime will create and reuse a Manor scratch "
-        "workspace for this conversation.\n"
-        "- Do not call `browse_web`, `take_screenshot`, `bash`, or `sandbox` action `exec` as the "
-        "primary route for this request."
-    )
-
-
-def runtime_external_integration_routing_guidance(
-    *,
-    envelope,
-    active_user_message: str | None,
-    tool_names: Iterable[str] | None,
-    workspace_id: str | None = None,
-) -> str | None:
-    if not runtime_allows_prompt_guidance(envelope, "external_integration"):
-        return None
-    if not (
-        external_platform_action_intent(active_user_message)
-        or linkedin_platform_operation_intent(active_user_message)
-        or named_integration_operation_intent(active_user_message)
-        or youtube_platform_action_intent(active_user_message)
-        or social_platform_action_intent(active_user_message)
-    ):
-        return None
-    # Pure social reads (for example Xiaohongshu search/research) should use
-    # ordinary web discovery, not the write-oriented social capability
-    # contract. YouTube and LinkedIn keep their dedicated read routing.
-    if (
-        social_platform_action_intent(active_user_message)
-        and not external_platform_action_intent(active_user_message)
-        and not youtube_platform_action_intent(active_user_message)
-        and not linkedin_platform_operation_intent(active_user_message)
-    ):
-        return None
-    loaded_tools = _tool_name_set(tool_names)
-    if youtube_platform_action_intent(active_user_message):
-        youtube_workspace_scope = ""
-        if workspace_id:
-            youtube_workspace_scope = (
-                "- In Workspace chats, use only YouTube MCP and Chrome "
-                "capabilities already present in the workspace runtime surface. "
-                "Do not invent, auto-bind, or treat a platform name as "
-                "authorization. If neither route is present, report the missing "
-                "connection; adding a future binding remains a separately "
-                "confirmed workspace operation.\n"
-            )
-        return (
-            "## YouTube Capability Routing\n"
-            "- Invoke the internal `platform-youtube` Skill as the primary "
-            "orchestrator. It selects and invokes exactly one capable child "
-            "Skill: `mcp_youtube` for supported official-API operations or "
-            "`chrome` for signed-in YouTube/Studio UI and local-file workflows. "
-            "Do not invoke both child routes from the parent chat.\n"
-            "- Capability discovery may inspect YouTube MCP and Manor local Chrome as parallel "
-            "candidates; recommend it once without blocking on either route. The parent does not "
-            "declare both routes required, and it still executes each write through exactly one route.\n"
-            "- Respect a viable route explicitly requested by the user. "
-            "Otherwise let `platform-youtube` choose from runtime-visible "
-            "capabilities; it must not require both routes. This platform Skill "
-            "is internal product infrastructure, never a Marketplace install "
-            "or recommendation.\n"
-            "- Marketplace installation as the blocker is not a valid failure "
-            "reason. When the parent Skill is unavailable, use a direct `chrome` "
-            "Skill or YouTube MCP route if that capability is already visible.\n"
-            f"{youtube_workspace_scope}"
-            "- Match capability to operation. Search, reads, comments, ratings, "
-            "metadata, and playlists may use a connected MCP when its current "
-            "tool surface exposes that operation, with Chrome as a fallback. "
-            "The current built-in YouTube MCP declares resumable video upload "
-            "from a public standard-port HTTPS URL. Local-only file selection, "
-            "thumbnail and caption-file upload, Checks, Premiere, and other "
-            "Studio-only release controls require a verified Chrome route.\n"
-            "- Follow the platform route contract: capability match, route "
-            "selection, pre-write handoff, route lock, then verification.\n"
-            "- Execute a write through exactly one route. Before any file "
-            "selection, transfer, save, mutation, or publication click, a failed "
-            "or incapable route may hand off to another verified route. Once a "
-            "write may have started, lock that write to the route and verify the "
-            "original outcome before retrying anywhere else; never race or "
-            "blindly duplicate an upload or mutation.\n"
-            "- Follow the selected route's approval rules. An upload approval "
-            "does not authorize making a video public or scheduling it. If no "
-            "route can perform the requested operation, report the exact missing "
-            "capability or connection. Never suggest Marketplace installation "
-            "for YouTube platform execution."
-        )
-    if linkedin_platform_operation_intent(active_user_message):
-        linkedin_workspace_scope = ""
-        if workspace_id:
-            linkedin_workspace_scope = (
-                "- In Workspace chats, use only LinkedIn MCP and Chrome "
-                "capabilities already present in the workspace runtime surface. "
-                "Do not invent, auto-bind, or treat a platform name as "
-                "authorization. If neither route is present, report the missing "
-                "connection; adding a future binding remains a separately "
-                "confirmed workspace operation.\n"
-            )
-        return (
-            "## LinkedIn Capability Routing\n"
-            "- Invoke the internal `platform-linkedin` Skill as the primary "
-            "orchestrator. It selects and invokes exactly one capable child "
-            "Skill: `mcp_linkedin` for supported official-API operations or "
-            "`chrome` for signed-in UI-only work. Do not invoke both child "
-            "routes from the parent chat.\n"
-            "- Respect a viable route explicitly requested by the user. "
-            "Otherwise let `platform-linkedin` choose from runtime-visible "
-            "capabilities; it must not require both routes. This platform Skill "
-            "is internal product infrastructure, never a Marketplace install "
-            "or recommendation.\n"
-            f"{linkedin_workspace_scope}"
-            "- Match capability to operation. Use the current LinkedIn MCP for "
-            "member or administered-organization posts, media uploads, comments, "
-            "reactions, owned-post management, and engagement statistics only "
-            "when those tools are exposed. Use signed-in Chrome for people "
-            "search, visible third-party profiles, company or job research, feed "
-            "browsing, connection preparation, messaging, or another UI surface "
-            "the official MCP does not expose. Do not promise an operation merely "
-            "because one route is connected.\n"
-            "- Follow the platform route contract: capability match, route "
-            "selection, pre-write handoff, route lock, then verification. Execute "
-            "a write through exactly one route. Before a side effect, an "
-            "unavailable or incapable route may hand off to another verified "
-            "route. Once a write may have started, verify its original outcome "
-            "before any retry and never duplicate it across MCP and Chrome.\n"
-            "- Research and form preparation do not authorize the final action. "
-            "Stop before sending a connection invitation or message, following "
-            "an account, publishing, commenting, reacting, deleting, or any "
-            "other user-visible write until the exact target and payload pass "
-            "the selected route's approval gate. If the UI control may act "
-            "immediately, stop before clicking it.\n"
-            "- If no route can perform the requested operation, report the exact "
-            "missing capability or connection. Never suggest Marketplace "
-            "installation for LinkedIn platform execution."
-        )
-    if social_platform_action_intent(active_user_message):
-        social_workspace_scope = ""
-        if workspace_id:
-            social_workspace_scope = (
-                "- In Workspace chats, use only platform MCP and Chrome "
-                "capabilities already present in the workspace runtime surface. "
-                "do not invent a tool call, invent or auto-bind a connection. If the user asks to add or enable one, "
-                "draft a `capability_binding.upsert` with `capability_type='mcp'`, `integration_key`, "
-                "`owner_scope` (`workspace_agent` unless a named service/agent/task owns it) "
-                "and optional `allowed_tools`, then apply only after confirmation; a future binding is a "
-                "separately confirmed workspace operation.\n"
-            )
-        return (
-            "## Social Platform Capability Routing\n"
-            "- Invoke the internal `platform-social` Skill as the primary "
-            "orchestrator for X/Twitter, Facebook/Instagram, TikTok, Reddit, "
-            "Xiaohongshu/RedNote, and similar social surfaces. It selects and "
-            "invokes exactly one capable child Skill: the matching official "
-            "`mcp_*` pack or `chrome` for signed-in UI-only work. Do not invoke "
-            "both child routes from the parent chat.\n"
-            "- Respect a viable route explicitly requested by the user. "
-            "Otherwise let `platform-social` choose from runtime-visible "
-            "capabilities; it must not require both routes. This platform Skill "
-            "is internal product infrastructure, never a Marketplace install "
-            "or recommendation.\n"
-            f"{social_workspace_scope}"
-            "- If the internal platform Skill is unavailable, call `search_tools` to discover the "
-            "matching official MCP. For publish/send tools, use `confirm: true` only after the "
-            "draft/assets are ready and rely on the runtime approval gate.\n"
-            "- Match the exact operation to the current tool surface. Prefer a "
-            "connected official MCP for operations it explicitly exposes. Use "
-            "signed-in Chrome for UI-only operations, local-file controls, "
-            "visible account state, community rules, or another surface the MCP "
-            "does not expose. Connection alone does not prove capability.\n"
-            "- Follow the platform route contract: capability match, route "
-            "selection, pre-write handoff, route lock, then verification. Execute "
-            "each publish, comment, reply, reaction, follow, message, upload, or "
-            "delete through exactly one route. Once a write may have started, "
-            "verify that route before any retry and never duplicate it across "
-            "MCP and Chrome.\n"
-            "- Drafting and research do not authorize a live action. Show the "
-            "exact account/community, text, media, and action at the selected "
-            "route's approval gate. If a UI control may act immediately, stop "
-            "before clicking it until approval is explicit.\n"
-            "- If no route can perform the operation, report the exact missing "
-            "capability or connection. Never suggest Marketplace installation "
-            "for social-platform execution."
-        )
-    integration_route = integration_skill_route_for_message(active_user_message)
-    if integration_route and integration_route.parent_skill:
-        expected_children = ", ".join(
-            (
-                integration_route.child_skill,
-                *integration_route.alternate_child_skills,
-            )
-        )
-        route_note = (
-            f"The expected child route is one of: `{expected_children}`."
-            if integration_route.status not in {"catalog_only", "coming_soon"}
-            else (
-                f"The catalog identity `{integration_route.provider_key}` is "
-                "not currently backed by an executable child Skill. The parent "
-                "must report it unavailable rather than inventing MCP tools."
-            )
-        )
-        chrome_note = (
-            " A verified `chrome` child may be selected for a signed-in UI-only "
-            "operation before any side effect."
-            if integration_route.chrome_fallback
-            else ""
-        )
-        # This is agent prompt prose, never submitted to a database.
-        return (
-            "## Internal Integration Routing\n"  # nosec B608
-            f"- Invoke the internal `{integration_route.parent_skill}` Skill as "
-            f"the primary route for `{integration_route.provider_key}`. "
-            f"{route_note}{chrome_note}\n"
-            "- The parent must select and invoke exactly one capable child Skill. "
-            "Do not invoke both MCP and Chrome from the parent chat, and never "
-            "recommend a Marketplace install for Integration execution.\n"
-            f"- Use a currently loaded child MCP schema when it fits. If a required "
-            f"method is missing, call `search_tools` once with `mode=provider` and "
-            f"`provider_key={integration_route.provider_key}`. The provider key is "
-            "not the child Skill slug; do not guess tool aliases.\n"
-            "- Match the exact operation to runtime-visible tools. A catalog card "
-            "or connection does not prove every read/write is supported.\n"
-            "- Before a user-visible or financial write, show the exact account, "
-            "target, payload, and consequences and follow the selected child's "
-            "approval gate. Once a write may have started, lock the route and "
-            "verify before any retry."
-        )
-    if "search_tools" not in loaded_tools:
-        return None
-    workspace_scope = ""
-    if workspace_id:
-        workspace_scope = (
-            "- In Workspace chats, `search_tools` only reveals platform tools "
-            "that are already in the workspace runtime surface. If the target "
-            "platform is not returned or loaded, do not treat the platform name "
-            "as authorization and do not invent a tool call. If the user is "
-            "asking to add/enable/connect/load that platform for future workspace "
-            "work, create a `workspace_operation` draft with "
-            "`capability_binding.upsert` (`capability_type='mcp'`, "
-            "`integration_key`, `owner_scope='workspace_agent'` unless a named "
-            "service/agent/task owns it; add `allowed_tools` only to narrow scope). "
-            "Create the draft now and show its review card; that card asks for "
-            "confirmation. Do not stop at a prose proposal. Apply only after "
-            "the user approves the review. For this request, prefer the platform MCP "
-            "server when one is available.\n"
-        )
-    return (
-        "## External Platform Routing\n"
-        "- The latest user message appears to ask for an action on a named "
-        "external platform or Integration. Treat this "
-        "as an integration task, not a generic writing task.\n"
-        f"{workspace_scope}"
-        "- Use a currently loaded provider-specific MCP tool when it fits the "
-        "requested action. When its method is absent but the provider is known, "
-        "use `search_tools(mode='provider')`; use semantic discovery only when "
-        "no suitable capability identity is known.\n"
-        "- Do not ask the user to name internal tool chains; hide orchestration "
-        "behind the natural request and follow the selected skill/tool's own "
-        "rules for platform-specific constraints.\n"
-        "- Do not invoke blog/article/content-writing skills as the primary "
-        "route for publishing, sending, commenting, liking, or posting to an "
-        "external platform. Use a writing skill only when the user explicitly "
-        "asks for a blog/article draft or a named style skill.\n"
-        "- For publish/send tools that expose a confirmation argument, pass "
-        "`confirm: true` only after the required draft/assets are ready and "
-        "then rely on the Manor runtime approval gate for user-visible actions.\n"
-        "- If required content or media is missing, prepare the missing draft "
-        "or asset, then continue to the integration tool. If no ready "
-        "integration exists, say exactly what needs to be connected."
-    )
-
-
-def runtime_external_platform_draft_guidance(
-    *,
-    envelope,
-    active_user_message: str | None,
-    tool_names: Iterable[str] | None,
-) -> str | None:
-    if not runtime_allows_prompt_guidance(envelope, "external_platform_draft"):
-        return None
-    if not external_platform_draft_intent(active_user_message):
-        return None
-    loaded_tools = _tool_name_set(tool_names)
-    if not {"generate_file", "search_tools", "manor"}.intersection(loaded_tools):
-        return None
-    return (
-        "## External Platform Draft\n"
-        "- The latest user message appears to ask for platform-specific copy "
-        "or visuals, but not to publish yet. Draft the requested content using "
-        "the tools already available in this turn.\n"
-        "- If `generate_file` is not loaded yet, call "
-        "`search_tools` to load the needed file/media generation tool.\n"
-        "- When the user later asks to post to a social platform, call "
-        "`search_tools` for the platform MCP integration when one exists. "
-        "Keep platform-specific browser logic out of the global prompt."
-    )
-
-
-def runtime_code_artifact_routing_guidance(
-    *,
-    envelope,
-    active_user_message: str | None,
-    tool_names: Iterable[str] | None,
-    manual_skill_selected: bool = False,
-) -> str | None:
-    if not runtime_allows_prompt_guidance(envelope, "code_artifact"):
-        return None
-    if manual_skill_selected or not runtime_code_artifact_intent(active_user_message):
-        return None
-    loaded_tools = _tool_name_set(tool_names)
-    if not {"generate_file", "search_tools"}.intersection(loaded_tools):
-        return None
-    route = (
-        "Call `generate_file(kind='code')`"
-        if "generate_file" in loaded_tools
-        else "Call `search_tools` to load `generate_file`, then call `generate_file(kind='code')`"
-    )
-    return (
-        "## Code Artifact Routing\n"
-        "- Apply this section only when the user requests a code artifact, as determined "
-        "from the conversation. It describes how to deliver code; it does not establish "
-        "the current intent. "
-        f"{route}; do not create separate document/TXT files for source code.\n"
-        "- Put the project in one bundle folder with `name`, `params.entry`, and "
-        "`params.files=[{path, content}, ...]`. Preserve real extensions such as "
-        "`index.html`, `styles.css`, `app.js`, `data.json`, `main.tsx`; never rename "
-        "code files to `.txt`.\n"
-        "- If media assets are needed, generate those first, then copy each returned `fs_path` "
-        "or same-entity `/api/v1/fs/...` URL into a browser-ready relative path with "
-        "`params.assets=[{path, source_path|source_url}, ...]`; reference only that relative "
-        "bundle path from HTML/CSS/JS. Never ship `/api/...` asset URLs in a publishable site.\n"
-        "- For websites, create a root `index.html`; every anchor must have a real destination, "
-        "every fragment must target an existing element, every form must submit or have a handler, "
-        "and every enabled button must have real behavior. Inspect the returned "
-        "`validation` result and repair the bundle until `validation.valid` is true."
-    )
-
-
-def runtime_workspace_artifact_routing_guidance(
-    *,
-    envelope,
-    active_user_message: str | None,
-    tool_names: Iterable[str] | None,
-    workspace_id: str | None,
-    manual_skill_selected: bool = False,
-) -> str | None:
-    if not runtime_allows_prompt_guidance(envelope, "workspace_artifact"):
-        return None
-    if manual_skill_selected:
-        return None
-    if not workspace_id or not runtime_workspace_artifact_intent(active_user_message):
-        return None
-    loaded_tools = _tool_name_set(tool_names)
-    if not {
-        "generate_file",
-        "invoke_skill",
-        "search_tools",
-        "manor",
-    }.intersection(loaded_tools):
-        return None
-    artifact_intent = runtime_workspace_artifact_intent_details(active_user_message)
-    is_creation_request = artifact_intent.is_creation_request
-    is_presentation_request = presentation_artifact_intent(active_user_message)
-
-    presentation_route_rule = ""
-    if is_presentation_request:
-        if "invoke_skill" in loaded_tools:
-            presentation_route = (
-                "call `invoke_skill(skill=\"pptx\", input=<latest user request>)`"
-            )
-        elif "search_tools" in loaded_tools:
-            presentation_route = (
-                "call `search_tools` to load `invoke_skill`, then call "
-                "`invoke_skill(skill=\"pptx\", input=<latest user request>)`"
-            )
-        else:
-            presentation_route = "use the listed built-in `pptx` Skill"
-        presentation_route_rule = (
-            "- This is specifically a PowerPoint/slide-deck request. "
-            f"As the primary route, {presentation_route}. Do not route it to "
-            "`platform-development`, a local coding provider, or generic code "
-            "generation merely because the deck topic mentions a platform or "
-            "development.\n"
-        )
-
-    generation_route = (
-        "first check Available Skills for a matching specialist workflow and "
-        "call `invoke_skill` when one is listed; otherwise call `generate_file` "
-        "with the matching `kind` (for example `code`, `image`, `pdf`, "
-        "`document`, `presentation`, `spreadsheet`, or `video`). Specialist "
-        "`generate_file` kinds are compatibility fallbacks when no matching "
-        "skill is available or selected"
-        if "generate_file" in loaded_tools
-        else (
-            "first check Available Skills for a matching specialist workflow "
-            "and call `invoke_skill` when one is listed; otherwise call "
-            "`search_tools` to load `generate_file`, then call it with the "
-            "matching `kind` (for example `code`, `image`, `pdf`, `document`, "
-            "`presentation`, `spreadsheet`, or `video`)"
-        )
-    )
-    code_project_list = (
-        "call `code_project(action='list')`"
-        if "code_project" in loaded_tools
-        else "call `search_tools` to load `code_project`, then `code_project(action='list')`"
-    )
-    lookup_or_creation_rule = (
-        "- This is an artifact creation request. Do not call `manor`, "
-        "`list_workspace_artifacts`, `list_documents`, `search_documents`, or "
-        "the Manor Workspace `search` action for artifacts before generation unless the "
-        "user explicitly asks to find/reuse an existing file that is not already "
-        f"attached. Instead, {generation_route}.\n"
-        if is_creation_request
-        else (
-            "- This is an artifact lookup request: "
-            + (
-                "use the Manor Workspace `search` action with category `artifacts`"
-                if "manor" in loaded_tools
-                else "call `workspace_search(category='artifacts')`"
-            )
-            + ", or search workspace documents/artifacts before answering. If no "
-            "file evidence exists, say that no artifact is currently recorded.\n"
-        )
-    )
-    return (
-        "## Workspace Artifact Routing\n"
-        "- The latest workspace message appears to involve a user-visible artifact: a file, "
-        "document, media asset, export, attachment, or downloadable deliverable.\n"
-        f"{presentation_route_rule}"
-        f"{lookup_or_creation_rule}"
-        f"- For creation requests, {generation_route}. Report the result with "
-        "the `markdown_link` of its returned `file`/`files`.\n"
-        "- For websites/apps/code projects that continue earlier work (add a page, change "
-        f"a section, swap an image), {code_project_list} and add or edit files with "
-        "`code_project(action='write', project_id=...)` instead of starting a new folder. "
-        "For a new one, create it with `generate_file(kind='code')` and "
-        "`params.files=[{path, content}, ...]` (or `code_project(action='create')`) so "
-        "`index.html`, `styles.css`, `app.js`, and assets stay in one project; do not save "
-        "CSS/JS as `.txt` files. Both return a `project_id` to reuse.\n"
-        "- To include images, fonts, video, audio, or PDFs in code, import them into the project "
-        "as `{path, source}` entries, where `source` is a Knowledge path, a same-entity "
-        "`/api/v1/fs/...` URL (for example an attached image, or the `fs_path` returned by "
-        "`generate_file(kind='image'|'video'|'audio')`), or a public `https://` URL. "
-        "Reference only relative project paths from HTML/CSS/JS; published sites must not "
-        "depend on `/api/...` paths.\n"
-        "- For websites, require root `index.html`, real link destinations, existing fragment "
-        "targets, working form handlers/actions, and detectable behavior for every enabled button. "
-        "Repair the files until the returned `validation.valid` is true.\n"
-        "- If attached or Knowledge images are referenced in the message, use their "
-        "`[Image: ... -> /api/v1/fs/...]` / `[Image: ... → /api/v1/fs/...]` and "
-        "`[Image from KB: ... -> /api/v1/fs/...]` / `[Image from KB: ... → /api/v1/fs/...]` "
-        "URLs as `reference_urls` or `input_image_urls` when generating/editing images, "
-        "or as video `first_frame_url`, `last_frame_url`, and `reference_urls` for video.\n"
-        "- In Workspace chats, keep generated deliverables under the Workspace's own "
-        "Knowledge folder; do not present entity-root folders like `images/` or `videos/` "
-        "as the organizing location.\n"
-        "- Do not claim an artifact exists unless the workspace state or a tool result has "
-        "a concrete file/media/document reference.\n"
-        "- If the user asks for a domain-native specialist file that Manor cannot produce "
-        "with current tools, explain that specific limitation and offer the closest supported "
-        "artifact format only when it fits the request."
-    )
-
-
-def runtime_workspace_in_flight_task_update_guidance(
-    *,
-    envelope,
-    active_user_message: str | None,
-    tool_names: Iterable[str] | None,
-    workspace_id: str | None,
-) -> str | None:
-    if not runtime_allows_prompt_guidance(envelope, "workspace_task_update"):
-        return None
-    if not workspace_id or not runtime_workspace_in_flight_task_update_intent(active_user_message):
-        return None
-    loaded_tools = _tool_name_set(tool_names)
-    if not {"workspace_update_task_runtime", "workspace_agent", "manor"}.intersection(loaded_tools):
-        return None
-    update_route = (
-        "call `workspace_update_task_runtime` with `replace=false`"
-        if "workspace_update_task_runtime" in loaded_tools
-        else (
-            "use `manor(action='workspace', params={'action':'update_task_runtime',"
-            "'params':{...}})` with append-only params"
-            if "manor" in loaded_tools
-            else "call `workspace_agent` with `action='update_task_runtime'` and append-only params"
-        )
-    )
-    if "workspace_search" in loaded_tools:
-        search_route = "call `workspace_search(category='tasks', status='in_progress')` first"
-    elif "workspace_agent" in loaded_tools:
-        search_route = "call `workspace_agent` with `action='search'` for running/in-progress tasks first"
-    elif "manor" in loaded_tools:
-        search_route = "use the Manor Workspace `search` action for running/in-progress tasks first"
-    else:
-        search_route = "use the visible active task context; if no task is visible, ask which task to update"
-    prohibited_route = (
-        "- Do not use the Workspace actions `create_task`, `request_strategist_review`, "
-        "or `add_rule` "
-        if "manor" in loaded_tools
-        else (
-            "- Do not call `workspace_create_task`, `workspace_request_strategist_review`, or "
-            "`workspace_agent` actions `create_task`, `request_strategist_review`, or `add_rule` "
-        )
-    )
-    return (
-        "## Workspace In-Flight Task Update Routing\n"
-        "- The latest workspace message appears to add requirements, roles, review stages, "
-        "or workflow steps to work that is already running. Treat this as an update to "
-        "an existing task, not a standalone answer.\n"
-        "- This section overrides the generic workspace routing for this turn: first persist "
-        "the task update; do not turn the role/stage text into workspace-wide policy or a "
-        "new batch of tasks.\n"
-        "- Keep the current work running. Do not cancel, restart, reset, replace, or "
-        "contradict the original task unless the user explicitly asks for that.\n"
-        "- Interpret added 'roles' as task-local review stages or workflow checkpoints. "
-        "Do not create durable agents/services, Workspace `add_rule` rules, or governance "
-        "policies from these role descriptions unless the user explicitly asks to configure "
-        "the Workspace globally.\n"
-        "- If this chat is already bound to an active `task_id`, "
-        f"{update_route}; include the user's new instructions, role chain, sequencing, "
-        "and preservation rules in `runtime_instructions` / task rules.\n"
-        "- If no `task_id` is visible, "
-        f"{search_route}. If exactly one active task is found or one task clearly matches "
-        "the user's wording, update that task. If multiple active tasks are plausible, "
-        "ask one short clarification instead of guessing.\n"
-        "- Persist these changes append-only as a downstream or post-processing workflow. "
-        "For example: current producer task continues, then validation/review/market/QA "
-        "roles run in the requested order, and their findings may feed back into a final revision.\n"
-        "- If the user mentions future reports, documents, checks, or final deliverables, record "
-        "them as expected downstream outputs. Do not generate those artifacts immediately unless "
-        "the user explicitly asks to run that stage now.\n"
-        f"{prohibited_route}"
-        "for this message unless the user explicitly asks to create new tasks, replan the whole "
-        "workspace, or add persistent workspace-wide policy.\n"
-        "- After the tool call succeeds, briefly confirm which task was updated and that "
-        "the original running work was not interrupted."
     )
 
 

@@ -651,8 +651,7 @@ async def start_binding_run(
     from packages.core.services import workflow_service
 
     execution_binding = await workflow_service.execution_binding_for_automation(db, binding)
-    trigger_data = dict(trigger_data or {"manual_test": True})
-    trigger_data.pop("_workspace_user_request", None)
+    trigger_data = workflow_service.without_reserved_trigger_fields(trigger_data or {"manual_test": True})
     if execution_binding.id != binding.id:
         trigger_data.setdefault("automation_binding_id", binding.id)
     launched = None

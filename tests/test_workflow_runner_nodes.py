@@ -52,24 +52,27 @@ def test_workflow_effect_deadline_freezes_trusted_context(runner) -> None:
     run = _run({"deadline": "2026-10-14T08:00:00+08:00"})
     step = {
         "type": "workflow_effect_deadline",
-        "config": {"deadline_at": "{{deadline}}", "action_keys": ["submission.send"], "output_var": "bound"},
+        "config": {"deadline_at": "{{deadline}}", "action_keys": ["submission.send"], "project_guard": {"project_id": "post-1", "allowed_stages": ["approved"], "state_matches": {"approved_payload_hash": "abc"}}, "output_var": "bound"},
     }
     first = runner._execute_workflow_effect_deadline_step(step, run.variables, run)
     assert first["status"] == "completed"
-    assert first["output"] == {"deadline_at": "2026-10-14T00:00:00Z", "action_keys": ["submission.send"]}
+    assert first["output"] == {"deadline_at": "2026-10-14T00:00:00Z", "action_keys": ["submission.send"], "project_guard": {"project_id": "post-1", "allowed_stages": ["approved"], "state_matches": {"approved_payload_hash": "abc"}}}
     assert run.trigger_data["_workflow_runtime_context"]["workflow_effect_deadline_at"] == "2026-10-14T00:00:00Z"
+    assert run.trigger_data["_workflow_runtime_context"]["workflow_effect_deadline_project_guard"]["project_id"] == "post-1"
     rerun = runner._execute_workflow_effect_deadline_step(step, {"deadline": "2026-10-15T00:00:00Z"}, run)
     assert rerun["status"] == "failed"
     child = workflow_runner_module._child_workflow_context(run, {
         "workflow_effect_deadline_at": "2030-01-01T00:00:00Z",
         "workflow_effect_deadline_action_keys": ["document.save"],
+        "workflow_effect_deadline_project_guard": {"project_id": "unrelated", "allowed_stages": ["cancelled"]},
     })
     assert child["workflow_effect_deadline_at"] == "2026-10-14T00:00:00Z"
     assert child["workflow_effect_deadline_action_keys"] == ["submission.send"]
+    assert child["workflow_effect_deadline_project_guard"]["project_id"] == "post-1"
 
 
 @pytest.mark.asyncio
-async def test_runtime_handler_blocks_expired_declared_external_action_before_handler():
+async def test_runtime_handler_blocks_expired_declared_external_action_before_handler(db_session):
     from packages.core.ai.runtime.tool_context import (
         runtime_injected_tool_context_args,
         runtime_tool_call_context_from_kwargs,
@@ -89,6 +92,7 @@ async def test_runtime_handler_blocks_expired_declared_external_action_before_ha
     )
 
     from packages.core.ai.runtime.approvals import RuntimeApprovalAction
+    from packages.core.services.workflow_project_service import create_workflow_project
 
     classification = RuntimeToolClassification.action_call(RuntimeApprovalAction(
         "action", "submission.send", "low", "submit", "external", "write",
@@ -99,14 +103,25 @@ async def test_runtime_handler_blocks_expired_declared_external_action_before_ha
         calls.append("called")
         return "submitted"
 
-    def prepared(deadline: str) -> RuntimePreparedToolExecution:
+    project = await create_workflow_project(
+        db_session, entity_id="entity-1", workspace_id="guard-workspace", project_type="client_report",
+        project_key="runtime-handler-guard", state={"approved_version": "v1"},
+        created_by="user-1", current_stage="approved",
+    )
+    await db_session.commit()
+
+    def prepared(deadline: str, guard: dict | None = None) -> RuntimePreparedToolExecution:
         context = runtime_tool_call_context_from_kwargs({
             "_workflow_effect_deadline_at_from_context": deadline,
             "_workflow_effect_deadline_action_keys_from_context": ["submission.send"],
+            "_workflow_effect_deadline_project_guard_from_context": guard,
+            "workspace_id": "guard-workspace",
         })
         arguments = runtime_injected_tool_context_args(
             workflow_effect_deadline_at=context.workflow_effect_deadline_at,
             workflow_effect_deadline_action_keys=context.workflow_effect_deadline_action_keys,
+            workflow_effect_deadline_project_guard=context.workflow_effect_deadline_project_guard,
+            workspace_id="guard-workspace",
         )
         receipt = RuntimeToolAuthorizationReceiptFactory.create(
             decision=RuntimeApprovalDecision.allow(classification),
@@ -133,6 +148,64 @@ async def test_runtime_handler_blocks_expired_declared_external_action_before_ha
         tool_name="submit_application", handler=handler, prepared=allowed, entity_id="entity-1",
     ) == "submitted"
     assert calls == ["called"]
+
+    guard = {"project_id": project.id, "allowed_stages": ["approved"], "state_matches": {"approved_version": "v1"}}
+    assert await runtime_execute_prepared_tool_handler(
+        tool_name="submit_application", handler=handler, prepared=prepared("2999-01-01T00:00:00Z", guard),
+        entity_id="entity-1",
+    ) == "submitted"
+    project.current_stage = "cancelled"
+    await db_session.commit()
+    blocked = await runtime_execute_prepared_tool_handler(
+        tool_name="submit_application", handler=handler, prepared=prepared("2999-01-01T00:00:00Z", guard),
+        entity_id="entity-1",
+    )
+    assert json.loads(blocked)["error"] == "workflow_effect_project_guard_cancelled"
+    assert calls == ["called", "called"]
+
+
+@pytest.mark.asyncio
+async def test_effect_deadline_project_guard_fences_cancelled_or_changed_persisted_post(db_session):
+    """The last pre-I/O check reads the durable project, not caller arguments."""
+    from packages.core.ai.runtime.approvals import RuntimeApprovalAction
+    from packages.core.ai.runtime.effect_deadline import workflow_effect_project_guard_blocked
+    from packages.core.ai.runtime.tool_effect_classification import RuntimeToolClassification
+    from packages.core.services.workflow_project_service import create_workflow_project
+
+    project = await create_workflow_project(
+        db_session, entity_id="guard-entity", workspace_id="guard-workspace",
+        project_type="client_report", project_key="guard-client-report",
+        state={"approved_version": "v1", "approved_payload_hash": "sha256:one"},
+        created_by="guard-user", current_stage="approved",
+    )
+    await db_session.commit()
+    classification = RuntimeToolClassification.action_call(RuntimeApprovalAction(
+        "action", "submission.send", "low", "submit", "external", "write",
+    ))
+    guard = {
+        "project_id": project.id, "allowed_stages": ["approved"],
+        "state_matches": {"approved_version": "v1", "approved_payload_hash": "sha256:one"},
+    }
+    assert await workflow_effect_project_guard_blocked(
+        guard=guard, action_keys=["submission.send"], classification=classification,
+        entity_id="guard-entity", workspace_id="guard-workspace",
+    ) is None
+    project.current_stage = "cancelled"
+    await db_session.commit()
+    assert await workflow_effect_project_guard_blocked(
+        guard=guard, action_keys=["submission.send"], classification=classification,
+        entity_id="guard-entity", workspace_id="guard-workspace",
+    ) == "workflow_effect_project_guard_cancelled"
+    project.current_stage, project.state = "approved", {"approved_version": "v2", "approved_payload_hash": "sha256:one"}
+    await db_session.commit()
+    assert await workflow_effect_project_guard_blocked(
+        guard=guard, action_keys=["submission.send"], classification=classification,
+        entity_id="guard-entity", workspace_id="guard-workspace",
+    ) == "workflow_effect_project_guard_state_changed"
+    assert await workflow_effect_project_guard_blocked(
+        guard=guard, action_keys=["submission.send"], classification=classification,
+        entity_id="other-entity", workspace_id="guard-workspace",
+    ) == "workflow_effect_project_guard_missing"
 
 
 def test_runtime_social_publication_action_keys_match_provider_classification():
@@ -454,7 +527,7 @@ async def test_stage_executes_operations_checkpoints_and_exits_through_route(run
     assert list(state["operation_results"]) == ["normalize", "summarize"]
     assert "output" not in state["operation_results"]["normalize"]
     assert run.variables["normalize"]["normalized"] == "demo"
-    assert db.commit_count == 2
+    assert db.commit_count == 4
     assert [entry["node_id"] for entry in run.execution_trace] == [
         "prepare.normalize",
         "prepare.normalize",
@@ -500,7 +573,7 @@ async def test_stage_condition_can_select_a_terminal_route(runner):
     assert run.variables["__stage_execution"]["review"]["selected_route"] == (
         "needs_input"
     )
-    assert db.commit_count == 1
+    assert db.commit_count == 2
 
 
 @pytest.mark.asyncio
@@ -544,7 +617,41 @@ async def test_stage_failure_checkpoints_only_the_failed_operation_as_pending(ru
     assert state["pending_operation_ids"] == ["render"]
     assert state["operation_results"]["prepare"]["status"] == "completed"
     assert state["operation_results"]["render"]["status"] == "failed"
-    assert db.commit_count == 2
+    assert db.commit_count == 4
+
+
+@pytest.mark.asyncio
+async def test_stage_commits_its_running_checkpoint_before_the_operation_runs(runner):
+    # An uncommitted checkpoint kept the run row locked for a 10-minute agent operation,
+    # so deleting the Workspace queued behind it and the API ran out of connections.
+    run = _run({"request": "demo"})
+    run.execution_trace = []
+    committed: list[tuple[str, bool]] = []
+
+    class _Db:
+        async def commit(self) -> None:
+            entry = run.execution_trace[-1]
+            committed.append((entry["status"], "normalized" in (run.variables or {})))
+
+    await runner._execute_step_safe(
+        {
+            "id": "prepare",
+            "type": "stage",
+            "config": {
+                "entry_operation_id": "normalize",
+                "operations": [{
+                    "id": "normalize", "type": "transform",
+                    "config": {"set": {"normalized": "{{request}}"}}, "next": ["continue"],
+                }],
+                "routes": {"continue": None},
+            },
+            "next": [],
+        },
+        run,
+        _Db(),
+    )
+
+    assert committed[0] == ("running", False)
 
 
 @pytest.mark.asyncio
@@ -899,9 +1006,13 @@ async def test_terminal_effects_complete_only_after_every_effect_succeeds(
     async def propagate(_run, _db):
         events.append("propagate")
 
+    async def usage_summary(_run, _db):
+        events.append("usage_summary")
+
     monkeypatch.setattr(ledger_adapters, "record_workflow_run_status", record)
     monkeypatch.setattr(runner, "_dispatch_error_handlers", dispatch)
     monkeypatch.setattr(runner, "_propagate_subworkflow_result", propagate)
+    monkeypatch.setattr(runner, "_refresh_usage_summary", usage_summary)
 
     await runner._finalize_run_effects(run, FakeDB())
 
@@ -910,9 +1021,50 @@ async def test_terminal_effects_complete_only_after_every_effect_succeeds(
         "ledger",
         "commit",
         "error_handlers",
+        "usage_summary",
         "propagate",
         "commit",
     ]
+    assert run.terminal_effects_completed_at is not None
+    assert run.terminal_effects_next_attempt_at is None
+
+
+@pytest.mark.asyncio
+async def test_a_failing_usage_summary_never_holds_up_settlement(runner, monkeypatch):
+    # Catches: a summary query error leaving terminal effects pending forever or the parent never woken.
+    from packages.core.ledger import adapters as ledger_adapters
+    from packages.core.services import workflow_run_usage
+
+    run = _run()
+    run.status = "completed"
+    events: list[str] = []
+
+    class FakeDB:
+        async def commit(self):
+            events.append("commit")
+
+        async def rollback(self):
+            events.append("rollback")
+
+        async def refresh(self, _row):
+            events.append("refresh")
+
+    async def record(_db, _run):
+        return None
+
+    async def broken_summary(_db, _run):
+        raise RuntimeError("usage query failed")
+
+    async def propagate(_run, _db):
+        events.append("propagate")
+
+    monkeypatch.setattr(ledger_adapters, "record_workflow_run_status", record)
+    monkeypatch.setattr(workflow_run_usage, "refresh_run_usage_summary", broken_summary)
+    monkeypatch.setattr(runner, "_propagate_subworkflow_result", propagate)
+
+    await runner._finalize_run_effects(run, FakeDB())
+
+    assert events[-4:] == ["rollback", "refresh", "propagate", "commit"]
     assert run.terminal_effects_completed_at is not None
     assert run.terminal_effects_next_attempt_at is None
 
@@ -2003,7 +2155,7 @@ async def test_parallel_node_does_not_share_db_session_concurrently(runner, monk
     active = 0
     max_active = 0
 
-    async def execute(_step, _run, _db):
+    async def execute(_step, _run, _db, **_kwargs):
         nonlocal active, max_active
         active += 1
         max_active = max(max_active, active)
@@ -2658,6 +2810,65 @@ async def test_code_node_requests_bounded_limits_and_names_the_runner_kill(runne
 
 
 @pytest.mark.asyncio
+async def test_code_step_is_waited_for_while_it_works_and_told_when_it_was_stopped_for_going_quiet(
+    runner, workflow_runner_sandbox, monkeypatch,
+):
+    """Owner 11-27: nothing running in a sandbox is to be cut off by the clock. A code
+    step ran in one request that ended it at its timeout however hard it was working."""
+    from packages.core.ai.runtime import bash_sandbox
+
+    calls: list[tuple[str, dict]] = []
+    states = [SimpleNamespace(status="running", terminal=False)] * 3
+
+    class Client:
+        async def exec(self, **kwargs):
+            calls.append(("exec", kwargs))
+            return SimpleNamespace(stdout="one request", stderr="", exit_code=0)
+
+        async def start_exec(self, **kwargs):
+            calls.append(("start", kwargs))
+            return SimpleNamespace(status="running", terminal=False)
+
+        async def execution_status(self, sandbox_id, execution_id, **kwargs):
+            calls.append(("status", {"execution_id": execution_id}))
+            return states.pop(0) if states else SimpleNamespace(
+                status="completed", terminal=True, stdout="computed", stderr="", exit_code=0,
+            )
+
+    budget: dict[str, float | None] = {"seconds": None}
+
+    async def wait_budget(sandbox_id, seconds):
+        return budget["seconds"]
+
+    monkeypatch.setattr(bash_sandbox, "runtime_command_wait_budget", wait_budget)
+    run_code = workflow_runner_module._run_code_command
+    arguments = dict(sandbox_id="sbx", command="python run.py", timeout=60, workdir="/skill", queue={"queue_timeout": 5})
+
+    # A runner that ends a command only once it is quiet: started, then waited for while it runs.
+    final = await run_code(Client(), **arguments)
+    assert final.stdout == "computed" and [name for name, _ in calls] == ["start", "status", "status", "status", "status"]
+    started = calls[0][1]
+    assert (started["timeout"], started["queue_timeout"]) == (60, 5) and started["execution_id"].startswith("manor-")
+    assert {call["execution_id"] for name, call in calls if name == "status"} == {started["execution_id"]}
+
+    # An older runner ends it 60 s after it began: one request, as before.
+    calls.clear()
+    budget["seconds"] = 60.0
+    assert (await run_code(Client(), **arguments)).stdout == "one request" and [name for name, _ in calls] == ["exec"]
+
+    # Ended for going quiet: the step says that, not that the code was slow.
+    workflow_runner_sandbox.exec_handler = lambda sandbox_id, command, container: SimpleNamespace(
+        stdout="", stderr="", exit_code=None, outcome=None, outcome_detail=None,
+        error="Command timed out after 45s without any activity (it ran for 300s)",
+    )
+    step = {"id": "q", "type": "code", "config": {"code": "curl example.invalid", "language": "bash", "timeout": 45}}
+    res = await runner._execute_step(step, _run({}), None)
+    assert res["status"] == "failed"
+    assert res["error"].startswith("Code was stopped: for 45s it showed no sign of work")
+    assert "never stopped for taking long" in res["error"]
+
+
+@pytest.mark.asyncio
 async def test_code_node_requires_sandbox_service(runner, monkeypatch):
     monkeypatch.setattr(workflow_runner_module, "_workflow_sandbox_configured", lambda: False)
     res = await runner._execute_step(
@@ -2731,6 +2942,90 @@ async def test_image_node_passes_size_quality_reference(runner, monkeypatch):
     assert args["size"] == "1536x1024"
     assert args["quality"] == "high"
     assert args["reference_url"] == "kb://style.png"  # templated reference resolved
+
+
+def test_a_step_waiting_on_its_child_flows_is_working_not_waiting_on_a_person():
+    """One child flow or one per item: the parent step shows as running while they work."""
+    from packages.core.services.workflow_run_trace import _step_result_status, step_waits_in_background
+
+    assert step_waits_in_background({"status": "paused", "subrun_id": "child"})
+    assert step_waits_in_background({"status": "paused", "subrun_ids": ["a", "b"], "items": []})
+    assert _step_result_status({"status": "paused", "subrun_ids": ["a"]}) == "running"
+    assert not step_waits_in_background({"status": "paused", "wait_type": "approval", "subrun_ids": ["a"]})
+    assert not step_waits_in_background({"status": "paused", "subrun_ids": []})
+
+
+@pytest.mark.asyncio
+async def test_video_node_waits_for_its_job_before_the_next_step_reads_it(runner, monkeypatch):
+    """A video starts as a job. Dispatched through the run, the node pauses on that job and
+    completes with the file's address once it exists; a failed job fails the node."""
+    calls = []
+
+    async def fake_tool(step, variables, entity_id, user_id, runtime_context):
+        calls.append(step["id"])
+        return {"status": "completed", "output": json.dumps({"kind": "video", "status": "pending", "job_id": "job1"})}
+
+    states = iter([{"status": "processing"},
+                   {"status": "completed", "result_url": "/api/v1/fs/ent1/clip.mp4", "document_id": "doc1"}])
+
+    async def fake_state(job_id, entity_id):
+        assert (job_id, entity_id) == ("job1", "ent1")
+        return next(states)
+
+    monkeypatch.setattr(runner, "_execute_tool_step", fake_tool)
+    monkeypatch.setattr(workflow_runner_module, "_load_media_job_state", fake_state)
+    step = {"id": "clip", "type": "video", "config": {"prompt": "a river", "output_var": "clip"}}
+    run = _run()
+    started = await runner._execute_step(step, run, None)
+    assert (started["status"], started["wait_type"], started["media_job_id"]) == ("paused", "media_job", "job1")
+    assert run.status == "paused" and run.continuation_due_at is not None
+    run.step_results = {"clip": started}
+    assert (await runner._execute_step(step, run, None))["status"] == "paused", "still generating"
+    done = await runner._execute_step(step, run, None)
+    assert (done["status"], done["output"]["video_url"], done["output_var"]) == (
+        "completed", "/api/v1/fs/ent1/clip.mp4", "clip")
+    assert done["output"]["document_id"] == "doc1", "the saved file is named, so the run's result can list it"
+    assert calls == ["clip"], "the job is started once, then only re-checked"
+
+    async def failed_state(job_id, entity_id):
+        return {"status": "failed", "error": "provider refused"}
+
+    monkeypatch.setattr(workflow_runner_module, "_load_media_job_state", failed_state)
+    assert "provider refused" in (await runner._execute_step(step, run, None))["error"]
+
+
+@pytest.mark.asyncio
+async def test_media_node_references_are_the_steps_own_dependencies(runner, monkeypatch):
+    """A node's bound reference media (an upstream picture as a clip's first frame) are chosen by the
+    Flow, so the video tool's "not selected by the person" guard accepts them; a node without
+    references grants nothing."""
+    from packages.core.ai.runtime.artifacts import runtime_current_dependency_artifact_urls
+    from packages.core.ai.tools.extended_tools import _filter_unmentioned_visual_references
+
+    seen = []
+
+    async def fake_tool(step, variables, entity_id, user_id, runtime_context):
+        args = step["config"]["args"]
+        allowed = runtime_current_dependency_artifact_urls()
+        seen.append(set(allowed))
+        # What generate_video does with a step's name as the only "message".
+        first, _, references, dropped = _filter_unmentioned_visual_references(
+            source_text=step["name"], first_frame_url=args.get("first_frame_url", ""),
+            reference_urls=args.get("reference_urls") or [], allowed_reference_urls=allowed)
+        return {"status": "completed", "output": {"first": first, "references": references, "dropped": dropped}}
+
+    monkeypatch.setattr(runner, "_execute_tool_step", fake_tool)
+    frame, style = "/api/v1/fs/entity/Posts/cover.png", "/api/v1/fs/entity/Brand/style.png"
+    step = {"id": "clip", "name": "Animate the cover", "type": "video", "config": {
+        "prompt": "slow push in", "first_frame_url": "{{cover.image_url}}", "reference_urls": "{{styles}}"}}
+    res = await runner._execute_step(step, _run({"cover": {"image_url": frame}, "styles": [style]}), None)
+    assert res["output"] == {"first": frame, "references": [style], "dropped": []}
+    assert seen == [{frame, style}]
+    assert runtime_current_dependency_artifact_urls() == frozenset(), "the grant ends with the step"
+
+    await runner._execute_step({"id": "plain", "name": "Text to video", "type": "video",
+                                "config": {"prompt": "a river"}}, _run(), None)
+    assert seen[-1] == set()
 
 
 @pytest.mark.asyncio
@@ -3589,6 +3884,7 @@ def test_workflow_tools_exposed():
         "resume_workflow_run",
         "retry_workflow_run",
         "import_workflow",
+        "revise_workflow_result",
     }
     run = next(s for s, _ in tools if s["function"]["name"] == "run_workflow")
     assert "workflow" in run["function"]["parameters"]["required"]
@@ -5039,11 +5335,24 @@ async def test_wait_long_timer_pauses_and_schedules_resume(runner, monkeypatch):
 async def test_wait_approval_pauses(runner):
     """Approval waits always pause the run."""
     step = {"id": "w", "type": "wait", "name": "Approve",
-            "config": {"wait_type": "approval", "message": "Need sign-off"}}
-    run = _run()
+            "config": {"wait_type": "approval", "message": "Need sign-off",
+                       "attention_context": {"subject_title": "{{song_title}}", "subject_subtitle": "{{artist}}"}}}
+    run = _run({"song_title": "Make to Spark", "artist": "Gary"})
     res = await runner._execute_step(step, run, None)
     assert res["status"] == "paused"
     assert run.status == "paused"
+    assert res["attention_context"] == {"subject_title": "Make to Spark", "subject_subtitle": "Gary"}
+    from datetime import datetime
+    assert datetime.fromisoformat(res["attention_requested_at"]).tzinfo is not None
+    run.variables["song_title"] = "Next song"
+    assert res["attention_context"]["subject_title"] == "Make to Spark"
+    # Missing optional identity cannot strand an otherwise answerable request.
+    missing = await runner._execute_step(step, _run(), None)
+    assert missing["status"] == "paused" and missing["attention_context"] == {}
+    # External events are not human requests and keep their existing result contract.
+    event = await runner._execute_step({"id": "event", "type": "wait", "config": {"wait_type": "event"}}, _run(), None)
+    assert event["status"] == "paused"
+    assert "attention_context" not in event and "attention_requested_at" not in event
 
 
 @pytest.mark.asyncio
@@ -5088,12 +5397,17 @@ async def test_wait_input_pauses_with_schema_when_required_value_is_missing(runn
 
     result = await runner._execute_step(step, run, None)
 
+    from datetime import datetime
+    requested_at = result["attention_requested_at"]
+    assert datetime.fromisoformat(requested_at).tzinfo is not None
     assert result == {
         "status": "paused",
         "output": "Waiting for input",
         "wait_type": "input",
         "response_variable": "inputs",
         "input_schema": schema,
+        "attention_context": {},
+        "attention_requested_at": requested_at,
     }
 
 
@@ -5661,6 +5975,9 @@ def test_a_binding_whose_reference_has_no_value_is_left_unbound(runner):
         "photo": "{{start.photo}}", "caption": "{{name}} {{start.photo}}",
     }}}, scope, run)
     assert "photo" not in result["output"] and result["output"]["caption"] == "水煮鱼 "
+    # Its own variable is what it set, not a copy of the run that would hold every earlier copy.
+    assert result["output"] == {"caption": "水煮鱼 "}
+    assert run.variables["caption"] == "水煮鱼 " and run.variables["name"] == "水煮鱼"
 
 
 @pytest.mark.asyncio
@@ -6112,12 +6429,13 @@ async def test_media_job_state_loader_reads_the_entity_scoped_job(db_session):
     from packages.core.models.media_job import MediaJob
 
     entity_id = generate_ulid()
-    job = MediaJob(entity_id=entity_id, kind="video", status="completed", result_url="/api/v1/fs/e/clip.mp4", model="m", prompt="clip")
+    job = MediaJob(entity_id=entity_id, kind="video", status="completed", result_url="/api/v1/fs/e/clip.mp4", model="m",
+                   prompt="clip", params={"result_document_id": "doc-1"})
     db_session.add(job)
     await db_session.commit()
 
     state = await workflow_runner_module._load_media_job_state(job.id, entity_id)
-    assert state == {"status": "completed", "result_url": "/api/v1/fs/e/clip.mp4", "error": None}
+    assert state == {"status": "completed", "result_url": "/api/v1/fs/e/clip.mp4", "error": None, "document_id": "doc-1"}
     assert await workflow_runner_module._load_media_job_state(job.id, generate_ulid()) is None
 
 
@@ -6933,3 +7251,40 @@ async def test_a_notify_step_tells_the_workspace_chat_and_does_not_claim_a_faile
     failed = await runner._execute_notify_step(step, {"doc": "doc-3"}, entity_id, "user-1", context)
     assert failed["status"] == "failed" and "could not post" in failed["error"]
     assert (await runner._execute_notify_step(step, {"doc": "x"}, entity_id, "user-1", {}))["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_each_step_runs_in_its_own_step_scope_and_only_a_parallel_sub_step_takes_its_own(runner, monkeypatch):
+    # Catches: a step's usage landing on the previous step, a node's inner operation
+    # overriding its node, or a step id leaking past the step.
+    from packages.core.execution_scope import current_scope, scope_for_run, use_scope
+
+    run = _run()
+    run.status = "running"
+    run.trigger_data = {"attempt_number": 1}
+    run.definition_snapshot = {"nodes": [{"id": node_id} for node_id in ("start", "fan", "each", "after")]}
+    run.execution_trace = []
+    workflow = SimpleNamespace(steps=[
+        {"id": "start", "type": "trigger", "next": ["fan"]},
+        {"id": "fan", "type": "parallel", "config": {"steps": [{"type": "tool"}, {"type": "tool"}]}, "next": ["each"]},
+        # A loop iteration is the loop node's own work: it keeps the loop's step.
+        {"id": "each", "type": "loop", "config": {"over": [1, 2], "steps": [{"type": "tool"}]}, "next": ["after"]},
+        {"id": "after", "type": "tool", "next": []},
+    ])
+    seen: list[tuple[str, str | None]] = []
+    original = runner._execute_step
+
+    async def execute(step, run_, db, **kwargs):
+        seen.append((step["id"], current_scope().step_id))
+        if step.get("type") in ("parallel", "loop"):
+            return await original(step, run_, db, **kwargs)
+        return {"status": "completed", "output": step["id"]}
+
+    monkeypatch.setattr(runner, "_execute_step", execute)
+    with use_scope(scope_for_run(run)):
+        await runner._run_loop(workflow, run, _RunLoopDb())
+        assert current_scope().step_id is None
+    assert seen == [
+        ("start", "start"), ("fan", "fan"), ("fan_sub_0", "fan_sub_0"), ("fan_sub_1", "fan_sub_1"),
+        ("each", "each"), ("each_iter0_0", "each"), ("each_iter1_0", "each"), ("after", "after"),
+    ]

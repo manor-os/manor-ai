@@ -4,10 +4,12 @@ from types import SimpleNamespace
 import pytest
 
 from packages.core.models.media_job import MediaJob
-from packages.core.services import model_pricing, usage_service
+from packages.core.services import metering, model_pricing, usage_service
 from packages.core.tasks import media_tasks, video_adapters
 
 OMNI = "google/gemini-omni-1.2-flash"
+# The ``finalize`` fixture stubs billing; a test that needs the real one restores it.
+_REAL_BILL_USAGE = media_tasks._bill_usage
 
 
 class _Result:
@@ -37,11 +39,21 @@ class _Session:
     async def scalar(self, _statement):
         return None
 
+    async def get(self, _model, _id):
+        return self._job
+
+    def expunge(self, _row):
+        return None
+
     def add(self, row):
         self.added.append(row)
 
     async def commit(self):
         return None
+
+    def begin_nested(self):
+        # The metering writer runs each step in a savepoint; this double has no transaction.
+        return self
 
 
 def _job(**overrides) -> MediaJob:
@@ -295,7 +307,7 @@ async def test_completed_unpriced_video_does_not_bill_the_gateway_cost(finalize)
 
 
 @pytest.mark.asyncio
-async def test_failed_platform_video_with_official_tokens_is_charged_and_consumes_its_reservation(finalize):
+async def test_a_failed_platform_video_with_official_tokens_is_billed_and_the_caller_neither_consumes_nor_releases(finalize):
     job = _job(params={"workflow_run_id": "run_wf_1", "generation_id": "gen_failed"})
     calls = finalize(job)
     result = video_adapters.apply_provider_usage(
@@ -313,9 +325,102 @@ async def test_failed_platform_video_with_official_tokens_is_charged_and_consume
         "completion_tokens": 20_000,
         "pricing_source": "official_tokens",
     }]
-    assert calls.consumed == [(job.id, usage_service.media_cost_credits(job.cost_usd))]
+    # The charge consumes the hold in its own transaction (asserted against the
+    # database in test_credit_reservations); the caller neither consumes nor releases it.
+    assert calls.consumed == []
     assert calls.released == []
     assert calls.unknown == []
+
+
+@pytest.mark.asyncio
+async def test_a_failed_video_whose_billing_raises_keeps_its_hold_for_the_reconciler(finalize, monkeypatch):
+    # Catches: a billing error on a failed job reading as "nothing billable",
+    # which released the hold and lost the charge for good.
+    from datetime import datetime, timedelta, timezone
+
+    job = _job(params={"workflow_run_id": "run_wf_1", "generation_id": "gen_failed"})
+    calls = finalize(job)
+    charged = []
+
+    async def broken_meter_usage(_db, _event, **_kwargs):
+        raise RuntimeError("ledger write failed")
+
+    async def working_meter_usage(_db, event, *, scope=None, price=None, strict=False, charge=True, reservation=None):
+        charged.append((price.cost_usd, reservation))
+        return metering.MeterResult(price=price, credits=1, recorded=True, charged=True)
+
+    async def no_payer(_db, _job):
+        return None
+
+    monkeypatch.setattr(media_tasks, "_bill_usage", _REAL_BILL_USAGE)
+    monkeypatch.setattr(media_tasks, "_media_job_payer", no_payer)
+    monkeypatch.setattr(metering, "meter_usage", broken_meter_usage)
+    result = video_adapters.apply_provider_usage(
+        {"error": "Provider failed: content blocked"},
+        {"cost_usd": 0.25, "prompt_tokens": 3, "completion_tokens": 20_000},
+    )
+
+    await media_tasks._finalize_video_job(job.id, result)
+
+    assert job.status == "failed"
+    assert calls.released == []
+    assert calls.consumed == []
+
+    monkeypatch.setattr(metering, "meter_usage", working_meter_usage)
+    job.completed_at = datetime.now(timezone.utc) - timedelta(days=1)
+
+    assert await media_tasks.reconcile_lapsed_media_reservation(job.id) == "charged"
+    # The charge settles the job's hold itself (the writer consumes it by the
+    # credits charged), so the reconciler consumes nothing on its own.
+    assert charged == [(pytest.approx(0.24), metering.ReservationRef("media_job", job.id, if_missing="charge"))]
+    assert calls.consumed == []
+    assert calls.released == []
+
+
+@pytest.mark.asyncio
+async def test_a_clip_charged_after_its_run_settled_updates_that_runs_usage_summary(finalize, monkeypatch):
+    # Catches: a late media charge leaving its settled run's usage summary short of the clip.
+    from packages.core.services import workflow_run_usage
+
+    job = _job(status="completed", params={"workflow_run_id": "run_wf_late"})
+    finalize(job)
+    refreshed = []
+
+    async def working_meter_usage(_db, _event, *, price=None, **_kwargs):
+        return metering.MeterResult(price=price, credits=1, recorded=True, charged=True)
+
+    async def refresh(_db, run_id):
+        refreshed.append(run_id)
+
+    async def no_payer(_db, _job):
+        return None
+
+    monkeypatch.setattr(media_tasks, "_media_job_payer", no_payer)
+    monkeypatch.setattr(metering, "meter_usage", working_meter_usage)
+    monkeypatch.setattr(workflow_run_usage, "refresh_usage_summary_if_settled", refresh)
+
+    assert await _REAL_BILL_USAGE(job, cost_usd=0.25, pricing_source="gateway") is True
+    assert refreshed == ["run_wf_late"]
+
+
+@pytest.mark.asyncio
+async def test_a_lapsed_hold_of_a_charged_failed_video_consumes_the_credits_it_was_charged(finalize, monkeypatch):
+    # Catches: a failed job settling its hold at its creation estimate
+    # (``job.credits``) instead of what its charge took.
+    from datetime import datetime, timedelta, timezone
+
+    job = _job(
+        status="failed", cost_usd=0.24, credits=700, completed_at=datetime.now(timezone.utc) - timedelta(days=1),
+    )
+    calls = finalize(job)
+
+    async def charged(_db, _job_id):
+        return usage_service.media_cost_credits(0.24)
+
+    monkeypatch.setattr(media_tasks, "_video_charge_credits", charged)
+
+    assert await media_tasks.reconcile_lapsed_media_reservation(job.id) == "settled"
+    assert calls.consumed == [(job.id, usage_service.media_cost_credits(0.24))]
 
 
 @pytest.mark.asyncio
@@ -373,8 +478,12 @@ def token_rows(monkeypatch):
     session = _Session(None)
     logged = []
 
-    async def log_token_usage(_db, entity_id, **kwargs):
-        logged.append(kwargs)
+    async def log_token_usage(_db, entity_id, model, prompt_tokens, completion_tokens, total_tokens, **kwargs):
+        # The metering writer passes the model and token counts positionally.
+        logged.append({
+            "model": model, "prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens, **kwargs,
+        })
 
     async def no_payer(_db, _job):
         return None
@@ -489,25 +598,26 @@ async def test_own_key_row_is_byok_with_no_charge_and_no_estimate_when_none_is_g
 
     recorded = []
 
-    async def record(_db, entity_id, **kwargs):
-        recorded.append(kwargs)
-        return False
+    async def record(_db, event, *, scope=None, price=None, strict=False, charge=True, reservation=None):
+        recorded.append({"event": event, "scope": scope, "price": price})
+        return metering.MeterResult(price=price, credits=0, recorded=False, charged=False)
 
     async def no_payer(_db, _job):
         return None
 
     monkeypatch.setattr(database, "async_session", lambda: _Session(None))
-    monkeypatch.setattr(usage_service, "record_media_usage", record)
+    monkeypatch.setattr(metering, "meter_usage", record)
     monkeypatch.setattr(media_tasks, "_media_job_payer", no_payer)
 
     await media_tasks._bill_usage(
         _job(byok=True), cost_usd=None, prompt_tokens=29, completion_tokens=18_341, pricing_source="provider_usage",
     )
 
-    assert recorded[-1]["byok"] is True
-    assert recorded[-1]["cost_usd"] is None
-    assert recorded[-1]["completion_tokens"] == 18_341
-    assert recorded[-1]["pricing_source"] == "provider_usage"
+    assert recorded[-1]["event"].byok is True
+    assert recorded[-1]["price"].cost_usd is None
+    assert recorded[-1]["price"].estimate_usd is None
+    assert recorded[-1]["event"].completion_tokens == 18_341
+    assert recorded[-1]["price"].basis == "provider_usage"
 
 
 @pytest.mark.asyncio
@@ -527,34 +637,144 @@ async def test_video_usage_is_attributed_to_the_owning_run_and_task_not_the_medi
 
     recorded = []
 
-    async def record(_db, entity_id, **kwargs):
-        recorded.append(kwargs)
-        return True
+    async def record(_db, event, *, scope=None, price=None, strict=False, charge=True, reservation=None):
+        recorded.append({"event": event, "scope": scope, "price": price})
+        return metering.MeterResult(price=price, credits=1, recorded=True, charged=not event.byok)
 
     async def no_payer(_db, _job):
         return None
 
     monkeypatch.setattr(database, "async_session", lambda: _Session(None))
-    monkeypatch.setattr(usage_service, "record_media_usage", record)
+    monkeypatch.setattr(metering, "meter_usage", record)
     monkeypatch.setattr(media_tasks, "_media_job_payer", no_payer)
 
     assert await media_tasks._bill_usage(
         _job(params={"run_id": "run_from_run_id"}), cost_usd=0.1, pricing_source="estimated",
     ) is True
-    assert recorded[-1]["operation_id"] == "run_from_run_id"
-    assert recorded[-1]["media_job_id"] == "job_media_1"
-    assert recorded[-1]["byok"] is False
-    assert recorded[-1]["pricing_source"] == "estimated"
+    assert recorded[-1]["scope"].operation_id == "run_from_run_id"
+    assert recorded[-1]["event"].media_job_id == "job_media_1"
+    assert recorded[-1]["event"].byok is False
+    assert recorded[-1]["price"].basis == "estimated"
+    assert recorded[-1]["price"].cost_usd == pytest.approx(0.1)
 
-    assert recorded[-1]["task_id"] is None
+    assert recorded[-1]["scope"].task_id is None
 
     await media_tasks._bill_usage(
         _job(params={"workflow_run_id": "run_wf_1", "run_id": "run_other", "task_id": "task_video"}),
         cost_usd=0.1, pricing_source="estimated",
     )
-    assert recorded[-1]["operation_id"] == "run_wf_1"
+    assert recorded[-1]["scope"].operation_id == "run_wf_1"
     # The worker has no billing context; the job names the Task that started it.
-    assert recorded[-1]["task_id"] == "task_video"
+    assert recorded[-1]["scope"].task_id == "task_video"
+
+
+@pytest.mark.asyncio
+async def test_video_is_billed_to_the_scope_archived_on_its_job(monkeypatch):
+    import packages.core.database as database
+
+    recorded = []
+
+    async def record(_db, event, *, scope=None, price=None, strict=False, charge=True, reservation=None):
+        recorded.append(scope)
+        return metering.MeterResult(price=price, credits=1, recorded=True, charged=True)
+
+    async def no_payer(_db, _job):
+        return None
+
+    monkeypatch.setattr(database, "async_session", lambda: _Session(None))
+    monkeypatch.setattr(metering, "meter_usage", record)
+    monkeypatch.setattr(media_tasks, "_media_job_payer", no_payer)
+    archived = {"entity_id": "entity_media", "workspace_id": "ws_other", "operation_id": "run_a", "task_id": "task_a"}
+    # The legacy keys stay for notifications and wakeups; the archive refines the run and Task.
+    params = {"usage_scope": archived, "workspace_id": "ws_job", "workflow_run_id": "run_legacy", "task_id": "task_legacy"}
+
+    await media_tasks._bill_usage(_job(params=params), cost_usd=0.1, pricing_source="estimated")
+
+    # The Workspace is the job's own, as for every hold: its reservation was resolved for it.
+    assert (recorded[-1].workspace_id, recorded[-1].operation_id, recorded[-1].task_id) == ("ws_job", "run_a", "task_a")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("archived", ["not-a-scope", {"task_id": "task_archived"}])
+async def test_a_malformed_archived_scope_still_bills_the_jobs_own_scope(monkeypatch, archived):
+    # Catches: a malformed archive raising in the scope lookup, which made the
+    # worker treat the charge as failed and release the hold unbilled.
+    import packages.core.database as database
+
+    recorded = []
+
+    async def record(_db, event, *, scope=None, price=None, strict=False, charge=True, reservation=None):
+        recorded.append(scope)
+        return metering.MeterResult(price=price, credits=1, recorded=True, charged=True)
+
+    async def payer(_db, _job):
+        return "entity_payer"
+
+    monkeypatch.setattr(database, "async_session", lambda: _Session(None))
+    monkeypatch.setattr(metering, "meter_usage", record)
+    monkeypatch.setattr(media_tasks, "_media_job_payer", payer)
+    params = {"usage_scope": archived, "workspace_id": "ws_job", "workflow_run_id": "run_job", "task_id": "task_job"}
+
+    assert await media_tasks._bill_usage(_job(params=params), cost_usd=0.1, pricing_source="estimated") is True
+
+    scope = recorded[-1]
+    assert (scope.entity_id, scope.workspace_id, scope.payer_entity_id, scope.operation_id) == (
+        "entity_media", "ws_job", "entity_payer", "run_job",
+    )
+    # The archive's usable fields still apply.
+    assert scope.task_id == ("task_archived" if isinstance(archived, dict) else "task_job")
+
+
+@pytest.mark.asyncio
+async def test_a_video_job_created_in_a_billing_context_archives_its_run_and_task():
+    from packages.core.ai.runtime import runtime_llm_billing_context
+    from packages.core.ai.tools.extended_tools import _media_job_usage_scope
+
+    tool = SimpleNamespace(workspace_id="ws_a", agent_id="agent_a", conversation_id=None, workflow_run_id=None, task_id=None)
+    async with runtime_llm_billing_context(
+        "entity_media", user_id="user_a", workspace_id="ws_a", payer_entity_id="entity_payer",
+        operation_id="run_ctx", task_id="task_ctx",
+    ):
+        archived = _media_job_usage_scope("entity_media", "user_a", tool, kind="video")
+        # The tool's own run and Task name the job's when it has them.
+        own = _media_job_usage_scope(
+            "entity_media", "user_a", SimpleNamespace(**{**vars(tool), "workflow_run_id": "run_wf", "task_id": "task_wf"}),
+            kind="video",
+        )
+
+    assert archived == {
+        "entity_id": "entity_media", "workspace_id": "ws_a", "user_id": "user_a", "agent_id": "agent_a",
+        "operation_id": "run_ctx", "task_id": "task_ctx",
+    }
+    # The payer stays pinned by the reservation, not the public job params.
+    assert "payer_entity_id" not in archived
+    assert (own["operation_id"], own["task_id"]) == ("run_wf", "task_wf")
+    scope = media_tasks._video_usage_scope(_job(params={"usage_scope": archived}), "entity_payer")
+    assert (scope.operation_id, scope.task_id, scope.payer_entity_id) == ("run_ctx", "task_ctx", "entity_payer")
+
+
+@pytest.mark.asyncio
+async def test_a_video_job_archives_the_workspace_its_reservation_was_resolved_for():
+    from packages.core.ai.runtime import runtime_llm_billing_context
+    from packages.core.ai.tools.extended_tools import _media_job_usage_scope
+
+    tool = SimpleNamespace(workspace_id="ws_tool", agent_id=None, conversation_id=None, workflow_run_id=None, task_id=None)
+    async with runtime_llm_billing_context(
+        "entity_media", user_id="user_ctx", workspace_id="ws_ctx", operation_id="run_ctx", task_id="task_ctx",
+    ):
+        archived = _media_job_usage_scope("entity_media", None, tool, kind="video")
+        # With no Workspace of its own, the job keeps none: its reservation was resolved for none.
+        none = _media_job_usage_scope("entity_media", None, SimpleNamespace(**{**vars(tool), "workspace_id": None}), kind="video")
+        # The tool's own run and Task still name the job's.
+        own_run = _media_job_usage_scope(
+            "entity_media", None, SimpleNamespace(**{**vars(tool), "workflow_run_id": "run_wf", "task_id": "task_wf"}),
+            kind="video",
+        )
+
+    # A context for another Workspace lends nothing: not its Workspace, user, run or Task.
+    assert archived == {"entity_id": "entity_media", "workspace_id": "ws_tool"}
+    assert none == {"entity_id": "entity_media"}
+    assert own_run == {"entity_id": "entity_media", "workspace_id": "ws_tool", "operation_id": "run_wf", "task_id": "task_wf"}
 
 
 @pytest.mark.asyncio
@@ -575,3 +795,37 @@ async def test_generation_id_is_stored_on_the_media_job(monkeypatch):
 
     assert job.params["generation_id"] == "gen_1"
     assert job.params["provider_poll"]["generation_id"] == "gen_1"
+
+
+@pytest.mark.asyncio
+async def test_own_key_image_tool_records_estimate_without_debit(monkeypatch):
+    import packages.core.database as database
+    from packages.core.ai.tools import extended_tools
+
+    from packages.core.services import model_pricing_gateway
+    from packages.core.services.metering import UsageEvent
+
+    session = _Session(None)
+    logged = []
+
+    async def log(_db, _entity_id, _model, _prompt, _completion, total_tokens, **kwargs):
+        logged.append({**kwargs, "total_tokens": total_tokens})
+
+    monkeypatch.setattr(database, "async_session", lambda: session)
+    monkeypatch.setattr(usage_service, "log_token_usage", log)
+    monkeypatch.setattr(
+        model_pricing_gateway, "image_call_cost_usd", lambda model, usage, size="": (0.03568, "official_tokens"),
+    )
+    await extended_tools._meter_media(
+        UsageEvent(
+            kind="image", model="openai/gpt-image-2", source="tool:image", byok=True, units=1,
+            prompt_tokens=100, completion_tokens=200,
+        ),
+        entity_id="entity", user_id="user",
+    )
+
+    assert session.added == []
+    assert len(logged) == 1
+    assert logged[0]["billing_mode"] == "byok"
+    assert logged[0]["cost_usd"] == pytest.approx(0.03568)
+    assert logged[0]["total_tokens"] == 300

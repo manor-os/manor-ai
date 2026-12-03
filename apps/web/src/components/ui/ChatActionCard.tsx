@@ -26,9 +26,9 @@ import {
   type RecommendedQuestion,
 } from "../../lib/recommendedOptions";
 import { alwaysAllow } from "../../lib/alwaysAllow";
+import { approvalChoiceLabel, approvalChoiceTone, normalizeApprovalChoice } from "../../lib/approvalChoices";
 import {
   friendlyApprovalActionLabel,
-  friendlyApprovalDescription,
   friendlyApprovalToolLabel,
   isErrorHitlCard,
   structuredApprovalCopy,
@@ -38,7 +38,8 @@ import { formatDate } from "../../lib/format";
 import { stripInternalReferences } from "../../lib/assistant-visible-text.mjs";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useInRouterContext } from "react-router-dom";
-import { api } from "../../lib/api";
+import { api, type AttentionDisplayContext, type WorkspaceDraftPageChange } from "../../lib/api";
+import { useSeenNearViewport } from "../../lib/useElementVisible";
 import { appPath } from "../../embed/embedContext";
 import { integrationCatalogQueryOptions } from "../../lib/integrationCatalog";
 import IntegrationConnectRow from "../integrations/IntegrationConnectRow";
@@ -73,12 +74,12 @@ import {
   workflowSchemaType,
   type WorkflowInputSchema,
 } from "../workflows/WorkflowSchemaFields";
-import WorkflowApprovalReview, { ApprovalChangePreview, EditableWorkflowApprovalReview, workflowReviewIsEditable, workflowReviewIsRevisionChoice } from "../workflows/WorkflowApprovalReview";
+import WorkflowApprovalReview, { EditableWorkflowApprovalReview, workflowReviewIsEditable, workflowReviewIsRevisionChoice } from "../workflows/WorkflowApprovalReview";
+import ApprovalMaterial, { approvalHeadline, approvalPreviewText, type ApprovalMaterialRequest } from "../approvals/ApprovalMaterial";
 import WorkflowInputSuggestions from "../workflows/WorkflowInputSuggestions";
-import { workflowRetrySuppliedValues, type WorkflowRunAction } from "../workflows/workflowRunDisplay";
-import InlineFileReferenceCard from "../InlineFileReferenceCard";
-import { entityStoragePath } from "../../lib/fileReferences";
+import { formatWorkflowError, workflowFindingLines, workflowRetrySuppliedValues, type WorkflowRunAction } from "../workflows/workflowRunDisplay";
 import ApprovalSaveRuleAction from "../approvals/ApprovalSaveRuleAction";
+import AttentionContext, { attentionPresentation, hasAttentionContext } from "../AttentionContext";
 import {
   proposalApprovedRowIds,
   proposalImpactExplainer,
@@ -88,11 +89,14 @@ import {
 } from "../../lib/proposalDisplay";
 
 const BlueprintUpgradeDialog = lazy(() => import("../blueprints/BlueprintUpgradeDialog"));
+const WorkspaceAppPageChange = lazy(() => import("../workspaces/WorkspaceAppPageChange"));
 
 /* ── Types ── */
 
 export interface PendingAction {
   kind: string;
+  display_context?: AttentionDisplayContext | null;
+  attention_context?: Pick<AttentionDisplayContext, "subject_title" | "subject_subtitle"> | null;
   options?: string[];
   content?: unknown;
   args_preview?: unknown;
@@ -123,31 +127,9 @@ export interface Resolution {
   delivery_outcome?: "sent" | "unknown" | "not_sent" | string;
 }
 
-type ApprovalTone = "approve" | "always" | "reject" | "secondary";
-
-function normalizeChoice(choice: string): string {
-  return String(choice || "").toLowerCase().replace(/[-\s]+/g, "_");
-}
-
-function approvalTone(choice: string): ApprovalTone {
-  const normalized = normalizeChoice(choice);
-  if (normalized === APPROVAL_CHOICE_ALWAYS_APPROVE) return "always";
-  if (["approve", "approved", "approve_all", "approve_selected", "accept", "yes", "confirm", "continue_after_login", ALWAYS_ALLOW_CHOICE].includes(normalized)) return "approve";
-  if (
-    normalized === "revise"
-    || normalized === "request_changes"
-    || normalized === "cancel"
-    || normalized === "confirm_effect_not_applied"
-  ) return "secondary";
-  if (
-    ["reject", "rejected", "reject_all", "skip"].includes(normalized)
-    || normalized === "no"
-    || normalized === "deny"
-    || normalized === "decline"
-    || normalized === "stopped"
-  ) return "reject";
-  return "secondary";
-}
+// Choices read and weigh the same on the card, the approval bar and the review dialog.
+const normalizeChoice = normalizeApprovalChoice;
+const approvalTone = approvalChoiceTone;
 
 /** An answer that means "change it" has to say what: it opens the note box
  * instead of answering on its own. */
@@ -167,56 +149,9 @@ function resolvedChoiceLabel(choice: string): string {
   return approvalLabel(choice);
 }
 
-function approvalLabel(choice: string): string {
-  const normalized = normalizeChoice(choice);
-  if (normalized === ALWAYS_ALLOW_CHOICE) return t("recommendation.label.always_allow");
-  if (normalized === "approve_all") return t("component.chat_action_card.approve_all");
-  if (normalized === "approve_selected") return t("component.chat_action_card.approve_selected");
-  if (normalized === "reject_all") return t("component.chat_action_card.reject_all");
-  if (normalized === "provide_answers" || normalized === "submit") return t("component.chat_action_card.submit");
-  if (normalized === "confirm") return t("component.chat_action_card.confirm");
-  if (normalized === "revise") return t("component.chat_action_card.revise");
-  if (normalized === "request_changes") return t("page.task_detail.request_changes");
-  if (normalized === "accept") return t("component.chat_action_card.accept");
-  if (normalized === "cancel") return t("component.chat_action_card.cancel");
-  if (normalized === "skip") return t("component.chat_action_card.skip");
-  if (normalized === "sign_in") return t("component.chat_action_card.sign_in");
-  if (normalized === "continue_after_login") return t("component.chat_action_card.continue");
-  if (normalized === "retry" || normalized === "retry_now") return t("component.chat_action_card.retry");
-  if (normalized === "confirm_effect_applied") return t("component.chat_action_card.effect_applied");
-  if (normalized === "confirm_effect_not_applied") return t("component.chat_action_card.effect_not_applied");
-  const tone = approvalTone(choice);
-  if (tone === "always") return t("component.chat_action_card.always");
-  if (tone === "reject") return t("component.approval_action_bar.reject");
-  return t("component.approval_action_bar.approve");
-}
+const approvalLabel = (choice: string) => approvalChoiceLabel(choice);
 
-function actionLabel(action?: string): string {
-  return friendlyApprovalActionLabel(action);
-}
-
-function pathLabel(path: string): string {
-  const normalized = String(path || "").trim();
-  if ([".", "./", "/"].includes(normalized)) return t("component.chat_action_card.knowledge_root");
-  return normalized;
-}
-
-function previewText(value: unknown): string | null {
-  if (value == null) return null;
-  let text = "";
-  if (typeof value === "string") {
-    text = value.trim();
-  } else {
-    try {
-      text = JSON.stringify(value, null, 2);
-    } catch {
-      text = String(value || "").trim();
-    }
-  }
-  if (!text || text === "{}" || text === "[]") return null;
-  const friendly = formatUserFacingText(text);
-  return friendly.length > 1400 ? `${friendly.slice(0, 1400)}\n...` : friendly;
-}
+const previewText = approvalPreviewText;
 
 function asRecord(value: unknown): Record<string, any> | null {
   return value && typeof value === "object" && !Array.isArray(value)
@@ -292,8 +227,10 @@ export function routeLinkLabel(link: string): string {
     : t("component.chat_action_card.open_link");
 }
 
-export function ApprovalSummary({ prompt, action, tool, hasWorkspace, paths, pathsFromText = false, content, argsPreview, operation, hitlType, payload, taskId }: {
+export function ApprovalSummary({ prompt, action, tool, hasWorkspace, paths, pathsFromText = false, content, argsPreview, operation, hitlType, payload, taskId, review }: {
   prompt?: string;
+  /** `hitl.review`. Files the call already made (`staged`) are shown to approve as they are. */
+  review?: unknown;
   action?: string;
   tool?: string;
   hasWorkspace?: boolean;
@@ -314,18 +251,6 @@ export function ApprovalSummary({ prompt, action, tool, hasWorkspace, paths, pat
     .map((path) => String(path || "").trim())
     .filter(Boolean);
   const structured = structuredApprovalCopy(payload);
-  const friendlyPrompt = friendlyApprovalDescription({
-    prompt,
-    action,
-    tool,
-    hasWorkspace,
-    paths: shownPaths,
-    content,
-    argsPreview,
-    operation,
-    hitlType: hitlType || undefined,
-    payload,
-  });
   if (structured) {
     // Typed card: say what this is, why, and what to do — in the request's
     // own words, with shared display formatting applied to internal labels.
@@ -353,59 +278,18 @@ export function ApprovalSummary({ prompt, action, tool, hasWorkspace, paths, pat
       </div>
     );
   }
-  const label = actionLabel(action);
-  const isWorkspaceFileAction = String(action || "").toLowerCase().startsWith("workspace.file.");
-  const pathCount = shownPaths.length;
-  const title = isWorkspaceFileAction
-    ? friendlyPrompt
-    : pathCount === 1 && action
-    ? `${label}?`
-    : pathCount > 1 && action
-      ? t("component.chat_action_card.files_question").replace("{action}", label).replace("{count}", String(pathCount))
-      : friendlyPrompt || (action ? `${label}?` : t("component.chat_action_card.approval_needed"));
-  const detailPrompt = friendlyPrompt && friendlyPrompt !== title ? friendlyPrompt : null;
-  const previewPaths = shownPaths.slice(0, 4);
-  const remainingPathCount = Math.max(0, shownPaths.length - previewPaths.length);
-  // Only ever surface genuine human-readable text. Never dump the raw action
-  // payload (tool keys, internal operation objects) into the chat.
-  const rawContent = content ?? argsPreview ?? operation;
-  // Some requests repeat the target path as their content; that is not content.
-  const contentText = typeof rawContent === "string" && !shownPaths.includes(rawContent.trim())
-    ? previewText(rawContent)
-    : null;
+  // The same title and material the approval bar and review dialog show.
+  const material: ApprovalMaterialRequest = {
+    prompt, action, tool, hasWorkspace, paths: shownPaths, pathsFromText, content, argsPreview, operation, review,
+  };
+  const { title, detail: detailPrompt } = approvalHeadline(material);
   return (
     <div className="chat-hitl-summary">
       <div className="chat-hitl-title">
         {title}
       </div>
       {detailPrompt && <div className="chat-hitl-description">{detailPrompt}</div>}
-      {contentText && (
-        <pre className="chat-hitl-content" aria-label={t("component.chat_action_card.approval_content_preview")}>
-          {contentText}
-        </pre>
-      )}
-      {previewPaths.length > 0 && (
-        <div className="chat-hitl-paths" aria-label={t("component.chat_action_card.files_requiring_approval")}>
-          {previewPaths.map((path) => {
-            if ([".", "./", "/"].includes(path)) return <code key={path}>{pathLabel(path)}</code>;
-            // Approval paths are storage paths, which free-text file detection
-            // refuses; without trust the chip did nothing when clicked.
-            const storagePath = pathsFromText ? "" : entityStoragePath(path);
-            return (
-              <InlineFileReferenceCard
-                key={path}
-                reference={storagePath || path}
-                label={path.split("/").pop() || path}
-                trustedReference={Boolean(storagePath)}
-                creationTarget={!pathsFromText && action === "workspace.file.create"}
-                compact
-              />
-            );
-          })}
-          {remainingPathCount > 0 && <span>{t("component.chat_action_card.more_count").replace("{count}", String(remainingPathCount))}</span>}
-        </div>
-      )}
-      {!contentText && argsPreview != null && <ApprovalChangePreview argsPreview={argsPreview} />}
+      <ApprovalMaterial request={material} />
       {taskId && (
         <div className="chat-hitl-links">
           <CardOriginLink taskId={taskId} />
@@ -440,6 +324,11 @@ export function WorkspaceOperationReviewCard({ action, onResolve, disabled }: {
   const previewWorkspaceId = String(operation.workspace_id || "");
   const previewDraftId = String(operation.draft_id || action.draft_id || "");
   const changesAppPage = patches.some((patch) => asRecord(patch)?.op === "app_view.update");
+  // What a person would see change on the page, numbered on both pages the card draws.
+  const pageChanges = (Array.isArray(operation.page_changes) ? operation.page_changes : []) as WorkspaceDraftPageChange[];
+  const inRouter = useInRouterContext();
+  const comparesPage = changesAppPage && pageChanges.length > 0 && !invalid && !disabled
+    && Boolean(previewWorkspaceId && previewDraftId) && inRouter;
   // The typed `review` payload. `diff.removed_hard_blocks` lists the
   // never_allow patterns this draft would delete — the tier of governance
   // with no approval path at all, which `rules.replace` silently rebuilds.
@@ -513,7 +402,9 @@ export function WorkspaceOperationReviewCard({ action, onResolve, disabled }: {
   return (
     <div className="chat-hitl-summary chat-workspace-review">
       <div className="chat-hitl-title">
-        {t(change.pageOnly ? "component.chat_action_card.page_changes_title" : "component.chat_action_card.workspace_changes_title")}
+        {comparesPage && change.pageOnly
+          ? t("component.chat_action_card.page_changes_count", { n: pageChanges.length })
+          : t(change.pageOnly ? "component.chat_action_card.page_changes_title" : "component.chat_action_card.workspace_changes_title")}
       </div>
       {integrationChanges.length > 0 ? (
         <dl className="chat-workspace-review__changes">
@@ -527,7 +418,7 @@ export function WorkspaceOperationReviewCard({ action, onResolve, disabled }: {
           ))}
         </dl>
       ) : (
-        <div className="chat-hitl-description">
+        comparesPage && change.pageOnly ? null : <div className="chat-hitl-description">
           {change.pageOnly
             ? t("component.chat_action_card.page_changes_desc")
             : change.groups.length > 0
@@ -544,7 +435,11 @@ export function WorkspaceOperationReviewCard({ action, onResolve, disabled }: {
         <div className="chat-hitl-description">{t("component.chat_action_card.change_removed", { names: change.removed.join(listSeparator) })}</div>
       )}
 
-      {changesAppPage && !invalid && !disabled && previewWorkspaceId && previewDraftId && (
+      {comparesPage ? (
+        <Suspense fallback={null}>
+          <WorkspaceAppPageChange workspaceId={previewWorkspaceId} draftId={previewDraftId} changes={pageChanges} />
+        </Suspense>
+      ) : changesAppPage && !invalid && !disabled && previewWorkspaceId && previewDraftId && (
         <AppPagePreviewLink workspaceId={previewWorkspaceId} draftId={previewDraftId} />
       )}
 
@@ -1872,7 +1767,7 @@ function WorkflowRetryCard({ action, onResolve, disabled, workspaceId }: {
   const retryFrom = String(action.retry_from_step_name || action.retry_from_step_id || action.step_id || "").trim();
   const observedProblems = Array.isArray(action.observed_problem)
     ? stringList(action.observed_problem)
-    : [];
+    : workflowFindingLines(action.observed_problem);
   const preservedCount = Array.isArray(action.preserved_receipts)
     ? action.preserved_receipts.length
     : 0;
@@ -1900,10 +1795,11 @@ function WorkflowRetryCard({ action, onResolve, disabled, workspaceId }: {
           ))}
         </ul>
       ) : action.observed_problem && (
-        <p>{formatUserFacingText(String(action.observed_problem))}</p>
+        // A validator can report its findings as an object; format it instead of "[object Object]".
+        <p>{formatUserFacingText(formatWorkflowError(action.observed_problem, t("component.workflow_run.error_truncated")))}</p>
       )}
       {action.required_change && (
-        <small>{formatUserFacingText(String(action.required_change))}</small>
+        <small>{formatUserFacingText(formatWorkflowError(action.required_change, t("component.workflow_run.error_truncated")))}</small>
       )}
       {preservedCount > 0 && (
         <span className="workflow-retry-card-receipts mono">
@@ -2575,6 +2471,22 @@ function ResolvedActionSummary({ action, hasTaskReference, resolution, promptSho
     );
   }
 
+  const reviewedOperation = asRecord(action.operation);
+  if (reviewedOperation?.kind === "workspace_operation_review") {
+    // An answered change says what became of it, in the same words the open
+    // card used; the draft's own reason names internal fields and check counts.
+    const pageOnly = workspaceChangeCopy(reviewedOperation).pageOnly;
+    const applied = ["approve", "always"].includes(approvalTone(resolution?.choice || ""));
+    const key = applied
+      ? (pageOnly ? "page_changed_title" : "workspace_changed_title")
+      : (pageOnly ? "page_unchanged_title" : "workspace_unchanged_title");
+    return (
+      <div className="chat-hitl-summary">
+        <div className="chat-hitl-title">{t(`component.chat_action_card.${key}`)}</div>
+      </div>
+    );
+  }
+
   const title = String(action.title || action.review_title || action.action_summary || "").trim();
   const description = String(action.context_summary || action.description || "").trim();
   if (title || description) {
@@ -2615,6 +2527,7 @@ function ResolvedActionSummary({ action, hasTaskReference, resolution, promptSho
         hitlType={action.hitl_type}
         payload={action.payload}
         taskId={action.task_id}
+        review={action.review}
       />
     );
   }
@@ -2762,10 +2675,13 @@ function BlueprintUpdateCard({ action, onResolve, disabled, workspaceId }: {
 }) {
   const [reviewing, setReviewing] = useState(false);
   const version = String(action.version || "");
+  // A plan costs the server seconds and a history can hold several of these cards:
+  // each asks once it comes near the screen.
+  const { ref: cardRef, seen } = useSeenNearViewport<HTMLDivElement>();
   const plan = useQuery({
     queryKey: ["blueprint-update-card", workspaceId, version],
     queryFn: () => api.workspaces.blueprintUpgradePlan(workspaceId!, undefined, undefined, version || undefined),
-    enabled: Boolean(workspaceId),
+    enabled: Boolean(workspaceId && seen),
     staleTime: 30_000,
   });
   const runs = plan.data?.active_runs ?? [];
@@ -2781,7 +2697,7 @@ function BlueprintUpdateCard({ action, onResolve, disabled, workspaceId }: {
     ? blueprintUpdateText("blocked_runs", { count: runs.length })
     : needsSetup ? blueprintUpdateText("blocked_setup") : "";
   return (
-    <div className="space-y-2">
+    <div ref={cardRef} className="space-y-2">
       <strong className="block text-sm text-stone-900">{blueprintUpdateText("title", { version })}</strong>
       {action.release_notes && <p className="whitespace-pre-line text-sm text-stone-600">{String(action.release_notes)}</p>}
       {blocked && <p className="text-xs text-amber-800">{blocked}</p>}
@@ -2813,11 +2729,12 @@ function BlueprintUpdateResolution({ action, resolution, workspaceId }: {
   const payload = resolution.payload ?? {};
   const version = String(payload.version || action.version || "");
   const applied = resolution.choice === "update" && payload.updated !== undefined;
+  const { ref: lineRef, seen } = useSeenNearViewport<HTMLDivElement>();
   // Undo reverts the Workspace's latest upgrade, so offer it only on the card that made it.
   const latest = useQuery({
     queryKey: ["blueprint-update-restore-point", workspaceId],
     queryFn: () => api.workspaces.blueprintUpgradePlan(workspaceId!),
-    enabled: Boolean(workspaceId && applied && payload.can_revert && !payload.undone),
+    enabled: Boolean(workspaceId && seen && applied && payload.can_revert && !payload.undone),
     staleTime: 30_000,
   });
   const canUndo = applied && !reverted && !payload.undone && latest.data?.can_revert
@@ -2843,7 +2760,7 @@ function BlueprintUpdateResolution({ action, resolution, workspaceId }: {
        Number(payload.kept) > 0 ? blueprintUpdateText("updated_kept", { kept: Number(payload.kept) }) : ""]
       .filter(Boolean).join(" · ");
   return (
-    <div className="flex items-center gap-3 text-sm text-stone-500">
+    <div ref={lineRef} className="flex items-center gap-3 text-sm text-stone-500">
       <span>{line}</span>
       {canUndo && <button type="button" className="text-xs text-stone-500 underline-offset-2 hover:text-stone-800 hover:underline"
         disabled={busy} onClick={() => void undo()}>
@@ -3004,7 +2921,9 @@ export default function ChatActionCard({ action, resolved, resolution, onResolve
     }
 
     if (action.kind === PendingActionKind.HUMAN_INPUT) {
-      return <HitlInputCard action={action} onResolve={resolveOnce} disabled={locked} resetToken={resetToken} showSkip={false} workspaceId={workspaceId} />;
+      // A question asked through the Human queue can be declined; a Step
+      // waiting on input takes any reply as its answer, so it has no Skip.
+      return <HitlInputCard action={action} onResolve={resolveOnce} disabled={locked} resetToken={resetToken} showSkip={Boolean(action.commitment_id)} workspaceId={workspaceId} />;
     }
 
     if (action.kind === PendingActionKind.WORKFLOW_STARTER_INPUT) {
@@ -3128,6 +3047,7 @@ export default function ChatActionCard({ action, resolved, resolution, onResolve
             hitlType={action.hitl_type}
             payload={action.payload}
             taskId={action.task_id}
+            review={action.review}
           />
         )}
         <ApprovalCard
@@ -3147,12 +3067,22 @@ export default function ChatActionCard({ action, resolved, resolution, onResolve
     );
   };
   const card = renderCard();
+  const context = workspaceId && hasAttentionContext(action)
+    ? <AttentionContext
+      presentation={attentionPresentation(action, {
+        subject: String(action.title || action.review_title || "").trim(),
+        action: String(action.action_summary || action.title || action.kind || "").trim(),
+      })}
+      className="chat-hitl-summary workspace-attention-context"
+    />
+    : null;
   // A refused answer leaves the card open, with why, quietly.
   const showError = Boolean(error && !effectiveResolution);
   return showError ? (
     <>
+      {context}
       {card}
       <p className="chat-hitl-recommendation-reason chat-hitl-answer-error" role="alert">{error}</p>
     </>
-  ) : card;
+  ) : <>{context}{card}</>;
 }

@@ -22,6 +22,7 @@ import re
 import shlex
 import shutil
 import time
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,7 @@ from packages.core.ai.runtime.video_edit_sessions import (
     assert_video_edit_session_owner,
     close_video_edit_session,
     load_closed_video_edit_session,
-    load_owner_video_edit_session,
+    load_current_video_edit_session,
     make_current_video_edit_session,
     load_video_edit_session,
     new_video_edit_session,
@@ -42,6 +43,8 @@ from packages.core.ai.runtime.video_edit_sessions import (
     save_video_edit_session,
     video_edit_owner_key,
     video_edit_session_events,
+    video_edit_session_slot,
+    video_edit_slot_key,
 )
 from packages.core.ai.runtime.tool_context import runtime_tool_call_context_from_kwargs
 from packages.core.ai.runtime.tool_error_contract import tool_error_payload
@@ -102,8 +105,9 @@ _restart_retry_sleep = asyncio.sleep
 
 _SANDBOX_PIDS_LIMIT = 512
 # The warm-registry sub-scope of the authoring session: one dedicated session
-# container per owner (the user; entity × task for a user-less run), apart from
-# the owner's general sandbox.
+# container per session slot (the user's chat work; each workflow run or task
+# of the user, as ``video-edit:<work key>``; entity × task for a user-less
+# run), apart from the owner's general sandbox.
 VIDEO_SESSION_REUSE_SCOPE = "video-edit"
 _VIDEO_RUNTIME_SKILL = "video-edit-runtime"
 _VIDEO_SANDBOX_ENV = {
@@ -214,6 +218,58 @@ def _video_owner_key(context: Any) -> str:
     )
 
 
+def _video_work_key(context: Any) -> str:
+    """The run a user's session slot belongs to: its workflow run, else its task.
+
+    A user's chat work, in any of their conversations, shares one session.
+    Each workflow run (every step of it, tool or agent) or standalone task the
+    user runs gets its own, so two runs at the same time never replace each
+    other's session or container. A user-less caller is owned per run already.
+    """
+
+    from packages.core.ai.runtime.sandbox import runtime_task_binding_key, runtime_workflow_binding_key
+
+    if not str(getattr(context, "user_id", None) or "").strip():
+        return ""
+    workflow_run_id = str(getattr(context, "workflow_run_id", None) or "").strip()
+    if workflow_run_id:
+        return runtime_workflow_binding_key(workflow_run_id)
+    task_id = str(getattr(context, "task_id", None) or "").strip()
+    return runtime_task_binding_key(task_id) if task_id else ""
+
+
+@dataclass(frozen=True)
+class _VideoSessionSlot:
+    """Where an authoring session's container lives: one container per slot.
+
+    ``binding_key`` is the sandbox binding key the session was started under
+    and ``work_key`` its run (``_video_work_key``). A session started by one
+    run and touched by another (by its id, as its owner may) is recovered,
+    released and replaced in its own slot, never in the caller's.
+    """
+
+    binding_key: str
+    work_key: str = ""
+
+    @property
+    def reuse_scope(self) -> str:
+        return f"{VIDEO_SESSION_REUSE_SCOPE}:{self.work_key}" if self.work_key else VIDEO_SESSION_REUSE_SCOPE
+
+
+def _caller_video_slot(context: Any) -> _VideoSessionSlot:
+    return _VideoSessionSlot(binding_key=_video_binding_key(context), work_key=_video_work_key(context))
+
+
+def _recorded_video_slot(state: dict[str, Any]) -> _VideoSessionSlot:
+    return _VideoSessionSlot(
+        binding_key=str(state.get("conversation_id") or ""), work_key=str(state.get("work_key") or ""),
+    )
+
+
+def _video_slot_key(context: Any) -> str:
+    return video_edit_slot_key(_video_owner_key(context), _video_work_key(context))
+
+
 def _video_exec_queue(context: Any) -> dict[str, Any]:
     """Fair-queue parameters of a command in a Video Edit container.
 
@@ -229,23 +285,29 @@ def _video_exec_queue(context: Any) -> dict[str, Any]:
     return sandbox_exec_queue_params(work_area=work_area or None, skill=_VIDEO_RUNTIME_SKILL)
 
 
-def _video_sandbox_scope(context: Any) -> tuple[Any, str]:
+def _video_sandbox_scope(context: Any, slot: _VideoSessionSlot | None = None) -> tuple[Any, str]:
     """The owner and binding key every Video Edit container is admitted under.
 
     The caller's sandbox scope (``primary_sandbox_scope_for``, the one
     resolver every sandbox consumer shares): per user for human work -- the
-    authoring session is the user's dedicated ``user:video-edit`` role
-    container, whichever conversation or agent admits it -- and per task or
-    workflow run (in its workspace) for user-less work. Conversation and agent
-    are attribution only.
+    authoring session is a dedicated ``user:video-edit`` role container of
+    the user's, one per session slot -- and per task or workflow run (in its
+    workspace) for user-less work. Conversation and agent are attribution
+    only. ``slot`` names an existing session's binding key, so a session is
+    recovered and released where it was started.
     """
 
-    from packages.core.ai.runtime.sandbox import primary_sandbox_scope_for
+    from packages.core.ai.runtime.sandbox import primary_sandbox_scope_for, runtime_sandbox_scope
     from packages.core.services.sandbox_session_service import SandboxOwner
 
     scope = primary_sandbox_scope_for(context)
     if scope is None or not _video_owner_key(context):
         raise PermissionError("Video Edit sandboxes need an entity and a user (or, user-less, a task run).")
+    if slot is not None and slot.binding_key and slot.binding_key != scope.binding_key:
+        scope = runtime_sandbox_scope(
+            entity_id=scope.entity_id, user_id=scope.user_id,
+            binding_key=slot.binding_key, workspace_id=scope.workspace_id,
+        )
     owner = SandboxOwner(entity_id=scope.entity_id, user_id=scope.user_id, workspace_id=scope.workspace_id)
     return owner, scope.binding_key
 
@@ -257,15 +319,22 @@ def _video_sandbox_identity(
     purpose: str,
     pool: str | None = None,
     config_overrides: dict[str, Any] | None = None,
+    slot: _VideoSessionSlot | None = None,
 ):
-    """The owner, bundle and binding of one Video Edit container."""
+    """The owner, bundle and binding of one Video Edit container.
+
+    An authoring session's container is admitted in its slot: the caller's
+    for a new session, the recorded one (``_recorded_video_slot``) for an
+    existing session.
+    """
 
     from packages.core.services.sandbox_session_service import (
         SandboxBinding,
         SandboxBundle,
     )
 
-    owner, scope_key = _video_sandbox_scope(context)
+    slot = slot or _caller_video_slot(context)
+    owner, scope_key = _video_sandbox_scope(context, slot)
     bundle = SandboxBundle(
         skill_name=_VIDEO_RUNTIME_SKILL,
         files=_video_sandbox_bundle(),
@@ -273,7 +342,7 @@ def _video_sandbox_identity(
         source="builtin",
         config=_video_sandbox_config(config_overrides),
         auto_install=False,
-        reuse_scope=VIDEO_SESSION_REUSE_SCOPE if purpose == "video-session" else None,
+        reuse_scope=slot.reuse_scope if purpose == "video-session" else None,
         lifetime=lifetime,
         purpose=purpose,
         # The image's baked copy when the runner holds this version; the
@@ -309,14 +378,15 @@ async def _admit_video_sandbox(
     session: bool,
     pool: str | None = None,
     config_overrides: dict[str, Any] | None = None,
+    slot: _VideoSessionSlot | None = None,
 ) -> Any:
     """Admit a Video Edit container through the sandbox session service.
 
-    ``session`` admits the authoring session (SESSION: replaces whatever this
-    scope registered before); otherwise a ONE_SHOT render container the
-    caller discards. Raises ``VideoSandboxParked`` when the durable run was
-    parked on a reservation and ``VideoEditRuntimeUnavailable`` for any
-    refusal.
+    ``session`` admits the authoring session (SESSION: replaces whatever its
+    slot registered before, never another slot's); otherwise a ONE_SHOT
+    render container the caller discards. Raises ``VideoSandboxParked`` when
+    the durable run was parked on a reservation and
+    ``VideoEditRuntimeUnavailable`` for any refusal.
     """
 
     from packages.core.services.sandbox_session_service import (
@@ -332,6 +402,7 @@ async def _admit_video_sandbox(
         purpose="video-session" if session else "video-render",
         pool=pool,
         config_overrides=config_overrides,
+        slot=slot,
     )
     for attempt in range(2):
         admitted = await admit_sandbox(owner=owner, bundle=bundle, binding=binding)
@@ -385,8 +456,10 @@ async def _granted_render_workers(admitted: Any, client: Any, cpu_ceiling: float
     return _render_workers_for(_video_sandbox_cpus(container_config, health, cpu_ceiling))
 
 
-async def _discard_video_session_sandbox(context: Any, sandbox_id: str) -> str:
-    """Destroy an authoring session container this caller owns."""
+async def _discard_video_session_sandbox(
+    context: Any, sandbox_id: str, slot: _VideoSessionSlot | None = None,
+) -> str:
+    """Destroy an authoring session container this caller owns, in its slot."""
 
     from packages.core.services.sandbox_session_service import (
         SandboxLifetime,
@@ -396,7 +469,7 @@ async def _discard_video_session_sandbox(context: Any, sandbox_id: str) -> str:
     if not sandbox_id:
         return "destroy_failed"
     owner, bundle, binding = _video_sandbox_identity(
-        context, lifetime=SandboxLifetime.SESSION, purpose="video-session",
+        context, lifetime=SandboxLifetime.SESSION, purpose="video-session", slot=slot,
     )
     return await discard_session_sandbox(owner=owner, bundle=bundle, binding=binding, sandbox_id=sandbox_id)
 
@@ -530,6 +603,7 @@ def _video_authoring_contract() -> dict[str, Any]:
             "forbidden_kinds": ["exists"],
             "example": _MINIMAL_MOTION_SPEC,
         },
+        "media_volume": _MEDIA_VOLUME_REQUIREMENT,
         "determinism": (
             "Use composition time only: no live clocks, unseeded randomness, infinite repeats, "
             "network requests, or forward-only event callbacks."
@@ -765,6 +839,24 @@ VIDEO_EDIT_SCHEMA = {
                         "Entity-relative editable video project directory, for example Videos/manor-launch/source."
                     ),
                 },
+                "copy_from": {
+                    "type": "string",
+                    "description": (
+                        "For start: an earlier video project directory (entity-relative) to start this "
+                        "project from. Its source and assets are copied into project_path first, so the "
+                        "earlier project stays as it was; renders and review frames are not copied. A "
+                        "project_path that already holds an index.html is opened as it is."
+                    ),
+                },
+                "compare_to": {
+                    "type": "string",
+                    "description": (
+                        "For a dense review: an earlier version's project directory (entity-relative). The "
+                        "review then also returns changes_from_previous: the seconds whose picture differs "
+                        "from that version's last dense review (marked on the sheets), the source files that "
+                        "differ and the audio tracks that were added, removed or changed."
+                    ),
+                },
                 "reference_paths": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -861,6 +953,16 @@ VIDEO_EDIT_SCHEMA = {
                     "type": "array",
                     "items": {"type": "number", "minimum": 0},
                     "description": "Optional review timestamps in seconds. Defaults to six frames across the video.",
+                },
+                "dense": {
+                    "type": "boolean",
+                    "description": (
+                        "For review: sample the whole video every 0.5 s (at most 160 frames, evenly spaced) "
+                        "instead of snapshot_times, and return the frames as time-labelled contact sheets "
+                        "(snapshots/manor-review/dense-01.jpg, dense-02.jpg, ...) with a motion report: the "
+                        "share of the video whose picture changes and every still stretch of 2 s or more. "
+                        "Use it to judge motion, still stretches and the frames around every cut."
+                    ),
                 },
                 "review_sha256": {
                     "type": "string",
@@ -1122,6 +1224,148 @@ def _project_duration_seconds(project_dir: Path) -> float:
     return min(max(duration, 0.25), 3600.0)
 
 
+DENSE_REVIEW_INTERVAL_SECONDS = 0.5
+DENSE_REVIEW_MAX_FRAMES = 160
+
+
+def _dense_snapshot_times(duration_seconds: float) -> list[float]:
+    """Every 0.5 s through the video, spaced wider for a long one so it stays at most 160 frames."""
+    duration = max(0.0, float(duration_seconds or 0.0))
+    if duration <= 0:
+        return [0.0]
+    interval = max(DENSE_REVIEW_INTERVAL_SECONDS, duration / DENSE_REVIEW_MAX_FRAMES)
+    count = min(DENSE_REVIEW_MAX_FRAMES, int(duration / interval) + 1)
+    return [round(index * interval, 2) for index in range(count) if index * interval <= duration - 0.05] or [0.0]
+
+
+# A dense review's sheets: tiles of this size, this many across and down, in snapshot-time order
+# (video_runtime.py DENSE_* draws them). A tile differs from the earlier version's tile at the same
+# time when this share of its pixels moved by more than this many grey levels.
+DENSE_SHEET_COLUMNS = 4
+DENSE_SHEET_ROWS = 5
+DENSE_TILE = (480, 270)
+COMPARE_SIZE = (192, 108)
+COMPARE_LEVEL = 12
+COMPARE_CHANGED_PERCENT = 3.0
+_AUDIO_TAG = re.compile(r"<audio\b[^>]*>", re.IGNORECASE)
+_TAG_ATTR = re.compile(r'([\w:-]+)\s*=\s*"([^"]*)"')
+
+
+def _dense_sheet_tiles(review_dir: Path, count: int) -> list[Any] | None:
+    """The ``count`` frames of a dense review, cropped from its sheets in time order; None when missing."""
+    from PIL import Image
+
+    per_sheet = DENSE_SHEET_COLUMNS * DENSE_SHEET_ROWS
+    width, height = DENSE_TILE
+    tiles = []
+    for first in range(0, count, per_sheet):
+        sheet_path = review_dir / f"dense-{first // per_sheet + 1:02d}.jpg"
+        if not sheet_path.is_file():
+            return None
+        with Image.open(sheet_path) as sheet:
+            sheet = sheet.convert("RGB")
+            for slot in range(min(per_sheet, count - first)):
+                x, y = (slot % DENSE_SHEET_COLUMNS) * width, (slot // DENSE_SHEET_COLUMNS) * height
+                tiles.append(sheet.crop((x, y, x + width, y + height)))
+    return tiles
+
+
+def _tile_differs(before: Any, after: Any) -> bool:
+    old = before.convert("L").resize(COMPARE_SIZE).tobytes()
+    new = after.convert("L").resize(COMPARE_SIZE).tobytes()
+    moved = sum(1 for x, y in zip(old, new) if abs(x - y) > COMPARE_LEVEL)
+    return 100 * moved / max(1, len(new)) >= COMPARE_CHANGED_PERCENT
+
+
+def _mark_changed_tiles(review_dir: Path, changed: list[int]) -> None:
+    """Outline every changed frame on this review's sheets, so whoever opens them sees it."""
+    from PIL import Image, ImageDraw
+
+    per_sheet = DENSE_SHEET_COLUMNS * DENSE_SHEET_ROWS
+    width, height = DENSE_TILE
+    by_sheet: dict[int, list[int]] = {}
+    for index in changed:
+        by_sheet.setdefault(index // per_sheet, []).append(index % per_sheet)
+    for sheet_index, slots in by_sheet.items():
+        path = review_dir / f"dense-{sheet_index + 1:02d}.jpg"
+        with Image.open(path) as opened:
+            sheet = opened.convert("RGB")
+        draw = ImageDraw.Draw(sheet)
+        for slot in slots:
+            x, y = (slot % DENSE_SHEET_COLUMNS) * width, (slot // DENSE_SHEET_COLUMNS) * height
+            draw.rectangle((x + 2, y + 2, x + width - 3, y + height - 3), outline="#ff3b30", width=5)
+        with _tracked_write(path):
+            sheet.save(path, quality=82)
+
+
+def _audio_tracks(project_dir: Path) -> dict[str, dict[str, str]]:
+    index = project_dir / "index.html"
+    if not index.is_file():
+        return {}
+    tracks: dict[str, dict[str, str]] = {}
+    for number, tag in enumerate(_AUDIO_TAG.findall(index.read_text(encoding="utf-8", errors="replace"))):
+        attrs = dict(_TAG_ATTR.findall(tag))
+        tracks[attrs.get("id") or f"audio-{number + 1}"] = {
+            key: value for key, value in attrs.items() if key == "src" or key.startswith("data-")
+        }
+    return tracks
+
+
+def _changes_from_previous(
+    *, project_dir: Path, previous_dir: Path, previous_rel: str, times: list[float],
+) -> dict[str, Any]:
+    """What a dense review of this project shows that differs from the earlier version's last one."""
+    current = {path.relative_to(project_dir).as_posix(): path for path in _project_source_files(project_dir)}
+    earlier = {path.relative_to(previous_dir).as_posix(): path for path in _project_source_files(previous_dir)}
+    source = {
+        "modified": sorted(
+            rel for rel in current.keys() & earlier.keys()
+            if not _same_file_bytes(current[rel], earlier[rel])
+        )[:40],
+        "added": sorted(current.keys() - earlier.keys())[:40],
+        "removed": sorted(earlier.keys() - current.keys())[:40],
+    }
+    now_tracks, then_tracks = _audio_tracks(project_dir), _audio_tracks(previous_dir)
+    audio = {
+        "changed": sorted(key for key in now_tracks.keys() & then_tracks.keys() if now_tracks[key] != then_tracks[key]),
+        "added": sorted(now_tracks.keys() - then_tracks.keys()),
+        "removed": sorted(then_tracks.keys() - now_tracks.keys()),
+    }
+    result: dict[str, Any] = {"compared_to": previous_rel, "source": source, "audio": audio}
+    if abs(_project_duration_seconds(previous_dir) - _project_duration_seconds(project_dir)) > 0.05:
+        result["picture"] = {"skipped": (
+            "the earlier version is a different length (its narration or timing changed), so its frames "
+            "cannot be matched by time"
+        )}
+        return result
+    review_rel = "snapshots/manor-review"
+    after = _dense_sheet_tiles(project_dir / review_rel, len(times))
+    before = _dense_sheet_tiles(previous_dir / review_rel, len(times))
+    if after is None or before is None:
+        result["picture"] = {"skipped": "the earlier version has no dense review sheets to compare with"}
+        return result
+    changed = [index for index, (old, new) in enumerate(zip(before, after)) if _tile_differs(old, new)]
+    spans: list[dict[str, float]] = []
+    for index in changed:
+        if spans and index - 1 in changed:
+            spans[-1]["to_seconds"] = times[index]
+        else:
+            spans.append({"from_seconds": times[index], "to_seconds": times[index]})
+    if changed:
+        _mark_changed_tiles(project_dir / review_rel, changed)
+    result["picture"] = {
+        "changed_spans": spans,
+        "changed_frames": len(changed),
+        "frames": len(times),
+        "rule": (
+            f"a frame changed when {COMPARE_CHANGED_PERCENT:g}% of it moved by more than {COMPARE_LEVEL} grey "
+            "levels from the earlier version's frame at the same second; changed frames are outlined in red "
+            "on the sheets"
+        ),
+    }
+    return result
+
+
 def _default_snapshot_times(duration_seconds: float) -> list[float]:
     duration = max(0.25, float(duration_seconds))
     return [round(duration * fraction, 3) for fraction in (0.06, 0.23, 0.41, 0.59, 0.77, 0.94)]
@@ -1343,8 +1587,91 @@ def _unregistered_sub_compositions(project_dir: Path) -> list[dict[str, Any]]:
     return unregistered
 
 
+_NUMBER = r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?"
+_DATA_VOLUME = re.compile(r"\bdata-volume\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s\"'>]+))", re.IGNORECASE)
+# A literal volume a script tweens or assigns: tl.to("#music", {volume: 1.76}),
+# gsap.set(el, {volume: "1.2"}) or audio.volume = 1.5. Relative ("+=0.2") and
+# computed values are not literals and are left to the browser.
+_SCRIPT_VOLUME = re.compile(
+    rf"(?:(?<![\w$])[\"']?volume[\"']?\s*:|\.volume\s*=(?!=))\s*([\"'`]?)({_NUMBER})\1(?![\w.$])",
+)
+_SCRIPT_BLOCK = re.compile(r"<script\b[^>]*>(.*?)</script\s*>", re.IGNORECASE | re.DOTALL)
+_MEDIA_VOLUME_REQUIREMENT = (
+    "Media volume (data-volume and any GSAP volume tween or .volume assignment) is a number "
+    "from 0 to 1: the browser rejects anything louder and the render fails. To make a track "
+    "louder, run normalize_audio_loudness on it instead of raising its volume above 1."
+)
+
+
+def _media_volume_violations(project_dir: Path) -> list[dict[str, Any]]:
+    """Media volumes the render's browser would reject.
+
+    HTMLMediaElement.volume accepts only 0..1. A composition with
+    data-volume="1.61" and a tween to volume 1.76 passed review, then every
+    render failed with IndexSizeError (Ad Video Studio, 2026-11-28).
+    """
+    root = project_dir.resolve()
+    violations: list[dict[str, Any]] = []
+
+    def report(rel: str, text: str, offset: int, written: str, pointer: str) -> None:
+        line = text.count("\n", 0, offset) + 1
+        violations.append({
+            "file": rel,
+            "rule": "media_volume_range",
+            "message": (
+                f"{rel}:{line}: {written} is outside 0-1; the browser rejects it and the render fails. "
+                "Keep media volume within 0-1 and make the track louder with normalize_audio_loudness."
+            ),
+            "expected": _MEDIA_VOLUME_REQUIREMENT,
+            "pointer": pointer or f"line {line}",
+        })
+
+    def out_of_range(value: str) -> bool:
+        try:
+            number = float(value)
+        except ValueError:
+            return False  # a template variable or computed value is not a literal
+        return not math.isfinite(number) or not 0 <= number <= 1
+
+    def scan_script(rel: str, text: str, start: int, end: int) -> None:
+        for match in _SCRIPT_VOLUME.finditer(text, start, end):
+            if out_of_range(match.group(2)):
+                report(rel, text, match.start(), match.group(0).strip(), "")
+
+    for path in sorted(root.rglob("*")):
+        rel_path = path.relative_to(root)
+        rel = rel_path.as_posix()
+        suffix = path.suffix.lower()
+        if (
+            not path.is_file()
+            or suffix not in {".html", ".js", ".mjs"}
+            or any(part in _HASH_EXCLUDED_DIRS for part in rel_path.parts)
+            or rel.startswith("assets/vendor/")
+        ):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if suffix != ".html":
+            scan_script(rel, text, 0, len(text))
+            continue
+        for match in _DATA_VOLUME.finditer(text):
+            value = next(group for group in match.groups() if group is not None)
+            if out_of_range(value.strip()):
+                tag_start = text.rfind("<", 0, match.start())
+                tag_end = text.find(">", match.end())
+                tag = text[tag_start:tag_end if tag_end >= 0 else len(text)]
+                ident = re.search(r"\bid\s*=\s*[\"']([^\"']+)[\"']", tag)
+                report(rel, text, match.start(), match.group(0), f"#{ident.group(1)}" if ident else "")
+        for block in _SCRIPT_BLOCK.finditer(text):
+            scan_script(rel, text, block.start(1), block.end(1))
+    return violations
+
+
 def _video_project_feedback(project_dir: Path) -> dict[str, Any]:
     violations = _project_contract_violations(project_dir)
+    violations.extend(_media_volume_violations(project_dir))
     violations.extend(
         {
             "file": item["file"],
@@ -1451,11 +1778,14 @@ async def _upload_sandbox_sources(
     await asyncio.gather(*(_upload(source) for source in source_files))
 
 
-async def _create_video_session_sandbox(project_dir: Path, context: Any) -> tuple[str, dict[str, Any]]:
-    """Admit the scope's long-lived, network-isolated video Sandbox and seed its source.
+async def _create_video_session_sandbox(
+    project_dir: Path, context: Any, slot: _VideoSessionSlot | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Admit the slot's long-lived, network-isolated video Sandbox and seed its source.
 
-    Admission goes through the sandbox session service as a SESSION: it
-    replaces (destroys) the container this scope registered before, waits for
+    ``slot`` defaults to the caller's (a new session); a recovery passes the
+    session's own. Admission goes through the sandbox session service as a
+    SESSION: it replaces (destroys) the container this slot registered before, waits for
     capacity the way the caller's runtime does (parks a durable run, waits in
     a task worker, allocates inline from a skill's tool loop) and records the
     container's runner and run like every other sandbox.
@@ -1468,20 +1798,23 @@ async def _create_video_session_sandbox(project_dir: Path, context: Any) -> tupl
 
     return await _retry_sandbox_restart(
         "Starting the Video Edit sandbox session",
-        lambda: _create_video_session_sandbox_once(project_dir, context),
+        lambda: _create_video_session_sandbox_once(project_dir, context, slot),
         lost_sandbox_is_transient=True,
         retry_in_process=_admission_retries_in_process(context),
     )
 
 
-async def _create_video_session_sandbox_once(project_dir: Path, context: Any) -> tuple[str, dict[str, Any]]:
+async def _create_video_session_sandbox_once(
+    project_dir: Path, context: Any, slot: _VideoSessionSlot | None = None,
+) -> tuple[str, dict[str, Any]]:
     source_files = _project_source_files(project_dir) if project_dir.is_dir() else []
     source_bytes = sum(path.stat().st_size for path in source_files)
     if source_bytes > _MAX_SANDBOX_PROJECT_BYTES:
         raise ValueError("Video source project exceeds the 1.5 GB sandbox limit")
 
+    slot = slot or _caller_video_slot(context)
     started_at = time.perf_counter()
-    admitted = await _admit_video_sandbox(context, session=True)
+    admitted = await _admit_video_sandbox(context, session=True, slot=slot)
     sandbox_id = admitted.sandbox_id
     created_at = time.perf_counter()
     client = None
@@ -1525,7 +1858,7 @@ async def _create_video_session_sandbox_once(project_dir: Path, context: Any) ->
         }
     except BaseException as exc:
         # Nothing references a session that never finished starting.
-        await _discard_video_session_sandbox(context, sandbox_id)
+        await _discard_video_session_sandbox(context, sandbox_id, slot)
         if isinstance(exc, (ValueError, VideoEditRuntimeUnavailable)) or not isinstance(exc, Exception):
             raise
         raise VideoEditRuntimeUnavailable(f"Video editing sandbox could not start: {exc}") from exc
@@ -1552,15 +1885,15 @@ async def _release_video_session_sandbox(state: dict[str, Any], context: Any) ->
     """Free the authoring sandbox; _ensure_video_session_sandbox recreates it.
 
     Discarded through the session service like every Video Edit container, so
-    the scope's registry no longer names it and the next session operation
-    rebuilds it from durable source.
+    the session slot's registry no longer names it and the next session
+    operation rebuilds it from durable source.
     """
 
     sandbox_id = str(state.get("sandbox_id") or "")
     if not sandbox_id:
         return
     try:
-        outcome = await _discard_video_session_sandbox(context, sandbox_id)
+        outcome = await _discard_video_session_sandbox(context, sandbox_id, _recorded_video_slot(state))
     except Exception:
         logger.info("video session sandbox %s release failed", sandbox_id, exc_info=True)
         return
@@ -1637,18 +1970,20 @@ async def _ensure_video_session_sandbox_once(
         finally:
             await client.close()
 
-    # The recorded container is gone or unusable. Only the owner's current
+    # The recorded container is gone or unusable. Only its slot's current
     # session may be rebuilt: an older record (replaced by a later start)
-    # would otherwise take the owner's one session container back.
-    current = await current_video_edit_session_id(str(state.get("owner_key") or ""))
+    # would otherwise take the slot's one session container back. The
+    # rebuild stays in the session's own slot, whoever touched it.
+    current = await current_video_edit_session_id(video_edit_session_slot(state))
     if current and current != str(state.get("session_id") or ""):
         raise ValueError(
             "This Video Edit session was replaced by a newer session of the same owner; "
             "continue in that session or call start again."
         )
     # Destroy what is left of it and start a replacement from the durable source.
-    await _discard_video_session_sandbox(context, sandbox_id)
-    replacement_id, metrics = await _create_video_session_sandbox(project_dir, context)
+    slot = _recorded_video_slot(state)
+    await _discard_video_session_sandbox(context, sandbox_id, slot)
+    replacement_id, metrics = await _create_video_session_sandbox(project_dir, context, slot)
     state["sandbox_id"] = replacement_id
     append_video_edit_session_event(
         state,
@@ -1809,6 +2144,7 @@ async def _run_video_sandbox(
     sandbox_id: str = "",
     upload_sources: bool = True,
     snapshot_times: list[float] | None = None,
+    dense: bool = False,
     output_rel: str = "renders/final.mp4",
     quality: str = "high",
     render_workers: int = 2,
@@ -1833,6 +2169,7 @@ async def _run_video_sandbox(
             sandbox_id=sandbox_id,
             upload_sources=upload_sources,
             snapshot_times=snapshot_times,
+            dense=dense,
             output_rel=output_rel,
             quality=quality,
             render_workers=render_workers,
@@ -1869,12 +2206,13 @@ async def _run_video_sandbox_once(
     sandbox_id: str = "",
     upload_sources: bool = True,
     snapshot_times: list[float] | None = None,
+    dense: bool = False,
     output_rel: str = "renders/final.mp4",
     quality: str = "high",
     render_workers: int = 2,
     all_sources: bool = False,
 ) -> tuple[int, dict[str, Any], dict[str, bytes], str]:
-    from packages.core.ai.runtime.bash_sandbox import runtime_await_sandbox_execution
+    from packages.core.ai.runtime.bash_sandbox import runtime_await_sandbox_execution, runtime_command_wait_budget
     from packages.core.services.runtime_activity import activity_event, activity_scope, record_activity
     from packages.core.services.sandbox_session_service import (
         discard_one_shot_sandbox,
@@ -1953,6 +2291,8 @@ async def _run_video_sandbox_once(
         if operation == "review":
             values = snapshot_times or []
             command.extend(["--snapshot-times", ",".join(f"{value:g}" for value in values)])
+            if dense:
+                command.append("--dense")
         else:
             command.extend(
                 [
@@ -1991,7 +2331,11 @@ async def _run_video_sandbox_once(
                     sandbox_id=active_sandbox_id,
                     execution_id=execution_id,
                     first=started_exec,
-                    budget_seconds=exec_timeout + float(queue.get("queue_timeout") or 0) + 30,
+                    # For as long as it renders, where the runner ends a
+                    # command only once it has gone quiet.
+                    budget_seconds=await runtime_command_wait_budget(
+                        active_sandbox_id, exec_timeout + float(queue.get("queue_timeout") or 0) + 30,
+                    ),
                     runtime_context=context,
                 )
             except BaseException:
@@ -2245,6 +2589,8 @@ async def _start_video_session(
     raw_reference_paths: list[Any],
     workspace_base_dir: str,
     legacy_external_authoring: bool,
+    copy_dir: Path | None = None,
+    copy_rel: str = "",
 ) -> str:
     reference_paths = await _preflight_reference_paths(
         entity_id=entity_id,
@@ -2259,6 +2605,11 @@ async def _start_video_session(
             "Video Edit sessions can only be started by a user or from a task run."
         )
     _tracked_mkdir(project_dir)
+    copied = (
+        _copy_video_project(copy_dir, project_dir)
+        if copy_dir is not None and not (project_dir / "index.html").is_file()
+        else 0
+    )
     staged = await _stage_references(
         entity_root=entity_root,
         project_dir=project_dir,
@@ -2275,6 +2626,7 @@ async def _start_video_session(
         workspace_id=context.workspace_id,
         project_path=project_rel,
         legacy_external_authoring=legacy_external_authoring,
+        work_key=_video_work_key(context),
     )
     append_video_edit_session_event(
         state,
@@ -2284,6 +2636,7 @@ async def _start_video_session(
             "project_path": project_rel,
             "staged_references": len(staged),
             "sandbox_metrics": metrics,
+            **({"copied_from": copy_rel, "copied_files": copied} if copied else {}),
         },
     )
     if staged:
@@ -2312,15 +2665,36 @@ async def _start_video_session(
     )
 
 
-async def _retire_previous_video_session(context: Any, *, entity_id: str, entity_root: Path) -> None:
-    """``start`` replaces the owner's current session, wherever it was started.
+def _copy_video_project(source_dir: Path, project_dir: Path) -> int:
+    """Copy an earlier project's source and assets into a new one; renders and review frames stay behind."""
+    if project_dir.exists() and any(project_dir.iterdir()):
+        raise FileExistsError("Video copy target must be empty")
+    copied = 0
+    for path in sorted(source_dir.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel = path.relative_to(source_dir)
+        if any(part in _HASH_EXCLUDED_DIRS for part in rel.parts):
+            continue
+        target = project_dir / rel
+        _tracked_mkdir(target.parent)
+        with _tracked_write(target):
+            shutil.copy2(path, target)
+        copied += 1
+    return copied
 
+
+async def _retire_previous_video_session(context: Any, *, entity_id: str, entity_root: Path) -> None:
+    """``start`` replaces the current session of the caller's slot.
+
+    A user's chat start replaces their chat session from any conversation; a
+    workflow run's or task's start replaces only that run's own session.
     Its editable source is synchronized first (best effort: ``write_files``
     already wrote every file to Manor), then its container is destroyed and
     the record dropped, so a restart never leaves the old container running.
     """
 
-    previous = await load_owner_video_edit_session(_video_owner_key(context))
+    previous = await load_current_video_edit_session(_video_slot_key(context))
     if previous is None:
         return
     try:
@@ -2341,7 +2715,7 @@ async def _retire_previous_video_session(context: Any, *, entity_id: str, entity
             )
     except Exception:  # noqa: BLE001 - the container may already be gone
         pass
-    await _discard_video_session_sandbox(context, sandbox_id)
+    await _discard_video_session_sandbox(context, sandbox_id, _recorded_video_slot(previous))
     await close_video_edit_session(previous)
 
 
@@ -2354,7 +2728,7 @@ async def _resolve_owned_video_session(
 ) -> dict[str, Any]:
     state = await load_video_edit_session(session_id)
     if state is None and not session_id:
-        state = await load_owner_video_edit_session(_video_owner_key(context))
+        state = await load_current_video_edit_session(_video_slot_key(context))
     if state is None:
         raise ValueError("Video Edit session not found or expired; call start again")
     assert_video_edit_session_owner(
@@ -3081,6 +3455,9 @@ async def _review_project(
     context: Any,
     snapshot_times: list[Any] | None,
     session_state: dict[str, Any] | None = None,
+    dense: bool = False,
+    compare_dir: Path | None = None,
+    compare_rel: str = "",
 ) -> str:
     upload_sources = True
     if session_state is not None:
@@ -3108,7 +3485,9 @@ async def _review_project(
             session_state=session_state,
         )
 
-    if snapshot_times:
+    if dense:
+        times = _dense_snapshot_times(_project_duration_seconds(project_dir))
+    elif snapshot_times:
         times = sorted({round(float(value), 3) for value in snapshot_times if float(value) >= 0})[:12]
     else:
         times = _default_snapshot_times(_project_duration_seconds(project_dir))
@@ -3124,6 +3503,7 @@ async def _review_project(
             sandbox_id=(str(session_state.get("sandbox_id") or "") if session_state is not None else ""),
             upload_sources=upload_sources,
             snapshot_times=times,
+            dense=dense,
         )
     except VideoEditRuntimeUnavailable as exc:
         return _runtime_unavailable_error(exc)
@@ -3213,6 +3593,13 @@ async def _review_project(
         _tracked_mkdir(target.parent)
         with _tracked_write(target, sha256=hashlib.sha256(content).hexdigest()):
             target.write_bytes(content)
+    changes = (
+        _changes_from_previous(
+            project_dir=project_dir, previous_dir=compare_dir, previous_rel=compare_rel, times=times,
+        )
+        if dense and compare_dir is not None
+        else None
+    )
     review_files = sorted(
         [
             path
@@ -3288,6 +3675,8 @@ async def _review_project(
             "review_sha256": source_hash,
             "quality_gate": "passed",
             "snapshot_times": times,
+            **({"motion": payload["motion"]} if isinstance(payload.get("motion"), dict) else {}),
+            **({"changes_from_previous": changes} if changes is not None else {}),
             "review_artifacts": artifacts,
             "files": [artifact["file"] for artifact in artifacts if artifact.get("file")],
             "approval_required": True,
@@ -3651,6 +4040,16 @@ async def _video_edit_handler(
                     workspace_base_dir,
                 )
 
+        def _earlier_project(argument: str) -> tuple[str, Path | None]:
+            raw = str(kwargs.get(argument) or "").strip()
+            if not raw:
+                return "", None
+            rel = _normalize_entity_relative_path(raw, entity_id=entity_id)
+            if workspace_base_dir:
+                rel = scope_workspace_artifact_path(rel, workspace_base_dir)
+            directory = _resolve_inside(entity_root, rel)
+            return rel, directory if (directory / "index.html").is_file() else None
+
         if operation in {"start", "prepare"}:
             if not project_rel:
                 return _json_error(
@@ -3658,6 +4057,13 @@ async def _video_edit_handler(
                     code="project_path_required",
                 )
             project_dir = _resolve_inside(entity_root, project_rel)
+            copy_rel, copy_dir = _earlier_project("copy_from")
+            if copy_rel and (copy_dir is None or copy_dir.resolve() == project_dir.resolve()):
+                return _json_error(
+                    "copy_from must be another video project directory with an index.html",
+                    code="copy_from_not_a_project",
+                    copy_from=copy_rel,
+                )
             return await _start_video_session(
                 entity_id=entity_id,
                 entity_root=entity_root,
@@ -3667,6 +4073,8 @@ async def _video_edit_handler(
                 raw_reference_paths=list(kwargs.get("reference_paths") or []),
                 workspace_base_dir=workspace_base_dir,
                 legacy_external_authoring=operation == "prepare",
+                copy_dir=copy_dir,
+                copy_rel=copy_rel,
             )
 
         session_id = str(kwargs.get("session_id") or "").strip()
@@ -3714,6 +4122,7 @@ async def _video_edit_handler(
                 workspace_id=context.workspace_id,
                 project_path=project_rel,
                 legacy_external_authoring=True,
+                work_key=_video_work_key(context),
             )
             append_video_edit_session_event(
                 session_state,
@@ -3898,7 +4307,9 @@ async def _video_edit_handler(
                 context=context,
             )
             with _tracked_write(_session_sandbox_target(session_state)):
-                closed = await _discard_video_session_sandbox(context, str(session_state["sandbox_id"]))
+                closed = await _discard_video_session_sandbox(
+                    context, str(session_state["sandbox_id"]), _recorded_video_slot(session_state),
+                )
             if closed != "destroyed":
                 return _json_error(
                     "The Video Edit session was synchronized, but its Sandbox could not be "
@@ -3916,6 +4327,13 @@ async def _video_edit_handler(
                 }
             )
         if operation == "review":
+            compare_rel, compare_dir = _earlier_project("compare_to")
+            if compare_rel and (compare_dir is None or compare_dir.resolve() == project_dir.resolve()):
+                return _json_error(
+                    "compare_to must be another video project directory with an index.html",
+                    code="compare_to_not_a_project",
+                    compare_to=compare_rel,
+                )
             return await _review_project(
                 project_dir=project_dir,
                 project_rel=project_rel,
@@ -3924,6 +4342,9 @@ async def _video_edit_handler(
                 context=context,
                 snapshot_times=list(kwargs.get("snapshot_times") or []),
                 session_state=session_state,
+                dense=kwargs.get("dense") is True,
+                compare_dir=compare_dir,
+                compare_rel=compare_rel,
             )
         return await _render_project(
             project_dir=project_dir,

@@ -12,22 +12,31 @@ from packages.core.models.user import User
 
 
 _DOCUMENT_COMMENT_RESOURCE_TYPES = ("document", "documents")
+# Canonical name -> every spelling an older writer may have stored. Spellings
+# matter for authorization: the router checks a parent by its canonical name,
+# so "Tasks" must not read as an unknown, unchecked type.
+_COMMENT_RESOURCE_ALIASES = {
+    "document": _DOCUMENT_COMMENT_RESOURCE_TYPES,
+    "task": ("task", "tasks"),
+    "workspace": ("workspace", "workspaces"),
+}
 
 
 def normalize_comment_resource_type(resource_type: str) -> str:
     """Return the canonical stored name for known comment resource aliases."""
     normalized = resource_type.strip()
-    if normalized.lower() in _DOCUMENT_COMMENT_RESOURCE_TYPES:
-        return "document"
+    lowered = normalized.lower()
+    for canonical, aliases in _COMMENT_RESOURCE_ALIASES.items():
+        if lowered in aliases:
+            return canonical
     return normalized
 
 
 def _comment_resource_type_clause(resource_type: str):
     normalized = normalize_comment_resource_type(resource_type)
-    if normalized == "document":
-        return func.lower(func.trim(Comment.resource_type)).in_(
-            _DOCUMENT_COMMENT_RESOURCE_TYPES
-        )
+    aliases = _COMMENT_RESOURCE_ALIASES.get(normalized)
+    if aliases:
+        return func.lower(func.trim(Comment.resource_type)).in_(aliases)
     return Comment.resource_type == normalized
 
 

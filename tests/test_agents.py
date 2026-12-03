@@ -216,6 +216,7 @@ async def test_workspace_agent_mappings_include_public_template_identity(
         "name": "Alex",
         "avatar_url": "https://example.test/alex.png",
         "avatar_seed": template.id,
+        "model": None,
     }
 
 
@@ -1110,3 +1111,37 @@ async def test_worker_lease_includes_agent_runtime_context(client: AsyncClient, 
     assert dto.agent["service_key"] == service_key
     assert dto.agent["custom_prompt"] == "Follow this workspace's leasing SOP."
     assert any(tool_info["name"] == "runtime_test_workspace_search" for tool_info in dto.bindings["tools"])
+
+
+@pytest.mark.asyncio
+async def test_agent_model_must_be_one_the_team_can_run(client: AsyncClient, db_session):
+    from packages.core.constants.models import CATALOG
+
+    headers = await _auth(client, "agentmodeluser")
+    offered = CATALOG["primary"][0]["id"]
+    rejected = await client.post("/api/v1/agents", headers=headers, json={
+        "name": "Game Bot", "config": {"model_mode": "fixed", "model": "vendor/not-a-model"},
+    })
+    assert rejected.status_code == 422
+    assert "vendor/not-a-model" in rejected.json()["detail"]
+
+    created = await client.post("/api/v1/agents", headers=headers, json={
+        "name": "Game Bot", "config": {"model_mode": "fixed", "model": offered},
+    })
+    assert created.status_code == 201
+    agent_id = created.json()["id"]
+    assert created.json()["config"]["model"] == offered
+
+    # A model saved earlier and since retired never blocks editing anything else.
+    agent = await db_session.get(Agent, agent_id)
+    agent.config = {"model_mode": "fixed", "model": "vendor/retired-model"}
+    await db_session.commit()
+    kept = await client.put(f"/api/v1/agents/{agent_id}", headers=headers, json={
+        "name": "Game Bot 2", "config": {"model_mode": "fixed", "model": "vendor/retired-model", "temperature": 0.4},
+    })
+    assert kept.status_code == 200
+    assert kept.json()["config"]["model"] == "vendor/retired-model"
+    moved = await client.put(f"/api/v1/agents/{agent_id}", headers=headers, json={
+        "config": {"model_mode": "fixed", "model": "vendor/other-unknown"},
+    })
+    assert moved.status_code == 422

@@ -14,28 +14,28 @@ These start on a plain `docker compose up`:
 
 | Service | Role |
 | --- | --- |
-| `web` | Nginx-served React frontend. Listens on `18080` and proxies `/api` to the API container. |
-| `api` | FastAPI application. |
-| `worker` | Celery control-plane worker **with beat**: schedules jobs, dispatches leases, runs ops monitoring. Consumes the default `celery` queue. |
-| `worker-work` | Celery work-queue worker: runs long agent plan steps on the `work` queue so long steps cannot stall scheduling. |
+| `manor-web` | React frontend served by Nginx on port `18080`; proxies API requests. |
+| `manor-api`, `manor-chat` | Application API and chat API. |
+| `manor-migration` | One-shot database bootstrap and migrations; exits with code 0 on success. |
+| `manor-beat` | Enqueues periodic jobs. |
+| `manor-worker`, `manor-worker-room` | Consume interactive and recovery work, and room agent runs, respectively. |
+| `manor-worker-control`, `manor-worker-heavy` | Consume control-plane tasks and long-running work, respectively. |
 | `postgres` | PostgreSQL 16 with pgvector (`pgvector/pgvector:pg16`). |
 | `redis` | Cache, Celery broker, rate-limit backend, and JuiceFS metadata. |
 | `minio` | S3-compatible object storage. |
-| `juicefs-init` | One-shot: formats and mounts entity filesystem storage, then exits. |
+| `juicefs-init` | Initializes entity filesystem storage on first boot; runtime services mount it. |
 | `ollama` + `ollama-init` | Local embedding runtime. `ollama-init` preloads `mxbai-embed-large` on first boot so document RAG works out of the box; without the model, embedding calls fail and search degrades to text-only. |
-| `sandbox` | Isolated code-execution service managing per-run Docker containers. |
+| `manor-sandbox` | Isolated code-execution service managing per-run Docker containers. |
 | `sandbox-skill-image` | Builds the base image used by sandbox child containers, so `docker compose up --build -d` needs no separate prebuild step. |
 | `vault` | Local secret-encryption helper (Vault transit) for development-style deployments. |
 
-### The two-worker split
+### Worker roles {#the-two-worker-split}
 
-`worker` and `worker-work` share one image and configuration; only the queue
-and concurrency differ. The control-plane worker (`-Q celery`, concurrency
-`WORKER_CONTROL_CONCURRENCY`, default 2) runs beat, lease dispatch, and
-monitoring. The work worker (`-Q work`, concurrency `WORKER_WORK_CONCURRENCY`,
-default 4) runs user-facing plan steps and has no beat and no Docker-socket
-access. They must be deployed together: beat only *enqueues* work; nothing
-consumes the `work` queue until `worker-work` is up.
+The workers share the API image, but each listens to different queues.
+If jobs fire but never start, use `docker compose ps --all` to check the
+consumer: `manor-worker-control` for `celery`, `manor-worker-heavy` for
+`heavy` and `work`, `manor-worker-room` for `room-agents`, and `manor-worker`
+for `interactive` and `recovery-v2`. `manor-beat` schedules work; it does not execute it.
 
 ### Redis database allocation
 
@@ -70,8 +70,8 @@ docker compose --profile nango up -d
 ```bash
 docker compose up --build -d
 docker compose ps
-docker compose logs api --tail=100
-docker compose logs worker --tail=100
+docker compose logs --tail=100 manor-api
+docker compose logs --tail=100 manor-worker
 docker compose down
 ```
 
@@ -93,23 +93,23 @@ do not include a CIDR suffix.
 ## Rebuilding One Service
 
 ```bash
-docker compose build api
-docker compose up -d api worker worker-work
+docker compose build manor-api
+docker compose up -d
 ```
 
-The `api`, `worker`, and `worker-work` services share the `manor-api` image —
-rebuild once, restart all three.
+The API, migration service, chat API, workers and scheduler share the
+`manor-api` image. Apply the rebuilt image to the stack, not just the API.
 
 ## Health Checks
 
-Use `docker compose ps` first; every long-running service defines a
-healthcheck, and dependent services wait for `service_healthy`. If a service
-is unhealthy, inspect logs and its dependencies:
+Use `docker compose ps --all` to see running and one-shot services. Not
+every service defines a health check. Inspect logs when a service reports
+unhealthy or an initialization job exits with a nonzero code:
 
 ```bash
 docker compose logs postgres --tail=100
 docker compose logs redis --tail=100
-docker compose logs api --tail=200
+docker compose logs --tail=200 manor-migration manor-api
 ```
 
 The API also exposes `GET /health`, `GET /health/ready`, and

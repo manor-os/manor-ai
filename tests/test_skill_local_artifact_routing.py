@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 
 from packages.core.ai.runtime.artifacts import runtime_artifact_tracking_scope
-from packages.core.ai.runtime.skill_routing import should_route_external_action_to_integration
 from packages.core.ai.runtime.skills import (
     runtime_external_action_skill_skip_result,
     runtime_invoke_skill_action,
@@ -19,46 +18,6 @@ from packages.core.ai.runtime.skills import (
 
 SKILL_ID = "01M36ABH8VXTSN9Q5CB6G59RHJ"
 ARTIFACT = "Workspaces/IG Repurposing Pipeline/Instagram/p1-hook.mp4"
-
-
-@pytest.mark.parametrize(
-    "operation",
-    [
-        "Merge the existing Instagram Reel clips and save a local MP4. Do not publish or upload to Instagram.",
-        "Read the existing Instagram clips, edit them into a video, and save the MP4 in Knowledge.",
-        "Create a TikTok video from these clips and save it in this workspace. Never publish it.",
-        "剪辑合成这三个抖音素材，保存为本地视频文件，不要发布或上传到抖音。",
-        "将 Instagram 的三段素材合成为视频并保存到当前工作区，不要发布到 Instagram。",
-    ],
-)
-@pytest.mark.parametrize("skill", ["video-edit", "video_edit"])
-def test_local_video_production_does_not_require_platform_route(operation, skill):
-    assert not should_route_external_action_to_integration(
-        active_user_message=operation,
-        operation_text=operation,
-        skill=skill,
-        manual_skill_selected=False,
-    )
-
-
-@pytest.mark.parametrize(
-    "operation",
-    [
-        "Create a video and upload it to Instagram",
-        "Merge these clips and publish the final video to TikTok",
-        "Read the latest posts from Instagram",
-        "Fetch recent posts from Instagram",
-        "剪辑合成这个视频，然后发布到抖音",
-        "读取抖音最新发布的视频",
-    ],
-)
-def test_platform_actions_still_require_platform_route(operation):
-    assert should_route_external_action_to_integration(
-        active_user_message=operation,
-        operation_text=operation,
-        skill="video-edit",
-        manual_skill_selected=False,
-    )
 
 
 def test_request_wording_does_not_preempt_selected_skill():

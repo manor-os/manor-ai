@@ -26,6 +26,7 @@ platform defaults from the environment; no scenario owns a code path here.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from dataclasses import dataclass
@@ -43,6 +44,12 @@ TRANSIENT_RETRY_CODE = "workflow_step_transient_retry"
 STEP_EFFECT_JOURNAL_TRIGGER_FIELD = "_step_effect_journal"
 # Nodes that run a Runtime agent loop: their tools report effect intents.
 EFFECT_JOURNALED_STEP_TYPES = frozenset({"agent", "llm", "classifier"})
+# The effect-intent journal write is a short control update that gates tool
+# I/O. Bound its lock wait, its statement and the whole write (session
+# checkout included) so contention fails the tool call instead of the run.
+JOURNAL_LOCK_TIMEOUT_MS = 3_000
+JOURNAL_STATEMENT_TIMEOUT_MS = 10_000
+JOURNAL_DEADLINE_SECONDS = 15.0
 
 DEFAULT_MAX_RETRIES = 3
 DEFAULT_WINDOW_SECONDS = 15 * 60
@@ -351,6 +358,10 @@ def interrupted_step_proved_effect_free(run: Any, step_id: str) -> bool:
     )
 
 
+class StepEffectJournalUnavailable(RuntimeError):
+    """The attempt's effect intent could not be recorded; its tool must not run."""
+
+
 class StepEffectIntentWatcher:
     """Pre-I/O watcher for one step attempt.
 
@@ -382,7 +393,18 @@ class StepEffectIntentWatcher:
         self.effect_intents += 1
 
     async def _journal(self, tool_name: str) -> None:
-        from sqlalchemy import Text, func, literal, update
+        # 2026-11-12: this update waited three hours on a run row lock held
+        # by the runner that was waiting on this very tool. It is a control
+        # write: fail fast, and the tool does not run.
+        try:
+            await asyncio.wait_for(self._write_journal(tool_name), timeout=JOURNAL_DEADLINE_SECONDS)
+        except asyncio.TimeoutError as exc:
+            raise StepEffectJournalUnavailable(
+                f"step {self.step_id} effect intent was not recorded within {JOURNAL_DEADLINE_SECONDS:.0f}s"
+            ) from exc
+
+    async def _write_journal(self, tool_name: str) -> None:
+        from sqlalchemy import Text, func, literal, text, update
         from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 
         from packages.core.models.workflow import WorkflowRun
@@ -393,7 +415,9 @@ class StepEffectIntentWatcher:
             "tool": str(tool_name or "")[:120],
         }
         async with self.session_factory() as session:
-            await session.execute(
+            await session.execute(text(f"SET LOCAL lock_timeout = {JOURNAL_LOCK_TIMEOUT_MS}"))
+            await session.execute(text(f"SET LOCAL statement_timeout = {JOURNAL_STATEMENT_TIMEOUT_MS}"))
+            written = await session.execute(
                 update(WorkflowRun)
                 .where(
                     WorkflowRun.id == self.run_id,
@@ -409,6 +433,13 @@ class StepEffectIntentWatcher:
                 ))
                 .execution_options(synchronize_session=False)
             )
+            if written.rowcount != 1:
+                # Another attempt re-armed the journal (or the run is gone):
+                # this attempt no longer owns it, so its effect cannot be recorded.
+                await session.rollback()
+                raise StepEffectJournalUnavailable(
+                    f"step {self.step_id} attempt {self.trace_sequence} no longer owns its effect journal"
+                )
             await session.commit()
 
 
@@ -416,6 +447,7 @@ __all__ = [
     "EFFECT_JOURNALED_STEP_TYPES",
     "STEP_EFFECT_JOURNAL_TRIGGER_FIELD",
     "StepEffectIntentWatcher",
+    "StepEffectJournalUnavailable",
     "StepTransientRetryPolicy",
     "TRANSIENT_RETRY_CODE",
     "TRANSIENT_RETRY_CONFIG_KEY",

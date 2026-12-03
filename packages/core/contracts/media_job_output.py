@@ -85,8 +85,11 @@ def public_media_job_params(params: dict[str, Any] | None) -> dict[str, Any]:
     return {
         key: value
         for key, value in (params or {}).items()
-        # The billing pin names the paying company; it is internal.
-        if key not in {MEDIA_JOB_OUTPUT_CONTRACT_KEY, "xai_credential_binding", "payer_entity_id"}
+        # The billing pin names the paying company and the usage scope who is billed; both are internal.
+        if key not in {
+            MEDIA_JOB_OUTPUT_CONTRACT_KEY, "xai_credential_binding", "platform_model_relay",
+            "payer_entity_id", "usage_scope",
+        }
     }
 
 

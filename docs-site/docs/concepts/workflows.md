@@ -112,6 +112,23 @@ A follow-up `workflow_action_grant` node can convert an approved wait into a
 durable, time-boxed grant, so repeated runs of the same workflow don't
 re-prompt for an action that was already approved at that scope.
 
+A plan approval can cover later work with `grant_type: "planned_action_v1"`:
+one grant per approved item names the exact tool calls (tool, connected
+account, fixed arguments, how many times) and the publishing window. A later
+run takes the item's grant with `operation: "attach"`, and only those calls,
+inside that window, after the item passed its declared quality check on the
+same content, run without another card; a deny rule still blocks them, and
+anything else asks as usual. TikTok posts always keep their own review. The
+consent can be the approved wait, a message the run owner wrote in the
+Workspace chat (`consent_message_id`: at most 3 items within 7 days, once), or
+a standing consent the owner gave (`grant_type: "planned_action_standing_v1"`,
+90 days; `operation: "find_standing"` reads it).
+
+In Chat, a complete short reply ("yes", "可以", "不要") to the one open
+Workflow approval card resolves it as if its button were pressed. A question
+or an instruction goes to the agent instead, as does any reply while more than
+one card is open.
+
 Native `tool` and `connector` actions, and tool calls made by an `agent` node
 or nested Skill, obey the current [approval policy](hitl-governance.md).
 A `runtime_approval_required` result parks the run at its exact saved run,

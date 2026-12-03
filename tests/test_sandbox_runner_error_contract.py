@@ -72,6 +72,7 @@ _ROUTE_BODIES: dict[tuple[str, str], dict | None] = {
     ("POST", "/api/v1/sandbox/{sandbox_id}/exec/start"): {"command": "echo hi"},
     ("GET", "/api/v1/sandbox/{sandbox_id}/executions/{execution_id}"): None,
     ("POST", "/api/v1/sandbox/{sandbox_id}/executions/{execution_id}/cancel"): None,
+    ("POST", "/api/v1/sandbox/{sandbox_id}/executions/{execution_id}/extend"): {"timeout": 60},
     ("POST", "/api/v1/sandbox/{sandbox_id}/executions/{execution_id}/responses"): {
         "event_id": "ev-1",
         "payload": {},
@@ -165,8 +166,26 @@ def service(monkeypatch):
     return main
 
 
+# The build and server routes do not go through the sandbox runner: their own
+# refusals (sandbox/builder.py BuildError, sandbox/servers.py ServerError) are
+# covered in tests/test_sandbox_builder.py and tests/test_sandbox_servers.py.
+_BUILD_ROUTES = {
+    ("PUT", "/api/v1/builds/{build_id}/source"),
+    ("POST", "/api/v1/builds/{build_id}"),
+    ("GET", "/api/v1/builds/{build_id}"),
+    ("POST", "/api/v1/servers/{server_id}"),
+    ("POST", "/api/v1/servers/runs/{run_id}"),
+    ("GET", "/api/v1/servers/{server_id}"),
+    ("DELETE", "/api/v1/servers/{server_id}"),
+    ("GET", "/api/v1/servers/{server_id}/logs"),
+    ("POST", "/api/v1/servers/usage/collect"),
+    *{(method, "/api/v1/servers/{server_id}/http/{path:path}")
+      for method in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")},
+}
+
+
 def test_route_body_table_covers_every_api_route(service):
-    assert _api_routes(service.app) == set(_ROUTE_BODIES), describe_app_routes(service.app)
+    assert _api_routes(service.app) - _BUILD_ROUTES == set(_ROUTE_BODIES), describe_app_routes(service.app)
 
 
 @pytest.mark.parametrize(
@@ -272,6 +291,136 @@ def test_synchronous_exec_timeout_is_504_with_partial_output_and_kills_the_proce
     assert "python" not in body["detail"] and "launcher" not in body["detail"]
     assert docker.signals == ["kill -TERM -321"], "the timed-out process group is killed"
     assert sandbox.status.value == "ready"
+
+
+def test_a_started_command_runs_for_as_long_as_its_timeout_is_renewed(live_client, docker):
+    """A command its caller keeps vouching for has no total time limit: each
+    renewal gives it that long from then on, capped at the sandbox's own
+    exec_timeout. Left unrenewed, it ends at its timeout like any command."""
+    client, runner, sandbox = live_client
+    sandbox.config.exec_timeout = 1
+    docker.block = True
+    extend = "/api/v1/sandbox/sbx-1/executions/long/extend"
+    # Nothing with this id is running yet.
+    assert client.post(extend, json={"timeout": 60}).json()["code"] == "execution_not_found"
+
+    started = client.post(
+        "/api/v1/sandbox/sbx-1/exec/start", json={"command": "python long.py", "timeout": 1, "execution_id": "long"},
+    )
+    assert started.status_code == 200, started.text
+    assert docker.launcher_started.wait(2)
+    began = time.monotonic()
+    for _ in range(3):
+        time.sleep(0.5)
+        renewed = client.post(extend, json={"timeout": 3600})
+        assert renewed.status_code == 200, renewed.text
+        # More than the sandbox allows one stretch to be: it gets that much.
+        assert 0.9 < renewed.json()["timeout_seconds"] <= 1.0
+    # Past its first timeout and still running, and the sandbox is not taken for stuck.
+    assert time.monotonic() - began > 1.2
+    status = client.get("/api/v1/sandbox/sbx-1/executions/long").json()
+    assert status["status"] == "running" and sandbox.busy_deadline > time.time()
+
+    # No longer renewed: it ends at its timeout and its process group is killed.
+    deadline = time.monotonic() + 5
+    while status["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        status = client.get("/api/v1/sandbox/sbx-1/executions/long").json()
+    assert status["status"] != "running" and "timed out" in (status.get("error") or ""), status
+    assert docker.signals == ["kill -TERM -321"]
+    assert client.post(extend, json={"timeout": 60}).status_code == 404
+
+
+def test_the_docker_call_of_a_started_command_follows_a_deadline_that_moves():
+    """The real call (the fake above stands in for it): output is kept across
+    renewals, and a deadline nobody moves ends the command with what it printed."""
+    script = "import time; print('a', flush=True); time.sleep(0.8); print('b')"
+    ends = [time.monotonic() + 0.4]
+    threading.Timer(0.2, lambda: ends.__setitem__(0, time.monotonic() + 5)).start()
+    done = docker_backend._run_docker([sys.executable, "-c", script], deadline=lambda: ends[0])
+    assert (done.returncode, done.stdout) == (0, b"a\nb\n")
+
+    ends[0] = time.monotonic() + 0.4
+    with pytest.raises(DockerCommandTimeout) as stopped:
+        docker_backend._run_docker([sys.executable, "-c", script], deadline=lambda: ends[0])
+    assert stopped.value.stdout == b"a\n" and 0.3 < stopped.value.timeout < 0.8
+
+
+def test_the_docker_call_keeps_a_command_going_while_it_shows_activity():
+    """A started command's timeout counts from its last sign of work. Output is
+    one; the launcher's alive line is the other, and is not part of the output."""
+    marker = docker_backend.EXEC_ALIVE_MARKER
+    # Prints nothing for 1.2 s but reports work every 0.2 s, the marker cut in two by the pipe.
+    script = (
+        "import os, sys, time\n"
+        f"m = {marker!r}\n"
+        "sys.stderr.write('warn: start'); sys.stderr.flush()\n"
+        "for _ in range(6):\n"
+        "    time.sleep(0.2); os.write(2, m[:7]); time.sleep(0.01); os.write(2, m[7:])\n"
+        "sys.stderr.write(' end\\n'); print('done')\n"
+    )
+    ends, seen = [time.monotonic() + 0.5], []
+
+    def active():
+        seen.append(time.monotonic())
+        ends[0] = time.monotonic() + 0.5
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(docker_backend, "_ACTIVITY_NOTE_SECONDS", 0.05)
+        done = docker_backend._run_docker([sys.executable, "-c", script], deadline=lambda: ends[0], on_activity=active)
+        assert (done.returncode, done.stdout, done.stderr) == (0, b"done\n", b"warn: start end\n")
+        assert len(seen) >= 4
+
+        # Hours of output do not pile up in the runner: the end of each stream is kept.
+        patch.setattr(docker_backend, "_STARTED_OUTPUT_KEPT_BYTES", 1000)
+        loud = "import sys\nfor i in range(400): print('line %04d' % i)\nprint('last', file=sys.stderr)\n"
+        ends[0] = time.monotonic() + 30
+        done = docker_backend._run_docker([sys.executable, "-c", loud], deadline=lambda: ends[0])
+        assert len(done.stdout) == 1000 and done.stdout.endswith(b"line 0399\n") and done.stderr == b"last\n"
+
+        # The same command with nobody counting its activity: ended at its timeout.
+        ends[0] = time.monotonic() + 0.5
+        with pytest.raises(DockerCommandTimeout) as stopped:
+            docker_backend._run_docker([sys.executable, "-c", script], deadline=lambda: ends[0])
+        assert stopped.value.stderr.startswith(b"warn: start") and marker not in stopped.value.stderr
+
+
+def test_a_started_command_is_not_ended_while_it_works_only_once_it_goes_quiet(live_client, docker):
+    """Owner 11-27: nothing running in a sandbox is to be cut off by the clock. A
+    started command's timeout is how long it may show no sign of work."""
+    client, runner, sandbox = live_client
+    docker.block = True
+    started = client.post(
+        "/api/v1/sandbox/sbx-1/exec/start", json={"command": "make all", "timeout": 1, "execution_id": "build"},
+    )
+    assert started.status_code == 200, started.text
+    assert docker.launcher_started.wait(2)
+    # The launcher is told what counts as a sign of work, and looks often enough for a 1 s timeout.
+    launcher = next(call for call in docker.calls if "start_new_session=True" in " ".join(call))
+    assert launcher[-1] == "0.5:0.01:4096"
+    began = time.monotonic()
+    while time.monotonic() - began < 2.2:
+        time.sleep(0.2)
+        docker.on_activity()
+    # More than twice its timeout, still running, and the sandbox is not taken for stuck.
+    status = client.get("/api/v1/sandbox/sbx-1/executions/build").json()
+    assert status["status"] == "running" and sandbox.busy_deadline > time.time()
+
+    # Quiet from here: ended one timeout later, saying why, its process group killed.
+    deadline = time.monotonic() + 5
+    while status["status"] == "running" and time.monotonic() < deadline:
+        time.sleep(0.05)
+        status = client.get("/api/v1/sandbox/sbx-1/executions/build").json()
+    assert status["status"] == "failed" and "timed out after 1s without any activity" in status["error"], status
+    assert docker.signals == ["kill -TERM -321"]
+
+
+def test_a_synchronous_command_is_not_asked_to_report_activity(live_client, docker):
+    """Its caller holds a request open for it and stops waiting at the timeout it gave."""
+    client, _runner, _sandbox = live_client
+    assert client.post("/api/v1/sandbox/sbx-1/exec", json={"command": "echo hi", "timeout": 5}).status_code == 200
+    launcher = next(call for call in docker.calls if "start_new_session=True" in " ".join(call))
+    assert launcher[-1] == "" and docker.on_activity is None
 
 
 def test_oversized_binary_read_is_413(live_client):

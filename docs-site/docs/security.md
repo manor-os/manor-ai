@@ -52,6 +52,22 @@ deployment's database (encrypted), never in source control or images.
 - API keys for programmatic access are managed under **Settings → API Keys**;
   scope them narrowly and rotate on personnel changes.
 
+## Company Rules and Audit
+
+Owners and admins see a **Company admin** group in Settings:
+
+- **Company rules** limit what any workspace may do. *Allowed models* lists
+  the text models AI work may call: a call to any other model stops and tells
+  the person why, whichever AI staff member, flow or workspace asked for it.
+  *How much of its own a workspace may have* stops workspaces from adding
+  their own database or service; workspaces that already have one keep running.
+  Which actions need approval stays with the existing approval rules.
+- **Audit** lists who did what, filtered by action, person and dates, and
+  exports the same entries as CSV (up to 50,000 rows). Each export and each
+  change of company rules is itself recorded.
+- **Run overview** shows how every workspace's flows ran over the last 30
+  days, and which workspaces miss a limit set on their numbers.
+
 ## Public Endpoints
 
 A few routes are intentionally unauthenticated; know them when you expose a

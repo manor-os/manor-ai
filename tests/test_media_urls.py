@@ -121,7 +121,7 @@ def test_version_ignores_updated_at_and_falls_back_to_source_identity():
         {"classification": "RESTRICTED"},
         {"is_trashed": True},
         {"quarantine_status": "pending_scan"},
-        {"fs_path": None, "file_url": "https://cdn.example/cover.png"},
+        {"fs_path": None, "file_url": "https://cdn.example/cover.png", "metadata_": {}},
         {"name": "logo.svg", "file_type": "svg", "mime_type": "image/svg+xml"},
         {"name": "page.html", "file_type": "html", "mime_type": "text/html"},
         {"name": "report.pdf", "file_type": "pdf", "mime_type": "application/pdf"},
@@ -140,6 +140,69 @@ def test_eligible_video_poster_is_signed():
     assert variant_version(_doc(name="clip.mp4", file_type="mp4", mime_type="video/mp4"), "thumb")
 
 
+def test_remote_thumbnail_version_binds_the_source_url():
+    doc = _doc(fs_path=None, file_url="https://cdn.example/cover.png", content_sha256=None)
+    version = content_version(doc)
+    assert version and variant_version(doc, "thumb") == version
+    assert verify_media_url(*_split(_signer().thumbnail_url(doc)), {"k2": NEW}, now=NOW)
+    doc.file_url = "https://cdn.example/replacement.png"
+    assert content_version(doc) != version
+    assert variant_version(doc, "thumb") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_remote_thumbnail_cache_is_published_for_signed_browse(client, media_enabled, monkeypatch):
+    from PIL import Image
+
+    import packages.core.database as db_module
+    from apps.api.routers import documents
+    from packages.core.models.document import Document
+    from packages.core.services.media_variants import generate_display_variants, variant_path
+    from packages.core.tasks import media_tasks
+
+    dispatched = []
+    monkeypatch.setattr(media_tasks.generate_display_variants_task, "delay", dispatched.append)
+    token = (await client.post("/api/v1/auth/register", json={
+        "username": "remotemedia", "email": "remotemedia@test.com", "password": "pass123",
+    })).json()["access_token"]
+    browser = {"Authorization": f"Bearer {token}", "X-Manor-Session": "1"}
+    user = (await client.get("/api/v1/auth/me", headers=browser)).json()
+    async with db_module.async_session() as db:
+        doc = Document(entity_id=user["entity_id"], owner_id=user["id"], name="remote.png",
+                       file_url="https://cdn.example/remote.png", mime_type="image/png", file_type="png")
+        db.add(doc)
+        await db.commit()
+        doc_id, entity_id, modified = doc.id, doc.entity_id, doc.updated_at
+
+    # Background work cannot fetch arbitrary external sources. A first authorized
+    # preview renders once; even an earlier missing-cache result must recover.
+    assert await generate_display_variants(doc_id) == "missing"
+    async def download(_url, target):
+        Image.new("RGB", (800, 600), "teal").save(target, format="PNG")
+    monkeypatch.setattr(documents, "_download_remote_thumbnail_source", download)
+    response = await client.get(f"/api/v1/documents/{doc_id}/thumbnail", headers=browser)
+    assert response.status_code == 200, response.text
+    assert dispatched[-1] == doc_id
+    assert await generate_display_variants(doc_id) == "ready"
+    async with db_module.async_session() as db:
+        doc = await db.get(Document, doc_id)
+        assert doc.fs_path is None and doc.updated_at == modified
+        version = content_version(doc)
+    with Image.open(variant_path(str(media_enabled / entity_id), doc_id, version)) as image:
+        assert max(image.size) <= 640
+    listed = await client.get("/api/v1/documents/browse-page?scope=all", headers=browser)
+    item = next(item for item in listed.json()["items"] if item["id"] == doc_id)
+    assert verify_media_url(*_split(item["thumbnail_url"]), {"k1": OLD})
+    async with db_module.async_session() as db:
+        doc = await db.get(Document, doc_id)
+        doc.file_url = "https://cdn.example/replacement.png"
+        await db.commit()
+        assert variant_version(doc, "thumb") is None
+    # The old per-document disk thumbnail must not be relabelled for new bytes.
+    assert await generate_display_variants(doc_id) == "missing"
+
+
 def _request(headers=None, **claims):
     return SimpleNamespace(
         headers=headers if headers is not None else {"x-manor-session": "1"},
@@ -155,13 +218,30 @@ def _request(headers=None, **claims):
         (_request(azp="pat:01JPAT"), False),
         (_request(azp="mcp-client", scp=["workspaces:read"]), False),
         (_request(act={"sub": "agent"}), False),
-        (_request(typ="collaborator_session"), False),
+        (_request(typ="collaborator_session"), True),
+        (_request(typ="collaborator_session", azp="pat:01JPAT"), False),
         (_request(typ="impersonation"), False),
         (None, False),
     ],
 )
-def test_only_first_party_browser_sessions_receive_urls(request_, allowed):
+def test_only_browser_sessions_receive_urls(request_, allowed):
     assert request_is_browser_session(request_) is allowed
+
+
+def test_collaborator_urls_never_outlive_the_scoped_token(monkeypatch):
+    from packages.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "MEDIA_SIGNED_URLS_ENABLED", True)
+    monkeypatch.setattr(get_settings(), "MEDIA_URL_SIGNING_KEYS", f"k1={OLD.decode()}")
+    user = SimpleNamespace(id="01JUSR0000000000000000000A")
+    collaborator = lambda **claims: _request(typ="collaborator_session", **claims)  # noqa: E731
+
+    assert media_urls.signer_for_request(_request(), user, now=NOW).expires == window_expiry(NOW)
+    assert media_urls.signer_for_request(collaborator(exp=NOW + 300), user, now=NOW).expires == NOW + 300
+    # A long scoped token still gets no more than a first-party session.
+    assert media_urls.signer_for_request(collaborator(exp=NOW + 3600), user, now=NOW).expires == window_expiry(NOW)
+    assert media_urls.signer_for_request(collaborator(exp=NOW), user, now=NOW) is None
+    assert media_urls.signer_for_request(collaborator(), user, now=NOW) is None
 
 
 @pytest.fixture
@@ -269,6 +349,14 @@ async def test_knowledge_browse_signs_worker_recorded_thumbnails_for_browser_ses
     path, query = _split((await listed(browser))["thumbnail_url"])
     assert path == f"/media/v1/thumb/{entity_id}/{doc_id}/{version}.jpg"
     assert verify_media_url(path, query, {"k1": OLD})
+    batch = await client.post("/api/v1/documents/media-urls", headers=browser,
+                              json={"document_ids": [doc_id, doc_id]})
+    assert batch.status_code == 200, batch.text
+    assert len(batch.json()["items"]) == 1 and batch.json()["unavailable"] == []
+    assert verify_media_url(*_split(batch.json()["items"][0]["url"]), {"k1": OLD})
+    no_browser = await client.post("/api/v1/documents/media-urls", headers=bearer,
+                                   json={"document_ids": [doc_id]})
+    assert no_browser.json() == {"items": [], "unavailable": [doc_id]}
     # Bearer callers without the browser session header (API keys, MCP adapters) get none.
     assert (await listed(bearer))["thumbnail_url"] is None
     # A recorded variant whose file went missing answers 404; the API thumbnail
@@ -281,6 +369,87 @@ async def test_knowledge_browse_signs_worker_recorded_thumbnails_for_browser_ses
         stored.classification = "restricted"
         await db.commit()
     assert (await listed(browser))["thumbnail_url"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_batch_thumbnail_grants_enforce_access_and_display_policy(client, media_enabled, monkeypatch):
+    import packages.core.database as db_module
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.document import Document, DocumentFolder
+    from packages.core.tasks import media_tasks
+    from tests.test_document_permissions import _auth, _create_entity_user
+
+    monkeypatch.setattr(media_tasks.generate_display_variants_task, "delay", lambda _: None)
+    owner_headers = await _auth(client, "mediabatch_owner")
+    owner = (await client.get("/api/v1/auth/me", headers=owner_headers)).json()
+    member = await _create_entity_user(owner["entity_id"], "mediabatch_member", role="member")
+    browser = {**member["headers"], "X-Manor-Session": "1"}
+    async with db_module.async_session() as db:
+        folder = DocumentFolder(id=generate_ulid(), entity_id=owner["entity_id"], name="Restricted",
+                                owner_id=member["id"], classification="restricted", visibility="private")
+        db.add(folder)
+        ids = []
+        cases = [{}, {"owner_id": owner["id"]}, {"entity_id": generate_ulid()},
+                 {"classification": "restricted"}, {"folder_id": folder.id},
+                 {"is_trashed": True}, {"quarantine_status": "pending_scan"}, {"metadata_": {}}]
+        for overrides in cases:
+            values = dict(id=generate_ulid(), entity_id=owner["entity_id"], owner_id=member["id"],
+                          name="clip.mp4", file_type="mp4", mime_type="video/mp4", visibility="private",
+                          classification="internal", fs_path=f"Media/{generate_ulid()}.mp4", file_size=100,
+                          content_sha256="ab" * 32, quarantine_status="clean", is_trashed=False)
+            values.update(overrides)
+            doc = Document(**values)
+            if "metadata_" not in overrides:
+                doc.metadata_ = with_recorded_variants({}, version=content_version(doc), variants=["thumb"])
+            db.add(doc)
+            ids.append(doc.id)
+        await db.commit()
+    ids.append(generate_ulid())  # Missing and forbidden IDs are indistinguishable.
+    response = await client.post("/api/v1/documents/media-urls", headers=browser, json={"document_ids": ids})
+    assert response.status_code == 200, response.text
+    assert [item["document_id"] for item in response.json()["items"]] == ids[:1]
+    assert response.json()["unavailable"] == ids[1:]
+    assert verify_media_url(*_split(response.json()["items"][0]["url"]), {"k1": OLD})
+    for invalid in ([], ids * 12):
+        assert (await client.post("/api/v1/documents/media-urls", headers=browser,
+                                  json={"document_ids": invalid})).status_code == 422
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_collaborator_thumbnail_batch_and_playback_stay_in_pinned_workspace(client, db_session, media_enabled, monkeypatch, isolated_test_redis):
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.document import Document, DocumentGroup, DocumentGroupMember
+    from packages.core.tasks import media_tasks
+    from tests.test_collaborator_session_token import two_grants
+    from test_workspace_collaboration import minted
+
+    monkeypatch.setattr(media_tasks.generate_display_variants_task, "delay", lambda _: None)
+    ph, p, rh, r, source, target, other, customer, delivery, gid = await two_grants(client, db_session)
+    ids = []
+    for workspace_id in (target, other):
+        doc = Document(id=generate_ulid(), entity_id=customer, owner_id=p.id, name="clip.mp4",
+                       visibility="workspace", classification="internal", file_type="mp4", mime_type="video/mp4",
+                       fs_path=f"Media/{generate_ulid()}.mp4", file_size=100, content_sha256="ab" * 32,
+                       quarantine_status="clean", is_trashed=False)
+        doc.metadata_ = with_recorded_variants({}, version=content_version(doc), variants=["thumb"])
+        path = media_enabled / customer / doc.fs_path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"test video bytes")
+        group = DocumentGroup(id=generate_ulid(), entity_id=customer, workspace_id=workspace_id, name="Media")
+        db_session.add_all([doc, group, DocumentGroupMember(document_id=doc.id, group_id=group.id)])
+        ids.append(doc.id)
+    await db_session.commit()
+    inside = {**await minted(client, ph, source, delivery["id"]), "X-Manor-Session": "1"}
+    response = await client.post("/api/v1/documents/media-urls", headers=inside, json={"document_ids": ids})
+    assert response.status_code == 200, response.text
+    assert [item["document_id"] for item in response.json()["items"]] == ids[:1]
+    assert response.json()["unavailable"] == ids[1:]
+    stream = await client.get(f"/api/v1/documents/{ids[0]}/stream-url", headers=inside)
+    assert stream.status_code == 200, stream.text
+    assert (await client.get(stream.json()["url"])).status_code == 200
+    assert (await client.get(f"/api/v1/documents/{ids[1]}/stream-url", headers=inside)).status_code == 404
 
 
 @pytest.mark.asyncio

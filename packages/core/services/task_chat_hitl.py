@@ -20,6 +20,7 @@ from packages.core.constants.approvals import (
     HitlType,
 )
 from packages.core.constants.pending_actions import PendingActionKind
+from packages.core.services.attention_display import attention_display_context
 from packages.core.constants.task import (
     TaskApprovalChoice,
     TaskRecoveryChoice,
@@ -45,7 +46,7 @@ def _task_url(task_id: str) -> str:
     return f"/tasks/{task_id}"
 
 
-def _review_material(task: Task) -> object:
+def task_review_material(task: Task) -> object:
     details = dict(task.details or {})
     for key in ("review_material", "review", "approval_material", "deliverable"):
         if details.get(key) is not None:
@@ -165,7 +166,7 @@ async def ensure_task_approval_hitl(
 
     payload = {
         "action_description": f"Review “{task.title}”",
-        "diff": _review_material(task),
+        "diff": task_review_material(task),
         "why": "This task is waiting for your review before it can be closed.",
         "action_to_take": "Open the task to inspect the material, then approve it or request changes.",
         "action_link": _task_url(task.id),
@@ -209,6 +210,10 @@ async def ensure_task_approval_hitl(
         refs=[{"type": "task", "id": task.id, "title": task.title}],
         pending_action={
             "kind": PendingActionKind.TASK_APPROVAL.value,
+            "display_context": attention_display_context(
+                {"attention_context": {"subject_title": task.title}, "title": payload["action_description"]},
+                requested_at=request.created_at,
+            ),
             "task_id": task.id,
             "approval_request_id": request.id,
             "hitl_type": HitlType.REVIEW.value,
@@ -372,6 +377,10 @@ async def ensure_task_recovery_hitl(
         ],
         pending_action={
             "kind": PendingActionKind.TASK_RECOVERY.value,
+            "display_context": attention_display_context(
+                {"attention_context": {"subject_title": task.title}, "title": what_happened},
+                requested_at=request.created_at,
+            ),
             "task_id": task.id,
             "plan_id": plan_id,
             "approval_request_id": request.id,
@@ -482,19 +491,27 @@ async def ensure_task_input_hitl(
     if existing is not None:
         return existing
 
+    from packages.core.i18n import t
+    from packages.core.services.task_response_language import resolve_task_response_locale
+
+    locale = await resolve_task_response_locale(db, task)
     body_lines = [
-        f"Asked by {agent_label}, an agent working on “{task.title}”:"
+        t("task.input.asked_by", locale, agent=agent_label, title=task.title)
         if agent_label
-        else f"Question from the agent working on “{task.title}”:",
+        else t("task.input.asked", locale, title=task.title),
         "",
         text,
     ]
     options = question.get("options")
     if isinstance(options, list) and options:
         body_lines.append("")
-        body_lines.append("Options: " + " / ".join(str(item) for item in options))
+        body_lines.append(t("task.input.options", locale, options=" / ".join(str(item) for item in options)))
     pending_action = {
         "kind": PendingActionKind.HUMAN_INPUT.value,
+        "display_context": attention_display_context(
+            {"attention_context": {"subject_title": task.title}, "title": text},
+            requested_at=request.created_at,
+        ),
         "task_id": task.id,
         "approval_request_id": request.id,
         "hitl_type": HitlType.INPUT.value,

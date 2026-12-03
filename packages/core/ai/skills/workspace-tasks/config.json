@@ -23,6 +23,7 @@
     "workspace_actions": [
       "search",
       "list_attention",
+      "list_tracking",
       "create_task",
       "update_task_runtime",
       "start_task",

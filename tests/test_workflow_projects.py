@@ -22,6 +22,79 @@ from packages.core.services.workflow_project_service import (
 
 
 @pytest.mark.asyncio
+async def test_a_held_project_a_failed_retry_took_over_goes_back_on_hold(client, db_session):
+    """2026-11-12: a period held after its video failed was retried; the retry
+    failed too, and its released lease put the period back to scheduled, where it
+    read "waiting to start" and could be taken up again."""
+    from tests.test_workflows import _auth, _create_workspace
+    from packages.core.ai.workflow_runner import WorkflowRunner
+
+    headers = await _auth(client, "held_retry")
+    workspace_id = await _create_workspace(client, headers, "Held queue")
+    me = (await client.get("/api/v1/auth/me", headers=headers)).json()
+    project = await create_workflow_project(
+        db_session, entity_id=me["entity_id"], workspace_id=workspace_id, project_type="maintenance",
+        state={"due_at": (datetime.now(UTC) - timedelta(minutes=1)).isoformat()}, current_stage="pending",
+        created_by=me["id"],
+    )
+    await db_session.commit()
+    project_id = project.id
+    steps = [
+        {"id": "start", "type": "trigger", "config": {}, "next": ["lease"]},
+        {"id": "lease", "type": "workflow_project", "config": {
+            "operation": "lease_due", "project_type": "maintenance", "output_var": "item", "lease_path": "work_lease",
+            "schema_version": 1, "state_schema": {"type": "object"}, "due_path": "due_at", "pending_stages": ["pending"],
+        }, "next": ["check"]},
+        {"id": "check", "type": "condition", "config": {"expression": "proceed == true"},
+         "true_next": ["finish"], "false_next": ["read_for_hold"]},
+        # Like the period: it reads itself, then holds at the revision it read.
+        {"id": "read_for_hold", "type": "workflow_project", "config": {
+            "operation": "get", "project_type": "maintenance", "output_var": "before_hold",
+            "project_id": "{{item.project.project_id}}", "schema_version": 1, "state_schema": {"type": "object"},
+        }, "next": ["hold"]},
+        {"id": "hold", "type": "workflow_project", "config": {
+            "operation": "patch", "project_type": "maintenance", "output_var": "on_hold",
+            "project_id": "{{before_hold.project_id}}", "expected_revision": "{{before_hold.revision}}",
+            "current_stage": "held", "patch": {"held_reason": "The supplier was offline."},
+            "schema_version": 1, "state_schema": {"type": "object"},
+        }, "next": ["held"]},
+        {"id": "held", "type": "stop", "config": {"message": "On hold"}},
+        {"id": "finish", "type": "workflow_project", "config": {
+            "operation": "complete_lease", "project_type": "maintenance", "lease_path": "work_lease",
+            "project_id": "{{item.project.project_id}}", "current_stage": "completed",
+            "schema_version": 1, "state_schema": {"type": "object"},
+        }, "next": ["end"]},
+        {"id": "end", "type": "end", "config": {}},
+    ]
+    workflow = await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Maintenance hold", "workspace_id": workspace_id, "steps": steps, "variables": {"proceed": False}})
+    binding = await client.post("/api/v1/workflows/bindings", headers=headers, json={
+        "workflow_id": workflow.json()["id"], "workspace_id": workspace_id})
+    first_id = (await client.post(f"/api/v1/workflows/bindings/{binding.json()['id']}/run", headers=headers,
+                                  json={"execute": False})).json()["id"]
+    await WorkflowRunner().run(first_id)
+    held = await db_session.get(WorkflowProject, project_id, populate_existing=True)
+    assert held.current_stage == "held"
+
+    # The retry takes the held project over and starts again at the hold, whose
+    # inherited read is now behind the handoff: it fails while holding the lease.
+    response = await client.post(f"/api/v1/workflows/runs/{first_id}/retry", headers=headers,
+                                 json={"execute": False, "variables": {"proceed": False}})
+    assert response.status_code == 201, response.text
+    retry_id = response.json()["id"]
+    await WorkflowRunner().run(retry_id)
+    assert (await db_session.get(WorkflowRun, retry_id, populate_existing=True)).status == "failed"
+    after = await db_session.get(WorkflowProject, project_id, populate_existing=True)
+    assert after.current_stage == "held"
+    # Nothing takes a held project up on its own.
+    leased = await lease_due_workflow_project(
+        db_session, entity_id=me["entity_id"], workspace_id=workspace_id, project_type="maintenance",
+        run_id="another-run", due_path="due_at", lease_path="work_lease", pending_stages={"pending"},
+    )
+    assert leased is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fault", [None, "changed_owner", "verification_required", "verification_required_concurrent_update", "concurrent_update", "pre_handoff_concurrent_update", "legacy_handoff", "legacy_handoff_state_changed"])
 async def test_native_retry_transfers_only_the_inherited_outstanding_lease(client, db_session, fault, monkeypatch):
     from tests.test_workflows import _auth, _create_workspace
@@ -849,6 +922,133 @@ async def test_delete_takes_the_project_and_its_children_unless_another_run_work
 
 
 @pytest.mark.asyncio
+async def test_delete_cancels_the_open_runs_of_a_child_kind_that_asks_for_it(db_session):
+    """2026-11-12: a campaign was deleted while a retry of one period's video was
+    still generating clips; nothing stopped it."""
+    from packages.core.models.base import generate_ulid
+
+    ws = generate_ulid()
+
+    def run(status, *, parent=None, root=None):
+        row = WorkflowRun(id=generate_ulid(), workflow_id="wf", entity_id="ent1", workspace_id=ws, status=status,
+                          trigger_data={"parent_run_id": parent} if parent else {})
+        row.lineage_root_run_id = root or row.id
+        db_session.add(row)
+        return row
+
+    failed_writer = run("failed")
+    run("failed", root=failed_writer.id)  # the writer's own retry, failed too
+    failed_video = run("failed", parent=failed_writer.id)
+    video_retry = run("running", parent=failed_writer.id, root=failed_video.id)
+    nested = run("running", parent=video_retry.id)
+    finished = run("completed", parent=failed_writer.id)
+    working_writer = run("running")
+    standalone = run("running")  # the same video made on its own, for no campaign
+    await db_session.flush()
+    ids = {name: row.id for name, row in {
+        "failed_writer": failed_writer, "video_retry": video_retry, "nested": nested, "finished": finished,
+        "working_writer": working_writer, "standalone": standalone}.items()}
+    parent = await create_workflow_project(db_session, entity_id="ent1", workspace_id=ws, project_type="campaign",
+                                           state={}, created_by="user1")
+    parent_id = parent.id
+    for writer in ("failed_writer", "working_writer"):
+        await create_workflow_project(db_session, entity_id="ent1", workspace_id=ws, project_type="period",
+                                      state={"parent_project_id": parent_id}, created_by="user1",
+                                      last_run_id=ids[writer])
+    busy_post = await create_workflow_project(db_session, entity_id="ent1", workspace_id=ws, project_type="post",
+                                              state={"parent_project_id": parent_id}, created_by="user1",
+                                              last_run_id=ids["working_writer"])
+    busy_post_id = busy_post.id
+    await db_session.commit()
+    delete = dict(project_id=parent_id, entity_id="ent1", workspace_id=ws, project_type="campaign",
+                  children=[("post", "parent_project_id"), ("period", "parent_project_id")],
+                  cancel_open_runs_types={"period"}, actor_id="user1")
+
+    async def statuses():
+        db_session.expire_all()
+        return {name: (await db_session.get(WorkflowRun, run_id)).status for name, run_id in ids.items()}
+
+    # A post another run is publishing still keeps the whole delete from starting, and nothing is cancelled.
+    with pytest.raises(WorkflowProjectInUse):
+        await delete_workflow_project(db_session, **delete)
+    await db_session.rollback()
+    assert (await statuses())["video_retry"] == "running"
+
+    await db_session.delete(await db_session.get(WorkflowProject, busy_post_id))
+    await db_session.commit()
+    await delete_workflow_project(db_session, **delete)
+    await db_session.commit()
+    assert await statuses() == {
+        "failed_writer": "failed", "video_retry": "cancelled", "nested": "cancelled", "finished": "completed",
+        "working_writer": "cancelled", "standalone": "running",
+    }
+    cancelled = await db_session.get(WorkflowRun, ids["video_retry"])
+    assert (cancelled.cancel_source, cancelled.trigger_data["_workflow_run_control"]["cancelled_by"]) == ("system", "user1")
+
+
+@pytest.mark.asyncio
+async def test_delete_one_occurrence_takes_its_listed_items_its_runs_and_the_jobs_kept_for_it(db_session):
+    """A show's episode is deleted without the show: its broadcasts (which name the
+    show, not the episode), its own work in progress and the show's jobs for it go."""
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.scheduler import ScheduledJob
+
+    ws = generate_ulid()
+    show = await create_workflow_project(db_session, entity_id="ent1", workspace_id=ws, project_type="show",
+                                         state={}, created_by="user1")
+    making = WorkflowRun(id=generate_ulid(), workflow_id="wf", entity_id="ent1", workspace_id=ws, status="running")
+    making.lineage_root_run_id = making.id
+    db_session.add(making)
+    await db_session.flush()
+    episode = await create_workflow_project(db_session, entity_id="ent1", workspace_id=ws, project_type="episode",
+                                            state={"parent_project_id": show.id, "airs_at": "2026-12-01T09:00"},
+                                            created_by="user1", last_run_id=making.id)
+    other = await create_workflow_project(db_session, entity_id="ent1", workspace_id=ws, project_type="episode",
+                                          state={"parent_project_id": show.id, "airs_at": "2026-12-08T09:00"},
+                                          created_by="user1")
+    broadcasts = [await create_workflow_project(db_session, entity_id="ent1", workspace_id=ws, project_type="broadcast",
+                                                state={"parent_project_id": show.id, "airs_at": airs},
+                                                created_by="user1")
+                  for airs in ("2026-12-01T09:00", "2026-12-08T09:00")]
+    ids = {"show": show.id, "episode": episode.id, "other": other.id, "mine": broadcasts[0].id,
+           "theirs": broadcasts[1].id, "making": making.id}
+
+    def job(key, kind="at"):
+        return ScheduledJob(id=generate_ulid(), job_id=f"{key}:{generate_ulid()}", entity_id="ent1", workspace_id=ws,
+                            name=key, owner_project_id=ids["show"], execution_type="workflow",
+                            execution_target={"workflow_id": "wf"}, schedule_kind=kind, idempotency_key=key,
+                            enabled=True, user_id="user1", **({"cron_expr": "0 * * * *"} if kind == "cron" else {}))
+
+    jobs = {key: job(key, kind) for key, kind in (
+        (f"{ids['show']}:episode:2026-12-01T09:00:make", "at"),    # keyed by the episode's time
+        (f"{ids['mine']}:air:1", "at"),                             # keyed by its broadcast
+        (f"{ids['show']}:channel-a:check", "cron"),                 # a channel check nothing else needs
+        (f"{ids['show']}:episode:2026-12-08T09:00:make", "at"),    # the other episode's
+        (f"{ids['theirs']}:air:1", "at"),
+        (f"{ids['show']}:report", "cron"),                          # the show's own
+    )}
+    db_session.add_all(jobs.values())
+    await db_session.commit()
+    job_ids = {key: row.id for key, row in jobs.items()}
+
+    deleted = await delete_workflow_project(
+        db_session, project_id=ids["episode"], entity_id="ent1", workspace_id=ws, project_type="episode",
+        listed_children=[("broadcast", [ids["mine"]])], cancel_root_runs=True, actor_id="user1",
+        remove_jobs={"owner_project_id": ids["show"], "keys": [f"{ids['show']}:channel-a:check"],
+                     "keys_containing": ["2026-12-01T09:00", ids["mine"]]},
+    )
+    await db_session.commit()
+    assert set(deleted) == {ids["episode"], ids["mine"]}
+    db_session.expire_all()
+    remaining = set((await db_session.execute(select(WorkflowProject.id).where(
+        WorkflowProject.workspace_id == ws))).scalars())
+    assert remaining == {ids["show"], ids["other"], ids["theirs"]}
+    kept = {key for key, job_id in job_ids.items() if await db_session.get(ScheduledJob, job_id) is not None}
+    assert kept == {f"{ids['show']}:episode:2026-12-08T09:00:make", f"{ids['theirs']}:air:1", f"{ids['show']}:report"}
+    assert (await db_session.get(WorkflowRun, ids["making"])).status == "cancelled"
+
+
+@pytest.mark.asyncio
 async def test_get_workflow_project_is_entity_scoped(db_session):
     project = await create_workflow_project(
         db_session,
@@ -999,6 +1199,61 @@ async def test_due_lease_is_reusable_and_run_scoped(db_session):
 
 
 @pytest.mark.asyncio
+async def test_targeted_due_lease_fences_competitors_without_claiming_another_item(db_session):
+    from packages.core.ai.workflow_runner import WorkflowRunner
+
+    now = datetime.now(UTC)
+    projects = [await create_workflow_project(
+        db_session, entity_id="ent1", workspace_id="ws1", project_type="client_report",
+        state={"due_at": (now - timedelta(minutes=1)).isoformat()},
+        created_by="user1", current_stage="approved",
+    ) for _ in range(2)]
+    await db_session.commit()
+    target, other = projects
+    runner = WorkflowRunner()
+    config = {
+        "operation": "lease_due", "project_type": "client_report", "project_id": target.id,
+        "schema_version": 1, "state_schema": {"type": "object"},
+        "due_path": "due_at", "pending_stages": ["approved"], "recovery": "verification_required",
+    }
+    result = await runner._execute_workflow_project_step(
+        {"config": config}, {},
+        WorkflowRun(id="report-owner", workflow_id="wf", entity_id="ent1", workspace_id="ws1"), db_session,
+    )
+    assert result["status"] == "completed" and result["output"]["has_project"]
+    assert result["output"]["project"]["project_id"] == target.id
+    async with AsyncSession(bind=db_session.bind) as competitor:
+        assert await lease_due_workflow_project(
+            competitor, entity_id="ent1", workspace_id="ws1", project_type="client_report",
+            project_id=target.id, run_id="competitor", pending_stages={"approved"},
+        ) is None
+    await db_session.commit()
+    for entity_id, workspace_id, target_id in (
+        ("ent1", "ws1", target.id), ("ent2", "ws1", other.id), ("ent1", "ws2", other.id),
+        ("ent1", "ws1", "missing"),
+    ):
+        assert await lease_due_workflow_project(
+            db_session, entity_id=entity_id, workspace_id=workspace_id, project_type="client_report",
+            project_id=target_id, run_id="competitor", pending_stages={"approved"},
+        ) is None
+    invalid = await runner._execute_workflow_project_step(
+        {"config": {**config, "project_id": "{{missing_target}}"}}, {},
+        WorkflowRun(id="empty-target", workflow_id="wf", entity_id="ent1", workspace_id="ws1"), db_session,
+    )
+    assert invalid["status"] == "failed"
+    await db_session.refresh(other)
+    assert other.current_stage == "approved" and "lease" not in other.state
+    await complete_workflow_project_lease(
+        db_session, project_id=target.id, entity_id="ent1", workspace_id="ws1",
+        run_id="report-owner", stage="delivered", patch={"receipt": "report-42"},
+    )
+    assert await lease_due_workflow_project(
+        db_session, entity_id="ent1", workspace_id="ws1", project_type="client_report",
+        project_id=target.id, run_id="replay", pending_stages={"approved"},
+    ) is None
+
+
+@pytest.mark.asyncio
 async def test_due_lease_filters_parent_and_preserves_active_external_effect(db_session):
     now = datetime.now(UTC)
     for index in range(100):
@@ -1034,6 +1289,16 @@ async def test_due_lease_filters_parent_and_preserves_active_external_effect(db_
     # target is not necessarily last: check both pages as one ordered listing.
     listed = [row.id for row in [*page, *tail]]
     assert listed == sorted(listed) and len(set(listed)) == 101 and target.id in listed
+    # Newest first, as a report reading what was entered lately asks: the same records, the other way round.
+    newest, newest_cursor = await list_workflow_projects(
+        db_session, entity_id="ent1", workspace_id="ws1", project_type="maintenance_slot",
+        parent_id="wanted", limit=100, newest=True,
+    )
+    rest, _ = await list_workflow_projects(
+        db_session, entity_id="ent1", workspace_id="ws1", project_type="maintenance_slot",
+        parent_id="wanted", limit=100, after_id=newest_cursor, newest=True,
+    )
+    assert [row.id for row in [*newest, *rest]] == listed[::-1]
     leased = await lease_due_workflow_project(
         db_session, entity_id="ent1", workspace_id="ws1", project_type="maintenance_slot",
         run_id="active-run", parent_id="wanted", due_path="due", pending_stages={"pending"}, limit=1,

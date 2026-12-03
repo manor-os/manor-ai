@@ -39,6 +39,11 @@ from packages.core.services.scheduler_service import (
 from packages.core.services.scheduled_run_lifecycle import (
     ScheduledAgentLineageDeletionBlockedError,
 )
+from packages.core.services.scheduled_job_delivery import (
+    SCHEDULED_JOB_DELIVERY_MODES,
+    ScheduledJobDeliveryError,
+    resolve_scheduled_job_delivery,
+)
 from apps.api.deps import get_current_user, require_workspace_readable, require_workspace_writable
 from packages.core.services.workspace_access import (
     readable_workspace_ids_for_user,
@@ -50,6 +55,34 @@ jobs_router = APIRouter(prefix="/api/v1/jobs", tags=["scheduled-jobs"])
 executions_router = APIRouter(prefix="/api/v1/executions", tags=["agent-executions"])
 
 logger = logging.getLogger(__name__)
+
+
+async def _checked_delivery_mode(
+    db: AsyncSession,
+    *,
+    requested: str | None,
+    entity_id: str,
+    workspace_id: str | None,
+    conversation_id: str | None,
+    user_id: str | None,
+) -> str | None:
+    """A destination from the shared delivery vocabulary must be able to receive results.
+
+    Other stored values (for example ``silent``) name no destination and pass through.
+    """
+    if str(requested or "").strip().lower() not in SCHEDULED_JOB_DELIVERY_MODES:
+        return requested
+    try:
+        return await resolve_scheduled_job_delivery(
+            db,
+            requested=requested,
+            entity_id=entity_id,
+            workspace_id=workspace_id,
+            conversation_id=conversation_id,
+            user_id=user_id,
+        )
+    except ScheduledJobDeliveryError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
 
 def _reject_agent_initiative_driver(job) -> None:
@@ -559,6 +592,14 @@ async def create_job(
     )
     if req.workspace_id and not workspace_known:
         raise HTTPException(404, "Workspace not found")
+    delivery_mode = await _checked_delivery_mode(
+        db,
+        requested=req.default_delivery_mode,
+        entity_id=user.entity_id,
+        workspace_id=req.workspace_id,
+        conversation_id=req.conversation_id,
+        user_id=user.id,
+    )
     try:
         job = await create_scheduled_job(
             db, user.entity_id, req.job_id, req.name,
@@ -569,7 +610,7 @@ async def create_job(
             execution_type=req.execution_type, execution_target=req.execution_target,
             workspace_id=req.workspace_id,
             conversation_id=req.conversation_id,
-            default_delivery_mode=req.default_delivery_mode,
+            default_delivery_mode=delivery_mode,
             owner_project_id=req.owner_project_id,
             idempotency_key=req.idempotency_key,
             stop_after=datetime.fromisoformat(req.stop_after) if req.stop_after else None,
@@ -657,6 +698,23 @@ async def get_job(
     )
 
 
+async def _require_job_change_allowed(db: AsyncSession, user: User, job) -> None:
+    """Authorize changing, pausing or deleting a scheduled job.
+
+    A Workspace job follows the Workspace's write access. A company-level job
+    keeps running as its owner after an edit, so only that owner or a company
+    admin may change what it does.
+    """
+    if await _legacy_compatible_workspace_gate(db, user, job.workspace_id, writable=True):
+        return
+    if job.user_id and job.user_id == user.id:
+        return
+    from packages.core.permissions import user_is_effective_entity_admin
+
+    if not await user_is_effective_entity_admin(db, user):
+        raise HTTPException(403, "Only this job's owner or a company admin can change it")
+
+
 @jobs_router.put("/{job_id}", response_model=ScheduledJobResponse)
 async def update_job(
     job_id: str,
@@ -668,12 +726,7 @@ async def update_job(
     if not existing:
         raise HTTPException(404, "Scheduled job not found")
     _reject_agent_initiative_driver(existing)
-    await _legacy_compatible_workspace_gate(
-        db,
-        user,
-        existing.workspace_id,
-        writable=True,
-    )
+    await _require_job_change_allowed(db, user, existing)
     if req.execution_target is not None:
         try:
             scheduled_job_workspace_scope(
@@ -683,13 +736,24 @@ async def update_job(
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
+    updates = req.model_dump(exclude_none=True)
+    if "default_delivery_mode" in updates:
+        # The Job's own conversation and owner receive it, whoever edits the Job.
+        updates["default_delivery_mode"] = await _checked_delivery_mode(
+            db,
+            requested=updates["default_delivery_mode"],
+            entity_id=user.entity_id,
+            workspace_id=existing.workspace_id,
+            conversation_id=existing.conversation_id,
+            user_id=existing.user_id,
+        )
     mutation = await mutate_scheduled_job(
         db,
         job_id,
         user.entity_id,
         changed_by_kind=TaskActor.USER.value,
         changed_by_id=user.id,
-        **req.model_dump(exclude_none=True),
+        **updates,
     )
     if mutation is None:
         raise HTTPException(404, "Scheduled job not found")
@@ -767,7 +831,7 @@ async def delete_job(
     if not existing:
         raise HTTPException(404, "Scheduled job not found")
     _reject_agent_initiative_driver(existing)
-    await _legacy_compatible_workspace_gate(db, user, existing.workspace_id, writable=True)
+    await _require_job_change_allowed(db, user, existing)
     try:
         deleted = await delete_scheduled_job(db, job_id, user.entity_id)
     except ManagedAgentInitiativeDriverError as exc:
@@ -791,7 +855,7 @@ async def toggle_job(
     if not existing:
         raise HTTPException(404, "Scheduled job not found")
     _reject_agent_initiative_driver(existing)
-    await _legacy_compatible_workspace_gate(db, user, existing.workspace_id, writable=True)
+    await _require_job_change_allowed(db, user, existing)
     if req.enabled and existing.workspace_id:
         workspace = (await db.execute(
             select(Workspace).where(

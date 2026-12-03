@@ -326,10 +326,12 @@ def _actor_from_rows(
 # Request authentication resolves the actor once; a protected read in the same
 # request starts from that result instead of resolving it again. Each gate still
 # re-resolves after its policy reads, so a change during the request is denied
-# if its identity or permissions changed. ORM writes drop the remembered actor.
+# if its identity or permissions changed. ORM writes and locking reads drop the
+# remembered actor.
 _ADMITTED_ACTOR_KEY = "manor_admitted_actor"
-# Reads repeated by one request's access checks (Staff role assignment) live
-# exactly as long as the admitted actor: the next write drops both.
+# Reads repeated by one request's access checks (Staff role assignment, a live
+# Workspace's entity and access mode) live exactly as long as the admitted
+# actor: the next write or locking read drops both.
 _REQUEST_MEMO_KEY = "manor_admitted_request_memo"
 
 
@@ -378,5 +380,10 @@ def _forget_admitted_actor_after_flush(session, _flush_context) -> None:
 
 @event.listens_for(Session, "do_orm_execute")
 def _forget_admitted_actor_after_write(state) -> None:
-    if state.is_insert or state.is_update or state.is_delete:
+    # A locking read is where a caller freezes rows to decide on them again:
+    # answers remembered before it must be read anew.
+    if (
+        state.is_insert or state.is_update or state.is_delete
+        or getattr(state.statement, "_for_update_arg", None) is not None
+    ):
         _forget_admitted_actor(state.session.info)

@@ -473,6 +473,8 @@ async def _runtime_execute_agentic_loop(
     max_tokens: int | None = None,
     billing_source: str = RUNTIME_AGENTIC_LOOP_SOURCE,
     billing_operation_id: str | None = None,
+    # tool_call_logs.source; defaults to the billing source (chat, workflow, skill, ...).
+    tool_call_source: str | None = None,
     max_rounds: int | None = None,
     hard_max_rounds: int | None = None,
     initial_messages: list[dict[str, Any]] | None = None,
@@ -582,6 +584,9 @@ async def _runtime_execute_agentic_loop(
         source=billing_source,
         db=getattr(prompt_context, "db", None),
         user=getattr(prompt_context, "user", None),
+        workspace_id=workspace_id,
+        conversation_turn=True,
+        request_locale=(getattr(runtime_envelope, "metadata", None) or {}).get("request_locale"),
     )
     system_prompt = response_language_prompt(system_prompt, language)
     if runtime_checkpoint and isinstance(runtime_checkpoint.get("messages"), list):
@@ -982,6 +987,14 @@ async def _runtime_execute_agentic_loop(
         "terminal_tool_result_policy": terminal_tool_result_policy,
         "output_schema": output_schema,
     }
+    if entity_id and _agentic_loop_accepts_keyword("tool_call_log"):
+        from packages.core.ai.chat_logger import ToolCallLogTarget
+
+        loop_kwargs["tool_call_log"] = ToolCallLogTarget(
+            entity_id=entity_id, source=tool_call_source or billing_source,
+            workspace_id=workspace_id or None, agent_id=agent_id or None,
+            user_id=user_id or None, conversation_id=conversation_id or None,
+        )
     # Only transcript turns set a cap; a loop that predates it keeps its default.
     if tool_result_max_chars is not None and _agentic_loop_accepts_keyword("tool_result_max_chars"):
         loop_kwargs["tool_result_max_chars"] = tool_result_max_chars

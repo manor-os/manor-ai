@@ -129,6 +129,64 @@ def test_compute_pace_keeps_brand_new_positive_movement_visible():
     )
 
 
+_MONDAY = datetime(2026, 11, 16, tzinfo=timezone.utc)
+
+
+@pytest.mark.parametrize(
+    "measured_at,current,previous,rolling,expected",
+    [
+        # First half: the finished previous week decides, or nothing yet.
+        (_MONDAY + timedelta(hours=10), 0, 6, False, "at_risk"),
+        (_MONDAY + timedelta(hours=10), 0, 12, False, "behind"),
+        (_MONDAY + timedelta(hours=10), 0, 15, False, "on_track"),
+        (_MONDAY + timedelta(hours=10), 0, None, False, "unknown"),
+        # Second half: this week's own pace (7 of 15 at ~64%) outranks last week.
+        (_MONDAY + timedelta(days=4, hours=12), 7, 15, False, "behind"),
+        (_MONDAY + timedelta(days=4, hours=12), 15, 0, False, "achieved"),
+        # A rolling window always covers a whole period.
+        (_MONDAY + timedelta(hours=10), 9, None, True, "behind"),
+    ],
+)
+def test_compute_pace_judges_recurring_goals_per_period(measured_at, current, previous, rolling, expected):
+    assert compute_pace(
+        current_value=Decimal(current),
+        baseline_value=Decimal("0"),
+        target_value=Decimal("15"),
+        created_at=_MONDAY - timedelta(days=90),
+        deadline=None,
+        period="week",
+        measured_at=measured_at,
+        previous_period_value=Decimal(previous) if previous is not None else None,
+        rolling=rolling,
+    ) == expected
+
+
+def test_goal_period_boundaries_and_stat_windows():
+    from packages.core.goals.period import (
+        normalize_goal_period,
+        period_bounds,
+        previous_period_bounds,
+        validate_period_for_stat_window,
+    )
+
+    assert normalize_goal_period("weekly") == "week"
+    assert normalize_goal_period("none") is None
+    with pytest.raises(ValueError):
+        normalize_goal_period("fortnight")
+    at = datetime(2026, 11, 18, 15, tzinfo=timezone.utc)
+    assert period_bounds("week", at) == (_MONDAY, _MONDAY + timedelta(days=7))
+    assert period_bounds("quarter", at) == (
+        datetime(2026, 10, 1, tzinfo=timezone.utc), datetime(2027, 1, 1, tzinfo=timezone.utc),
+    )
+    assert previous_period_bounds("month", at) == (
+        datetime(2026, 10, 1, tzinfo=timezone.utc), datetime(2026, 11, 1, tzinfo=timezone.utc),
+    )
+    validate_period_for_stat_window("week", "calendar_week")
+    validate_period_for_stat_window("month", "rolling_30d")
+    with pytest.raises(ValueError):
+        validate_period_for_stat_window("week", "lifetime")
+
+
 def test_sandbox_lower_is_better_measurement_moves_toward_target_without_auto_achieving():
     created_at = datetime(2026, 5, 1, tzinfo=timezone.utc)
     goal = Goal(

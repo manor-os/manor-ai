@@ -6,7 +6,7 @@ import logging
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func, select
+from sqlalchemy import func, literal, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.core.database import get_db
@@ -26,9 +26,11 @@ from packages.core.services.workspace_access import (
     user_readable_workspace_ids,
     user_writable_workspace_ids,
 )
+from packages.core.services.agent_access_log import one_agent_access_change
 from packages.core.services.agent_service import (
     AgentMCPActionToolIdFactory,
     AgentHasActiveWorkspaceMappingsError,
+    AgentModelUnavailableError,
     list_agents, get_agent, create_agent,
     update_agent, delete_agent, subscribe_agent, list_subscriptions,
     unsubscribe_agent, bind_tools, unbind_tools, get_agent_tools,
@@ -535,28 +537,22 @@ async def _agent_binding_counts(
     if not agent_ids:
         return {}, {}
 
-    tools_result = await db.execute(
-        select(AgentToolBinding.agent_id, func.count().label("cnt"))
+    # Both counts in one statement, each row tagged with what it counts.
+    rows = await db.execute(union_all(
+        select(literal("tool").label("kind"), AgentToolBinding.agent_id, func.count().label("cnt"))
         .where(AgentToolBinding.agent_id.in_(agent_ids))
-        .group_by(AgentToolBinding.agent_id)
-    )
-    tool_counts: dict[str, int] = {
-        str(row.agent_id): int(row.cnt)
-        for row in tools_result
-    }
-
-    skills_result = await db.execute(
-        select(AgentSkillBinding.agent_id, func.count().label("cnt"))
+        .group_by(AgentToolBinding.agent_id),
+        select(literal("skill").label("kind"), AgentSkillBinding.agent_id, func.count().label("cnt"))
         .where(
             AgentSkillBinding.agent_id.in_(agent_ids),
             AgentSkillBinding.status == "active",
         )
-        .group_by(AgentSkillBinding.agent_id)
-    )
-    skill_counts: dict[str, int] = {
-        str(row.agent_id): int(row.cnt)
-        for row in skills_result
-    }
+        .group_by(AgentSkillBinding.agent_id),
+    ))
+    tool_counts: dict[str, int] = {}
+    skill_counts: dict[str, int] = {}
+    for row in rows:
+        (tool_counts if row.kind == "tool" else skill_counts)[str(row.agent_id)] = int(row.cnt)
     return tool_counts, skill_counts
 
 
@@ -682,16 +678,19 @@ async def create_new_agent(
             "catalog_ids": list(capability_plan.selected_catalog_ids),
             "source": "agent_ai" if req.source == "llm-generated" else "agent_create",
         }
-    agent = await create_agent(
-        db, user.entity_id,
-        name=req.name, description=req.description,
-        system_prompt=req.system_prompt, avatar_url=req.avatar_url,
-        category=req.category, tags=req.tags,
-        config=config, source=req.source,
-        owner_user_id=user.id,
-        workspace_id=req.workspace_id,
-        visibility=req.visibility,
-    )
+    try:
+        agent = await create_agent(
+            db, user.entity_id,
+            name=req.name, description=req.description,
+            system_prompt=req.system_prompt, avatar_url=req.avatar_url,
+            category=req.category, tags=req.tags,
+            config=config, source=req.source,
+            owner_user_id=user.id,
+            workspace_id=req.workspace_id,
+            visibility=req.visibility,
+        )
+    except AgentModelUnavailableError as exc:
+        raise HTTPException(422, str(exc)) from exc
     tool_count = 0
     skill_count = 0
     if capability_plan is not None:
@@ -985,7 +984,10 @@ async def update_one_agent(
             for workspace_id in sorted(workspaces)
         ]):
             raise CollaboratorScopeError()
-    agent = await update_agent(db, agent_id, user.entity_id, **req.model_dump(exclude_none=True))
+    try:
+        agent = await update_agent(db, agent_id, user.entity_id, **req.model_dump(exclude_none=True))
+    except AgentModelUnavailableError as exc:
+        raise HTTPException(422, str(exc)) from exc
     if not agent:
         raise HTTPException(404, "Agent not found")
     tool_counts, skill_counts = await _agent_binding_counts(db, [agent.id])
@@ -1360,10 +1362,9 @@ async def bind_agent_tools(
         for tool_id in req.tool_ids
         if AgentMCPActionToolIdFactory.parse(tool_id) is None
     ]
-    count = await bind_tools(db, agent_id, database_tool_ids)
+    operations: dict = {}
     if action_refs:
-        catalog = await _actor_agent_capability_catalog(db, user)
-        operations = _actor_mcp_operations(catalog)
+        operations = _actor_mcp_operations(await _actor_agent_capability_catalog(db, user))
         invalid = [
             f"{ref.server_key}:{ref.action}"
             for ref in action_refs
@@ -1374,7 +1375,9 @@ async def bind_agent_tools(
                 400,
                 "Unknown or inaccessible MCP actions: " + ", ".join(invalid),
             )
-        try:
+    try:
+        async with one_agent_access_change(db, agent_id):
+            count = await bind_tools(db, agent_id, database_tool_ids)
             count += await update_agent_mcp_action_refs(
                 db,
                 agent_id=agent_id,
@@ -1385,8 +1388,8 @@ async def bind_agent_tools(
                     for server_key, actions in operations.items()
                 },
             )
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     return {"bound": count}
 
 
@@ -1408,11 +1411,12 @@ async def unbind_agent_tools(
         for tool_id in req.tool_ids
         if AgentMCPActionToolIdFactory.parse(tool_id) is None
     ]
-    count = await unbind_tools(db, agent_id, database_tool_ids)
-    if action_refs:
-        catalog = await _actor_agent_capability_catalog(db, user)
-        operations = _actor_mcp_operations(catalog)
-        try:
+    operations = (
+        _actor_mcp_operations(await _actor_agent_capability_catalog(db, user)) if action_refs else {}
+    )
+    try:
+        async with one_agent_access_change(db, agent_id):
+            count = await unbind_tools(db, agent_id, database_tool_ids)
             count += await update_agent_mcp_action_refs(
                 db,
                 agent_id=agent_id,
@@ -1423,8 +1427,8 @@ async def unbind_agent_tools(
                     for server_key, actions in operations.items()
                 },
             )
-        except ValueError as exc:
-            raise HTTPException(409, str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from exc
     return {"unbound": count}
 
 

@@ -7,7 +7,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 
@@ -118,6 +118,27 @@ class ContainerConfig(BaseModel):
     )
 
 
+
+
+class ChannelSpec(BaseModel):
+    """A sandbox with no network that reaches only what the runner opens for it (``sandbox/channels.py``).
+
+    ``database`` opens the channel to the runner's configured Workspace data
+    database; ``outbound`` are the only domains its HTTP(S) may reach (a name or
+    a leading ``*.`` wildcard).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    database: bool = False
+    outbound: list[str] = Field(default_factory=list, max_length=20)
+
+    @model_validator(mode="after")
+    def _domains_are_domains(self) -> "ChannelSpec":
+        from .channels import normalize_domain
+
+        self.outbound = sorted({normalize_domain(domain) for domain in self.outbound})
+        return self
 
 
 class SandboxInfo(BaseModel):
@@ -307,6 +328,17 @@ class CancelExecutionResponse(BaseModel):
     cancelled: bool
 
 
+class ExtendExecutionRequest(BaseModel):
+    timeout: int = Field(..., description="Seconds the command may run from now", ge=1)
+
+
+class ExtendExecutionResponse(BaseModel):
+    sandbox_id: str
+    execution_id: str
+    # What was granted: at most the sandbox's exec_timeout, never less than the command already had.
+    timeout_seconds: float
+
+
 class FileReadRequest(BaseModel):
     path: str = Field(..., description="File path inside the container")
     skill: Optional[str] = Field(None, max_length=128, description="Skill view for /skill paths (see ExecRequest.skill)")
@@ -383,6 +415,9 @@ class CreateFromFilesRequest(BaseModel):
     config_overrides: Optional[ContainerConfig] = None
     auto_install: bool = Field(True, description="Auto-install requirements.txt if present")
     source: str = Field("workspace", description="Origin of skill files: 'workspace' (MinIO) or 'builtin' (codebase)")
+    channels: Optional[ChannelSpec] = Field(
+        None, description="No network; only these channels (runner reports `channels`)",
+    )
 
 
 class BakedSkillRef(BaseModel):

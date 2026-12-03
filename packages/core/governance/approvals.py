@@ -217,8 +217,9 @@ def canonical_step_subject(subject: "ApprovalSubject") -> "ApprovalSubject":
     declared effect replace the step's own, so facts, hard constraints
     (``decide``) and task rules all judge the same action. The classifier's
     risk is the truth in both directions: a planner-declared risk can neither
-    lower nor raise it. The raw key stays an alias and the raw resource an
-    extra target, so explicit rules written against them keep applying.
+    lower nor raise it. The raw key stays an alias beside the classifier's own
+    aliases, and the raw resource an extra target, so explicit rules written
+    against any of them keep applying.
     Runtime subjects (which carry their factory's effect), declared keys and
     unclassifiable steps are returned unchanged.
     """
@@ -241,7 +242,7 @@ def canonical_step_subject(subject: "ApprovalSubject") -> "ApprovalSubject":
         resource_kind=action.resource_kind or subject.resource_kind,
         resource_id=action.resource_id or subject.resource_id,
         operation=action.operation, impact=action.impact, category=action.category, gate=action.gate,
-        action_key_aliases=(*subject.action_key_aliases, subject.action_key),
+        action_key_aliases=(*subject.action_key_aliases, subject.action_key, *action.aliases),
         extra_targets=(
             (*subject.extra_targets, (subject.resource_kind or "resource", subject.resource_id))
             if subject.resource_id else subject.extra_targets
@@ -1215,6 +1216,10 @@ async def deny_approval(
     request.resolved_reason = "rejected"
     if reason:
         request.reason = reason
+    from packages.core.services.approval_staged_outputs import settle_staged_outputs
+
+    # What the run made for this approval is deleted with the refusal.
+    await settle_staged_outputs(db, request)
 
     from packages.core.ledger import adapters as ledger_adapters
     from packages.core.ledger import event_types as ledger_et
@@ -1482,6 +1487,22 @@ async def count_open_requests(db, *, workspace_id: str) -> int:
     return len(rows)
 
 
+def open_requests_by_workspace_query(workspace_ids: list[str]):
+    """``(workspace_id, count)`` of open requests per Workspace, as a select.
+
+    A list can run it together with its other counts in one statement.
+    """
+    from sqlalchemy import func
+
+    return select(HitlRequest.workspace_id, func.count().label("count")).where(
+        HitlRequest.workspace_id.in_(workspace_ids),
+        HitlRequest.status == ApprovalStatus.PENDING,
+        ~HitlRequest.context.has_key(  # type: ignore[attr-defined]
+            COORDINATOR_OUTER_APPROVAL_CONTEXT_KEY
+        ),
+    ).group_by(HitlRequest.workspace_id)
+
+
 async def count_open_requests_by_workspace(
     db,
     *,
@@ -1490,17 +1511,7 @@ async def count_open_requests_by_workspace(
     """Batch variant for the workspace-list sidebar stats."""
     if not workspace_ids:
         return {}
-    rows = list((await db.execute(
-        select(HitlRequest).where(
-            HitlRequest.workspace_id.in_(workspace_ids),
-            HitlRequest.status == ApprovalStatus.PENDING,
-            ~HitlRequest.context.has_key(  # type: ignore[attr-defined]
-                COORDINATOR_OUTER_APPROVAL_CONTEXT_KEY
-            ),
-        )
-    )).scalars().all())
-    counts: dict[str, int] = {}
-    for request in rows:
-        workspace_key = str(request.workspace_id or "")
-        counts[workspace_key] = counts.get(workspace_key, 0) + 1
-    return counts
+    return {
+        str(workspace_id or ""): int(count)
+        for workspace_id, count in (await db.execute(open_requests_by_workspace_query(workspace_ids))).all()
+    }

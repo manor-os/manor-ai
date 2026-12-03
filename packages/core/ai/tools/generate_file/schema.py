@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from packages.core.constants.models import catalog_min_video_duration
 from packages.core.contracts.audio_generation import (
     AudioGenerationFormat,
     AudioGenerationPurpose,
@@ -27,7 +28,9 @@ _CAPABILITIES = {
     ),
 }
 
-VIDEO_DURATION_CHOICES = list(range(4, 31))
+# Every length some catalog model accepts; the handler fits it to the
+# selected model's own range rather than refusing it here.
+VIDEO_DURATION_CHOICES = list(range(catalog_min_video_duration(4), 31))
 VIDEO_RESOLUTION_CHOICES = ["480p", "720p", "1080p"]
 VIDEO_SEEDANCE_FAST_RESOLUTION_CHOICES = ["480p", "720p"]
 VIDEO_ASPECT_RATIO_CHOICES = ["adaptive", "21:9", "16:9", "4:3", "3:4", "1:1", "9:16"]

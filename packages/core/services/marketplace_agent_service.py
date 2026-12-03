@@ -11,7 +11,7 @@ from packages.core.models.mcp import AgentMCPBinding
 from packages.core.models.permission import Visibility
 from packages.core.models.skill import AgentSkillBinding
 from packages.core.models.workspace import Agent, AgentToolBinding
-from packages.core.services.agent_runtime_config import normalize_agent_runtime_config
+from packages.core.services.agent_service import runnable_agent_config
 from packages.core.services.marketplace_resource_links import (
     MarketplaceIdentityConflictError,
     RELATIONSHIP_INSTALLED_FROM,
@@ -112,7 +112,7 @@ async def ensure_marketplace_agent_installed(
         installed = historical[0] if historical else None
 
     if installed is None:
-        config = dict(normalize_agent_runtime_config(source.config))
+        config = dict(await runnable_agent_config(db, entity_id, source.config))
         config.update(
             {
                 "source_agent_id": source.id,
@@ -142,6 +142,9 @@ async def ensure_marketplace_agent_installed(
         )
         db.add(installed)
         await db.flush()
+        from packages.core.revisions import record_created
+
+        await record_created(db, installed, summary=f"Added the agent “{installed.name}” from the Marketplace")
 
     await record_marketplace_resource_link(
         db,

@@ -33,7 +33,7 @@ import ChatInputFooter, {
   type AttachedItem,
   type ManualSkillItem,
 } from "../components/ChatInputFooter";
-import WorkspaceDraftConfigurationPanel from "../components/WorkspaceDraftConfigurationPanel";
+import WorkspaceDraftConfigurationPanel, { buildUnderway } from "../components/WorkspaceDraftConfigurationPanel";
 import { recommendWorkspaces, type RecommendationReason } from "../lib/workspaceRecommendations";
 
 /* ── Visual tokens ─────────────────────────────────────────────────── */
@@ -86,6 +86,7 @@ const CHAT_STYLES = `
     white-space: pre-wrap;
   }
   .draft-msg-row,
+  .draft-starter-row,
   .draft-starters {
     width: min(100%, var(--chat-thread-max-width, 920px));
     margin: 0 auto;
@@ -295,11 +296,41 @@ const DRAFT_STEP_KEYS: Record<string, string> = {
   ws_flag_missing_integration: "connections",
   ws_design_app_view: "app",
   ws_accept_app_view: "app",
+  ws_commit_build_spec: "build_plan",
+  ws_design_parts: "parts",
+  ws_accept_parts: "accepting",
+  ws_propose_record_collection: "workflows",
+  ws_propose_source_watch: "workflows",
   ws_attach_knowledge: "knowledge",
   ws_set_autonomy: "operating",
   ws_set_budget: "operating",
   ws_set_evaluation: "operating",
+  ws_set_planning_policy: "operating",
 };
+
+/** A part designer's row, labelled as the lead's own step for that part. */
+const DRAFT_PART_KEYS: Record<string, string> = {
+  agents: "staff",
+  knowledge: "knowledge",
+  workflows: "workflows",
+  automations: "automations",
+  app: "app",
+};
+
+/** What a part's designer is doing, from its latest step. */
+function _partState(e: WorkspaceArchitectToolEvent): string {
+  if (e.name === "designed") return t("page.workspace_draft_chat.part_designed");
+  // The Architect builds the part itself; how the designer failed is not the person's to read.
+  if (e.name === "not_designed") return t("page.workspace_draft_chat.part_lead");
+  if (e.name === "designing") {
+    return Number(e.summary?.attempt) > 1
+      ? t("page.workspace_draft_chat.part_retrying")
+      : t("page.workspace_draft_chat.part_drafting");
+  }
+  if (e.name.endsWith("_read_context")) return t("page.workspace_draft_chat.part_reading");
+  if (e.name.endsWith("_submit_candidate") && e.ok === false) return t("page.workspace_draft_chat.part_revising");
+  return t("page.workspace_draft_chat.part_drafting");
+}
 
 function _draftStepKey(name: string): string {
   return `page.workspace_draft_chat.step_${DRAFT_STEP_KEYS[name] || "updating"}`;
@@ -312,6 +343,23 @@ function _draftProcess(
 ): AssistantBlock {
   const steps: AssistantProcessStep[] = [];
   for (const event of events) {
+    if (event.part) {
+      // Designers run at once: one row per part, showing what it does now.
+      const id = `${key}-part-${event.part}`;
+      const ended = event.name === "designed" || event.name === "not_designed";
+      const row: AssistantProcessStep = {
+        id,
+        kind: "tool",
+        name: event.name,
+        display_key: `page.workspace_draft_chat.step_${DRAFT_PART_KEYS[event.part] || "updating"}`,
+        status: ended ? "success" : "running",
+        result_preview: _partState(event),
+      };
+      const index = steps.findIndex((step) => step.id === id);
+      if (index >= 0) steps[index] = row;
+      else steps.push(row);
+      continue;
+    }
     const displayKey = _draftStepKey(event.name);
     const status = event.ok === false ? "error" : event.ok === true ? "success" : "running";
     const last = steps[steps.length - 1];
@@ -394,6 +442,12 @@ function recommendationDetail(blueprint: { summary: string | null }, reason: Rec
   if (reason.kind === "workspace") return t("ui.workspace_recommendation_workspace", { name: reason.name });
   if (reason.kind === "industry") return t("ui.workspace_recommendation_industry", { name: reason.name });
   return blueprint.summary || t("ui.workspace_recommendation_ready");
+}
+
+/* A new Workspace opens on its own conversation, beside its App: that is where
+   its first work shows up and where the person talks to it from now on. */
+function createdWorkspacePath(workspaceId: string): string {
+  return `/chat?workspace=${encodeURIComponent(workspaceId)}&created=1`;
 }
 
 function draftOpeningMessage(): WorkspaceDraftMessage {
@@ -730,16 +784,25 @@ export default function WorkspaceDraftChat({ embeddedInChat = false }: { embedde
      draft until the reply lands. */
   const answeringOnServer = Boolean(draft?.working) && !streaming
     && !createMutation.isPending && !sendMutation.isPending;
+  /* A confirmed plan is built on, turn after turn, and then becomes a
+     Workspace on the server: keep following until it has. */
+  const creatingOnServer = buildUnderway(draft);
   useEffect(() => {
-    if (!answeringOnServer || !draftId) return;
+    if (!(answeringOnServer || creatingOnServer) || !draftId) return;
     const poll = startVisiblePolling(async (signal) => {
       const fresh = await api.workspaceDrafts.get(draftId, signal);
       if (signal.aborted) return;
       setDraft(fresh);
       if (!fresh.working) setMessages(fresh.messages.map((entry) => ({ ...entry })));
+      if (fresh.status === "finalized" && fresh.finalized_workspace_id) {
+        const workspaceId = fresh.finalized_workspace_id;
+        queryClient.invalidateQueries({ queryKey: ["workspaces"] });
+        toast.success(t("page.workspace_draft_chat.workspace_created"));
+        navigate(createdWorkspacePath(workspaceId));
+      }
     }, DRAFT_WORKING_POLL_MS);
     return poll.stop;
-  }, [answeringOnServer, draftId]);
+  }, [answeringOnServer, creatingOnServer, draftId]);
 
   /* ── Finalize progress ── */
   const [finalizeSteps, setFinalizeSteps] = useState<FinalizeProgressEvent[]>([]);
@@ -775,7 +838,7 @@ export default function WorkspaceDraftChat({ embeddedInChat = false }: { embedde
       // they see the Strategist countdown, then navigate.
       const eta = res.strategist_eta_seconds ?? 5;
       setTimeout(() => {
-        navigate(embeddedInChat ? `/chat?workspace=${encodeURIComponent(res.workspace_id)}` : `/workspaces/${res.workspace_id}?created=1`);
+        navigate(createdWorkspacePath(res.workspace_id));
       }, Math.max(2000, eta * 1000));
     },
     onError: (err: Error) => {
@@ -863,6 +926,9 @@ export default function WorkspaceDraftChat({ embeddedInChat = false }: { embedde
 
   /* What a blank start can suggest, from what the company already has. */
   const recommending = blankStartRef.current && !draftId;
+  // In the cloud a blank start asks for the goal and suggests for the business and that goal;
+  // otherwise it offers the local suggestions further down.
+  let goalStarter = false;
   const { data: marketplaceBlueprints } = useQuery({
     queryKey: ["blueprints", "published"],
     queryFn: () => api.blueprints.list("published"),
@@ -1156,7 +1222,18 @@ export default function WorkspaceDraftChat({ embeddedInChat = false }: { embedde
                 {answeringOnServer && (
                   <div className="draft-msg-row assistant">
                     <MessageBubble role="other" className="draft-msg-bubble">
-                      <span className="draft-typing"><span /><span /><span /></span>
+                      {draft?.activity?.length ? (
+                        // A turn running on the server shows its steps as a streamed one does.
+                        <AssistantMessageBlocks
+                          part="process"
+                          keyPrefix="draft-server"
+                          sourceMessageId="draft-server"
+                          streaming
+                          blocks={[_draftProcess(draft.activity, { key: "draft-server-process", live: true })]}
+                        />
+                      ) : (
+                        <span className="draft-typing"><span /><span /><span /></span>
+                      )}
                     </MessageBubble>
                   </div>
                 )}
@@ -1165,7 +1242,7 @@ export default function WorkspaceDraftChat({ embeddedInChat = false }: { embedde
                     <p className="draft-turn-paused">{t("page.workspace_draft_chat.turn_paused")}</p>
                   </div>
                 )}
-                {showStarterPrompts && recommendations.length > 0 && (
+                {showStarterPrompts && !goalStarter && recommendations.length > 0 && (
                   <div className="draft-recommendations" aria-label={t("ui.workspace_recommendations")}>
                     {recommendations.map((item) => (
                       <button
@@ -1189,7 +1266,7 @@ export default function WorkspaceDraftChat({ embeddedInChat = false }: { embedde
                     )}
                   </div>
                 )}
-                {showStarterPrompts && recommendations.length === 0 && (
+                {showStarterPrompts && !goalStarter && recommendations.length === 0 && (
                   <div className="draft-starters" aria-label={t("page.workspace_draft_chat.sample_prompts")}>
                     {STARTER_PROMPTS.map((starter) => (
                       <button

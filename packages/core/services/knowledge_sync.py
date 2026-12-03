@@ -13,7 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import delete as sa_delete, select, update as sa_update
+from sqlalchemy import delete as sa_delete, func, select, update as sa_update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -206,10 +206,14 @@ async def sync_file_to_knowledge(
     client_visible: bool | None = None,
     expected_content_sha256: str | None = None,
     storage_admission_prevalidated: bool = False,
+    home_root: str | None = None,
     db: AsyncSession | None = None,
     commit: bool = False,
 ) -> KnowledgeSyncResult:
     """Create/update a Document row for a visible filesystem file.
+
+    ``home_root``: the fixed home a producer files under when no Workspace
+    owns the file (``Code`` for a code project); see ``knowledge_file_homes``.
 
     ``force`` is an intent flag, not a permission override: hidden/system paths
     never sync even when force=True.
@@ -284,28 +288,19 @@ async def sync_file_to_knowledge(
     if workspace_id and target_workspace_id and workspace_id != target_workspace_id:
         return KnowledgeSyncResult(False, reason="workspace_scope_mismatch")
     workspace_id = workspace_id or target_workspace_id
-    from packages.core.services.conversation_generated_files import (
-        ensure_conversation_generated_folder, is_default_chat_output_path,
-    )
+    from packages.core.services.knowledge_file_homes import is_produced_source, produced_file_folder_id
 
-    # Whatever tool an ordinary Chat used (generate_file, media, bash,
-    # Chrome, ...), its new file in a default location is filed under that
-    # Chat's ``Chat sessions/<title>`` folder; explicit folders stay.
+    # Whatever produced the file (generate_file, media, bash, a sandbox save,
+    # Chrome, an outside agent, ...), a new file no Workspace owns is filed in
+    # its home (``knowledge_file_homes``), never at the top level of Knowledge.
+    # A file a person placed, and an edit of a file the Chat did not create,
+    # keep the folders they are in.
+    produced = is_produced_source(source) and tool_name not in _CHAT_EDIT_TOOLS
+    # Generators' legacy type buckets are their defaults; any other tool's
+    # visible folder (``documents/`` made by bash) is one it named.
     generated = source == "ai_generated" or (source == "agent" and tool_name == "subagent_text_artifact")
-    chat_default = (
-        source not in _NON_CHAT_SOURCES
-        and tool_name not in _CHAT_EDIT_TOOLS
-        and bool(conversation_id and user_id)
-        and not workspace_id and not task_id
-        and (
-            # Generators' legacy type buckets are their defaults; any other
-            # tool's visible folder (``documents/`` made by bash) is explicit.
-            is_default_chat_output_path(rel_path) if generated
-            else not is_user_visible_folder_path(os.path.dirname(rel_path) or ".")
-        )
-    )
     resolved_folder_id = folder_id
-    if resolved_folder_id is None and not chat_default:
+    if resolved_folder_id is None:
         if target_workspace_id:
             from packages.core.services.workspace_artifacts import ensure_workspace_document_folder
             resolved_folder_id = await ensure_workspace_document_folder(
@@ -314,7 +309,7 @@ async def sync_file_to_knowledge(
                 rel_path=rel_path,
                 db=db,
             )
-        else:
+        elif not produced:
             rel_dir = os.path.dirname(rel_path)
             if rel_dir and is_user_visible_folder_path(rel_dir):
                 if source in _AUTO_CREATE_FOLDER_SOURCES:
@@ -361,25 +356,25 @@ async def sync_file_to_knowledge(
         if workspace_id and target_workspace_id and workspace_id != target_workspace_id:
             return KnowledgeSyncResult(False, reason="workspace_scope_mismatch")
         workspace_id = workspace_id or target_workspace_id
-        if resolved_folder_id is None and chat_default and not target_workspace_id:
+        homed = False
+        if resolved_folder_id is None and produced and not target_workspace_id:
             existing_document_id = (await sync_db.execute(select(Document.id).where(
                 Document.entity_id == entity_id,
                 Document.fs_path == rel_path,
             ).limit(1))).scalar_one_or_none()
+            # A file already in Knowledge stays where its owner has it.
             if existing_document_id is None:
-                try:
-                    resolved_folder_id = await ensure_conversation_generated_folder(
-                        sync_db,
-                        entity_id=entity_id,
-                        user_id=user_id,
-                        conversation_id=conversation_id,
-                    )
-                except RuntimeError:
-                    # Chat filing is presentation only: never fail the write.
-                    logger.warning(
-                        "Chat sessions filing unavailable for %s", rel_path, exc_info=True,
-                    )
-        if resolved_folder_id is None:
+                homed = True
+                resolved_folder_id = await produced_file_folder_id(
+                    sync_db,
+                    entity_id=entity_id,
+                    user_id=user_id,
+                    conversation_id=conversation_id,
+                    rel_path=rel_path,
+                    type_folders_are_defaults=generated,
+                    home_root=home_root,
+                )
+        if resolved_folder_id is None and not homed:
             if target_workspace_id:
                 from packages.core.services.workspace_artifacts import ensure_workspace_document_folder
                 resolved_folder_id = await ensure_workspace_document_folder(
@@ -905,6 +900,7 @@ async def _ensure_folder_path_in_session(
     entity_id: str,
     rel_path: str,
     owner_id: str | None = None,
+    parent_id: str | None = None,
 ) -> str | None:
     rel_path = normalize_rel_path(rel_path)
     if not rel_path or not is_user_visible_folder_path(rel_path):
@@ -914,7 +910,6 @@ async def _ensure_folder_path_in_session(
     if not parts:
         return None
 
-    parent_id: str | None = None
     last_id: str | None = None
     for name in parts:
         folder_id = await _find_folder_id_at_position(
@@ -973,15 +968,52 @@ async def _find_folder_id_at_position(
     name: str,
     owner_id: str | None,
 ) -> str | None:
+    # A folder is one place whatever the case of its name: "code" written next
+    # to "Code" is the same folder, not a second one beside it (staging had
+    # both, and "Videos" next to "videos"). The exact name wins when both exist.
     result = await db.execute(
         select(DocumentFolder.id).where(
             DocumentFolder.entity_id == entity_id,
-            DocumentFolder.name == name,
+            func.lower(DocumentFolder.name) == name.lower(),
             DocumentFolder.parent_id == parent_id,
             DocumentFolder.owner_id == owner_id,
-        ).limit(1)
+        ).order_by((DocumentFolder.name == name).desc(), DocumentFolder.created_at, DocumentFolder.id).limit(1)
     )
     return result.scalar_one_or_none()
+
+
+async def knowledge_folder_path(db, *, entity_id: str, folder_id: str | None) -> str:
+    """Where a folder is in the Knowledge tree a person browses: ``Chat sessions/Launch``. Empty for no folder."""
+    names: list[str] = []
+    seen: set[str] = set()
+    while folder_id and folder_id not in seen:
+        seen.add(folder_id)
+        row = (await db.execute(
+            select(DocumentFolder.name, DocumentFolder.parent_id).where(
+                DocumentFolder.id == folder_id, DocumentFolder.entity_id == entity_id,
+            )
+        )).one_or_none()
+        if row is None:
+            break
+        names.append(row[0])
+        folder_id = row[1]
+    return "/".join(reversed(names))
+
+
+async def top_level_folder_exists(db, *, entity_id: str, name: str, owner_id: str | None) -> bool:
+    """Whether this owner already has a top-level Knowledge folder of that name."""
+    return await _find_folder_id_at_position(
+        db, entity_id=entity_id, parent_id=None, name=name, owner_id=owner_id,
+    ) is not None
+
+
+async def ensure_folder_path_under(
+    db, *, entity_id: str, parent_id: str, rel_path: str, owner_id: str | None = None,
+) -> str | None:
+    """Create/find the folder chain ``rel_path`` below an existing folder."""
+    return await _ensure_folder_path_in_session(
+        db, entity_id=entity_id, rel_path=rel_path, owner_id=owner_id, parent_id=parent_id,
+    )
 
 
 async def find_folder_path(
@@ -1449,6 +1481,9 @@ async def copy_file_projection(
             pii_detected=pii_detected,
             quarantine_status=quarantine_status,
         )
+        from packages.core.services.approval_staged_outputs import hold_new_document
+
+        hold_new_document(new_doc)
         db.add(new_doc)
         await db.flush()
         for group_id in source_group_ids:

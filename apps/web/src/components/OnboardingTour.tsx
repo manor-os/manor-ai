@@ -67,12 +67,6 @@ const TOUR_STEPS: TourStep[] = [
     position: "top",
   },
   {
-    target: "[data-tour='nav-tasks']",
-    title: t("nav.tasks"),
-    description: t("component.onboarding_tour.follow_every_task_your_agents_run_the_automations_tab"),
-    position: "right",
-  },
-  {
     target: "[data-tour='nav-workspaces']",
     title: t("nav.workspaces"),
     description: t("component.onboarding_tour.organize_your_operations_into_workspaces_each_one_has"),
@@ -82,6 +76,12 @@ const TOUR_STEPS: TourStep[] = [
     target: "[data-tour='nav-knowledge']",
     title: t("page.knowledge.knowledge_base"),
     description: t("component.onboarding_tour.upload_documents_here_your_ai_agents_can_search_and_re"),
+    position: "right",
+  },
+  {
+    target: "[data-tour='nav-tasks']",
+    title: t("nav.tasks"),
+    description: t("component.onboarding_tour.follow_every_task_your_agents_run_the_automations_tab"),
     position: "right",
   },
   {

@@ -99,12 +99,14 @@ interface ModalProps {
   title: string;
   children: React.ReactNode;
   footer?: React.ReactNode;
+  headerLeading?: React.ReactNode;
   className?: string;
   overlayClassName?: string;
   bodyClassName?: string;
   width?: string;
   height?: string;
   maxWidth?: string;
+  fullScreen?: boolean;
   restoreFocusFallback?: () => void;
 }
 
@@ -114,12 +116,14 @@ export default function Modal({
   title,
   children,
   footer,
+  headerLeading,
   className,
   overlayClassName,
   bodyClassName,
   width,
   height,
   maxWidth,
+  fullScreen = false,
   restoreFocusFallback,
 }: ModalProps) {
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -200,7 +204,7 @@ export default function Modal({
     display: "flex",
     alignItems: "center",
     justifyContent: "center",
-    padding: 24,
+    padding: fullScreen ? 0 : 24,
     overflowY: "auto",
     background: "var(--modal-overlay-bg)",
     opacity: 1,
@@ -210,15 +214,16 @@ export default function Modal({
   const dialogStyle: CSSProperties = {
     position: "relative",
     zIndex: 20001,
-    width: width || "min(100%, calc(100vw - 32px))",
-    height,
-    maxWidth: maxWidth || "520px",
-    maxHeight: "calc(100dvh - 48px)",
+    width: fullScreen ? "100vw" : width || "min(100%, calc(100vw - 32px))",
+    height: fullScreen ? "100dvh" : height,
+    maxWidth: fullScreen ? "100vw" : maxWidth || "520px",
+    maxHeight: fullScreen ? "100dvh" : "calc(100dvh - 48px)",
     display: "flex",
     flexDirection: "column",
     overflow: "hidden",
-    background: "var(--modal-bg)",
-    borderRadius: "var(--modal-radius)",
+    background: fullScreen ? "var(--surface-panel)" : "var(--modal-bg)",
+    borderRadius: fullScreen ? 0 : "var(--modal-radius)",
+    ...(fullScreen ? { border: 0, animation: "none" } : {}),
     boxShadow: "var(--modal-shadow)",
   };
 
@@ -240,6 +245,7 @@ export default function Modal({
         onClick={(e) => e.stopPropagation()}
       >
         <div className="manor-dialog-header">
+          {headerLeading && <div className="manor-dialog-header-leading">{headerLeading}</div>}
           <h2 className="manor-dialog-title" title={title}>{title}</h2>
           <button type="button" className="manor-dialog-close" onClick={onClose} aria-label={t("action.close")} title="Close">
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2.5} strokeLinecap="round">

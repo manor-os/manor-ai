@@ -1,3 +1,14 @@
+/** A file read the server answered with an error status (and when to ask again, if it said). */
+export class FileHttpError extends Error {
+  status: number;
+  retryAfter: string | null;
+  constructor(status: number, retryAfter: string | null = null) {
+    super(`File loading failed (HTTP ${status}). Please retry.`);
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
 /** A slow download may keep running while bytes arrive; only inactivity expires it. */
 export async function fetchFileBlob(
   url: string,
@@ -24,7 +35,7 @@ export async function fetchFileBlob(
     refreshDeadline();
     const response = await Promise.race([fetchFile(url, { ...init, signal: controller.signal }), aborted]);
     controller.signal.throwIfAborted();
-    if (!response.ok) throw new Error(`File loading failed (HTTP ${response.status}). Please retry.`);
+    if (!response.ok) throw new FileHttpError(response.status, response.headers.get("Retry-After"));
     refreshDeadline();
     reader = response.body?.getReader();
     const source = reader;

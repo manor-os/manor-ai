@@ -53,6 +53,11 @@ def runtime_document_to_dict(doc: Any, *, detail: str = "summary") -> dict[str, 
             getattr(doc, "id", None),
         ),
     }
+    from packages.core.services.document_review import review_badge
+
+    badge = review_badge(getattr(doc, "metadata_", None), getattr(doc, "content_sha256", None))
+    if badge:
+        data["review"] = badge
     if detail == "details":
         created_at = getattr(doc, "created_at", None)
         data.update({
@@ -64,6 +69,16 @@ def runtime_document_to_dict(doc: Any, *, detail: str = "summary") -> dict[str, 
             "fs_path": getattr(doc, "fs_path", None),
         })
     return data
+
+
+def runtime_reviewed_summary(documents: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The rows a person gave a verdict on, to put ahead of the full list.
+
+    One row in a long result is easy to miss, and a long tool result is cut
+    from the end.
+    """
+    return [{"document_id": d["document_id"], "name": d["name"], "review": d["review"]}
+            for d in documents if d.get("review")]
 
 
 async def runtime_document_cache_key(action: str, entity_id: str, params: dict[str, Any]) -> str:
@@ -263,6 +278,12 @@ def _runtime_document_scope(
     )
 
 
+def runtime_document_search_filters(*, workspace_id: str | None, person_in_chat: bool) -> dict[str, Any]:
+    """The filters search_documents applies when the caller names no location."""
+    scope = _runtime_document_scope({}, workspace_id=workspace_id, person_in_chat=person_in_chat)
+    return scope.apply(_runtime_document_query_filters({}, workspace_id=scope.workspace_id))
+
+
 def runtime_glob_names_location(pattern: str) -> bool:
     """A pattern starting with a literal name points somewhere; ``**/*.csv`` searches."""
 
@@ -426,6 +447,7 @@ async def runtime_search_documents_action(
         async with async_session() as session:
             docs, total, content, left_out = await search(session)
 
+    documents = [runtime_document_to_dict(doc, detail=detail) for doc in docs]
     payload: dict[str, Any] = {
         "total": total,
         "count": len(docs),
@@ -433,8 +455,10 @@ async def runtime_search_documents_action(
         "offset": offset,
         "next_offset": offset + len(docs) if offset + len(docs) < total else None,
         "has_more": offset + len(docs) < total,
-        "documents": [runtime_document_to_dict(doc, detail=detail) for doc in docs],
     }
+    if reviewed := runtime_reviewed_summary(documents):
+        payload["reviewed"] = reviewed
+    payload["documents"] = documents
     if content is not None:
         payload["content_matches"] = [
             {**runtime_document_to_dict(match["doc"], detail=detail),

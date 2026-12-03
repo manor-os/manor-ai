@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     )
 
 from packages.core.ai.runtime.approvals import (
+    RuntimeApprovalDecision,
     RuntimeApprovalMiddleware,
     RuntimeApprovalPreview,
     RuntimeApprovalRequest,
@@ -79,20 +80,18 @@ from packages.core.constants.integrations import (
     RUNTIME_MCP_INTEGRATION_REGISTRY_ARGUMENT,
 )
 from packages.core.services.collaborator_steering import collaborator_steering_scoped
-from packages.core.services.generated_media_naming import WorkspaceArtifactScope, workspace_artifact_scope
+from packages.core.services.generated_media_naming import (
+    WorkspaceArtifactScope,
+    workspace_artifact_scope,
+    workspace_shared_output_requested,
+)
 
 
 def _output_scope(context: RuntimeToolCallContext, tool_name: str, arguments: dict) -> WorkspaceArtifactScope:
     from packages.core.ai.runtime.composite_tools import RuntimeCompositeToolCallFactory
 
     call = RuntimeCompositeToolCallFactory.create(tool_name, arguments)
-    args = call.arguments
-    params = args.get("params") if isinstance(args.get("params"), dict) else {}
-    shared = (
-        str(args.get("storage_scope") or "").lower() == "workspace"
-        or bool(args.get("workspace_shared"))
-        or bool(args.get("workspace_asset_key") or params.get("workspace_asset_key"))
-    )
+    shared = workspace_shared_output_requested(call.arguments)
     return WorkspaceArtifactScope(
         context.entity_id, context.workspace_id,
         context.workflow_run_id, context.workflow_lineage_root_run_id, shared,
@@ -127,6 +126,7 @@ RUNTIME_ENVELOPE_AWARE_TOOLS = (
             "resident_maintenance_status",
             "resident_maintenance_draft",
             "remember",
+            "review_file",
             "website_content",
             "workspace_agent",
             "workspace_request_strategist_review",
@@ -136,6 +136,7 @@ RUNTIME_ENVELOPE_AWARE_TOOLS = (
             "query_scheduled_jobs",
             "cancel_scheduled_job",
             "toggle_scheduled_job",
+            "update_scheduled_job",
             "run_scheduled_job_now",
             "render_response_surface",
             "inspect_file_engine",
@@ -622,6 +623,10 @@ class RuntimePreparedToolExecution:
     mcp_account_registry_snapshot: (
         RuntimeDynamicMCPAccountRegistrySnapshot | None
     ) = None
+    # A file-creating call that runs before its approval so the card can show
+    # the files: the pending approval, and the card to answer with.
+    staged_review_approval_id: str | None = None
+    staged_review_blocked_result: str | None = None
 
     @property
     def blocked(self) -> bool:
@@ -994,7 +999,9 @@ async def runtime_execute_prepared_tool_handler(
                     ),
                 )
             return provider_preflight_result
-        from packages.core.ai.runtime.effect_deadline import workflow_effect_deadline_expired
+        from packages.core.ai.runtime.effect_deadline import (
+            workflow_effect_deadline_expired, workflow_effect_project_guard_blocked,
+        )
         if workflow_effect_deadline_expired(
             deadline_at=context.workflow_effect_deadline_at,
             action_keys=context.workflow_effect_deadline_action_keys,
@@ -1010,6 +1017,20 @@ async def runtime_execute_prepared_tool_handler(
                 result=blocked,
                 entity_id=entity,
                 conversation_id=context.conversation_id,
+            )
+        guard_error = await workflow_effect_project_guard_blocked(
+            guard=context.workflow_effect_deadline_project_guard,
+            action_keys=context.workflow_effect_deadline_action_keys,
+            classification=prepared.classification, entity_id=entity,
+            workspace_id=context.workspace_id,
+        )
+        if guard_error:
+            blocked = json.dumps({"error": guard_error, "action_executed": False})
+            if harness is not None:
+                harness.record_tool_block_result(tool_name, blocked)
+            return await runtime_settle_provider_approval_preflight_failure(
+                harness=harness, tool_name=tool_name, arguments=arguments, result=blocked,
+                entity_id=entity, conversation_id=context.conversation_id,
             )
         # This runs after authorization/approval preflight but before the
         # handler can cross external I/O.  Coordinator children install a
@@ -1287,7 +1308,9 @@ async def runtime_execute_scoped_dynamic_tool_handler(
             user_id=envelope_value("user_id", user_id),
             runtime_envelope=runtime_envelope,
         )
-        from packages.core.ai.runtime.effect_deadline import workflow_effect_deadline_expired
+        from packages.core.ai.runtime.effect_deadline import (
+            workflow_effect_deadline_expired, workflow_effect_project_guard_blocked,
+        )
         if workflow_effect_deadline_expired(
             deadline_at=dynamic_context.workflow_effect_deadline_at,
             action_keys=dynamic_context.workflow_effect_deadline_action_keys,
@@ -1301,6 +1324,22 @@ async def runtime_execute_scoped_dynamic_tool_handler(
                 tool_name=tool_name,
                 arguments=prepared_arguments,
                 result=blocked,
+                entity_id=envelope_value("entity_id", entity_id) or "",
+                conversation_id=envelope_value("conversation_id", conversation_id),
+            )
+        guard_error = await workflow_effect_project_guard_blocked(
+            guard=dynamic_context.workflow_effect_deadline_project_guard,
+            action_keys=dynamic_context.workflow_effect_deadline_action_keys,
+            classification=prepared.classification,
+            entity_id=envelope_value("entity_id", entity_id) or "",
+            workspace_id=dynamic_context.workspace_id,
+        )
+        if guard_error:
+            blocked = json.dumps({"error": guard_error, "action_executed": False})
+            if harness is not None:
+                harness.record_tool_block_result(tool_name, blocked)
+            return await runtime_settle_provider_approval_preflight_failure(
+                harness=harness, tool_name=tool_name, arguments=prepared_arguments, result=blocked,
                 entity_id=envelope_value("entity_id", entity_id) or "",
                 conversation_id=envelope_value("conversation_id", conversation_id),
             )
@@ -1566,6 +1605,36 @@ async def runtime_prepare_tool_execution(
         )
 
     resolved_arguments = dict(arguments)
+    from packages.core.ai.runtime import approval_blobs
+
+    if approval_blobs.has_markers(resolved_arguments):
+        # An approved retry names large file data held for its approval; put
+        # it back before the gate hashes the call, or refuse the call.
+        from packages.core.database import async_session
+
+        try:
+            async with async_session() as blob_db:
+                resolved_arguments = await approval_blobs.rehydrate_for_token(
+                    blob_db, resolved_arguments, entity_id=entity, tool_name=tool_name,
+                )
+        except Exception as exc:  # noqa: BLE001 - nothing ran; say whether a retry can help
+            gone = isinstance(exc, approval_blobs.ApprovalBlobUnavailable)
+            if not gone:
+                logging.getLogger(__name__).warning(
+                    "approval file data could not be read tool=%s", tool_name, exc_info=True,
+                )
+            blocked = json.dumps({
+                "error": "approval_file_data_unavailable", "action_executed": False,
+                "retryable": not gone,
+                "message": (
+                    f"{exc} Ask for approval again with the file attached." if gone
+                    else "The approved file data could not be read right now. Retry the same call."
+                ),
+                "tool": tool_name,
+            }, ensure_ascii=False)
+            if harness is not None:
+                harness.record_tool_block_result(tool_name, blocked)
+            return RuntimePreparedToolExecution(arguments=arguments, harness=harness, blocked_result=blocked)
     provider_preflight_arguments = None
     mcp_integration_registry = None
     mcp_account_registry_snapshot = None
@@ -1685,8 +1754,22 @@ async def runtime_prepare_tool_execution(
     from packages.core.ai.runtime.tool_effect_intents import (
         runtime_consumed_approval_capture_scope,
     )
+    from packages.core.ai.runtime.staged_approvals import stages_for_review, staged_retry_held_paths
+    from packages.core.services.approval_staged_outputs import held_outputs_count_as_missing
+    from packages.core.services.entity_fs import get_entity_root
+
+    retry_held_paths = (
+        await staged_retry_held_paths(
+            resolved_arguments.get("approval_token"), context.entity_id, approval_request.operation_id,
+        )
+        if stages_for_review(tool_name, resolved_arguments)
+        else []
+    )
 
     with (
+        held_outputs_count_as_missing(
+            get_entity_root(context.entity_id) if retry_held_paths else "", retry_held_paths,
+        ),
         workspace_artifact_scope(output_scope),
         runtime_capture_tiktok_publish_consent() as publish_consents,
         runtime_capture_chrome_publication_binding() as chrome_bindings,
@@ -1697,11 +1780,23 @@ async def runtime_prepare_tool_execution(
         else:
             approval_decision = await approval_middleware.guard_request(approval_request)
     policy_blocked = approval_decision.blocked_result
+    staged_review_approval_id = None
     if policy_blocked:
-        return RuntimePreparedToolExecution(
-            arguments=arguments,
-            harness=harness,
-            blocked_result=policy_blocked,
+        from packages.core.ai.runtime.staged_approvals import staged_review_approval_id as _staged_review_id
+
+        staged_review_approval_id = _staged_review_id(
+            tool_name, resolved_arguments, approval_decision.classification, policy_blocked,
+        )
+        if staged_review_approval_id is None:
+            return RuntimePreparedToolExecution(
+                arguments=arguments,
+                harness=harness,
+                blocked_result=policy_blocked,
+            )
+        # The files it creates are the thing to approve: run it now with them
+        # held, and answer with the card that shows them.
+        approval_decision = RuntimeApprovalDecision.allow(
+            approval_decision.classification, approval_decision.request,
         )
     if len(consumed_approval_ids) > 1:
         return RuntimePreparedToolExecution(
@@ -1788,6 +1883,7 @@ async def runtime_prepare_tool_execution(
                 runtime_validation_duration_ms=runtime_validation_duration_ms,
                 workflow_effect_deadline_at=context.workflow_effect_deadline_at,
                 workflow_effect_deadline_action_keys=context.workflow_effect_deadline_action_keys,
+                workflow_effect_deadline_project_guard=context.workflow_effect_deadline_project_guard,
             )
         )
     return RuntimePreparedToolExecution(
@@ -1802,6 +1898,8 @@ async def runtime_prepare_tool_execution(
         consumed_approval_request_id=consumed_approval_request_id,
         mcp_integration_registry=mcp_integration_registry,
         mcp_account_registry_snapshot=mcp_account_registry_snapshot,
+        staged_review_approval_id=staged_review_approval_id,
+        staged_review_blocked_result=policy_blocked if staged_review_approval_id else None,
     )
 
 
@@ -1902,12 +2000,39 @@ async def runtime_execute_registered_tool(
             ),
         )
 
-    return await runtime_execute_prepared_tool_handler(
-        tool_name=tool_name,
-        handler=handler,
-        prepared=prepared,
-        entity_id=entity_id,
-        user_id=user_id,
-        public_arguments=arguments,
-        logger=logger,
-    )
+    async def run_handler() -> Any:
+        return await runtime_execute_prepared_tool_handler(
+            tool_name=tool_name,
+            handler=handler,
+            prepared=prepared,
+            entity_id=entity_id,
+            user_id=user_id,
+            public_arguments=arguments,
+            logger=logger,
+        )
+
+    receipt = prepared.authorization_receipt
+    receipt_entity_id = receipt.entity_id if receipt is not None else str(entity_id or "")
+    if prepared.staged_review_approval_id:
+        from packages.core.ai.runtime.staged_approvals import runtime_run_staged_for_review
+
+        return await runtime_run_staged_for_review(
+            approval_id=prepared.staged_review_approval_id,
+            entity_id=receipt_entity_id,
+            blocked_result=prepared.staged_review_blocked_result,
+            run=run_handler,
+        )
+    if prepared.consumed_approval_request_id:
+        from packages.core.ai.runtime.staged_approvals import runtime_reveal_staged_review
+
+        # Approved after the person saw the files: keep them, do not make new ones.
+        revealed = await runtime_reveal_staged_review(
+            approval_id=prepared.consumed_approval_request_id, entity_id=receipt_entity_id,
+        )
+        if revealed is not None:
+            if prepared.harness is not None:
+                prepared.harness.record_event(
+                    "tool_end", **_tool_end_event_data(tool_name, revealed, prepared.arguments),
+                )
+            return revealed
+    return await run_handler()

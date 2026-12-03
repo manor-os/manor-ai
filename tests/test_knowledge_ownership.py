@@ -114,7 +114,7 @@ async def test_departed_user_knowledge_transfer_changes_ownership_not_authorship
     monkeypatch.setattr(knowledge_ownership, "log_action", _capture_audit)
     monkeypatch.setattr(knowledge_ownership, "bump_tool_cache_version", _skip_cache)
 
-    result = await knowledge_ownership.transfer_departed_user_knowledge_to_entity(
+    result = await knowledge_ownership.transfer_user_knowledge_to_entity(
         db,
         entity_id="entity-1",
         departing_user_id="departed-user",
@@ -167,7 +167,7 @@ async def test_departed_user_transfer_detaches_private_root_and_avoids_entity_na
     monkeypatch.setattr(knowledge_ownership, "log_action", _noop)
     monkeypatch.setattr(knowledge_ownership, "bump_tool_cache_version", _noop)
 
-    await knowledge_ownership.transfer_departed_user_knowledge_to_entity(
+    await knowledge_ownership.transfer_user_knowledge_to_entity(
         db,
         entity_id="entity-1",
         departing_user_id="departed-user",
@@ -184,20 +184,25 @@ async def test_departed_user_transfer_detaches_private_root_and_avoids_entity_na
 
 @pytest.mark.asyncio
 async def test_generated_personal_artifact_folder_keeps_user_owner(monkeypatch):
-    from packages.core.services import generated_artifact_service, knowledge_sync
+    from packages.core import database
+    from packages.core.services import generated_artifact_service, knowledge_file_homes
 
     captured = {}
+    session = SimpleNamespace(commit=AsyncMock())
 
-    async def _ensure_folder_path(entity_id, rel_dir, *, owner_id=None, db=None):
-        captured.update({
-            "entity_id": entity_id,
-            "rel_dir": rel_dir,
-            "owner_id": owner_id,
-            "db": db,
-        })
+    class _SessionContext:
+        async def __aenter__(self):
+            return session
+
+        async def __aexit__(self, *_args):
+            return None
+
+    async def _home(db, **kwargs):
+        captured.update({"db": db, **kwargs})
         return "folder-personal"
 
-    monkeypatch.setattr(knowledge_sync, "ensure_folder_path", _ensure_folder_path)
+    monkeypatch.setattr(database, "async_session", _SessionContext)
+    monkeypatch.setattr(knowledge_file_homes, "produced_file_folder_id", _home)
 
     folder_id = await generated_artifact_service.generated_artifact_document_folder_id(
         entity_id="entity-1",
@@ -206,24 +211,38 @@ async def test_generated_personal_artifact_folder_keeps_user_owner(monkeypatch):
         rel_path="reports/summary.docx",
     )
 
+    # With no Workspace the folder is the file's home (``knowledge_file_homes``), owned by the user.
     assert folder_id == "folder-personal"
     assert captured == {
+        "db": session,
         "entity_id": "entity-1",
-        "rel_dir": "reports",
-        "owner_id": "user-1",
-        "db": None,
+        "user_id": "user-1",
+        "conversation_id": None,
+        "rel_path": "reports/summary.docx",
     }
+    session.commit.assert_awaited_once()
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("workspace_id", [None, "workspace-1"])
 async def test_media_folder_projection_uses_shared_service_with_runtime_context(monkeypatch, workspace_id):
+    from packages.core import database
     from packages.core.ai.tools import media_tools
-    from packages.core.services import knowledge_sync, workspace_artifacts
+    from packages.core.services import knowledge_file_homes, workspace_artifacts
+
+    session = SimpleNamespace(commit=AsyncMock())
+
+    class _SessionContext:
+        async def __aenter__(self):
+            return session
+
+        async def __aexit__(self, *_args):
+            return None
 
     folder_path = AsyncMock(return_value="personal-folder")
     workspace_folder = AsyncMock(return_value="workspace-folder")
-    monkeypatch.setattr(knowledge_sync, "ensure_folder_path", folder_path)
+    monkeypatch.setattr(database, "async_session", _SessionContext)
+    monkeypatch.setattr(knowledge_file_homes, "produced_file_folder_id", folder_path)
     monkeypatch.setattr(workspace_artifacts, "ensure_workspace_document_folder", workspace_folder)
 
     result = await media_tools._artifact_document_folder_id(
@@ -238,8 +257,12 @@ async def test_media_folder_projection_uses_shared_service_with_runtime_context(
         )
         folder_path.assert_not_awaited()
     else:
+        # No Workspace: the file's home, found from the Chat that produced it.
         assert result == "personal-folder"
-        folder_path.assert_awaited_once_with("entity-1", "production", owner_id="user-1")
+        folder_path.assert_awaited_once_with(
+            session, entity_id="entity-1", user_id="user-1", conversation_id="conversation-1",
+            rel_path="production/final.mp4",
+        )
         workspace_folder.assert_not_awaited()
 
 

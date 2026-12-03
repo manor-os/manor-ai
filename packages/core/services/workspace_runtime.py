@@ -31,6 +31,15 @@ from packages.core.ai.runtime.tool_visibility import (
     WORKSPACE_LEDGER_VISUALIZATION_TOOL,
     runtime_expand_workspace_ledger_tools,
 )
+from packages.core.ai.tools.workspace_data_tools import (
+    READ_TOOL as WORKSPACE_DATA_READ_TOOL,
+    WRITE_TOOL as WORKSPACE_DATA_WRITE_TOOL,
+)
+from packages.core.ai.tools.workspace_service_tools import (
+    EXTERNAL_TOOL as WORKSPACE_SERVICE_EXTERNAL_TOOL,
+    READ_TOOL as WORKSPACE_SERVICE_READ_TOOL,
+    WRITE_TOOL as WORKSPACE_SERVICE_WRITE_TOOL,
+)
 from packages.core.constants.agents import is_master_agent
 from packages.core.models.task import Conversation, Message, Task
 from packages.core.models.workspace import AgentSubscription, Workspace
@@ -52,6 +61,19 @@ from packages.core.services.workspace_integration_scope import (
 logger = logging.getLogger(__name__)
 
 WORKSPACE_CHAT_SCOPES = {"workspace_main", "workspace_thread"}
+
+
+async def _workspace_runtime_tools(db: AsyncSession, workspace_id: str) -> tuple[bool, bool]:
+    """(has its own database, has its own service) for a Workspace."""
+    from packages.core.models.workspace_runtime import WorkspaceRuntime
+
+    row = (await db.execute(
+        select(WorkspaceRuntime.id, WorkspaceRuntime.service_version).where(
+            WorkspaceRuntime.workspace_id == workspace_id,
+            WorkspaceRuntime.status == "ready",
+        )
+    )).one_or_none()
+    return (row is not None, row is not None and row[1] is not None)
 
 
 def _settings_declare_ledger(value: object) -> bool:
@@ -494,8 +516,14 @@ async def _resolve_workspace_operation_tool_scope(
         for row in _as_list(operating_model.get("skill_bindings"))
         if isinstance(row, dict) and row.get("enabled") is not False
     ]
+    # A Workspace with its own database lends its data tools the same way it
+    # lends Ledger tools: to its master and to the Agents subscribed to it,
+    # never on public or external surfaces.
+    workspace_has_database, workspace_has_service = (
+        await _workspace_runtime_tools(db, workspace_id) if inherit_workspace_ledger_tools else (False, False)
+    )
     needs_subscriptions = bool(bindings or skill_bindings) or bool(
-        workspace_has_ledger
+        (workspace_has_ledger or workspace_has_database)
         and inherit_workspace_ledger_tools
         and not is_master
         and agent_id
@@ -551,6 +579,21 @@ async def _resolve_workspace_operation_tool_scope(
         if inherits_workspace_ledgers
         else set()
     )
+    if workspace_has_database and (
+        is_master
+        or (
+            agent_id
+            and str(agent_id) in active_agent_ids
+            and (not subscription_scope_supplied or current_subscription is not None)
+        )
+    ):
+        ledger_tools.add(WORKSPACE_DATA_READ_TOOL)
+        if allow_workspace_ledger_writes:
+            ledger_tools.add(WORKSPACE_DATA_WRITE_TOOL)
+        if workspace_has_service:
+            ledger_tools.add(WORKSPACE_SERVICE_READ_TOOL)
+            if allow_workspace_ledger_writes:
+                ledger_tools.update({WORKSPACE_SERVICE_WRITE_TOOL, WORKSPACE_SERVICE_EXTERNAL_TOOL})
     if not bindings and not skill_bindings:
         return ledger_tools, set(), set(), workspace_has_ledger, disabled_providers
 

@@ -136,6 +136,7 @@ async def claim_inbound_dispatch(
     config_id: str,
     channel_type: str,
     external_id: str,
+    expected_receipt_id: str | None = None,
     now: datetime | None = None,
     session_factory: Any | None = None,
 ) -> InboundDispatchClaim:
@@ -165,7 +166,9 @@ async def claim_inbound_dispatch(
             )
             .with_for_update()
         )
-        if receipt is None:
+        if receipt is None or (
+            expected_receipt_id is not None and receipt.id != expected_receipt_id
+        ):
             return InboundDispatchClaim(None, InboundDispatchClaimOutcome.MISSING)
         if receipt.status == "processed":
             return InboundDispatchClaim(

@@ -8,6 +8,7 @@ import {
   useRef,
   useMemo,
   lazy,
+  Fragment,
   Suspense,
   type CSSProperties,
   type ReactNode,
@@ -746,12 +747,16 @@ const IconBag = () => (
 );
 
 const MARKETPLACE_PATH = "/workspaces?view=marketplace";
+/** More tasks than this and the account already follows its work; no hint. */
+const TASKS_NAV_ESTABLISHED = 3;
 
-/* One sidebar for everyone: the four places people go, then their conversations. */
+/* One sidebar for everyone: the four places people go, then their conversations.
+   Tasks shows up only once the account has one, so it comes last: appearing
+   never moves the entries people have already learned. */
 const primaryNavItems: NavItem[] = [
-  { path: "/tasks", label: t("ui.tasks"), i18nKey: "nav.tasks", icon: <IconChecklist />, tourKey: "nav-tasks" },
   { path: "/workspaces", label: t("ui.workspaces"), i18nKey: "nav.workspaces", icon: <IconBuilding />, tourKey: "nav-workspaces" },
   { path: "/knowledge", label: t("ui.knowledge"), i18nKey: "nav.knowledge", icon: <IconLibraryStack />, tourKey: "nav-knowledge" },
+  { path: "/tasks", label: t("ui.tasks"), i18nKey: "nav.tasks", icon: <IconChecklist />, tourKey: "nav-tasks" },
 ];
 
 const peopleNavItem: NavItem = {
@@ -1261,6 +1266,7 @@ function CompanyLayout() {
   const workspaceAddReady = configLoaded || configLoadError;
   const { enabled: flowsAvailable } = usePreviewFeatureAccess("flows");
   let supportTicketsEnabled = false;
+  let pageHeaderTrailing: ReactNode = null;
   const configurationItems = useMemo(() => {
     const items = [...baseConfigurationItems];
     // Only unavailable accounts see the disabled "Soon" state for Workflows.
@@ -1345,6 +1351,40 @@ function CompanyLayout() {
     autoShow: sidebarMode === "chat" && location.pathname.startsWith("/chat") &&
       humanChatRoomsLoaded && groupUsageLoaded && !collapsed &&
       chatSidebarSections.group && !isSearchingConversations && hasSelectedInterfaceMode && !interfaceModeDialogOpen &&
+      Boolean(window.localStorage.getItem(MAIN_TOUR_STORAGE_KEY)) &&
+      (window.innerWidth >= 1024 || mobileOpen),
+  });
+  // Tasks joins the sidebar once there is work to follow, not before: a new
+  // account starts with Workspaces, the marketplace and Knowledge. Once shown
+  // it stays (cached per browser so it never flickers in after load).
+  const tasksNavCacheKey = user ? `manor-tasks-nav:${user.entity_id}:${user.id}` : null;
+  // Read during render, so a returning account sees Tasks from the first frame.
+  const tasksNavCached = useMemo(
+    () => Boolean(tasksNavCacheKey && window.localStorage.getItem(tasksNavCacheKey)),
+    [tasksNavCacheKey],
+  );
+  const onTasksPage = location.pathname.startsWith("/tasks");
+  const taskPresence = useQuery({
+    queryKey: ["sidebar-task-presence", user?.id],
+    queryFn: () => api.tasks.list({ limit: 1 }),
+    enabled: Boolean(user?.id) && !tasksNavCached && !onTasksPage,
+    staleTime: 30_000,
+    refetchInterval: 60_000,
+  });
+  const taskTotal = taskPresence.data?.total ?? 0;
+  const tasksNavVisible = tasksNavCached || onTasksPage || taskTotal > 0;
+  useEffect(() => {
+    if (tasksNavVisible && tasksNavCacheKey) window.localStorage.setItem(tasksNavCacheKey, "1");
+  }, [tasksNavCacheKey, tasksNavVisible]);
+  const tasksDiscovery = useFeatureDiscovery({
+    feature: FEATURE_DISCOVERIES.tasks,
+    userId: user?.id,
+    enabled: !simpleMode && taskPresence.isSuccess,
+    active: !collapsed && !isSearchingConversations && (window.innerWidth >= 1024 || mobileOpen),
+    // An account already running plenty of work knows where its tasks are.
+    alreadyUsed: taskTotal > TASKS_NAV_ESTABLISHED || onTasksPage,
+    viewed: onTasksPage,
+    autoShow: taskTotal > 0 && !collapsed && !isSearchingConversations &&
       Boolean(window.localStorage.getItem(MAIN_TOUR_STORAGE_KEY)) &&
       (window.innerWidth >= 1024 || mobileOpen),
   });
@@ -1647,6 +1687,7 @@ function CompanyLayout() {
         ? agentPreview(agent, "page.app_layout.direct_message")
         : t("page.app_layout.direct_message"),
       agents: [] as Agent[],
+      recipientName: agent?.name,
     };
   }, [
     activeConvType,
@@ -2316,7 +2357,7 @@ function CompanyLayout() {
     padding: "0 12px 8px",
   } as const;
 
-  const renderNavItem = (item: NavItem, opts: { nested?: boolean } = {}) => {
+  const renderNavItem = (item: NavItem, opts: { nested?: boolean; className?: string } = {}) => {
     const active = !item.disabled && isActive(item.path);
     const El = item.disabled ? "div" : Link;
     const linkProps = item.disabled ? {} : { to: item.path };
@@ -2324,6 +2365,7 @@ function CompanyLayout() {
       <El
         key={item.path}
         {...(linkProps as any)}
+        className={opts.className}
         data-tour={item.tourKey || undefined}
         aria-label={t(item.i18nKey)}
         aria-current={active ? "page" : undefined}
@@ -2942,7 +2984,21 @@ function CompanyLayout() {
                 }}
               >
                 {primaryNavItems
-                  .map((item) => renderNavItem(item))}
+                  .filter((item) => item.path !== "/tasks" || tasksNavVisible)
+                  .map((item) => item.path === "/tasks" && tasksDiscovery.open ? (
+                    <Fragment key={item.path}>
+                      {renderNavItem(item, { className: "sidebar-nav-reveal" })}
+                      <FeatureDiscoveryHint
+                        id="tasks-feature-discovery"
+                        title={t("component.feature_discovery.tasks_title")}
+                        description={t("component.feature_discovery.tasks_description")}
+                        actionLabel={t("component.feature_discovery.tasks_open")}
+                        laterLabel={t("component.feature_discovery.got_it")}
+                        onAction={() => { tasksDiscovery.dismiss(); navigate("/tasks"); }}
+                        onDismiss={tasksDiscovery.dismiss}
+                      />
+                    </Fragment>
+                  ) : renderNavItem(item))}
               </nav>
             )}
 
@@ -4168,6 +4224,7 @@ function CompanyLayout() {
                         agents={info.agents}
                         avatarUrl={dmAgent?.avatar_url}
                         agentId={dmAgent?.id}
+                        recipientName={"recipientName" in info ? info.recipientName : undefined}
                         onConversationResolved={
                           activeConvType === "manor"
                             ? handleManorConversationResolved
@@ -4187,7 +4244,7 @@ function CompanyLayout() {
             </div>
           ) : (
             <div className={`app-content-panel glass-panel flex h-full min-w-0 flex-col overflow-hidden p-0 ${isSettingsRoute ? "app-content-panel--settings" : ""} ${isTasksRoute ? "app-content-panel--flush" : ""}`}>
-              <PageHeaderBoundary>
+              <PageHeaderBoundary trailing={pageHeaderTrailing}>
                 <div className={`app-route-content min-h-0 min-w-0 flex-1 ${
                   isSettingsRoute
                     ? "app-route-content--settings overflow-auto p-0"

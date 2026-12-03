@@ -107,6 +107,22 @@ async def test_a_timed_out_command_is_stopped_by_name_and_reported_truthfully(
         assert "may still be running" in message and "was stopped" not in message
 
 
+def test_a_command_stopped_for_going_quiet_is_not_reported_as_too_slow() -> None:
+    """The runner ends a command once it shows no sign of work; the agent is told that,
+    not that it "exceeded its limit" (which reads as: split the work up)."""
+
+    def text(error: str) -> str:
+        final = SimpleNamespace(status="failed", exit_code=None, error=error, outcome=None, outcome_detail=None,
+                                stdout="", stderr="")
+        return json.loads(sandbox_tools._exec_result_text(final, sandbox_id="sbx-1", command="x", timeout=60))["error"]["message"]
+
+    quiet = text("Command timed out after 60s without any activity (it ran for 415.2s)")
+    assert "for 60s it showed no sign of work" in quiet and "never stopped for taking long" in quiet
+    assert "exceeded" not in quiet
+    # A runner that counts from the command's start still says what it did.
+    assert "exceeded its 60s limit" in text("Command timed out after 60s")
+
+
 def _cancel_harness(monkeypatch, *, mode: str):
     from packages.core.services import runtime_run_service
 

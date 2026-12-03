@@ -49,6 +49,97 @@ def test_stream_first_token_deadline_is_role_aware_and_overridable(monkeypatch) 
     assert llm_client.get_llm_stream_first_token_timeout() == 0.0
 
 
+def test_a_worker_request_that_asks_for_reasoning_may_think_through_its_whole_allowance(monkeypatch) -> None:
+    from packages.core.ai import llm_client
+
+    monkeypatch.delenv("LLM_STREAM_FIRST_TOKEN_TIMEOUT_SECONDS", raising=False)
+    monkeypatch.delenv("LLM_STREAM_MAX_DURATION_SECONDS", raising=False)
+    monkeypatch.setenv("MANOR_SERVICE_ROLE", "worker-heavy")
+    wait = llm_client._stream_first_token_timeout
+    base = llm_client.DEFAULT_WORKER_LLM_STREAM_FIRST_TOKEN_TIMEOUT
+    rate = llm_client.HIDDEN_REASONING_TOKENS_PER_SECOND
+
+    # The revision step that was cut off: medium effort, 32,000-token allowance.
+    assert wait({"reasoning_effort": "medium", "max_tokens": 32000}) == 32000 / rate > base
+    assert wait({"reasoning": {"enabled": True}, "max_completion_tokens": 32000}) == 32000 / rate
+    assert wait({"thinking": {"type": "adaptive"}, "max_tokens": 32000}) == 32000 / rate
+    # The stream's own ceiling still bounds it; a small allowance keeps the base.
+    assert wait({"output_config": {"effort": "max"}, "max_tokens": 128000}) == llm_client.DEFAULT_LLM_STREAM_MAX_DURATION
+    assert wait({"reasoning_effort": "medium", "max_tokens": 4000}) == base
+    # Without reasoning, or in chat, the bound is unchanged.
+    assert wait({"max_tokens": 32000}) == base
+    assert wait({"reasoning_effort": "none", "max_tokens": 32000}) == base
+    assert wait({"reasoning": {"effort": "none"}, "max_tokens": 32000}) == base
+    monkeypatch.setenv("MANOR_SERVICE_ROLE", "chat")
+    assert wait({"reasoning_effort": "medium", "max_tokens": 32000}) == llm_client.DEFAULT_LLM_STREAM_FIRST_TOKEN_TIMEOUT
+
+
+class _HoldsReasoningBack:
+    """A relay that forwards only the answer: the role chunk, silence while the model reasons, then text."""
+
+    async def aiter_lines(self):
+        yield 'data: {"choices":[{"delta":{"role":"assistant"}}]}'
+        await asyncio.sleep(0.15)
+        yield _CONTENT_LINE
+
+
+class _RelayClient:
+    def stream(self, method, url, **kwargs):
+        response = _HoldsReasoningBack()
+
+        class _Opens:
+            async def __aenter__(self):
+                return response
+
+            async def __aexit__(self, *_exc):
+                return False
+
+        return _Opens()
+
+
+@pytest.mark.asyncio
+async def test_silent_reasoning_is_not_a_stall_when_the_request_asked_for_it(monkeypatch) -> None:
+    from packages.core.ai import llm_client
+
+    monkeypatch.setenv("MANOR_SERVICE_ROLE", "worker-heavy")
+    monkeypatch.setenv("LLM_STREAM_FIRST_TOKEN_TIMEOUT_SECONDS", "0.05")
+    monkeypatch.setenv("LLM_STREAM_IDLE_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("LLM_STREAM_MAX_DURATION_SECONDS", "60")
+    monkeypatch.setattr(llm_client, "HIDDEN_REASONING_TOKENS_PER_SECOND", 100.0)
+
+    async def lines(payload):
+        async with llm_client._open_llm_stream(
+            _RelayClient(), "https://relay.example/v1/chat/completions", headers={}, json=payload,
+        ) as response:
+            return [line async for line in llm_client._iter_stream_lines_with_idle_timeout(response)]
+
+    # 30 tokens at 100 tokens/s: 0.3 s to reason, longer than the 0.15 s of silence.
+    assert await lines({"reasoning_effort": "medium", "max_tokens": 30}) == [_CONTENT_LINE]
+    with pytest.raises(TimeoutError, match="stalled") as exc_info:
+        await lines({"max_tokens": 30})
+    assert exc_info.value.phase == "first_token"
+
+
+def test_a_caller_may_cap_reasoning_at_a_level_the_model_accepts(monkeypatch) -> None:
+    from packages.core.ai import llm_client
+    from packages.core.services import model_pricing
+
+    catalog = {
+        "anthropic/claude-opus-5.5": ["low", "medium", "high", "xhigh", "max"],
+        "moonshotai/kimi-k3": ["none", "low", "high", "max"],
+    }
+    monkeypatch.setattr(model_pricing, "cached_reasoning_efforts", catalog.get)
+    claude = "anthropic/claude-opus-5.5"
+
+    assert llm_client.requested_reasoning_effort({"_reasoning_effort": "medium"}, claude) == "medium"
+    # The nearest level below the request, else the lowest the model has.
+    assert llm_client.requested_reasoning_effort({"_reasoning_effort": "medium"}, "moonshotai/kimi-k3") == "low"
+    assert llm_client.requested_reasoning_effort({"_reasoning_effort": "none"}, claude) == "low"
+    assert llm_client.requested_reasoning_effort({"_reasoning_effort": "fast"}, claude) is None
+    assert llm_client.requested_reasoning_effort({}, claude) is None
+    assert llm_client.requested_reasoning_effort({"_reasoning_effort": "low"}, "acme/no-effort-model") is None
+
+
 def test_model_chat_completion_compatibility_defaults(monkeypatch) -> None:
     from packages.core.ai import llm_client
     from packages.core.services import model_pricing
@@ -105,11 +196,33 @@ def test_model_chat_completion_compatibility_defaults(monkeypatch) -> None:
     assert "temperature" not in astra_payload
     assert astra_payload["reasoning_effort"] == "low"
 
+    for model, expected_effort in (
+        ("openai/gpt-6.1-sol", "low"),
+        ("openai/gpt-6.2-sol", "low"),
+        ("openai/gpt-6.2-astra", "low"),
+        ("openai/gpt-6.1-terra", "none"),
+        ("openai/gpt-6-luna", "none"),
+    ):
+        model_payload = {"temperature": 0.7, "reasoning_effort": "none"}
+        llm_client._apply_chat_completion_compatibility(model_payload, model=model, tools=[])
+        assert model_payload == {"reasoning_effort": expected_effort}
+
+    # A relay passes temperature on to Claude models that refuse it (a live relay answered 400:
+    # "temperature may only be set to 1"); older Claude models keep it.
+    for model, keeps in (
+        ("anthropic/claude-opus-5.5", False), ("claude-opus-5-5", False), ("anthropic/claude-sonnet-4.6", True),
+    ):
+        model_payload = {"temperature": 0.7}
+        llm_client._apply_chat_completion_compatibility(model_payload, model=model, tools=[])
+        assert ("temperature" in model_payload) is keeps, model
+
 
 @pytest.mark.asyncio
 async def test_plain_chat_completion_forwards_explicit_reasoning_effort(monkeypatch) -> None:
     from packages.core.ai import llm_client
 
+    # This case stubs buffered HTTP; streaming transport is covered separately.
+    monkeypatch.setenv("LLM_STREAM_TRANSPORT", "0")
     captured: dict = {}
 
     async def fake_resolve_llm_routing_for_model(*_args, **_kwargs):
@@ -166,6 +279,7 @@ async def test_plain_chat_completion_forwards_explicit_reasoning_effort(monkeypa
 async def test_kimi_byok_tool_call_uses_native_adapter(monkeypatch) -> None:
     from packages.core.ai import llm_client
 
+    monkeypatch.setenv("LLM_STREAM_TRANSPORT", "0")
     captured: dict = {}
 
     async def fake_resolve_llm_routing_for_model(*_args, **_kwargs):
@@ -332,6 +446,29 @@ async def test_llm_stream_iterator_bounds_a_steadily_streaming_response(monkeypa
             pass
 
     assert exc_info.value.phase == "max_duration"
+
+
+@pytest.mark.asyncio
+async def test_a_stalled_stream_says_what_kind_of_output_it_got(monkeypatch, caplog) -> None:
+    """A request that streams reasoning without end and one that never answers look alike
+    from outside (2026-11-19: a designer lost 14 minutes); the log and the caller's probe tell them apart."""
+    from packages.core.ai import llm_client
+
+    monkeypatch.setenv("LLM_STREAM_FIRST_TOKEN_TIMEOUT_SECONDS", "60")
+    monkeypatch.setenv("LLM_STREAM_IDLE_TIMEOUT_SECONDS", "0.02")
+    reasoning = 'data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}'
+    tool = 'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{"}}]}}]}'
+    caplog.set_level("WARNING", logger=llm_client.logger.name)
+
+    with llm_client.llm_call_probe_scope() as probe:
+        with pytest.raises(TimeoutError):
+            async for _line in llm_client._iter_stream_lines_with_idle_timeout(
+                _ScriptedLines([reasoning, reasoning, tool, *(_STREAM_HEARTBEATS["empty-openai-delta"] * 40)])
+            ):
+                pass
+
+    assert probe.chunks == {"reasoning": 2, "tool": 1} and probe.last_output_at is not None
+    assert "output_chunks=reasoning:2,tool:1" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -541,6 +678,7 @@ async def test_chat_completion_skips_buffered_fallback_after_stream_provider_err
 
 @pytest.mark.asyncio
 async def test_chat_completion_fails_over_from_vercel_to_openrouter(monkeypatch) -> None:
+    monkeypatch.setenv("LLM_STREAM_TRANSPORT", "0")
     from packages.core.ai import llm_client
     from packages.core.services.model_gateway import ModelGatewayRoute
 
@@ -607,6 +745,7 @@ async def test_chat_completion_fails_over_from_vercel_to_openrouter(monkeypatch)
 
 @pytest.mark.asyncio
 async def test_tool_completion_fails_over_from_vercel_to_openrouter(monkeypatch) -> None:
+    monkeypatch.setenv("LLM_STREAM_TRANSPORT", "0")
     from packages.core.ai import llm_client
     from packages.core.services.model_gateway import ModelGatewayRoute
 
@@ -1142,3 +1281,80 @@ def test_route_rejecting_the_reasoning_object_drops_it_and_remembers(monkeypatch
     llm_client._apply_reasoning_effort_route(later, base_url=f"{base_url}/chat/completions")
     assert "reasoning" not in later
     llm_client._REASONING_EFFORT_REJECTED_ROUTES.discard((base_url, "vendor/switch"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model,endpoint", [
+    ("anthropic/claude-sonnet-5.5", "/messages"),
+    ("openai/gpt-6-astra", "/chat/completions"),
+    ("moonshotai/kimi-k3", "/chat/completions"),
+])
+async def test_model_relay_uses_its_protocol_and_keeps_platform_ownership(monkeypatch, db_session, model, endpoint):
+    from contextlib import nullcontext
+    from contextvars import ContextVar
+    from unittest.mock import AsyncMock
+
+    from packages.core import database
+    from packages.core.ai import llm_client
+    from packages.core.models.user import Entity
+    from packages.core.services import dashboard_http
+    from packages.core.services.model_gateway import ModelGatewayRoute
+
+    route = ModelGatewayRoute("opaque-relay-key", "https://relay.test/v1", model.split("/")[0], "official", "model_relay:test")
+    relay_lookup = AsyncMock(return_value=route)
+    credit_gate = AsyncMock()
+    requests = []
+    provider_status = 200
+
+    def respond(request):
+        requests.append(request)
+        if provider_status != 200:
+            return httpx.Response(provider_status, json={"error": route.api_key})
+        if endpoint == "/messages":
+            return httpx.Response(200, json={"id": "message-1", "type": "message", "role": "assistant",
+                "model": "claude-sonnet-5-5", "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn", "usage": {"input_tokens": 3, "output_tokens": 1}})
+        return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}, "finish_reason": "stop"}],
+                                        "usage": {"prompt_tokens": 3, "completion_tokens": 1}})
+
+    monkeypatch.setenv("DEPLOYMENT_MODE", "cloud")
+    # Managed routing requires a verified payer with no text BYOK.
+    payer = Entity(name="Platform relay test", settings={})
+    db_session.add(payer)
+    await db_session.flush()
+    monkeypatch.setattr(database, "async_session", lambda: nullcontext(db_session))
+    monkeypatch.setattr(llm_client, "_model_relay_route", ContextVar("test_relay", default=None))
+    monkeypatch.setattr(llm_client, "_billing_ctx_var", ContextVar("test_relay_billing", default=llm_client.LLMBillingContext(payer.id, suppress=True)))
+    monkeypatch.setattr(llm_client, "_model_relay_clients", {})
+    monkeypatch.setattr(llm_client, "resolve_platform_model_relay", relay_lookup)
+    monkeypatch.setattr(llm_client, "resolve_official_model_route", AsyncMock(side_effect=AssertionError("relay cannot fall back")))
+    monkeypatch.setattr(llm_client, "_preflight_credit_check", credit_gate)
+    monkeypatch.setattr(llm_client, "_record_llm_call", lambda **_kw: None)
+    monkeypatch.setattr(llm_client, "_llm_stream_transport_enabled", lambda: False)
+    monkeypatch.setattr(dashboard_http, "_resolve_public_host", AsyncMock(return_value=("93.184.216.34",)))
+    monkeypatch.setattr(dashboard_http, "create_public_https_transport", lambda _target: httpx.MockTransport(respond))
+    try:
+        content, usage = await llm_client.chat_completion([{"role": "user", "content": "Hello"}], model=model)
+        assert content == "ok", usage
+        credit_gate.assert_awaited_once()
+        assert str(requests[0].url) == route.base_url + endpoint
+        expected_model = model.split("/")[1].replace(".", "-") if endpoint == "/messages" else model.split("/")[1]
+        assert json.loads(requests[0].content)["model"] == expected_model
+        if model.startswith("moonshotai/"):
+            assert "temperature" not in json.loads(requests[0].content)
+        assert requests[0].headers["x-api-key" if endpoint == "/messages" else "authorization"] == (route.api_key if endpoint == "/messages" else f"Bearer {route.api_key}")
+        provider_status = 401
+        content, failure = await llm_client.chat_completion([{"role": "user", "content": "Hello"}], model=model)
+        assert not content and "HTTP 401" in failure["error"]
+        assert route.api_key not in str(failure)
+        relay_lookup.reset_mock()
+        tenant = await llm_client.resolve_llm_routing_for_model(model, {
+            "llm_api_key": "tenant-opaque-key-1234567890", "llm_base_url": "https://own-relay.test/v1"})
+        assert tenant.is_byok
+        relay_lookup.assert_not_awaited()
+        relay_lookup.side_effect = ValueError("relay configuration unavailable")
+        with pytest.raises(ValueError, match="relay configuration"):
+            await llm_client.resolve_llm_routing_for_model(model)
+    finally:
+        for client in llm_client._model_relay_clients.values():
+            await client.aclose()

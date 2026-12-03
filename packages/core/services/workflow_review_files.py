@@ -5,9 +5,11 @@ Document up by that exact path; opening it still passes the viewer's ACL.
 """
 from __future__ import annotations
 
+import logging
 import re
 from typing import Any, Iterable
 
+logger = logging.getLogger(__name__)
 REVIEW_FILE_KEYS = ("artifacts", "review_artifacts", "files", "previews", "pages")
 
 
@@ -255,3 +257,78 @@ async def attach_review_document_ids(db: Any, *, entity_id: str, reviews: Iterab
         document_id = by_path.get(item["fs_path"].strip().lstrip("/"))
         if document_id:
             item["document_id"] = document_id
+
+
+#: Each review wait's last round: the files it showed and whether they were approved.
+#: A run variable, because a revision clears the approval step's own result.
+REVIEWED_FILES_VARIABLE = "__reviewed_files"
+
+
+def workflow_review_verdict_status(approval_metadata: Any) -> str | None:
+    """``accepted`` for an approval, ``rejected`` for a revision request, else None.
+
+    Any other choice (skip, a routing option) is not a verdict on the files.
+    """
+    from packages.core.services.workflow_chat_approvals import workflow_review_is_revision_choice
+
+    if not isinstance(approval_metadata, dict) or not approval_metadata:
+        return None
+    if approval_metadata.get("approved") is True:
+        return "accepted"
+    if workflow_review_is_revision_choice(str(approval_metadata.get("decision") or "")):
+        return "rejected"
+    return None
+
+
+def workflow_review_reason(status: str, note: str | None) -> str:
+    return (note or "") if status == "accepted" else (note or "Changes requested in workflow review")
+
+
+async def record_workflow_review_verdict(
+    db: Any, *, run: Any, wait_key: str, review: Any, approval_metadata: dict, note: str | None,
+    actor_id: str,
+) -> None:
+    """Keep a reviewer's decision on the files the review showed. Flushes, never commits.
+
+    A revision answers the round the reviewer sent back: when the previous round
+    of this wait was rejected and this round's one file is approved, it replaces
+    the files that round showed. Only an approval or a revision request is a verdict;
+    any other choice (skip, a routing option) records nothing. A retry run copies
+    ``__reviewed_files``, so its first one-file round supersedes the failed run's
+    rejected file. A verdict that cannot be recorded never fails the person's
+    decision.
+    """
+    from packages.core.services.document_review import (
+        DocumentReviewRefused, document_ids_in, record_document_review)
+
+    reviewed = document_ids_in(review)
+    status = workflow_review_verdict_status(approval_metadata)
+    if status is None or not reviewed:
+        return
+    approved = status == "accepted"
+    rounds = dict((run.variables or {}).get(REVIEWED_FILES_VARIABLE) or {})
+    prior = rounds.get(wait_key) if isinstance(rounds.get(wait_key), dict) else {}
+    rounds[wait_key] = {"document_ids": reviewed, "approved": approved}
+    run.variables = {**dict(run.variables or {}), REVIEWED_FILES_VARIABLE: rounds}
+    replaced = [
+        doc_id for doc_id in prior.get("document_ids") or [] if doc_id not in reviewed
+    ] if approved and prior.get("approved") is False and len(reviewed) == 1 else []
+    verdict = {
+        "entity_id": run.entity_id, "document_ids": reviewed,
+        "status": status, "reason": workflow_review_reason(status, note),
+        "actor_id": actor_id, "source_kind": "workflow_review", "source_id": f"{run.id}:{wait_key}",
+        # The review's file ids come from agent-written material: keep only the reviewer's own.
+        "check_access": "filter", "skip_missing": True,
+    }
+    for supersedes in ([replaced, []] if replaced else [[]]):
+        try:
+            # A failed write rolls back to here and leaves the decision's session usable.
+            async with db.begin_nested():
+                await record_document_review(db, supersedes=supersedes, **verdict)
+            return
+        except DocumentReviewRefused as exc:
+            # A replacement that cannot be linked still leaves the verdict itself.
+            logger.info("Workflow run %s review %s verdict not linked: %s", run.id, wait_key, exc)
+        except Exception:
+            logger.warning("Workflow run %s review %s verdict not recorded", run.id, wait_key, exc_info=True)
+            return

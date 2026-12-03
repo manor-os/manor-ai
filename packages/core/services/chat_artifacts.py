@@ -280,12 +280,88 @@ def _site_attachment(payload: Any) -> dict[str, Any] | None:
     return attachment
 
 
+def _repository_attachment(payload: Any) -> dict[str, Any] | None:
+    """Work that came back as a pull request: ``{"type": "repository", ...}``.
+
+    A producer that works in git repositories reports each branch it added
+    commits to under ``repositories`` (``repo``, ``branch``, ``base``, what
+    changed, and the ``pull_request`` when one is open). Like a published
+    site it is not a file: it has no FileRef, and its ``url`` is where a
+    person reviews it.
+    """
+    raw = payload
+    if not isinstance(raw, dict):
+        return None
+    repo, branch = _text(raw.get("repo")), _text(raw.get("branch"))
+    if not repo or not branch:
+        return None
+    attachment: dict[str, Any] = {"type": "repository", "name": repo, "repo": repo, "branch": branch}
+    if _text(raw.get("base")):
+        attachment["base"] = _text(raw.get("base"))
+    for key in ("commits", "added", "changed", "removed"):
+        value = raw.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+            attachment[key] = value
+    request = raw.get("pull_request")
+    if isinstance(request, dict):
+        url = _text(request.get("url"))
+        number = request.get("number")
+        if url.lower().startswith("https://") and isinstance(number, int) and not isinstance(number, bool):
+            attachment["url"] = url
+            attachment["pull_request"] = {
+                "number": number, "url": url, "state": _text(request.get("state")) or "open",
+                **({"title": _text(request.get("title"))} if _text(request.get("title")) else {}),
+            }
+    if raw.get("direct") is True:
+        # Pushed straight to the repository's default branch: no pull request exists for it.
+        attachment["direct"] = True
+    if _text(raw.get("problem")):
+        attachment["problem"] = _text(raw.get("problem"))[:300]
+    files = [
+        {"path": _text(item.get("path")), "status": _text(item.get("status")) or "modified"}
+        for item in (raw.get("files") or []) if isinstance(item, dict) and _text(item.get("path"))
+    ]
+    if files:
+        attachment["files"] = files[:20]
+    return attachment
+
+
+def _file_project(obj: dict[str, Any]) -> dict[str, Any] | None:
+    """The project a created file belongs to: ``{project_id, name, root_path, file_count?, entry?}``.
+
+    A producer that keeps its files in one code project names it on every
+    file. The file stays an ordinary file attachment, so every client can
+    open it; a client that knows projects shows the files of one project as
+    one card (``apps/web/src/lib/projectAttachments.ts``).
+    """
+    raw = obj.get("project")
+    if not isinstance(raw, dict):
+        return None
+    project_id, root_path = _text(raw.get("project_id")), _text(raw.get("root_path"))
+    if not project_id or not root_path:
+        return None
+    project: dict[str, Any] = {
+        "project_id": project_id,
+        "name": _text(raw.get("name")) or os.path.basename(root_path.rstrip("/")),
+        "root_path": root_path,
+    }
+    count = raw.get("file_count")
+    if isinstance(count, int) and not isinstance(count, bool) and count >= 0:
+        project["file_count"] = count
+    if _text(raw.get("entry")):
+        project["entry"] = _text(raw.get("entry"))
+    return project
+
+
 def chat_attachments_from_tool_results(tool_results: list[dict] | None) -> list[dict]:
     """Extract generated files with an exact address, and published sites, from chat tool results.
 
     Files keep the FileRef contract (``type`` knowledge|file with ``open_url``).
-    A published site is one ``type: "site"`` attachment per site; a later
-    publish of the same site replaces the earlier one.
+    A file of a code project also carries ``project`` and whether this call
+    ``added`` or ``updated`` it (``change``). A published site is one
+    ``type: "site"`` attachment per site; a later publish of the same site
+    replaces the earlier one. Work that came back as a pull request is one
+    ``type: "repository"`` attachment per branch.
     """
 
     if not tool_results:
@@ -394,12 +470,15 @@ def chat_attachments_from_tool_results(tool_results: list[dict] | None) -> list[
             "file_type": file_type,
             "mime_type": mime_type,
             "preview_url": preview_url,
+            "project": _file_project(obj),
+            "change": _text(obj.get("change")).lower(),
         }, entity_id=entity_id)
         if not canonical.get("open_url"):
             return
         canonical_refs.append(canonical)
 
     sites: dict[str, dict[str, Any]] = {}
+    repositories: dict[str, dict[str, Any]] = {}
     for item in tool_results:
         if not isinstance(item, dict):
             continue
@@ -416,6 +495,14 @@ def chat_attachments_from_tool_results(tool_results: list[dict] | None) -> list[
                     sites.pop(site["site_id"], None)
                     sites[site["site_id"]] = site
                 continue
+            listed = payload.get("repositories") if _is_terminal_success(payload) else None
+            for raw_repository in listed if isinstance(listed, list) else []:
+                repository = _repository_attachment(raw_repository)
+                if repository is not None:
+                    # One card per branch; a later call on it replaces the earlier one.
+                    key = f"{repository['repo']}@{repository['branch']}".lower()
+                    repositories.pop(key, None)
+                    repositories[key] = repository
             add_from_obj(
                 payload,
                 tool_name=canonical_call.tool_name,
@@ -444,8 +531,13 @@ def chat_attachments_from_tool_results(tool_results: list[dict] | None) -> list[
             attachment["mimeType"] = _text(ref.get("mime_type"))
         if preview_url:
             attachment["previewUrl"] = preview_url
+        if isinstance(ref.get("project"), dict):
+            attachment["project"] = ref["project"]
+            if ref.get("change") in {"added", "updated"}:
+                attachment["change"] = ref["change"]
         attachments.append(attachment)
     attachments.extend(sites.values())
+    attachments.extend(repositories.values())
     return attachments
 
 

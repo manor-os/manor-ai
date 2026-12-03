@@ -222,6 +222,16 @@ async def test_stats_tools_enforce_actor_workspace_and_lifecycle_at_entry(db_ses
         )
     )
     assert report["stats"][0]["latest_value"] == 17
+    # A Skill names Stats by key; a key with no Stat yet is reported missing, not an error.
+    by_key = json.loads(await handlers["query_workspace_stat_observations"](
+        **context, keys=["Release.Views", "release.shares"], window="previous_calendar_week",
+    ))
+    assert [stat["stat_id"] for stat in by_key["stats"]] == [configured["stat_id"]]
+    assert by_key["missing_keys"] == ["release.shares"]
+    two_selectors = json.loads(await handlers["query_workspace_stat_observations"](
+        **context, keys=["release.views"], key_prefix="release.", window="previous_calendar_week",
+    ))
+    assert "got keys, key_prefix" in two_selectors["message"]
     weekly = json.loads(
         await handlers["query_workspace_stat_observations"](
             **context,

@@ -436,7 +436,9 @@ export function formatUserFacingText(value?: string | null): string {
     .replace(/\boperator review\b/gi, "your review")
     .replace(/\boperator confirms\b/gi, "you confirm")
     .replace(/\boperator flagged\b/gi, "you flagged")
-    .replace(/\boperator\b(?!-)/gi, "you")
+    // "an operator signs" reads "you sign"-like, never "an you signs".
+    .replace(/\b(?:an?|the)\s+operator\b(?![-'’])/gi, (match) => (/^[A-Z]/.test(match) ? "You" : "you"))
+    .replace(/\boperator\b(?![-'’])/gi, "you")
     .replace(/\bre[-\s]?triggering\b/gi, "restarting")
     .replace(/\bre[-\s]?seeding\b/gi, "refreshing")
     .replace(/\bautonomously\b/gi, "without help")

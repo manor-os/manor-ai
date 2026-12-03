@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
+import { createContext, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate } from "react-router-dom";
 
@@ -10,10 +10,12 @@ import { usePageVisible } from "../../lib/usePageVisible";
 import { formatDateCompact, formatDateLong, getPreferredTimeZone, relativeTime } from "../../lib/format";
 import { getLocale, t } from "../../lib/i18n";
 import { formatWorkspaceStatValue, workspaceStatAttentionPresentation } from "../../lib/workspaceStats";
-import { IconArrowDown, IconArrowRight, IconArrowUp, IconCheck, IconCopy, IconSearch, IconDocument, IconDownload, IconFlow, IconFolder, IconMicrophone, IconMusicNote, IconPlay, IconPlus, IconRefresh, IconSort } from "../icons";
+import { IconArrowDown, IconArrowLeft, IconArrowRight, IconArrowUp, IconCheck, IconCopy, IconSearch, IconDocument, IconDownload, IconFlow, IconFolder, IconMicrophone, IconMusicNote, IconPlay, IconPlus, IconRefresh, IconSort } from "../icons";
 import IntegrationLogo from "../IntegrationLogo";
 import Button from "../ui/Button";
 import Chip from "../ui/Chip";
+import Input from "../ui/Input";
+import Modal from "../ui/Modal";
 import Select from "../ui/Select";
 import ConfirmDialog from "../ui/ConfirmDialog";
 import CompactCard from "../ui/CompactCard";
@@ -28,12 +30,14 @@ import PostPreviewItems from "./WorkspaceAppPostPreview";
 import { MakingCover } from "./WorkspaceAppMakingMark";
 import { closeDetail, openDetail } from "../../stores/detail";
 import { makingLabel, titleHues } from "./workspaceAppRunDisplay";
-import { CALENDAR_LATE_PUBLISH_CHOICE, CALENDAR_LATE_PUBLISH_VARIABLE, calendarCanContinuePublication, calendarItemOverdue, calendarOffersLatePublish } from "./workspaceAppCalendar";
+import { CALENDAR_LATE_PUBLISH_CHOICE, CALENDAR_LATE_PUBLISH_VARIABLE, calendarCanContinuePublication, calendarItemOverdue, calendarOffersLatePublish, shiftCalendarDay } from "./workspaceAppCalendar";
 import { loadWaitingRun } from "../workflows/workflowWaitingRun";
 import OneLineText from "../ui/OneLineText";
-import { SignedMediaRefreshContext, useSignedMediaRefresh, useSignedMediaUrl } from "../ui/useSignedMediaUrl";
+import { SignedMediaRefreshContext, useSignedMediaRefresh } from "../ui/useSignedMediaUrl";
+import { useDocumentThumbnail } from "../ui/useDocumentThumbnail";
 import { useWorkspaceAppDraftId } from "./workspaceAppDraft";
 import { aggregate, barShare, boardColumns, csvFileName, groupItems, isStringList, keepListed, readStored, sortTableItems, tableSortValue, toCsv, toggleSelection, writeStored } from "./workspaceAppCollection";
+import { itemReschedulable, previewReschedule, rescheduleConflict, rescheduleErrorKey, rescheduleServerMessage, rescheduleSuggestedDue, saveReschedule, scheduleTimeText, zonedInputValue, zonedWallTimeToIso } from "./workspaceAppReschedule";
 import { emailHref, fieldCopyText, fieldNumberText, fieldPlainText, formatDateRange, formatRelativeTime, mapsHref, phoneHref, progressShare, safeColor } from "./workspaceAppFieldFormat";
 import WorkspaceAppChart, { Sparkline } from "./WorkspaceAppChart";
 import { ColumnsMenu, GanttView, PlacesView, TimelineView, TreeView, type RowPresenter } from "./WorkspaceAppCollectionViews";
@@ -49,6 +53,8 @@ import { ClipsField, DownloadAllButton, ImageCompareField, MediaCarousel, MediaF
 import { aspectRatioCss, mediaGroups } from "./workspaceAppMediaPresentation";
 import { copyText } from "../../lib/clipboard";
 import { useToastStore } from "../../stores/toast";
+import { parseWorkflowFileCollection } from "../../lib/workflowFileCollection";
+import { collectionZipName, workflowCollectionZip } from "../../lib/workflowCollectionZip";
 import "./WorkspaceAppDataView.css";
 import { PageLoading } from "../ui/Skeleton";
 
@@ -63,6 +69,11 @@ export type WorkspaceAppActionOpener = {
 };
 const RunOpenerContext = createContext<WorkspaceAppRunOpener | null>(null);
 const ActionOpenerContext = createContext<WorkspaceAppActionOpener | null>(null);
+const FullDetailContext = createContext(false);
+const DismissItemContext = createContext<{
+  dismiss: (id: string, block: string) => Promise<void>;
+  removing: string | null;
+} | null>(null);
 
 type Props = { workspaceId: string; component: WorkspaceAppDataComponent; preview?: boolean; openRun?: WorkspaceAppRunOpener; openAction?: WorkspaceAppActionOpener; onFocusChange?: (componentKey: string, focused: boolean) => void };
 const EMPTY_CONTEXTS: WorkspaceAppDataContext[] = [];
@@ -96,6 +107,10 @@ function ProviderValue({ provider, label, secondary }: { provider?: string | nul
     {name || "—"}
     {secondary && <small className="workspace-app-data__platform-account">{secondary}</small>}
   </span>;
+}
+function ProviderList({ field }: { field: NonNullable<WorkspaceAppDataItem["fields"]>[number] }) {
+  return <span className="workspace-app-data__providers">{field.providers?.map((provider) =>
+    <ProviderValue key={provider.provider} provider={provider.provider} label={provider.label} />)}</span>;
 }
 function metricLabel(item: WorkspaceAppDataMetric): string {
   const key = humanize(item.metric_key);
@@ -147,45 +162,17 @@ function RecordMedia({ media }: { media: NonNullable<WorkspaceAppDataItem["media
 }
 
 function RecordMediaItem({ item }: { item: NonNullable<WorkspaceAppDataItem["media"]>[number] }) {
-  const [thumbnail, setThumbnail] = useState("");
-  const [failed, setFailed] = useState(false);
-  const signed = useSignedMediaUrl(item.thumbnail_url);
-  const viaApi = !signed.src && !signed.waiting;
+  const thumbnail = useDocumentThumbnail(item.document_id, item.mime_type === "image/svg+xml" ? "preview.svg" : "preview.jpg", {
+    thumbnailUrl: item.thumbnail_url, version: `${item.updated_at || ""}:${item.file_size || ""}`,
+  });
   const href = item.viewer_url && isSafeHref(item.viewer_url) ? item.viewer_url : null;
   const label = item.label || item.title || t("component.workspace_app_view.data_document");
-  useEffect(() => {
-    if (!viaApi) return undefined;
-    let active = true;
-    let objectUrl = "";
-    setThumbnail("");
-    setFailed(false);
-    const load = async () => {
-      try {
-        objectUrl = await api.documents.thumbnail(item.document_id, {
-          cache: true,
-          version: `${item.updated_at || ""}:${item.file_size || ""}`,
-        });
-        if (active) setThumbnail(objectUrl);
-        else if (objectUrl.startsWith("blob:")) URL.revokeObjectURL(objectUrl);
-      } catch {
-        if (active) setFailed(true);
-      }
-    };
-    void load();
-    return () => {
-      active = false;
-      if (objectUrl.startsWith("blob:")) URL.revokeObjectURL(objectUrl);
-    };
-  }, [item.document_id, item.file_size, item.updated_at, viaApi]);
-
-  const content = signed.src
-    ? <img src={signed.src} alt={label} loading="lazy" decoding="async" onError={signed.onError} />
-    : !thumbnail || failed
-    ? <span className="workspace-app-data__record-media-fallback" aria-busy={!failed}>
+  const content = thumbnail.src
+    ? <img src={thumbnail.src} alt={label} loading="lazy" decoding="async" onError={thumbnail.onError} />
+    : <span className="workspace-app-data__record-media-fallback" aria-busy={thumbnail.loading}>
       <IconDocument size={20} aria-hidden="true" />
-      {!failed && <small>{t("component.workspace_app_view.data_media_loading")}</small>}
-    </span>
-    : <img src={thumbnail} alt={label} loading="lazy" onError={() => setFailed(true)} />;
+      {thumbnail.loading && <small>{t("component.workspace_app_view.data_media_loading")}</small>}
+    </span>;
   return href
     ? <a className="workspace-app-data__record-media-item" href={href} aria-label={label}>{content}</a>
     : <span className="workspace-app-data__record-media-item" aria-label={label}>{content}</span>;
@@ -197,30 +184,9 @@ function viewerDocumentId(href: string): string {
 }
 
 function DocumentThumbnail({ documentId }: { documentId: string }) {
-  const [thumbnail, setThumbnail] = useState("");
-  const [failed, setFailed] = useState(false);
-  useEffect(() => {
-    let active = true;
-    let objectUrl = "";
-    setThumbnail("");
-    setFailed(false);
-    const load = async () => {
-      try {
-        objectUrl = await api.documents.thumbnail(documentId, { cache: true });
-        if (active) setThumbnail(objectUrl);
-        else if (objectUrl.startsWith("blob:")) URL.revokeObjectURL(objectUrl);
-      } catch {
-        if (active) setFailed(true);
-      }
-    };
-    void load();
-    return () => {
-      active = false;
-      if (objectUrl.startsWith("blob:")) URL.revokeObjectURL(objectUrl);
-    };
-  }, [documentId]);
-  return thumbnail && !failed
-    ? <img src={thumbnail} alt="" loading="lazy" onError={() => setFailed(true)} />
+  const thumbnail = useDocumentThumbnail(documentId, "preview.jpg");
+  return thumbnail.src
+    ? <img src={thumbnail.src} alt="" loading="lazy" decoding="async" onError={thumbnail.onError} />
     // A clip has a frame to show; a document without one (a script, a plan) is a page.
     : <IconDocument size={14} aria-hidden="true" />;
 }
@@ -338,7 +304,7 @@ function RecordItems({ workspaceId, items, documents = false, blockTitle, compac
         {item.conflict && <span className="workspace-app-data__error">{t("component.workspace_app_view.data_publication_conflict", { detail: item.conflict })}</span>}
       </span>
       {!hasMetrics && (item.status || trackingStatus) && <span className="workspace-app-data__record-statuses">
-        {item.status && <span className={`workspace-app-data__status ${statusClass(item.status)}`}>{humanize(item.status)}</span>}
+        {item.status && <span className={`workspace-app-data__status ${statusClass(item.status)}`}>{stateLabel(item.status)}</span>}
         {trackingStatus && <span className="workspace-app-data__status">{trackingStatus}</span>}
       </span>}
       {!item.metrics?.length && item.updated_at && <time dateTime={item.updated_at} title={formatDateLong(item.updated_at)}>{relativeTime(item.updated_at)}</time>}
@@ -475,7 +441,9 @@ function ExecutionRecovery({ workspaceId, runId, href, answeredElsewhere = false
   const [retryStartedRunId, setRetryStartedRunId] = useState<string | null>(null);
   const row = useElementVisible<HTMLDivElement>();
   const { controlQuery, current, action, responseAllowed } = useRunControl(workspaceId, runId, !retryStartedRunId && row.visible);
-  const recoverable = current?.status === "failed" || current?.status === "cancelled";
+  const failed = current?.status === "failed" || current?.status === "cancelled";
+  // A run that finished asking for input is retried the same way once the person has fixed what it names.
+  const recoverable = failed || (current?.status === "completed" && action?.kind === "workflow_retry");
   const effectReviewAllowed = !controlQuery.isError && recoverable
     && current.capabilities?.can_control === true && action?.kind === "workflow_effect_review"
     && action.options?.includes("review");
@@ -484,7 +452,7 @@ function ExecutionRecovery({ workspaceId, runId, href, answeredElsewhere = false
     && action?.kind === "workflow_retry" && action.options?.includes("retry")
     && Boolean(action.retry_from_step_id || action.step_id)
     && workflowRetrySchemaIsCompatible(action.editable_input_schema);
-  const reviewRequired = !controlQuery.isError && recoverable
+  const reviewRequired = !controlQuery.isError && failed
     && current.capabilities?.can_control === true && !retryAllowed && !effectReviewAllowed;
   return <div ref={row.ref} className="workspace-app-data__recovery">
     {controlQuery.isError && <span>{t("component.workspace_app_view.data_recovery_load_error")}</span>}
@@ -495,7 +463,9 @@ function ExecutionRecovery({ workspaceId, runId, href, answeredElsewhere = false
         workspaceId={workspaceId}
         bindingId={current.binding_id}
         workflowId={current.workflow_id}
+        businessOutcome={current.business_outcome || undefined}
         size="sm"
+        variant="outline"
         reviewRequired={Boolean(effectReviewAllowed)}
         onRetried={(retried) => {
           setRetryStartedRunId(retried.id);
@@ -528,6 +498,14 @@ function ExecutionDetails({ workspaceId, execution, labelKey, detail, answeredEl
   const terminal = ["completed", "success"].includes(status);
   const href = execution.href && isSafeHref(execution.href) ? execution.href : null;
   const label = t(labelKey ? `component.workspace_app_view.data_${labelKey}` : `component.workspace_app_view.data_${status === "completed" ? "recent_execution" : "execution"}`);
+  // A sub-flow that stopped to ask a person fails so its parent stops too; that sub-flow is continued with the input.
+  if (execution.outcome === "needs_input" && status === "failed") return <div className="workspace-app-data__execution is-failed">
+    <span className="workspace-app-data__error"><b>{label}</b> {t("component.workspace_app_view.data_outcome_needs_input")}</span>
+    {execution.error && <p>{execution.error}</p>}
+    {execution.ask && <p>{execution.ask}</p>}
+    <ExecutionRecovery key={execution.waiting_run?.run_id || execution.run_id} workspaceId={workspaceId}
+      runId={execution.waiting_run?.run_id || execution.run_id} href={href} />
+  </div>;
   if (status === "failed") return <div className="workspace-app-data__execution is-failed">
     <details className="workspace-app-data__failure-details">
       <summary>
@@ -545,9 +523,12 @@ function ExecutionDetails({ workspaceId, execution, labelKey, detail, answeredEl
     </details>
     <ExecutionRecovery key={execution.run_id} workspaceId={workspaceId} runId={execution.run_id} href={href} />
   </div>;
+  if (status === "completed" && execution.outcome) return <div className="workspace-app-data__execution is-failed">
+    <span className="workspace-app-data__error"><b>{label}</b> {t(`component.workspace_app_view.data_outcome_${execution.outcome}`)}</span>
+    <ExecutionRecovery key={execution.run_id} workspaceId={workspaceId} runId={execution.run_id} href={href} />
+  </div>;
   if (status === "cancelled") return <div className="workspace-app-data__execution is-failed">
     <span className="workspace-app-data__error"><b>{label}</b> {stateLabel(execution.status)}</span>
-    {currentStep && <span>{currentStep}</span>}
     {detail && <span>{humanize(detail)}</span>}
     {execution.error && <span className="workspace-app-data__execution-error" title={execution.error}>{execution.error}</span>}
     <ExecutionRecovery key={execution.run_id} workspaceId={workspaceId} runId={execution.run_id} href={href} />
@@ -678,7 +659,9 @@ function useInPlaceItemRun(values: Record<string, unknown> | undefined, action: 
 /** An item action that asks first (a confirm sentence: take this dish off the menu?) and then runs in place. */
 function ConfirmedItemAction({ workspaceId, values, itemAction, variant }: { workspaceId?: string; values: Record<string, unknown>; itemAction: WorkspaceAppCardAction; variant: "primary" | "outline" }) {
   const [asking, setAsking] = useState(false);
-  const { busy, failed, start } = useInPlaceItemRun(values, itemAction, workspaceId);
+  // The yes given here is the Flow's own confirmation (confirm deletion), so it does not ask again.
+  const confirmed = itemAction.confirm_input ? { ...values, [itemAction.confirm_input]: true } : values;
+  const { busy, failed, start } = useInPlaceItemRun(confirmed, itemAction, workspaceId);
   const label = busy ? t("component.workspace_app_view.item_action_running", { label: itemAction.label })
     : failed ? t("component.workspace_app_view.item_action_failed", { label: itemAction.label }) : itemAction.label;
   return <>
@@ -760,6 +743,112 @@ function PublishLateNow({ workspaceId, item }: { workspaceId: string; item: Work
   </span>;
 }
 
+/** A scheduled item moved to another time, read in the App's time zone. The server checks the move (campaign dates,
+ *  time to prepare, other posts) and sends no notification; on success the item is read again rather than guessed at. */
+function RescheduleItem({ item }: { item: WorkspaceAppDataItem }) {
+  const queryClient = useQueryClient();
+  const timeZone = getPreferredTimeZone();
+  const locale = getLocale();
+  const dueAt = item.calendar_at || "";
+  const [open, setOpen] = useState(false);
+  const [value, setValue] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [stale, setStale] = useState(false);
+  // The server's nearest free time after a refusal that names one; filling it in is the person's choice.
+  const [suggestion, setSuggestion] = useState<string | null>(null);
+  const nextDueAt = zonedWallTimeToIso(value, timeZone);
+  const unchanged = nextDueAt !== null && Date.parse(nextDueAt) === Date.parse(dueAt);
+  const invalid = value !== "" && nextDueAt === null;
+  const preview = nextDueAt && !unchanged
+    ? previewReschedule({ due_at: dueAt, prepare_at: item.prepare_at, publication_deadline_at: item.publication_deadline_at }, nextDueAt)
+    : null;
+  // Busy times are read for the day the dialog shows: the typed day, or the item's own day until one is typed.
+  const shownDay = /^\d{4}-\d{2}-\d{2}/.test(value) ? value.slice(0, 10) : zonedInputValue(dueAt, timeZone).slice(0, 10);
+  const windowStart = zonedWallTimeToIso(`${shownDay}T00:00`, timeZone);
+  const windowEnd = zonedWallTimeToIso(`${shiftCalendarDay(shownDay, 1)}T00:00`, timeZone);
+  const availability = useQuery({
+    queryKey: ["workflow-project-reschedule-availability", item.id, windowStart, windowEnd],
+    queryFn: () => api.workflowProjects.rescheduleAvailability(item.id, { start: windowStart!, end: windowEnd! }),
+    enabled: open && windowStart !== null && windowEnd !== null,
+  });
+  const others = (availability.data ?? []).filter((post) => post.project_id !== item.id);
+  // Blocks a time that would overlap another post. The server still checks every move; this only stops a known clash early.
+  const conflict = nextDueAt && !unchanged ? rescheduleConflict(item, nextDueAt, others) : null;
+  const refresh = () => {
+    for (const key of ["workspace-app-data", "workspace-app-data-contexts"]) void queryClient.invalidateQueries({ queryKey: [key] });
+  };
+  const close = () => { if (!busy) setOpen(false); };
+  const openDialog = () => { setValue(zonedInputValue(dueAt, timeZone)); setError(""); setStale(false); setSuggestion(null); setOpen(true); };
+  const save = async () => {
+    if (!nextDueAt || unchanged || conflict) return;
+    setBusy(true);
+    setError("");
+    setStale(false);
+    setSuggestion(null);
+    try {
+      await saveReschedule(api.workflowProjects.reschedule, item, nextDueAt);
+      setOpen(false);
+      refresh();
+    } catch (cause) {
+      const code = cause instanceof ApiError ? cause.code : undefined;
+      setStale(code === "stale_revision");
+      setSuggestion(cause instanceof ApiError ? rescheduleSuggestedDue(cause) : null);
+      // A rejected move shows the server's own reason as the fallback text; the other failures show the plain-language message for their code.
+      const reason = cause instanceof ApiError ? rescheduleServerMessage(cause) : null;
+      setError(reason || t(rescheduleErrorKey(code)));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const timesList = (rows: Array<[string, string | null | undefined]>) => <dl className="workspace-app-data__reschedule-times">
+    {rows.filter((row): row is [string, string] => Boolean(row[1])).map(([label, at]) => <div key={label}>
+      <dt>{label}</dt>
+      <dd><time dateTime={at}>{scheduleTimeText(at, locale, timeZone)}</time></dd>
+    </div>)}
+  </dl>;
+  return <span className="workspace-app-data__item-action workspace-app-data__reschedule">
+    <Button size="sm" variant="outline" className="workspace-app-data__reschedule-button" onClick={openDialog}>{t("component.workspace_app_view.reschedule")}</Button>
+    <Modal open={open} onClose={close} title={t("component.workspace_app_view.reschedule_title")}
+      footer={<>
+        <Button variant="outline" onClick={close} disabled={busy}>{t("action.cancel")}</Button>
+        <Button loading={busy} disabled={busy || !nextDueAt || unchanged || Boolean(conflict)} onClick={() => void save()}>{t("component.workspace_app_view.reschedule_save")}</Button>
+      </>}>
+      {timesList([
+        [t("component.workspace_app_view.reschedule_current_due"), dueAt],
+        [t("component.workspace_app_view.reschedule_prepare_at"), item.prepare_at],
+        [t("component.workspace_app_view.reschedule_deadline_at"), item.publication_deadline_at],
+      ])}
+      <Input type="datetime-local" label={t("component.workspace_app_view.reschedule_new_time", { zone: timeZone })} value={value}
+        onChange={(event) => { setValue(event.target.value); setError(""); setSuggestion(null); }}
+        error={invalid ? t("component.workspace_app_view.reschedule_invalid_time") : undefined} />
+      {windowStart && <div className="workspace-app-data__reschedule-busy" aria-busy={availability.isFetching}>
+        <strong>{t("component.workspace_app_view.reschedule_busy_title")}</strong>
+        {availability.isError ? null : others.length
+          ? <ul>{others.map((post) => <li key={`${post.project_id}:${post.due_at}`}>
+            <time dateTime={post.due_at}>{scheduleTimeText(post.due_at, locale, timeZone)}</time>
+            <span>{post.label}</span>
+          </li>)}</ul>
+          : <small>{t("component.workspace_app_view.reschedule_busy_none")}</small>}
+      </div>}
+      {conflict && <p className="workspace-app-data__error">{t("component.workspace_app_view.reschedule_conflict", { label: conflict.label })}</p>}
+      {preview && <div className="workspace-app-data__reschedule-preview">
+        {timesList([
+          [t("component.workspace_app_view.reschedule_prepare_at"), preview.prepare_at],
+          [t("component.workspace_app_view.reschedule_deadline_at"), preview.publication_deadline_at],
+        ])}
+        <small>{t("component.workspace_app_view.reschedule_preview_hint")}</small>
+      </div>}
+      {error && <p role="alert" className="workspace-app-data__error">{error}</p>}
+      {suggestion && <Button size="sm" variant="outline" className="workspace-app-data__reschedule-suggest"
+        onClick={() => { setValue(zonedInputValue(suggestion, timeZone)); setSuggestion(null); setError(""); }}>
+        {t("component.workspace_app_view.reschedule_use_suggested", { time: scheduleTimeText(suggestion, locale, timeZone) })}
+      </Button>}
+      {stale && <Button size="sm" variant="outline" onClick={() => { refresh(); setOpen(false); }}>{t("component.workspace_app_view.reschedule_reload")}</Button>}
+    </Modal>
+  </span>;
+}
+
 /** An item's action beside its results (refresh this post's counts): it runs in place, spins until
  *  its run ends, then reloads the results. Without an in-place start it opens the entry instead. */
 function ItemResultsAction({ workspaceId, item, itemAction }: { workspaceId: string; item: WorkspaceAppDataItem; itemAction?: BlockConfig["result_action"] }) {
@@ -779,6 +868,7 @@ function ItemResultsAction({ workspaceId, item, itemAction }: { workspaceId: str
 /** A run that stopped (failed, cancelled) names that instead of the item's stage. */
 function stoppedLabelOf(item: WorkspaceAppDataItem): string | null {
   const status = item.execution?.status;
+  if (item.execution?.outcome === "needs_input") return t("component.workspace_app_view.data_outcome_needs_input");
   return status === "failed" ? t("component.workspace_app_view.failed") : status === "cancelled" ? t("component.workspace_app_view.cancelled") : null;
 }
 
@@ -800,7 +890,7 @@ function SelectBox({ item, selection, name }: { item: WorkspaceAppDataItem; sele
   </span>;
 }
 
-function ProgressItems({ workspaceId, items, stageLabels, itemActions, selection }: { workspaceId: string; items: WorkspaceAppDataItem[]; stageLabels?: Record<string, string>; itemActions: WorkspaceAppCardAction[]; selection?: SelectionControl }) {
+function ProgressItems({ workspaceId, items, stageLabels, itemActions, selection, blockKey, dismiss }: { workspaceId: string; items: WorkspaceAppDataItem[]; stageLabels?: Record<string, string>; itemActions: WorkspaceAppCardAction[]; selection?: SelectionControl; blockKey?: string; dismiss?: BlockConfig["dismiss"] }) {
   // A long list draws only the cards near the screen.
   const windowed = useWindowedRows<HTMLOListElement>(items.length, { estimate: 96 });
   if (!items.length) return null;
@@ -808,13 +898,15 @@ function ProgressItems({ workspaceId, items, stageLabels, itemActions, selection
   return <ol ref={windowed.ref} className="workspace-app-data__progress">
     {windowed.enabled && windowed.before > 0 && <li aria-hidden="true" className="workspace-app-data__spacer" style={{ height: windowed.before }} />}
     {shown.map((item, index) => <ProgressItem key={item.id || `${item.label}:${index}`}
-      workspaceId={workspaceId} item={item} stageLabels={stageLabels} itemActions={itemActions} selection={selection} />)}
+      workspaceId={workspaceId} item={item} stageLabels={stageLabels} itemActions={itemActions} selection={selection} blockKey={blockKey} dismiss={dismiss} />)}
     {windowed.enabled && windowed.after > 0 && <li aria-hidden="true" className="workspace-app-data__spacer" style={{ height: windowed.after }} />}
   </ol>;
 }
 
 /** One item's card. On a board its column already names the stage, so the card names it only when it says more. */
-function ProgressItem({ workspaceId, item, stageLabels, itemActions, column, selection }: { workspaceId: string; item: WorkspaceAppDataItem; stageLabels?: Record<string, string>; itemActions: WorkspaceAppCardAction[]; column?: string; selection?: SelectionControl }) {
+function ProgressItem({ workspaceId, item, stageLabels, itemActions, column, selection, blockKey, dismiss }: { workspaceId: string; item: WorkspaceAppDataItem; stageLabels?: Record<string, string>; itemActions: WorkspaceAppCardAction[]; column?: string; selection?: SelectionControl; blockKey?: string; dismiss?: BlockConfig["dismiss"] }) {
+  const removal = useContext(DismissItemContext);
+  const dismissal = dismiss?.completed?.stages.includes(item.status || "") ? dismiss.completed : dismiss;
   const execution = item.execution;
   const stoppedLabel = stoppedLabelOf(item);
   const statusLabel = item.status ? itemStatusLabel(item, stageLabels) : "";
@@ -822,6 +914,9 @@ function ProgressItem({ workspaceId, item, stageLabels, itemActions, column, sel
   const dates = [item.updated_at, item.last_run_at, item.next_run_at, item.stop_after, ...(item.fields || []).map((field) => field.value)]
     .filter((value): value is string => typeof value === "string");
   const name = humanize(item.label || item.title) || t("component.workspace_app_view.data_untitled");
+  // Folded fields wait behind Details, so the list shows each item in a line or two.
+  const shownFields = (item.fields || []).filter((field) => !field.fold);
+  const foldedFields = (item.fields || []).filter((field) => field.fold);
   return <li data-window-row="" className={selection?.selected.has(item.id) ? "is-selected" : undefined}>
       <div className="workspace-app-data__progress-copy">
         <div className="workspace-app-data__progress-heading">
@@ -831,9 +926,13 @@ function ProgressItem({ workspaceId, item, stageLabels, itemActions, column, sel
             className={stoppedLabel ? "workspace-app-data__status is-error" : undefined}
             title={stoppedLabel && item.status ? statusLabel : undefined}
           >{stoppedLabel || statusLabel}</em>}
+          {dismissal && removal && blockKey && item.id && <Button size="sm" variant="ghost"
+            className="workspace-app-data__cancel-item" title={dismissal.description}
+            disabled={Boolean(removal.removing)} loading={removal.removing === item.id}
+            onClick={() => void removal.dismiss(item.id, blockKey)}>{dismissal.label}</Button>}
         </div>
         {item.detail && !execution && !sameDisplayLabel(item.detail, item.label) && <small>{humanize(item.detail)}</small>}
-        {item.fields?.length ? <AppDataFields fields={item.fields} dates={dates} className="workspace-app-data__progress-fields" /> : null}
+        {shownFields.length ? <AppDataFields fields={shownFields} dates={dates} className="workspace-app-data__progress-fields" humanizeText /> : null}
         {item.enabled !== undefined && <span className="workspace-app-data__progress-fields">
           <span><b>{t("component.workspace_app_view.data_automation_state")}</b> {t(`component.workspace_app_view.data_automation_${item.state || (item.enabled ? "enabled" : "disabled")}`)}</span>
           {item.last_run_at && <span><b>{t("component.workspace_app_view.data_last_run")}</b> <time dateTime={item.last_run_at} title={formatDateLong(item.last_run_at)}>{formatDateCompact(item.last_run_at, dates)}</time>{item.last_status ? ` · ${stateLabel(item.last_status)}` : ""}</span>}
@@ -841,6 +940,10 @@ function ProgressItem({ workspaceId, item, stageLabels, itemActions, column, sel
           {item.stop_after && <span><b>{t("component.workspace_app_view.data_schedule_ends")}</b> <time dateTime={item.stop_after} title={formatDateLong(item.stop_after)}>{formatDateCompact(item.stop_after, dates)}</time></span>}
         </span>}
         <ItemActionButtons workspaceId={workspaceId} item={item} itemActions={itemActions} />
+        {foldedFields.length ? <details className="workspace-app-data__folded-fields">
+          <summary>{t("component.workspace_app_view.data_item_details")}</summary>
+          <AppDataFields fields={foldedFields} dates={dates} className="workspace-app-data__progress-fields" humanizeText />
+        </details> : null}
         {execution && <ExecutionDetails workspaceId={workspaceId} execution={execution} detail={item.detail} />}
       </div>
     </li>;
@@ -1154,7 +1257,8 @@ function summaryValue(field: NonNullable<WorkspaceAppDataItem["fields"]>[number]
       : <a href={href} className={field.format === "phone" ? "mono" : undefined}>{field.value}</a>;
   }
   if (field.format === "provider") return <ProviderValue provider={field.provider} label={typeof field.value === "string" ? field.value : null} secondary={field.secondary} />;
-  if (field.format === "status") return <span className={`workspace-app-data__status ${statusClass(String(field.value || ""))}`}>{humanize(String(field.value || "—"))}</span>;
+  if (field.format === "provider_list") return <ProviderList field={field} />;
+  if (field.format === "status") return <span className={`workspace-app-data__status ${statusClass(String(field.value || ""))}`}>{stateLabel(String(field.value || "—"))}</span>;
   if (field.format === "video" && field.href && isSafeHref(field.href) && viewerDocumentId(field.href)) {
     // A clip with captions, words, chapters or another take to compare plays here with them.
     if (playsInPlace(field)) return <MediaFieldPlayer field={field} documentId={viewerDocumentId(field.href)} kind="video" />;
@@ -1239,7 +1343,33 @@ function CopyFieldButton({ text, label }: { text: string; label: string }) {
   </button>;
 }
 
+/** A long value in a detail view: its first lines, with a control to read the rest and to fold it again. */
+function FullLongValue({ value }: { value: string }) {
+  const [open, setOpen] = useState(false);
+  // Whether the folded text hides anything at this width; only then is there a control.
+  const [overflows, setOverflows] = useState(true);
+  const textRef = useRef<HTMLSpanElement>(null);
+  useLayoutEffect(() => {
+    const element = textRef.current;
+    if (!element || open) return;
+    const measure = () => setOverflows(element.scrollHeight > element.clientHeight + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [open, value]);
+  return <span className="workspace-app-data__long-value">
+    <span ref={textRef} className={`workspace-app-data__summary-full${open ? "" : " is-clamped"}`}>{value}</span>
+    {(open || overflows) && <button type="button" className="workspace-app-data__long-toggle" aria-expanded={open}
+      onClick={(event) => { event.stopPropagation(); setOpen(!open); }}>
+      {t(open ? "chat.show_less" : "chat.show_more")}
+    </button>}
+  </span>;
+}
+
 function LongSummaryValue({ value, className = "" }: { value: string; className?: string }) {
+  const fullDetail = useContext(FullDetailContext);
+  if (fullDetail) return <FullLongValue value={value} />;
   const preview = value.length > SUMMARY_PREVIEW_LENGTH ? `${value.slice(0, SUMMARY_PREVIEW_LENGTH).trimEnd()}...` : value;
   return <details className={`workspace-app-data__summary-disclosure ${className}`.trim()}>
     <summary>
@@ -1385,6 +1515,50 @@ function PackMedia({ artifact, children }: { artifact?: ReviewArtifactReference;
 
 const PACK_CORNER_BUTTON = { width: 36, height: 36, padding: 0, borderRadius: "50%" } as const;
 
+/** The shown edition's complete delivery, separate from opening its run. */
+function CollectionDownload({ item }: { item: WorkspaceAppDataItem }) {
+  const [busy, setBusy] = useState(false);
+  const saving = useRef(false);
+  const save = async () => {
+    if (saving.current) return;
+    saving.current = true;
+    setBusy(true);
+    try {
+      const run = await api.workflows.getRun(item.run_id!);
+      const collection = parseWorkflowFileCollection(run.variables?.__result);
+      if (run.status !== "completed" || !collection) throw new Error("Collection unavailable");
+      const blob = await workflowCollectionZip(collection, (id) => api.documents.downloadBlob(id, { cache: false }));
+      const url = URL.createObjectURL(blob);
+      const anchor = document.createElement("a");
+      anchor.href = url;
+      anchor.download = `${collectionZipName(item.title || collection.title)}.zip`;
+      document.body.appendChild(anchor);
+      anchor.click();
+      anchor.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+    } catch {
+      useToastStore.getState().error(t("component.workspace_app_view.collection_download_failed"));
+    } finally {
+      saving.current = false;
+      setBusy(false);
+    }
+  };
+  const label = t("component.workspace_app_view.collection_download", { name: item.title || "" });
+  return <Button size="sm" variant="ghost" className="workspace-app-data__pack-download" style={PACK_CORNER_BUTTON}
+    loading={busy} disabled={busy} title={label} ariaLabel={label} ariaBusy={busy}
+    onClick={(event) => { event.stopPropagation(); void save(); }}>
+    {!busy && <IconDownload size={18} />}
+  </Button>;
+}
+
+function DownloadableCard({ item, children }: { item: WorkspaceAppDataItem; children: ReactNode }) {
+  if (!item.downloadable || !item.run_id) return <>{children}</>;
+  return <div className="workspace-app-data__downloadable-card">
+    {children}
+    <CollectionDownload item={item} />
+  </div>;
+}
+
 /** A file of a pack saved to the device; a recording already played downloads from its local copy. */
 function PackDownload({ artifact }: { artifact: ReviewArtifactReference }) {
   const [busy, setBusy] = useState(false);
@@ -1412,7 +1586,19 @@ function PackDownload({ artifact }: { artifact: ReviewArtifactReference }) {
   </Button>;
 }
 
-/** Projects to pick from as cards: a cover, the name, how many children are done. */
+/** Non-interactive previews inside the card's button; links and full text belong in its detail. */
+function ContextCardFields({ fields }: { fields: NonNullable<WorkspaceAppDataItem["fields"]> }) {
+  const dates = fields.filter((field) => field.format === "date").map((field) => String(field.value || ""));
+  return <span className="workspace-app-data__card-fields">{fields.map((field) => <span
+    key={field.label} className={`workspace-app-data__card-field is-${field.format || "text"}`} title={field.label}
+  >{field.format === "provider_list" ? <ProviderList field={field} /> : field.format === "provider"
+      ? <ProviderValue provider={field.provider} label={String(field.value || "")} secondary={field.secondary} />
+      : field.format === "date" && typeof field.value === "string"
+        ? <time dateTime={field.value}>{formatDateCompact(field.value, dates)}</time>
+        : String(field.value ?? "")}</span>)}</span>;
+}
+
+/** Projects to pick from as cards: a cover, summary and child completion when configured. */
 function ContextCards({ contexts, onOpen }: { contexts: WorkspaceAppDataContext[]; onOpen: (context: WorkspaceAppDataContext) => void }) {
   // Projects with no picture (articles, reports) read as cards of text, not empty covers lettered "Nor".
   const text = !contexts.some((item) => item.cover?.document_id);
@@ -1421,6 +1607,7 @@ function ContextCards({ contexts, onOpen }: { contexts: WorkspaceAppDataContext[
       {!text && <span className="workspace-app-data__pack-cover"><PackCover documentId={item.cover?.document_id} label={item.label} thumbnailUrl={item.cover?.thumbnail_url} /></span>}
       <span className="workspace-app-data__pack-caption">
         <strong title={item.label}>{item.label}</strong>
+        {item.card_fields?.length ? <ContextCardFields fields={item.card_fields} /> : null}
         {item.progress ? <small>{item.progress.done} / {item.progress.total} · {item.progress.label}</small>
           : item.status_label ? <small>{item.status_label}</small> : null}
       </span>
@@ -1490,7 +1677,8 @@ function MediaGalleryItems({ items, config, media }: { items: WorkspaceAppDataIt
     const title = first.title || t("component.workspace_app_view.data_untitled");
     const entries = mediaEntries(members);
     const run = first.run_id && first.workflow_id ? { id: first.run_id, workflow_id: first.workflow_id, binding_id: first.binding_id } : null;
-    if (!entries.length) {
+    // A result waiting on the person opens where they answer; its draft plays there too.
+    if (!entries.length || (first.status === "needs_you" && run && openRun)) {
       if (run && openRun) openRun(run);
       return;
     }
@@ -1531,8 +1719,15 @@ function MediaGalleryItems({ items, config, media }: { items: WorkspaceAppDataIt
         {versions.length > 0 && <span className="workspace-app-media__versions">{versions.map((label) => <small key={label}>{label}</small>)}</span>}
       </li>;
     }
-    return <button key={key} type="button" className="workspace-app-media__card" onClick={(event) => open(members, 0, event.currentTarget)}>
-      {frame}
+    // A file shown for a result not finished yet is a draft: its cover says so, so it never reads as done.
+    const unfinished = file && first.status && first.status !== "completed" ? first.status : null;
+    return <button key={key} type="button" className={`workspace-app-media__card${unfinished === "needs_you" ? " is-attention" : ""}`}
+      onClick={(event) => open(members, 0, event.currentTarget)}>
+      {unfinished ? <span className="workspace-app-media__stage">
+        {frame}
+        <span className="workspace-app-media__state">{t(unfinished === "needs_you"
+          ? "component.workspace_app_view.media_draft_needs_you" : `component.workflow_run.state.${unfinished}`)}</span>
+      </span> : frame}
       {layout !== "board" && layout !== "strip" && <span className="workspace-app-data__pack-caption">
         <strong title={title}>{title}</strong>
         {first.status && first.status !== "completed" && <small>{t(`component.workflow_run.state.${first.status}`)}{typeof first.progress_percent === "number" ? ` · ${first.progress_percent}%` : ""}</small>}
@@ -1587,7 +1782,7 @@ function GalleryItems({ items }: { items: WorkspaceAppDataItem[] }) {
       const detail = item.fields?.map((field) => field.value).find((value) => typeof value === "string" && value.trim());
       // While its song is being made, a record shows the one making cover every result shows; the
       // sleeve and its disc come once it is made, and the disc slides out only on hover.
-      return <button key={item.id} type="button" className="workspace-app-data__record-card" disabled={!run || !openRun}
+      return <DownloadableCard key={item.id} item={item}><button type="button" className="workspace-app-data__record-card" disabled={!run || !openRun}
         onClick={() => run && openRun?.(run)}>
         {inMotion(item.status)
           ? <span className="workspace-app-data__record-stage"><MakingCover title={title} percent={item.progress_percent} /></span>
@@ -1597,7 +1792,7 @@ function GalleryItems({ items }: { items: WorkspaceAppDataItem[] }) {
           {typeof detail === "string" && <small title={detail}>{detail}</small>}
           {item.status && item.status !== "completed" && <small>{t(`component.workflow_run.state.${item.status}`)}</small>}
         </span>
-      </button>;
+      </button></DownloadableCard>;
     }
     const pictured = Boolean(media) && (mime.startsWith("image/") || mime.startsWith("video/"));
     const run = item.run_id && item.workflow_id ? { id: item.run_id, workflow_id: item.workflow_id, binding_id: item.binding_id } : null;
@@ -1609,7 +1804,10 @@ function GalleryItems({ items }: { items: WorkspaceAppDataItem[] }) {
     // A picture with one plain field reads as its caption ("Monday, 9:00 AM"), without that field's label.
     const only = item.fields?.length === 1 ? item.fields[0] : null;
     const caption = !text && only && (!only.format || only.format === "text" || only.format === "date") ? only : null;
-    return <button key={item.id} type="button" className="workspace-app-data__pack" disabled={!written && !viewer && (!run || !openRun)}
+    // A file shown for a result not finished yet is a draft: its cover says so, so it never reads as done.
+    const unfinished = media && item.status && item.status !== "completed" ? item.status : null;
+    return <DownloadableCard key={item.id} item={item}><button type="button"
+      className={`workspace-app-data__pack${unfinished === "needs_you" ? " is-attention" : ""}`} disabled={!written && !viewer && (!run || !openRun)}
       onClick={() => written ? openWritten(item, title) : viewer ? navigate(viewer) : run && openRun?.(run)}>
       {!text && <span className="workspace-app-data__pack-cover">
         {pictured ? <PackCover documentId={media!.document_id} label={title} video={mime.startsWith("video/")} thumbnailUrl={media!.thumbnail_url} />
@@ -1618,6 +1816,8 @@ function GalleryItems({ items }: { items: WorkspaceAppDataItem[] }) {
             {mime.startsWith("audio/") ? <IconMusicNote size={22} /> : media ? <IconDocument size={22} /> : null}
           </span>}
         {media && (mime.startsWith("audio/") || mime.startsWith("video/")) && <span className="workspace-app-data__gallery-play" aria-hidden="true"><IconPlay size={12} /></span>}
+        {unfinished && <span className="workspace-app-media__state">{t(unfinished === "needs_you"
+          ? "component.workspace_app_view.media_draft_needs_you" : `component.workflow_run.state.${unfinished}`)}</span>}
       </span>}
       <span className="workspace-app-data__pack-caption">
         <strong title={title}>{title}</strong>
@@ -1627,7 +1827,7 @@ function GalleryItems({ items }: { items: WorkspaceAppDataItem[] }) {
       {summary ? <span className="workspace-app-data__pack-summary">{summary}</span>
         : item.fields?.length && !caption ? <AppDataFields fields={item.fields} dates={[]} className="workspace-app-data__fields" humanizeText /> : null}
       {text && item.updated_at && <small className="workspace-app-data__pack-date mono">{relativeTime(item.updated_at)}</small>}
-    </button>;
+    </button></DownloadableCard>;
   })}</div>;
 }
 
@@ -1767,7 +1967,9 @@ function useListControls(block: WorkspaceAppDataBlockResult, config: BlockConfig
 }
 
 function Block({ workspaceId, block, config, title, hideTitle = false, showRollupNext = false, compactDocuments = false, onMore, loadingMore, narrowing, onNarrow, listKey, read }: { workspaceId: string; block: WorkspaceAppDataBlockResult; config?: WorkspaceAppDataComponent["blocks"][number]; title?: string | null; hideTitle?: boolean; showRollupNext?: boolean; compactDocuments?: boolean; onMore: (block: WorkspaceAppDataBlockResult) => void; loadingMore: boolean; narrowing?: Narrowing; onNarrow?: (block: WorkspaceAppDataBlockResult, next: Narrowing) => void; listKey: string; read?: BlockReader }) {
-  const blockTitle = title || block.title || block.summary || humanize(block.key);
+  const writtenTitle = title || block.title || block.summary;
+  // A block's key names it to the page, not to a person: it labels the block for screen readers and files only.
+  const blockTitle = writtenTitle || humanize(block.key);
   // A list people add to by hand offers its Add entry here, opened as its tile opens it (same form, same approvals).
   const actions = useContext(ActionOpenerContext);
   const runOpener = useContext(RunOpenerContext);
@@ -1822,7 +2024,7 @@ function Block({ workspaceId, block, config, title, hideTitle = false, showRollu
     ? <ProgressTable workspaceId={workspaceId} items={items} columns={visibleColumns} sort={controls.sort} onSort={controls.setSort}
       itemActions={itemActions} title={blockTitle} selection={controls.selection} totals={withTotals ? totals : undefined} onOpen={openItem} />
     : view === "board" ? <ProgressBoard workspaceId={workspaceId} items={items} stages={block.stages} stageLabels={stageLabels} itemActions={itemActions} title={blockTitle} selection={controls.selection} />
-      : <ProgressItems workspaceId={workspaceId} items={items} stageLabels={stageLabels} itemActions={itemActions} selection={controls.selection} />;
+      : <ProgressItems workspaceId={workspaceId} items={items} stageLabels={stageLabels} itemActions={itemActions} selection={controls.selection} blockKey={block.key} dismiss={config?.dismiss} />;
   const progressBody = view === "timeline" || view === "gantt" || view === "places" || view === "tree" ? (
     view === "timeline" ? <TimelineView items={block.items} presenter={presenter} title={blockTitle} />
       : view === "gantt" ? <GanttView items={block.items} presenter={presenter} title={blockTitle} />
@@ -1844,7 +2046,7 @@ function Block({ workspaceId, block, config, title, hideTitle = false, showRollu
       stageLabels={config.stage_labels} itemActions={block.type === "gallery" ? [] : cardActions(config)} showStatus={block.type === "progress"} />} />
     : block.type === "chart" && block.chart ? <WorkspaceAppChart chart={block.chart} title={blockTitle} />
     : block.type === "summary" ? <SummaryItems workspaceId={workspaceId} items={block.items} itemActions={cardActions(config)} /> : block.type === "metrics" ? <MetricItems items={block.items} /> : block.type === "progress" ? progressBody : block.type === "project_rollup" ? <RollupItems workspaceId={workspaceId} items={block.items} showNext={showRollupNext} completion={config?.completion} stageLabels={config?.stage_labels} emptyMessage={config?.empty_message} /> : block.type === "references" ? <ReferenceItems items={block.items} /> : block.type === "gallery" && config?.media ? <MediaGalleryItems items={block.items} config={config} media={config.media} /> : block.type === "gallery" ? <GalleryItems items={block.items} /> : block.type === "packs" ? <PackItems items={block.items} stageLabels={config?.stage_labels} itemAction={config?.item_action} planAction={config?.plan_action} /> : block.type === "documents" && block.items.some((item) => item.folder !== undefined) ? <FolderItems workspaceId={workspaceId} items={block.items} blockTitle={blockTitle} compactDocuments={compactDocuments} /> : <RecordItems workspaceId={workspaceId} items={block.items} documents={block.type === "documents"} blockTitle={blockTitle} compactDocuments={compactDocuments} />;
-  const showTitle = !hideTitle && !(block.type === "documents" && block.items.length === 1 && !block.error && blockTitle);
+  const showTitle = !hideTitle && Boolean(writtenTitle) && !(block.type === "documents" && block.items.length === 1 && !block.error);
   const compactRollup = block.type === "project_rollup" && !showRollupNext && block.status === "ready"
     && block.items.length === 1 && !block.error && !block.next_cursor;
   const compactDocument = block.type === "documents" && config?.limit === 1 && block.items.length === 1 && !block.error && !block.next_cursor;
@@ -1887,6 +2089,7 @@ function Block({ workspaceId, block, config, title, hideTitle = false, showRollu
 }
 
 function DefaultWorkspaceAppDataView({ workspaceId, component, preview = false, openRun, openAction }: Props) {
+  const queryClient = useQueryClient();
   const visible = usePageVisible();
   const tabId = useId();
   const contextId = useId();
@@ -1925,6 +2128,8 @@ function DefaultWorkspaceAppDataView({ workspaceId, component, preview = false, 
   // In card mode the component starts as the cards; one opens that project's view.
   const cardsMode = !preview && component.context.display === "cards";
   const [opened, setOpened] = useState(false);
+  const [removing, setRemoving] = useState<string | null>(null);
+  const [removeError, setRemoveError] = useState("");
   const [window, setWindow] = useState("7d");
   const [extraBlocks, setExtraBlocks] = useState<Record<string, WorkspaceAppDataBlockResult>>({});
   // A list someone narrowed reads its own first page; "more" continues that page.
@@ -1955,6 +2160,34 @@ function DefaultWorkspaceAppDataView({ workspaceId, component, preview = false, 
     ...storedData.initial,
   });
   storedData.useSave(dataQuery.data, dataQuery.dataUpdatedAt);
+  const dismissProject = async (projectId: string, blockKey?: string) => {
+    if (!context || removing || !dataQuery.data?.can_dismiss || draftId) return;
+    setRemoving(projectId);
+    setRemoveError("");
+    try {
+      const result = await api.workspaces.dismissAppViewProject(workspaceId, component.key, projectId,
+        blockKey ? { block: blockKey, contextId: context.id } : undefined);
+      if (blockKey && !result.removed_context_id) {
+        await queryClient.cancelQueries({ queryKey: dataKey });
+        const withoutItem = (block: WorkspaceAppDataBlockResult) => ({ ...block, items: block.items.filter((item) => item.id !== projectId) });
+        queryClient.setQueryData(dataKey, (current: typeof dataQuery.data) => current && ({ ...current, blocks: current.blocks.map(withoutItem) }));
+        setExtraBlocks((current) => Object.fromEntries(Object.entries(current).map(([key, block]) => [key, withoutItem(block)])));
+      } else {
+        await queryClient.cancelQueries({ queryKey: contextsKey });
+        queryClient.setQueryData(contextsKey, (current: typeof contextsQuery.data) => current && ({
+          ...current, pages: current.pages.map((page) => ({ ...page, items: page.items.filter((item) => item.id !== (result.removed_context_id || projectId)) })),
+        }));
+        setOpened(false);
+      }
+      for (const queryKey of [["workspace-app-data-contexts", workspaceId], ["workspace-app-data", workspaceId],
+        ["workspace-app-section", workspaceId], ["workspace-workflow-runs", workspaceId], ["workflow-run"]]) {
+        void queryClient.invalidateQueries({ queryKey });
+      }
+      globalThis.dispatchEvent(new CustomEvent("manor:workspace-actions-refresh", { detail: { workspaceId } }));
+    } catch (error) {
+      setRemoveError(error instanceof Error ? error.message : t("component.workspace_app_view.data_error"));
+    } finally { setRemoving(null); }
+  };
   // Expired signed thumbnails ask for this component's data (and covers) once more.
   const { refetch: refetchData } = dataQuery;
   const { refetch: refetchContexts } = contextsQuery;
@@ -2054,6 +2287,9 @@ function DefaultWorkspaceAppDataView({ workspaceId, component, preview = false, 
   const hasMetricResults = renderedBlocks.some((block) => visibleBlockKeys.has(block.key)
     && (block.type === "metrics" ? block.items : block.items.flatMap((item) => item.metrics || []))
       .some((metric) => Boolean(metric.updated_at) || (metric.value !== null && metric.value !== undefined && metric.value !== "")));
+  const hasTimedDates = renderedBlocks.some((block) => visibleBlockKeys.has(block.key)
+    && block.items.some((item) => item.fields?.some((field) => field.format === "date"
+      && typeof field.value === "string" && /T\d{2}:\d{2}/.test(field.value))));
   const summaryOnly = component.blocks.every((block) => block.type === "summary");
   const contextHref = safeContextHref(context);
   const contextLabel = component.context.label || t("component.workspace_app_view.data_context");
@@ -2115,15 +2351,7 @@ function DefaultWorkspaceAppDataView({ workspaceId, component, preview = false, 
       })}
     </div>)}
   </div>;
-  // What Flows made shows once something has been made; an empty shelf is not shown.
-  const galleryOnly = component.blocks.every((block) => block.type === "gallery");
-  if (galleryOnly && !preview && dataQuery.isSuccess && !activeSections.length) return null;
-  return <SignedMediaRefreshContext.Provider value={refreshSignedMedia}><RunOpenerContext.Provider value={openRun || null}><ActionOpenerContext.Provider value={openAction || null}><section className="workspace-app-data" aria-label={component.title || component.key}>
-    {/* A view without a title sits under the page's own heading; its key is not a name to show. */}
-    {(component.title || component.description) && <header className="workspace-app-data__heading">
-      {component.title && <h3>{component.title}</h3>}
-      {component.description && <OneLineText as="p" text={component.description} />}
-    </header>}
+  const controls = <>
     {(showContextRow || (!preview && hasMetricResults)) && <div className="workspace-app-data__filters">
     {showContextRow && <div className="workspace-app-data__context-row">
       {!sameDisplayLabel(component.title, contextLabel) && <label htmlFor={contexts.length > 1 ? contextId : undefined}>{contextLabel}</label>}
@@ -2153,6 +2381,9 @@ function DefaultWorkspaceAppDataView({ workspaceId, component, preview = false, 
         {["7d", "30d", "90d"].map((value) => <option key={value} value={value}>{t(`component.workspace_app_view.data_window_${value}`)}</option>)}
     </select>}
     </div>}
+    {!preview && hasTimedDates && <p className="workspace-app-data__preview">
+      {t("component.workspace_app_view.data_timezone", { timezone: getPreferredTimeZone() })}
+    </p>}
     {preview && <p className="workspace-app-data__preview">{t("component.workspace_app_view.data_preview")}</p>}
     {showTabs && <div className="workspace-app-data__toolbar">
       {showTabs && <div className="workspace-app-data__tabs" role="tablist" aria-label={component.title || component.key}>
@@ -2170,27 +2401,67 @@ function DefaultWorkspaceAppDataView({ workspaceId, component, preview = false, 
         >{section.title}</button>)}
       </div>}
     </div>}
-    {cardsMode && opened && context && <div className="workspace-app-data__opened">
-      <Button size="sm" variant="ghost" onClick={() => setOpened(false)}>
-        ← {t("component.workspace_app_view.data_all_contexts", { name: contextLabel })}
-      </Button>
-      <h4>{context.label}</h4>
-    </div>}
-    {cardsMode && !opened
+  </>;
+  // What Flows made shows once something has been made; an empty shelf is not shown.
+  const galleryOnly = component.blocks.every((block) => block.type === "gallery");
+  if (galleryOnly && !preview && dataQuery.isSuccess && !activeSections.length) return null;
+  // A view that has nothing to show says what that means, or steps aside when its page asks it to.
+  const nothingToShow = !contextsQuery.isLoading && !contextsQuery.isError && (cardsMode ? !contexts.length
+    : !(context && dataQuery.isLoading) && !dataQuery.isError && !activeSections.length);
+  if (!preview && nothingToShow && component.display?.hide_when_empty) return null;
+  const emptyState = component.display?.empty_message
+    ? <p className="workspace-app-data__empty">{component.display.empty_message}</p>
+    : <span className="workspace-app-data__status workspace-app-data__awaiting">{t("component.workspace_app_view.data_awaiting")}</span>;
+  return <SignedMediaRefreshContext.Provider value={refreshSignedMedia}><RunOpenerContext.Provider value={openRun || null}><ActionOpenerContext.Provider value={openAction || null}><section className="workspace-app-data" aria-label={component.title || component.key}>
+    {/* A view without a title sits under the page's own heading; its key is not a name to show. */}
+    {(component.title || component.description) && <header className="workspace-app-data__heading">
+      {component.title && <h3>{component.title}</h3>}
+      {component.description && <OneLineText as="p" text={component.description} />}
+    </header>}
+    {!cardsMode && controls}
+    {cardsMode && opened && context && <FullDetailContext.Provider value><DismissItemContext.Provider
+      value={dataQuery.data?.can_dismiss && !draftId ? { dismiss: dismissProject, removing } : null}><Modal open
+      title={context.label} onClose={() => { if (!removing) setOpened(false); }}
+      fullScreen className="workspace-app-data-dialog"
+      bodyClassName="workspace-app-data workspace-app-data--detail"
+      headerLeading={<div className="workspace-app-data__detail-actions">
+        {/* An arrow back, not "All" + the page's own words: the two can be in different languages. */}
+        <Button size="sm" variant="ghost" onClick={() => setOpened(false)} disabled={Boolean(removing)}
+          aria-label={t("component.workspace_app_view.data_all_contexts", { name: contextLabel })}
+          title={t("component.workspace_app_view.data_all_contexts", { name: contextLabel })}>
+          <IconArrowLeft size={16} aria-hidden="true" />
+        </Button>
+        {component.context.dismiss && dataQuery.data?.can_dismiss && !draftId && <div className="workspace-app-data__dismiss">
+          <Button size="sm" variant="ghost" title={component.context.dismiss.description} disabled={Boolean(removing)} onClick={() => void dismissProject(context.id)}>
+            {removing && <IconRefresh size={14} className="spin" />}{component.context.dismiss.label}
+          </Button>
+        </div>}
+      </div>}>
+      {removeError && <p role="alert" className="workspace-app-data__error">{removeError}</p>}
+      {controls}
+      {dataQuery.isLoading ? <p role="status">{t("component.workspace_app_view.data_loading")}</p>
+        : dataQuery.isError ? <p role="alert">{t("component.workspace_app_view.data_error")}</p> : content}
+      {moreError && <p role="alert">{t("component.workspace_app_view.data_error")}</p>}
+    </Modal></DismissItemContext.Provider></FullDetailContext.Provider>}
+    {cardsMode
       ? contextsQuery.isLoading ? <p className="workspace-app-data__loading"><IconRefresh size={15} aria-hidden="true" /> {t("component.workspace_app_view.data_loading")}</p>
         : contextsQuery.isError ? <p className="workspace-app-data__error">{t("component.workspace_app_view.data_error")}</p>
-          : contexts.length ? <ContextCards contexts={contexts} onOpen={(item) => { pickContext(item); setOpened(true); }} />
-            : <span className="workspace-app-data__status workspace-app-data__awaiting">{t("component.workspace_app_view.data_awaiting")}</span>
+          : contexts.length ? <>
+            <ContextCards contexts={contexts} onOpen={(item) => { pickContext(item); setRemoveError(""); setOpened(true); }} />
+            {contextsQuery.hasNextPage && <Button size="sm" variant="ghost" disabled={contextsQuery.isFetchingNextPage}
+              onClick={() => void contextsQuery.fetchNextPage()}>{t("component.workspace_app_view.data_more")}</Button>}
+          </>
+            : emptyState
       : preview ? content
       : contextsQuery.isLoading || (context && dataQuery.isLoading) ? <p className="workspace-app-data__loading"><IconRefresh size={15} aria-hidden="true" /> {t("component.workspace_app_view.data_loading")}</p>
         : contextsQuery.isError || dataQuery.isError ? <p className="workspace-app-data__error">{t("component.workspace_app_view.data_error")}</p>
           : activeSections.length ? content
-            : <span className="workspace-app-data__status workspace-app-data__awaiting">{t("component.workspace_app_view.data_awaiting")}</span>}
+            : emptyState}
     {moreError && <p className="workspace-app-data__error">{t("component.workspace_app_view.data_error")}</p>}
   </section></ActionOpenerContext.Provider></RunOpenerContext.Provider></SignedMediaRefreshContext.Provider>;
 }
 
-function CalendarItemDetails({ workspaceId, item, records, itemActions }: { workspaceId: string; item: WorkspaceAppDataItem; records: WorkspaceAppDataItem[]; itemActions: WorkspaceAppCardAction[] }) {
+function CalendarItemDetails({ workspaceId, item, records, itemActions, reschedule }: { workspaceId: string; item: WorkspaceAppDataItem; records: WorkspaceAppDataItem[]; itemActions: WorkspaceAppCardAction[]; reschedule: boolean }) {
   const fieldKey = (field: NonNullable<WorkspaceAppDataItem["fields"]>[number]) => JSON.stringify([field.label, field.value, field.format, field.href, field.links, field.provider, field.secondary, field.records, field.members, field.tags, field.images, field.end]);
   const seenFields = new Set((item.fields || []).map(fieldKey));
   const provider = item.fields?.find((field) => field.format === "provider");
@@ -2210,6 +2481,7 @@ function CalendarItemDetails({ workspaceId, item, records, itemActions }: { work
     {/* Beside a post's own answer (Review), its action is the quieter choice. */}
     <ItemActionButtons workspaceId={workspaceId} item={item} itemActions={itemActions} variant="outline" />
     <PublishLateNow workspaceId={workspaceId} item={item} />
+    {itemReschedulable(item, reschedule) && <RescheduleItem item={item} />}
     {records.map((record) => {
       const imageMedia = record.media?.filter((media) => String(media.mime_type || "").toLowerCase().startsWith("image/")) || [];
       const fileMedia = record.media?.filter((media) => !String(media.mime_type || "").toLowerCase().startsWith("image/")) || [];
@@ -2234,7 +2506,12 @@ export default function WorkspaceAppDataView(props: Props) {
   const { workspaceId, component, preview = false, onFocusChange } = props;
   if (!component.display?.calendar) return <DefaultWorkspaceAppDataView {...props} />;
   const calendarBlock = component.blocks.find((block) => block.key === component.display?.calendar?.block);
-  const itemActions = cardActions(calendarBlock);
+  // An item from an extra block (a publish time's platform post) is a different kind of record: it takes its own
+  // block's actions, and only the calendar block's items can be moved with Reschedule.
+  const itemActionsOf = (item: WorkspaceAppDataItem) => cardActions(item.calendar_block && item.calendar_block !== calendarBlock?.key
+    ? component.blocks.find((block) => block.key === item.calendar_block) : calendarBlock);
+  const reschedule = component.display.calendar.reschedule?.enabled === true;
+  const contextBlock = component.blocks.find((block) => block.key === component.display?.calendar?.context_block);
   // A post's result action sits on the progress block its entries come from, not on the calendar's own block.
   const resultAction = calendarBlock?.result_action ?? component.blocks.find((block) => block.result_action)?.result_action;
   return <RunOpenerContext.Provider value={props.openRun || null}><ActionOpenerContext.Provider value={props.openAction || null}><WorkspaceAppCalendarView
@@ -2253,7 +2530,9 @@ export default function WorkspaceAppDataView(props: Props) {
       loadingMore={loadingMore}
       listKey={`${workspaceId}:${component.key}:${block.key}`}
     />}
-    renderItemDetails={(item, records) => <CalendarItemDetails workspaceId={workspaceId} item={item} records={records} itemActions={itemActions} />}
+    renderContextActions={(item) => <ItemActionButtons workspaceId={workspaceId} item={item} itemActions={cardActions(contextBlock)} variant="outline" />}
+    renderItemDetails={(item, records) => <CalendarItemDetails workspaceId={workspaceId} item={item} records={records} itemActions={itemActionsOf(item)}
+      reschedule={reschedule && (!item.calendar_block || item.calendar_block === calendarBlock?.key)} />}
     renderItemMetrics={(item, records) => <div className="workspace-app-data__results-row">
       <div className="workspace-app-data__results-values">{records.length ? records.map((record) => <div key={record.id}>
         {record.conflict && <p className="workspace-app-data__error">{t("component.workspace_app_view.data_publication_conflict", { detail: record.conflict })}</p>}

@@ -1,0 +1,52 @@
+<template id="w2-template">
+<div id="w2-root" data-composition-id="w2" data-width="1920" data-height="1080">
+<div class="pvk-stage"></div>
+<div id="w2-wrap" class="wrap">
+<div class="pvk-kicker">Your workspace</div>
+<div class="pvk-title">Ask. <span class="em">Your agents</span> get it done.</div>
+<div id="w2-win" class="pvk-window" style="left:690px;top:120px;width:1170px;height:760px">
+<div class="pvk-bar"><span class="dots"><i></i><i></i><i></i></span>OPC Content Studio and Distribution <span class="muted">· Chat</span></div>
+<div class="chat">
+<div id="w2-me" class="msg me" style="opacity:0">Draft three friendly social post ideas for my coffee shop&rsquo;s weekend pastry special.</div>
+<div id="w2-agent" class="agent" style="opacity:0"><div class="av"><span class="ico i-pen-nib"></span></div>
+<div class="body"><div class="name">OPC Content Studio Agent</div>
+<div id="w2-s0" class="step" style="opacity:0"><span class="ico i-check-circle"></span>Read your Knowledge and brand notes</div>
+<div id="w2-s1" class="step" style="opacity:0"><span class="ico i-check-circle"></span>Drafted a topic brief for review</div>
+<div id="w2-res" class="result" style="opacity:0"><h4>A Relaxed Neighborhood Coffee Stop Around the Weekend Pastry Special</h4>
+<div style="color:var(--ink-muted)">Neighbors looking for a relaxed weekend coffee and pastry stop.</div></div></div></div>
+</div>
+<div id="w2-composer" class="composer"><span id="w2-ph" class="ph">Say something to OPC Content Studio and Distribution</span><span id="w2-typed"></span><span id="w2-send" class="send"><span class="ico i-paper-plane-tilt"></span></span></div>
+</div>
+</div>
+<script>
+(function(){
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+const root = document.getElementById('w2-root');
+
+tl.fromTo('.pvk-title',{y:40,opacity:0},{y:0,opacity:1,duration:0.7,ease:'expo.out'},0);
+tl.fromTo('#w2-win',{y:120,opacity:0},{y:0,opacity:1,duration:0.9,ease:'expo.out'},0.1);
+const cur = PVK.cursor(root, 1500, 980);
+let t = PVK.moveTo(tl, cur, '#w2-composer', 0.9, {dx:-250});
+PVK.click(tl, cur, '#w2-composer', t, {dx:-250});
+tl.set('#w2-ph',{display:'none'},t + 0.1);
+t = PVK.type(tl, root, '#w2-typed', "Draft three friendly social post ideas for my coffee shop's weekend pastry special.", t + 0.15, {cps:30});
+t = PVK.moveTo(tl, cur, '#w2-send', t + 0.1, {duration:0.5});
+PVK.click(tl, cur, '#w2-send', t);
+tl.set('#w2-typed',{textContent:''},t + 0.1);
+tl.set('#w2-ph',{display:'inline'},t + 0.1);
+tl.fromTo('#w2-me',{opacity:0,y:40,scale:0.96},{opacity:1,y:0,scale:1,duration:0.45,ease:'back.out(1.6)'},t + 0.1);
+tl.fromTo('#w2-agent',{opacity:0,y:30},{opacity:1,y:0,duration:0.45,ease:'power2.out'},t + 0.7);
+tl.fromTo('#w2-s0',{opacity:0,x:-20},{opacity:1,x:0,duration:0.35},t + 1.2);
+tl.fromTo('#w2-s1',{opacity:0,x:-20},{opacity:1,x:0,duration:0.35},t + 1.8);
+tl.fromTo('#w2-res',{opacity:0,y:20},{opacity:1,y:0,duration:0.5,ease:'expo.out'},t + 2.5);
+tl.to(cur.node,{opacity:0,duration:0.3},t + 0.6);
+tl.to('#w2-win',{scale:1.05,transformOrigin:'100% 60%',duration:2.4,ease:'sine.inOut'},t + 2.4);
+
+tl.to('#w2-wrap',{x:-90,duration:0.35,ease:'power2.in'},11.65);
+tl.set('#w2-wrap',{opacity:0},12.00);
+window.__timelines['w2'] = tl;
+})();
+</script>
+</div>
+</template>

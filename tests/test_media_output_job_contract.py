@@ -81,7 +81,7 @@ def media_storage(monkeypatch, tmp_path):
     monkeypatch.setattr(database, "async_session", Session)
     monkeypatch.setattr(database, "create_worker_session", lambda: Session)
     monkeypatch.setattr(generated_media_naming, "resolve_workspace_artifact_base_dir", workspace_base)
-    monkeypatch.setattr(extended_tools, "_bill_media", AsyncMock())
+    monkeypatch.setattr(extended_tools, "_meter_media", AsyncMock())
     monkeypatch.setattr(extended_tools, "_ensure_generated_media_document_folder", AsyncMock(return_value="foldermediaoutput"))
     monkeypatch.setattr(document_service, "upsert_document_by_fs_path", AsyncMock(return_value=document))
     monkeypatch.setattr(knowledge_sync, "bind_document_to_workspace", AsyncMock())
@@ -302,7 +302,7 @@ async def test_video_normal_and_recovery_paths_forward_same_contract(monkeypatch
     monkeypatch.setattr(media_tasks, "_download_and_save", download)
     monkeypatch.setattr(media_tasks, "_check_provider_poll_once", AsyncMock(return_value={"video_url": VIDEO_URL}))
     monkeypatch.setattr(runtime, "runtime_resolve_video_recovery_credentials", AsyncMock(return_value=SimpleNamespace(
-        provider="google", api_key="test-key", base_url_override="",
+        provider="google", api_key="test-key", base_url_override="", is_platform_relay=False,
     )))
     await media_tasks._resume_video_job_from_provider(job)
     recovered = download.call_args
@@ -312,7 +312,9 @@ async def test_video_normal_and_recovery_paths_forward_same_contract(monkeypatch
 
 
 def test_contract_is_hidden_from_api_and_present_null_does_not_disappear():
-    params = {"duration": 5, MEDIA_JOB_OUTPUT_CONTRACT_KEY: None}
+    params = {"duration": 5, MEDIA_JOB_OUTPUT_CONTRACT_KEY: None, "platform_model_relay": {"credential_id": "internal", "fingerprint": "private"}}
     assert public_media_job_params(params) == {"duration": 5}
+    # Who a job is billed to is internal too.
+    assert public_media_job_params({"duration": 5, "usage_scope": {"entity_id": "e"}}) == {"duration": 5}
     assert media_job_output_kwargs(params) == {"output_contract": None}
     assert media_job_output_kwargs({"duration": 5}) == {}

@@ -12,10 +12,10 @@ Usage:
 from __future__ import annotations
 
 from collections.abc import AsyncGenerator
+from contextvars import ContextVar
 import os
 import re
 from urllib.parse import urlparse
-from uuid import uuid4
 
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import Session
@@ -27,7 +27,7 @@ from packages.core.database_runtime import (
     DatabaseSession,
     configure_database_runtime,
 )
-from packages.core.database_values import dumps_storable_json, install_storable_text
+from packages.core.database_values import dumps_storable_json, install_storable_text, loads_database_json
 from packages.core.services.collaborator_steering import install as _install_collaborator_steering
 from packages.core.services.integration_availability_cache import install as _install_integration_availability_invalidation
 from packages.core.services.workspace_change_events import install as _install_workspace_change_events
@@ -76,7 +76,7 @@ def _build_engine_kwargs(settings, *, is_test_database: bool) -> dict:
         # loop, so keep a bounded client pool; transaction pooling stays safe
         # because prepared statements are disabled. Workers keep NullPool:
         # their tasks run on short-lived asyncio.run loops.
-        kwargs["connect_args"] = _pgbouncer_connect_args()
+        kwargs["connect_args"] = _pgbouncer_connect_args(settings)
     if is_test_database:
         kwargs["poolclass"] = NullPool
     else:
@@ -87,10 +87,21 @@ def _build_engine_kwargs(settings, *, is_test_database: bool) -> dict:
     return kwargs
 
 
-def _pgbouncer_connect_args() -> dict:
+def _pgbouncer_connect_args(settings) -> dict:
     return {
+        # Unnamed statements: a named one must be closed in a round trip of
+        # its own after each query, and outlives the transaction on whichever
+        # server connection PgBouncer lent. With asyncpg's cache off, an
+        # unnamed statement is parsed again inside its Bind, so it never relies
+        # on a server connection it no longer holds.
         "prepared_statement_cache_size": 0,
-        "prepared_statement_name_func": lambda: f"__asyncpg_{uuid4()}__",
+        "prepared_statement_name_func": lambda: "",
+        "statement_cache_size": 0,
+        # PgBouncer passes application_name to the server connection, so
+        # pg_stat_activity shows which service holds a lock or a backend.
+        "server_settings": {
+            "application_name": f"manor-{getattr(settings, 'MANOR_SERVICE_ROLE', '') or 'app'}"[:63],
+        },
     }
 
 
@@ -100,7 +111,7 @@ def _build_worker_engine_kwargs(settings) -> dict:
         "poolclass": NullPool,
     }
     if getattr(settings, "DATABASE_POOL_MODE", "sqlalchemy") == "pgbouncer":
-        kwargs["connect_args"] = _pgbouncer_connect_args()
+        kwargs["connect_args"] = _pgbouncer_connect_args(settings)
     return kwargs
 
 
@@ -113,7 +124,8 @@ def create_database_engine(settings, *, kind: DatabaseEngineKind, is_test_databa
         else _build_engine_kwargs(settings, is_test_database=is_test_database)
     )
     engine = create_async_engine(
-        settings.DATABASE_URL, json_serializer=dumps_storable_json, **kwargs,
+        settings.DATABASE_URL, json_serializer=dumps_storable_json,
+        json_deserializer=loads_database_json, **kwargs,
     )
     install_storable_text(engine.sync_engine)
     configure_database_runtime(engine, settings, kind)
@@ -133,10 +145,22 @@ engine = create_database_engine(
 )
 async_session = create_session_factory(engine)
 
+# Sessions get_db opened for the current HTTP request. FastAPI ends get_db only
+# after the response has been sent, so apps/api/middleware/commit_before_response
+# commits them as the response starts: a bounded response does not keep its
+# transaction (and database admission) while the body goes out, and a failed
+# commit becomes an error response instead of following a success.
+request_db_sessions: ContextVar[list[AsyncSession] | None] = ContextVar(
+    "request_db_sessions", default=None,
+)
+
 
 async def get_db() -> AsyncGenerator[AsyncSession, None]:
     """FastAPI dependency: yields an async DB session, auto-commits on success."""
     async with async_session() as session:
+        sessions = request_db_sessions.get()
+        if sessions is not None:
+            sessions.append(session)
         try:
             yield session
             await session.commit()

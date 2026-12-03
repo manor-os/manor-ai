@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 
+from packages.core.services.approval_staged_outputs import path_exists_unless_held
 from packages.core.services.workspace_artifacts import (
     WORKSPACE_FOLDER_ROOT,
     WORKSPACE_STORAGE_SEGMENT,
@@ -33,6 +35,21 @@ class WorkspaceArtifactScope:
     workflow_lineage_root_run_id: str | None = None
     workspace_shared: bool = False
     workflow_project_root: str | None = None
+
+
+def workspace_shared_output_requested(arguments: Mapping[str, object] | None) -> bool:
+    """Whether a canonical tool call asks for output at the Workspace home.
+
+    The one rule for both the call's write scope and its approval scope, so a
+    receipt and the write it authorizes always resolve the same destination.
+    """
+    args = arguments if isinstance(arguments, Mapping) else {}
+    params = args.get("params") if isinstance(args.get("params"), Mapping) else {}
+    return (
+        str(args.get("storage_scope") or "").strip().lower() == "workspace"
+        or bool(args.get("workspace_shared"))
+        or bool(args.get("workspace_asset_key") or params.get("workspace_asset_key"))
+    )
 
 
 _artifact_scope: ContextVar[WorkspaceArtifactScope | None] = ContextVar("workspace_artifact_owner", default=None)
@@ -292,7 +309,10 @@ def prepare_video_editor_output_pair(
         filename = f"{fitted}{suffix}.mp4"
         path = "/".join(part for part in (target.rel_dir, filename) if part)
         companion = video_editor_recipe_path(path)
-        if not any(os.path.lexists(os.path.join(entity_root, item)) for item in (path, companion)):
+        if not any(
+            path_exists_unless_held(os.path.join(entity_root, item), follow_symlinks=False)
+            for item in (path, companion)
+        ):
             return GeneratedMediaTarget(
                 filename, target.rel_dir, path,
                 os.path.join(entity_root, target.rel_dir), os.path.join(entity_root, path),
@@ -458,7 +478,7 @@ def collision_safe_artifact_path(entity_root: str, rel_path: str) -> str:
     """
     normalized = _clean_rel_dir(rel_path)
     target = os.path.join(entity_root, normalized)
-    if not os.path.exists(target):
+    if not path_exists_unless_held(target):
         return normalized
 
     rel_dir, filename = os.path.split(normalized)
@@ -467,7 +487,7 @@ def collision_safe_artifact_path(entity_root: str, rel_path: str) -> str:
     while True:
         candidate_name = f"{base}_{suffix}{ext}"
         candidate = "/".join(part for part in (rel_dir, candidate_name) if part)
-        if not os.path.exists(os.path.join(entity_root, candidate)):
+        if not path_exists_unless_held(os.path.join(entity_root, candidate)):
             return candidate
         suffix += 1
 
@@ -636,7 +656,7 @@ def _dedupe_filename(directory: str, filename: str) -> str:
     stem, ext = os.path.splitext(filename)
     candidate = filename
     index = 2
-    while os.path.exists(os.path.join(directory, candidate)):
+    while path_exists_unless_held(os.path.join(directory, candidate)):
         suffix = f"-{index}{ext}"
         fitted_stem = _fit_stem_to_filename_bytes(
             stem,

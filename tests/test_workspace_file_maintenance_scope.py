@@ -30,6 +30,7 @@ from packages.core.models.execution import ExecutionStep
 from packages.core.models.governance import GovernancePolicy, GovernanceRevision
 from packages.core.models.hitl_request import HitlRequest
 from packages.core.models.user import Entity
+from packages.core.models.workspace_runtime import WorkspaceRuntime
 from packages.core.models.mcp import AgentMCPBinding, MCPServer
 from packages.core.models.skill import AgentSkillBinding, Skill
 from packages.core.models.workspace import (
@@ -68,6 +69,7 @@ async def maintenance_sessions(monkeypatch):
         Agent, Workspace, AgentSubscription, ToolDefinition, AgentToolBinding,
         MCPServer, AgentMCPBinding, Skill, AgentSkillBinding,
         Entity, ExecutionStep, GovernancePolicy, GovernanceRevision, HitlRequest,
+        WorkspaceRuntime,  # tool resolution asks whether the Workspace has its own database or service
     ):
         table = model.__table__.to_metadata(metadata)
         for column in table.columns:

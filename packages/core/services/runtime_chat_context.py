@@ -560,6 +560,7 @@ async def resolve_runtime_chat_context(
                 entity_id=entity_id,
                 db=db,
                 workspace_id=workspace_id,
+                selected_model=ctx.model,
             )
             if resolved_metadata:
                 ctx.llm_metadata = {
@@ -567,7 +568,8 @@ async def resolve_runtime_chat_context(
                     "_resolved_model": ctx.model,
                 }
         except Exception:
-            logger.debug("Tenant LLM route resolution failed for chat context", exc_info=True)
+            logger.warning("Cannot verify the payer's chat route", exc_info=True)
+            ctx.llm_metadata = {"_byok_required": True}
     mark("model_route")
     forced_tool_calls = metadata.get("forced_tool_calls")
     if disable_tools_for_turn:

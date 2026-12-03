@@ -17,6 +17,7 @@ from packages.core.governance.action_effects import (
     provider_policy_effect,
 )
 from packages.core.ai.runtime.bash_command_specs import BashCommandSpecFactory
+from packages.core.services.approval_staged_outputs import path_exists_unless_held
 from packages.core.ai.runtime.chrome_tool_catalog import (
     CHROME_MCP_TOOLS,
     CHROME_READ_ACTIONS,
@@ -601,6 +602,7 @@ _MCP_READ_ONLY_ACTIONS_BY_SERVER: dict[str, frozenset[str]] = {
         "list_folders",
         "list_messages",
         "list_threads",
+        "read_attachment",
     }),
     "facebook": frozenset({
         "get_instagram_account", "get_instagram_container_status", "get_instagram_insights", "get_instagram_media", "get_live_video",
@@ -620,7 +622,7 @@ _MCP_READ_ONLY_ACTIONS_BY_SERVER: dict[str, frozenset[str]] = {
     }),
     "gmail": frozenset({
         "download_attachment", "get_draft", "get_message", "get_profile", "get_thread", "list_drafts",
-        "list_labels", "list_messages", "list_threads",
+        "list_labels", "list_messages", "list_threads", "read_attachment",
     }),
     "twilio": frozenset({"get_usage", "list_phone_numbers"}),
     "google_calendar": frozenset({
@@ -673,7 +675,7 @@ _MCP_READ_ONLY_ACTIONS_BY_SERVER: dict[str, frozenset[str]] = {
     }),
     "outlook": frozenset({
         "download_attachment", "get_message", "get_profile", "list_attachments", "list_folders",
-        "list_messages",
+        "list_messages", "read_attachment",
     }),
     "paypal": _OFFICIAL_REMOTE_MCP_DEFINITIONS["paypal"].read_only_actions,
     "producthunt": frozenset({"daily_posts", "get_post", "list_comments", "me", "search_posts"}),
@@ -798,9 +800,10 @@ _READ_ONLY_TOOLS = {
     "read_finance_ledger",
     "read_recruiting_ledger",
     "read_relationship_ledger",
-    "read_stickman_topic_ledger",
     "query_ledger",
     "visualize_workspace_ledgers",
+    "workspace_data_read",
+    "workspace_service_read",
     "render_response_surface",
     "read_youtube_public_metrics",
     "expand_schedule_occurrences",
@@ -840,6 +843,7 @@ def _fixed_action(
     resource_kind: str,
     operation: str,
     capability_id: str | None = None,
+    aliases: tuple[str, ...] = (),
 ) -> RuntimeApprovalAction:
     return RuntimeApprovalAction(
         "action",
@@ -849,7 +853,40 @@ def _fixed_action(
         resource_kind,
         operation,
         capability_id=capability_id,
+        aliases=aliases,
     )
+
+
+# AI video generation is a workspace.file.create (receipts, collaborator
+# checks and recovery stay that key's); this alias lets a rule ask before a
+# video without asking for images or other files. Keyed off the tool, not the
+# output kind: editing, merging or animating a still also writes a video.
+AI_VIDEO_GENERATION_ACTION_KEY = "workspace.media.video.generate"
+
+
+# Aliases that gate work outside a Workflow only: a running Workflow already
+# passed its own approval path, so its calls are not asked again for them.
+OUTSIDE_WORKFLOW_ACTION_ALIASES = frozenset({AI_VIDEO_GENERATION_ACTION_KEY})
+
+
+def runtime_action_inside_workflow(action: RuntimeApprovalAction) -> RuntimeApprovalAction:
+    """The action a running Workflow's call is judged as: without outside-Workflow aliases."""
+    kept = tuple(alias for alias in action.aliases if alias not in OUTSIDE_WORKFLOW_ACTION_ALIASES)
+    if kept == action.aliases:
+        return action
+    from dataclasses import replace as dc_replace
+
+    return dc_replace(action, aliases=kept)
+
+
+def _ai_video_generation_aliases(tool_name: str, args: dict[str, Any]) -> tuple[str, ...]:
+    if tool_name == "generate_video":
+        return (AI_VIDEO_GENERATION_ACTION_KEY,)
+    if tool_name == "generate_file":
+        kind = str(args.get("kind") or "").strip().lower().replace("-", "_")
+        if kind == "video":
+            return (AI_VIDEO_GENERATION_ACTION_KEY,)
+    return ()
 
 
 _FIXED_TOOL_ACTIONS: dict[str, RuntimeApprovalAction] = {
@@ -871,7 +908,10 @@ _FIXED_TOOL_ACTIONS: dict[str, RuntimeApprovalAction] = {
     "dashboard_submit_module": _fixed_action("workspace.dashboard.module.update", "medium", "submit dashboard module", "workspace", "modify"),
     "derive_image_aspect": _fixed_action("workspace.file.create", "medium", "derive image in another aspect ratio", "file", "create"),
     "generate_image": _fixed_action("workspace.file.create", "medium", "generate image", "file", "create"),
-    "generate_video": _fixed_action("workspace.file.create", "medium", "generate video", "file", "create"),
+    "generate_video": _fixed_action(
+        "workspace.file.create", "medium", "generate video", "file", "create",
+        aliases=(AI_VIDEO_GENERATION_ACTION_KEY,),
+    ),
     "import_free_music": _fixed_action("workspace.file.create", "medium", "import licensed music", "file", "create"),
     "interact_with_page": _fixed_action("browser.interact", "low", "interact with browser page", "browser", "execute", "manor.composite"),
     "merge_videos": _fixed_action("workspace.file.create", "medium", "merge videos", "file", "create"),
@@ -880,11 +920,14 @@ _FIXED_TOOL_ACTIONS: dict[str, RuntimeApprovalAction] = {
     "prepare_narration_timeline": _fixed_action("workspace.file.create", "medium", "prepare narration timeline", "file", "create"),
     "provision_agent": _fixed_action("workspace.agent.create", "high", "provision agent", "agent", "create"),
     "publish_site": _fixed_action("workspace.site.publish", "high", "publish site", "site", "publish"),
+    # A Workspace's own service: the tool name is the endpoint's declared effect, checked by the tool.
+    "workspace_service_write": _fixed_action("workspace.data.update", "medium", "change Workspace data", "workspace_data", "modify"),
+    "workspace_service_external": _fixed_action("workspace.service.external", "high", "act outside through the Workspace's service", "external_account", "execute"),
+    "workspace_data_write": _fixed_action("workspace.data.update", "medium", "change Workspace data", "workspace_data", "modify"),
     "record_content_ledger": _fixed_action("workspace.knowledge.update", "medium", "update content ledger", "knowledge", "modify"),
     "record_finance_ledger": _fixed_action("workspace.knowledge.update", "medium", "update finance ledger", "knowledge", "modify"),
     "record_recruiting_ledger": _fixed_action("workspace.knowledge.update", "medium", "update Recruiting/HR ledger", "knowledge", "modify"),
     "record_relationship_ledger": _fixed_action("workspace.knowledge.update", "medium", "update relationship ledger", "knowledge", "modify"),
-    "record_stickman_topic_ledger": _fixed_action("workspace.knowledge.update", "medium", "update Stickman Topic Ledger", "knowledge", "modify"),
     "record_youtube_publication": _fixed_action("workspace.knowledge.update", "medium", "record YouTube publication", "knowledge", "modify"),
     "record_youtube_workspace_metrics": _fixed_action("workspace.knowledge.update", "medium", "record YouTube metrics", "knowledge", "modify"),
     "configure_workspace_stat": _fixed_action("workspace.stat.create", "medium", "configure Workspace statistic", "workspace_stat", "create"),
@@ -903,6 +946,7 @@ _FIXED_TOOL_ACTIONS: dict[str, RuntimeApprovalAction] = {
         "external.message",
     ),
     "still_to_video": _fixed_action("workspace.file.create", "medium", "render video", "file", "create"),
+    "apply_demo_effects": _fixed_action("workspace.file.create", "medium", "apply demo effects to recording", "file", "create"),
     "update_goal_value": _fixed_action("workspace.goal.update", "medium", "update goal", "goal", "modify"),
     "update_task": _fixed_action("workspace.task.update", "medium", "update task", "workspace_task", "modify"),
     "video_edit": _fixed_action("workspace.file.modify", "medium", "edit video", "file", "modify"),
@@ -914,6 +958,7 @@ _FIXED_TOOL_ACTIONS: dict[str, RuntimeApprovalAction] = {
     "ws_design_workflows": _fixed_action("workspace.operation.draft", "medium", "design Workspace workflows", "workspace_operation", "modify"),
     "ws_commit_build_spec": _fixed_action("workspace.operation.draft", "medium", "commit Workspace build spec", "workspace_operation", "modify"),
     "ws_design_parts": _fixed_action("workspace.operation.draft", "medium", "design Workspace parts", "workspace_operation", "modify"),
+    "ws_draft_page": _fixed_action("workspace.operation.draft", "medium", "draft the Workspace page for its plan", "workspace_operation", "modify"),
     "ws_apply_blueprint": _fixed_action("workspace.operation.draft", "medium", "apply Blueprint to Workspace draft", "workspace_operation", "modify"),
     "ws_accept_app_view": _fixed_action("workspace.operation.draft", "medium", "accept Workspace app view", "workspace_operation", "modify"),
     "ws_accept_parts": _fixed_action("workspace.operation.draft", "medium", "accept Workspace part designs", "workspace_operation", "modify"),
@@ -936,6 +981,7 @@ _FIXED_TOOL_ACTIONS: dict[str, RuntimeApprovalAction] = {
     "ws_set_autonomy": _fixed_action("workspace.operation.draft", "medium", "update Workspace autonomy", "workspace_operation", "modify"),
     "ws_set_budget": _fixed_action("workspace.operation.draft", "medium", "update Workspace budget", "workspace_operation", "modify"),
     "ws_set_evaluation": _fixed_action("workspace.operation.draft", "medium", "update Workspace evaluation", "workspace_operation", "modify"),
+    "ws_set_planning_policy": _fixed_action("workspace.operation.draft", "medium", "update Workspace planning policy", "workspace_operation", "modify"),
 }
 _FILE_CREATE_TOOLS = {"sandbox_save_result"}
 _FILE_MUTATION_BASE_CMDS = {"mv", "chmod", "sed"}
@@ -986,6 +1032,7 @@ _MANOR_ACTION_MAP = {
     "create_scheduled_job": ("workspace.automation.create", "high", "create automation", "automation", "create"),
     "cancel_scheduled_job": ("workspace.automation.delete", "high", "cancel automation", "automation", "delete"),
     "toggle_scheduled_job": ("workspace.automation.update", "medium", "toggle automation", "automation", "modify"),
+    "update_scheduled_job": ("workspace.automation.update", "medium", "update automation", "automation", "modify"),
     "run_scheduled_job_now": ("workspace.automation.run", "medium", "run automation", "automation", "execute"),
     "delete_document": ("workspace.file.delete", "high", "delete workspace document", "file", "delete"),
     "list_always_allow": ("workspace.approval_rule.list", "low", "list always-allowed actions", "approval_rule", "read"),
@@ -995,6 +1042,7 @@ _SCHEDULED_JOB_ACTION_MAP = {
     "create_scheduled_job": ("workspace.automation.create", "high", "create automation", "automation", "create"),
     "cancel_scheduled_job": ("workspace.automation.delete", "high", "cancel automation", "automation", "delete"),
     "toggle_scheduled_job": ("workspace.automation.update", "medium", "toggle automation", "automation", "modify"),
+    "update_scheduled_job": ("workspace.automation.update", "medium", "update automation", "automation", "modify"),
     "run_scheduled_job_now": ("workspace.automation.run", "medium", "run automation", "automation", "execute"),
 }
 _AGENT_INITIATIVE_ACTION_MAP = {
@@ -1052,10 +1100,10 @@ _WORKSPACE_AGENT_ACTION_MAP = {
     "create_task": ("workspace.task.create", "medium", "create workspace task", "workspace_task", "create"),
     "update_task_runtime": ("workspace.task.update", "medium", "update task runtime requirements", "workspace_task", "modify"),
     "start_task": ("workspace.task.update", "medium", "start a pending task", "workspace_task", "modify"),
-    "create_knowledge_folder": ("workspace.knowledge.update", "medium", "create workspace Knowledge Net", "knowledge", "create"),
-    "add_knowledge_documents": ("workspace.knowledge.update", "medium", "attach workspace knowledge documents", "knowledge", "modify"),
-    "remove_knowledge_document": ("workspace.knowledge.update", "medium", "detach workspace knowledge document", "knowledge", "modify"),
-    "update_knowledge_policy": ("workspace.knowledge.update", "medium", "update workspace knowledge policy", "knowledge", "modify"),
+    "create_knowledge_folder": ("workspace.knowledge.configure", "medium", "create workspace Knowledge Net", "knowledge", "create"),
+    "add_knowledge_documents": ("workspace.knowledge.configure", "medium", "attach workspace knowledge documents", "knowledge", "modify"),
+    "remove_knowledge_document": ("workspace.knowledge.configure", "medium", "detach workspace knowledge document", "knowledge", "modify"),
+    "update_knowledge_policy": ("workspace.knowledge.configure", "medium", "update workspace knowledge policy", "knowledge", "modify"),
     "add_rule": ("workspace.rule.update", "medium", "update workspace rules", "workspace_rule", "modify"),
     "delegate_service": ("workspace.service.delegate", "medium", "delegate workspace service agent", "workspace_service", "execute"),
     "operation": ("workspace.operation.update", "medium", "update workspace operation draft", "workspace_operation", "modify"),
@@ -1065,10 +1113,10 @@ _WORKSPACE_AGENT_ACTION_MAP = {
     "update_goal_value": ("workspace.goal.update", "medium", "update goal", "goal", "modify"),
     "workspace_create_task": ("workspace.task.create", "medium", "create workspace task", "workspace_task", "create"),
     "workspace_update_task_runtime": ("workspace.task.update", "medium", "update task runtime requirements", "workspace_task", "modify"),
-    "workspace_create_knowledge_folder": ("workspace.knowledge.update", "medium", "create workspace Knowledge Net", "knowledge", "create"),
-    "workspace_add_knowledge_documents": ("workspace.knowledge.update", "medium", "attach workspace knowledge documents", "knowledge", "modify"),
-    "workspace_remove_knowledge_document": ("workspace.knowledge.update", "medium", "detach workspace knowledge document", "knowledge", "modify"),
-    "workspace_update_knowledge_policy": ("workspace.knowledge.update", "medium", "update workspace knowledge policy", "knowledge", "modify"),
+    "workspace_create_knowledge_folder": ("workspace.knowledge.configure", "medium", "create workspace Knowledge Net", "knowledge", "create"),
+    "workspace_add_knowledge_documents": ("workspace.knowledge.configure", "medium", "attach workspace knowledge documents", "knowledge", "modify"),
+    "workspace_remove_knowledge_document": ("workspace.knowledge.configure", "medium", "detach workspace knowledge document", "knowledge", "modify"),
+    "workspace_update_knowledge_policy": ("workspace.knowledge.configure", "medium", "update workspace knowledge policy", "knowledge", "modify"),
     "workspace_operation": ("workspace.operation.update", "medium", "update workspace operation draft", "workspace_operation", "modify"),
     "workspace_add_rule": ("workspace.rule.update", "medium", "update workspace rules", "workspace_rule", "modify"),
     "workspace_request_strategist_review": ("workspace.strategist.run", "medium", "request strategist review", "workspace", "execute"),
@@ -1119,6 +1167,7 @@ def _classify_known_runtime_tool_action(
             path=plan.targets[0].rel_path.removeprefix(f"{plan.artifact_base_dir}/"), entity_id=entity_id,
             title=f"generate {plan.kind}", default_key="workspace.file.create",
             existence=WorkspaceFileExistence.MISSING,
+            aliases=_ai_video_generation_aliases(name, args),
         )
 
     if name in _AGENT_INITIATIVE_ACTION_MAP:
@@ -1273,6 +1322,7 @@ def _classify_known_runtime_tool_action(
             title=f"generate {kind or 'file'}",
             default_key="workspace.file.create",
             existence=existence,
+            aliases=_ai_video_generation_aliases(name, args),
         )
 
     if name in _FILE_CREATE_TOOLS:
@@ -1310,7 +1360,7 @@ def _classify_known_runtime_tool_action(
         params = raw_params if isinstance(raw_params, dict) else {}
         action_name = str(args.get("action") or "").strip()
         # hold_for_approval only adds approvals to this conversation.
-        if action_name in {"search", "list_knowledge", "list_attention", "read_delegation_result", "hold_for_approval"}:
+        if action_name in {"search", "list_knowledge", "list_attention", "list_tracking", "read_delegation_result", "hold_for_approval"}:
             return None
         if action_name == "operation":
             return _classify_workspace_operation_action(params)
@@ -1324,7 +1374,12 @@ def _classify_known_runtime_tool_action(
                 or params.get("document_id")
                 or ""
             ) or None
-            return RuntimeApprovalAction("action", key, risk, title, resource_kind, operation, resource_id)
+            # Same operation, stronger role requirement: existing approval
+            # rules must keep applying after the action key is renamed.
+            aliases = ("workspace.knowledge.update",) if key == "workspace.knowledge.configure" else ()
+            return RuntimeApprovalAction(
+                "action", key, risk, title, resource_kind, operation, resource_id, aliases=aliases,
+            )
         return RuntimeApprovalAction("action", "workspace.agent.action", "medium", "run Workspace Agent action", "workspace", "modify")
 
     if name in _WORKSPACE_AGENT_ACTION_MAP:
@@ -1340,7 +1395,10 @@ def _classify_known_runtime_tool_action(
             or args.get("document_id")
             or ""
         ) or None
-        return RuntimeApprovalAction("action", key, risk, title, resource_kind, operation, resource_id)
+        aliases = ("workspace.knowledge.update",) if key == "workspace.knowledge.configure" else ()
+        return RuntimeApprovalAction(
+            "action", key, risk, title, resource_kind, operation, resource_id, aliases=aliases,
+        )
 
     if name in {"create_skill", "update_skill", "delete_skill"}:
         operation = "delete" if name.startswith("delete_") else "create" if name.startswith("create_") else "modify"
@@ -1364,6 +1422,7 @@ def _classify_known_runtime_tool_action(
         "cancel_workflow_run": ("workspace.workflow.run", "medium", "cancel workflow run", "modify"),
         "resume_workflow_run": ("workspace.workflow.run", "high", "resume workflow run", "execute"),
         "retry_workflow_run": ("workspace.workflow.run", "high", "retry workflow run", "execute"),
+        "revise_workflow_result": ("workspace.workflow.run", "high", "revise workflow result", "execute"),
     }
     if name in workflow_actions:
         key, risk, title, operation = workflow_actions[name]
@@ -1383,6 +1442,7 @@ def _classify_known_runtime_tool_action(
                     "cancel_workflow_run",
                     "resume_workflow_run",
                     "retry_workflow_run",
+                    "revise_workflow_result",
                 }
                 else None
             ),
@@ -1453,6 +1513,10 @@ _CONTROL_REASONS = {
     "remember": (
         "Save what the person said to a memory file. The handler checks who may write each "
         "layer; memory is context, never a rule, approval or governance change."
+    ),
+    "review_file": (
+        "Record the person's verdict on a file in that file's metadata. The handler checks the "
+        "person may edit the file or write its Workspace; nothing is sent or published."
     ),
 }
 
@@ -1964,6 +2028,7 @@ def _runtime_tool_is_explicitly_read_only(
             "get_stat_status",
             "visualize_ledgers",
             "list_attention",
+            "list_tracking",
             "read_delegation_result",
             "hold_for_approval",
         }
@@ -2345,7 +2410,7 @@ def _workspace_task_artifact_existence(
         ))
         if candidate != task_root and not candidate.startswith(task_root + os.sep):
             return WorkspaceFileExistence.UNKNOWN
-        if os.path.exists(candidate):
+        if path_exists_unless_held(candidate):
             return WorkspaceFileExistence.EXISTS
     return WorkspaceFileExistence.MISSING
 
@@ -2475,6 +2540,7 @@ async def resolve_runtime_workspace_file_scope(
         current_workspace_artifact_scope,
         scope_workspace_artifact_path,
         workspace_execution_artifact_dir,
+        workspace_shared_output_requested,
     )
     from packages.core.services.workspace_artifacts import (
         artifact_folder_id_from_entity_storage_path,
@@ -2509,14 +2575,13 @@ async def resolve_runtime_workspace_file_scope(
         and bool(params.get("workspace_asset_key"))
     )
     workspace_base = workspace_artifact_storage_base(str(artifact_folder_id))
-    workspace_shared = (
-        normalized_tool in {"write_file", "generate_file"}
-        and str(args.get("storage_scope") or "task").strip().lower() == "workspace"
-    ) or bool(args.get("workspace_shared")) or (
-        normalized_tool == "generate_image"
-        and bool(args.get("workspace_asset_key"))
-    ) or generate_file_workspace_asset
     output_scope = current_workspace_artifact_scope(normalized_entity_id, normalized_workspace_id)
+    # The write resolves its base from this call's artifact scope; approve
+    # the same destination (a shared save lands at the home, not the Task).
+    workspace_shared = (
+        workspace_shared_output_requested(args)
+        or bool(output_scope and output_scope.workspace_shared)
+    )
     from packages.core.services.entity_fs import get_entity_root
     artifact_base = workspace_execution_artifact_dir(
         workspace_base,
@@ -2677,7 +2742,7 @@ async def resolve_runtime_workspace_file_scope(
             or ""
         ).strip()
         literal_path = _entity_abs_path(normalized_entity_id, requested_path)
-        if literal_path and os.path.exists(literal_path):
+        if literal_path and path_exists_unless_held(literal_path):
             if _path_is_within_artifact_base(
                 normalized_entity_id,
                 requested_path,
@@ -2823,6 +2888,7 @@ def _classify_file_write(
     title: str,
     default_key: str = "workspace.file.write",
     existence: WorkspaceFileExistence | None = None,
+    aliases: tuple[str, ...] = (),
 ) -> RuntimeApprovalAction:
     rel_path = str(path or "").strip()
     resolved_existence = existence
@@ -2834,10 +2900,16 @@ def _classify_file_write(
             None: WorkspaceFileExistence.UNKNOWN,
         }[raw_exists]
     if resolved_existence is WorkspaceFileExistence.EXISTS:
-        return RuntimeApprovalAction("action", "workspace.file.modify", "medium", title, "file", "modify", rel_path or None)
+        return RuntimeApprovalAction(
+            "action", "workspace.file.modify", "medium", title, "file", "modify", rel_path or None, aliases=aliases,
+        )
     if resolved_existence is WorkspaceFileExistence.MISSING:
-        return RuntimeApprovalAction("action", "workspace.file.create", "medium", title, "file", "create", rel_path or None)
-    return RuntimeApprovalAction("action", default_key, "medium", title, "file", "modify", rel_path or None)
+        return RuntimeApprovalAction(
+            "action", "workspace.file.create", "medium", title, "file", "create", rel_path or None, aliases=aliases,
+        )
+    return RuntimeApprovalAction(
+        "action", default_key, "medium", title, "file", "modify", rel_path or None, aliases=aliases,
+    )
 
 
 def _classify_bash_tool(
@@ -3012,7 +3084,7 @@ def _entity_file_exists(entity_id: str | None, rel_path: str) -> bool | None:
     abs_path = _entity_abs_path(entity_id, rel_path)
     if not abs_path:
         return None
-    return os.path.exists(abs_path)
+    return path_exists_unless_held(abs_path)
 
 
 def _entity_abs_path(entity_id: str | None, rel_path: str) -> str | None:

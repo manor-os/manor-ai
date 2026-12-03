@@ -124,7 +124,7 @@ function KnowledgePickerRow({ document, selected, onToggle }: {
       <button type="button" className="chat-hitl-knowledge-item" aria-pressed={selected} onClick={onToggle}>
         {!audio && <span className="chat-hitl-knowledge-preview" aria-hidden="true">
           {thumbnail.src && !broken
-            ? <img src={thumbnail.src} alt="" loading="lazy" onError={() => setBroken(true)} />
+            ? <img src={thumbnail.src} alt="" loading="lazy" onError={thumbnail.onError || (() => setBroken(true))} />
             : <Icon size={16} />}
         </span>}
         <span className="chat-hitl-knowledge-copy">

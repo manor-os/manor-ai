@@ -539,6 +539,59 @@ async def test_delete_removes_workspace_automations(client: AsyncClient, db_sess
 
 
 @pytest.mark.asyncio
+async def test_delete_cancels_open_runs_and_stops_media_jobs_but_keeps_rows(client: AsyncClient, db_session):
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.media_job import MediaJob
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.services.media_job_control import WORKSPACE_DELETED_MESSAGE
+
+    _, headers = await _register(client, "lifecycle_delete_stops_work")
+    ws = (await client.post("/api/v1/workspaces", headers=headers, json={"name": "Video Studio"})).json()
+    other = (await client.post("/api/v1/workspaces", headers=headers, json={"name": "Other Studio"})).json()
+    ws_id, other_id, entity_id = ws["id"], other["id"], ws["entity_id"]
+
+    def run(workspace_id: str, status: str, run_id: str) -> WorkflowRun:
+        return WorkflowRun(id=run_id, workflow_id=generate_ulid(), entity_id=entity_id,
+                           workspace_id=workspace_id, status=status)
+
+    def job(status: str, workspace_id: str, job_id: str, **params) -> MediaJob:
+        return MediaJob(id=job_id, entity_id=entity_id, kind="video", status=status, prompt="shot",
+                        params={"workspace_id": workspace_id, **params})
+
+    rendering_id, waiting_id, finished_id, other_run_id = (generate_ulid() for _ in range(4))
+    sending_id, queued_id, done_id, other_job_id = (generate_ulid() for _ in range(4))
+    db_session.add_all([
+        run(ws_id, "running", rendering_id),
+        run(ws_id, "paused", waiting_id),
+        run(ws_id, "completed", finished_id),
+        run(other_id, "running", other_run_id),
+        job("processing", ws_id, sending_id, workflow_run_id=rendering_id,
+            provider_poll={"poll_url": "https://provider.test/poll/1", "generation_id": "gen-1"}),
+        job("pending", ws_id, queued_id),
+        job("completed", ws_id, done_id),
+        job("pending", other_id, other_job_id),
+    ])
+    await db_session.commit()
+
+    delete = await client.delete(f"/api/v1/workspaces/{ws_id}", headers=headers)
+    assert delete.status_code == 204
+
+    db_session.expire_all()
+    assert (await db_session.get(WorkflowRun, rendering_id)).status == "cancelled"
+    assert (await db_session.get(WorkflowRun, waiting_id)).status == "cancelled"
+    assert (await db_session.get(WorkflowRun, finished_id)).status == "completed"
+    assert (await db_session.get(WorkflowRun, other_run_id)).status == "running"
+
+    stopped = await db_session.get(MediaJob, sending_id)
+    assert stopped.status == "failed" and stopped.error == WORKSPACE_DELETED_MESSAGE
+    # The provider poll state, and so the generation id for billing reconciliation, is kept.
+    assert stopped.params["provider_poll"]["generation_id"] == "gen-1"
+    assert (await db_session.get(MediaJob, queued_id)).status == "failed"
+    assert (await db_session.get(MediaJob, done_id)).status == "completed"
+    assert (await db_session.get(MediaJob, other_job_id)).status == "pending"
+
+
+@pytest.mark.asyncio
 async def test_restore_404_when_not_in_trash(client: AsyncClient):
     """POST /restore on a workspace that isn't in the trash returns 404."""
     _, headers = await _register(client, "lifecycle_404")
@@ -2836,6 +2889,56 @@ async def test_permanently_delete_trashed_workspace_now(client: AsyncClient, db_
     assert all(w["id"] != ws_id for w in trash.json())
     again = await client.delete(f"/api/v1/workspaces/trash/{ws_id}", headers=headers)
     assert again.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_permanent_delete_removes_private_blueprint_drafts_only(
+    client: AsyncClient, db_session,
+):
+    """A purged Workspace takes its never-shared drafts; listed or shared Blueprints stay."""
+    from packages.core.models.blueprint import WorkspaceBlueprint
+
+    _, headers = await _register(client, "lifecycle_trash_blueprints")
+    create = await client.post(
+        "/api/v1/workspaces", headers=headers, json={"name": "Exported then purged"},
+    )
+    assert create.status_code == 201, create.text
+    ws_id = create.json()["id"]
+    exported = await client.post(
+        f"/api/v1/workspaces/{ws_id}/export-blueprint",
+        headers=headers,
+        json={"slug": "purge-private-draft", "title": "Private draft"},
+    )
+    assert exported.status_code in (200, 201), exported.text
+    draft_id = exported.json()["id"]
+    draft = await db_session.get(WorkspaceBlueprint, draft_id)
+    kept = {
+        status: WorkspaceBlueprint(
+            entity_id=draft.entity_id,
+            source_workspace_id=ws_id,
+            slug=f"purge-kept-{status}",
+            title=f"Kept {status}",
+            payload=draft.payload,
+            status="draft" if status == "shared" else status,
+            share_token="tok_purge_kept_shared_draft_0000000000" if status == "shared" else None,
+        )
+        for status in ("shared", "published", "archived")
+    }
+    db_session.add_all(kept.values())
+    await db_session.commit()
+    kept_ids = [row.id for row in kept.values()]
+
+    deleted = await client.delete(f"/api/v1/workspaces/{ws_id}", headers=headers)
+    assert deleted.status_code == 204, deleted.text
+    purged = await client.delete(f"/api/v1/workspaces/trash/{ws_id}", headers=headers)
+    assert purged.status_code == 204, purged.text
+
+    db_session.expire_all()
+    assert await db_session.get(WorkspaceBlueprint, draft_id) is None
+    for kept_id in kept_ids:
+        assert await db_session.get(WorkspaceBlueprint, kept_id) is not None
+    listed = await client.get("/api/v1/blueprints", headers=headers)
+    assert draft_id not in {item["id"] for item in listed.json()}
 
 
 @pytest.mark.asyncio

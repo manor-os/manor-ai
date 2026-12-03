@@ -226,6 +226,8 @@ _REPORT_ONLY_SIGNATURES: tuple[tuple[re.Pattern[str], str], ...] = (
         ),
         "provider_down",
     ),
+    # The scheduler emits this code for operator-set Workspace budgets too.
+    (re.compile(r"\bcredits_exhausted\b"), "credits_exhausted"),
 )
 
 #: The typed codes the model runtime already reports for the same failures.

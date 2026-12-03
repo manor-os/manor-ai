@@ -60,6 +60,7 @@ class ManorReadCapabilityFactory:
         "search_conversation_messages": ManorReadCapability.CHAT,
         "read_conversation_messages": ManorReadCapability.CHAT,
         "read_memory": ManorReadCapability.CHAT,
+        "recall": ManorReadCapability.CHAT,
         "list_channel_bindings": ManorReadCapability.INTEGRATIONS,
         "list_staff": ManorReadCapability.PEOPLE,
         "get_staff": ManorReadCapability.PEOPLE,

@@ -1,4 +1,5 @@
 import { invalidateCatalogQueries } from "../lib/catalogInvalidation";
+import { displayNameOf } from "../lib/readableName";
 import React, { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
@@ -51,7 +52,7 @@ function agentDisplayName(agent: any): string {
 }
 
 function skillDisplayName(skill: any): string {
-  return skill?.display_name || skill?.name || skill?.id || "";
+  return displayNameOf(skill);
 }
 
 
@@ -370,7 +371,7 @@ export default function Skills({ embedded = false }: { embedded?: boolean } = {}
                           onClick={() => setSelectedSkillId(skill.id)}
                         >
                           <SkillIcon skill={skill} size={22} />
-                          <span>{skill.name}</span>
+                          <span title={skillDisplayName(skill)}>{skillDisplayName(skill)}</span>
                         </button>
                       ))}
                     </nav>

@@ -98,6 +98,9 @@ def classify_file_approval_reply(message: str) -> str | None:
     compact = re.sub(r"[\s。.!！?？,，；;：:\"'“”‘’、]+", "", raw)
     if not compact or len(compact) > 24:
         return None
+    # A question ("可以帮我查一下日历吗？") asks for something; it decides nothing.
+    if re.search(r"[?？]", raw) or compact.endswith(("吗", "呢", "么")):
+        return None
     if compact in _NEGATIVE_REPLY_HINTS or _has_reply_hint(raw, compact, _NEGATIVE_REPLY_HINTS):
         return "reject"
     # Always-hints are long compact phrases ("alwaysapprove"): no word inside them misreads.
@@ -109,18 +112,23 @@ def classify_file_approval_reply(message: str) -> str | None:
 
 
 def _has_reply_hint(raw: str, compact: str, hints: set[str]) -> bool:
-    """A hint inside a longer reply: English as a whole word, Chinese as text.
+    """A hint that opens or closes a longer reply: English as a whole word.
 
-    An English hint matched as a substring read "Knowledge" as "no", so a
-    request mentioning Knowledge rejected the pending card.
+    A decision leads or ends the reply ("不是这个文件", "这个不要", "No, stop").
+    A hint in the middle belongs to a request: "Knowledge里那份报告帮我看一下，
+    不要发出去" asks for a review and must not reject the pending card. An
+    English hint matched as a substring also read "Knowledge" as "no".
     """
+    words = re.findall(r"[a-z0-9']+", raw)
+    edge_words = {words[0], words[-1]} if words else set()
+    two_words = {" ".join(words[:2]), " ".join(words[-2:])} if len(words) > 1 else set()
     for hint in hints:
         if len(hint) < 2:
             continue
         if hint.isascii():
-            if re.search(rf"(?<![a-z0-9']){re.escape(hint)}(?![a-z0-9'])", raw):
+            if hint in edge_words or hint in two_words:
                 return True
-        elif hint in compact:
+        elif compact.startswith(hint) or compact.endswith(hint):
             return True
     return False
 
@@ -259,7 +267,9 @@ def _visible_path_exists(entity_id: str, path: str) -> bool | None:
     target = os.path.realpath(os.path.join(root, path.lstrip("/")))
     if target != root and not target.startswith(root + os.sep):
         return None
-    return os.path.exists(target)
+    from packages.core.services.approval_staged_outputs import path_exists_unless_held
+
+    return path_exists_unless_held(target)
 
 
 def _precise_workspace_file_action_key(

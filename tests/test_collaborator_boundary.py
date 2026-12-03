@@ -146,6 +146,7 @@ async def test_collaborator_token_reaches_only_its_live_workspace(client, db_ses
     staff_id = next(row["id"] for row in customer_seat if row.get("user_id") == r.id)
     refused = [
         await client.post(f"/api/v1/workspaces/{target}/delivery-phase", headers=inside, json={"action": "accept"}),
+        await client.put(f"/api/v1/workspaces/{target}/delivery-auto-sync", headers=inside, json={"enabled": True}),
         await client.post(f"/api/v1/workspaces/{target}/staff", headers=inside, json={"user_id": p.id}),
         await client.delete(f"/api/v1/workspaces/{target}/staff/{staff_id}", headers=inside),
         await client.put(
@@ -160,7 +161,7 @@ async def test_collaborator_token_reaches_only_its_live_workspace(client, db_ses
             "/api/v1/workspaces/trash/purge", headers=inside, json={"workspace_ids": [target]},
         ),
     ]
-    assert [response.status_code for response in refused] == [403] * 6
+    assert [response.status_code for response in refused] == [403] * 7
     assert refused[-1].json()["detail"] == "This page is not available to external collaborators"
     current = (await client.get(f"/api/v1/workspaces/{target}", headers=inside)).json()["settings"]
     # The API hides the package alias, but an echo of that record still
@@ -499,11 +500,13 @@ async def test_workspace_page_families_open_only_inside_the_granted_workspace(cl
     # for the co-working provider, or reaching a row of another customer
     # Workspace or of the company itself; an entity Agent pulled into the
     # Workspace by id; a list leaking the customer's other Workspaces, Agents
-    # or Workflows; the collaborator rewriting who can see or manage it.
+    # or Workflows; the collaborator rewriting who can see or manage it; a
+    # run's clips (media jobs) shut, or the company's own clips reachable.
     from packages.core.models.document import Document, DocumentGroup, DocumentGroupMember
+    from packages.core.models.media_job import MediaJob
     from packages.core.models.scheduler import ScheduledJob
     from packages.core.models.task import Conversation, Message
-    from packages.core.models.workflow import WorkflowDefinition
+    from packages.core.models.workflow import WorkflowDefinition, WorkflowRun
 
 
     ph, p, rh, r, target, customer, inside = await minted_in(client, db_session)
@@ -535,8 +538,21 @@ async def test_workspace_page_families_open_only_inside_the_granted_workspace(cl
         for key, chat in (("message", "chat"), ("back_message", "back_chat"))
     }
     db_session.add_all(messages.values())
+    # A run's clips: one recording the Workspace, one only its run; the company's own clip.
+    run = WorkflowRun(entity_id=customer, workflow_id=rows["flow"].id, workspace_id=target, status="completed")
+    db_session.add(run)
+    await db_session.flush()
+    clips = {
+        "clip": MediaJob(entity_id=customer, kind="video", status="completed", prompt="Shot 1",
+                         params={"workspace_id": target, "run_id": run.id}),
+        "run_clip": MediaJob(entity_id=customer, kind="video", status="completed", prompt="Shot 2",
+                             params={"workflow_run_id": run.id, "run_id": run.id}),
+        "back_clip": MediaJob(entity_id=customer, kind="video", status="completed", prompt="Payroll explainer",
+                              params={}),
+    }
+    db_session.add_all(clips.values())
     await db_session.commit()
-    ids = {key: row.id for key, row in {**rows, **messages}.items()}
+    ids = {key: row.id for key, row in {**rows, **messages, **clips}.items()}
 
     async def status(method, path, **kwargs):
         return (await client.request(method, path, headers=inside, **kwargs)).status_code
@@ -551,6 +567,10 @@ async def test_workspace_page_families_open_only_inside_the_granted_workspace(cl
          ("GET", f"/api/v1/jobs/{ids['back_job']}", {}, 404)),
         (("GET", f"/api/v1/workflows/{ids['flow']}", {}, 200),
          ("GET", f"/api/v1/workflows/{ids['back_flow']}", {}, 404)),
+        # The configured action's handler rejects a missing component;
+        # a different Workspace is rejected before reaching that handler.
+        (("POST", f"/api/v1/workspaces/{target}/app-view/components/missing/contexts/missing/dismiss", {}, 404),
+         ("POST", f"/api/v1/workspaces/{other}/app-view/components/missing/contexts/missing/dismiss", {}, 404)),
         (("GET", f"/api/v1/chat/conversations/{ids['chat']}/active-run", {}, 200),
          ("GET", f"/api/v1/chat/conversations/{ids['back_chat']}/active-run", {}, 404)),
         # Admitted Workspace chat reaches the handler (422: no message); anything else stops at the boundary.
@@ -565,11 +585,28 @@ async def test_workspace_page_families_open_only_inside_the_granted_workspace(cl
          ("GET", f"/api/v1/documents/{ids['back_doc']}", {}, 404)),
         (("GET", f"/api/v1/agents/{ids['agent']}", {}, 200),
          ("GET", f"/api/v1/agents/{ids['back_agent']}", {}, 404)),
+        (("GET", f"/api/v1/media/jobs/{ids['run_clip']}", {}, 200),
+         ("GET", f"/api/v1/media/jobs/{ids['back_clip']}", {}, 404)),
+        (("GET", f"/api/v1/media/jobs?lineage_root={ids['clip']}", {}, 200),
+         ("GET", f"/api/v1/media/jobs?lineage_root={ids['back_clip']}", {}, 404)),
+        (("GET", f"/api/v1/media/jobs?run_id={run.id}&workspace_id={target}", {}, 200),
+         ("GET", f"/api/v1/media/jobs?run_id={run.id}&workspace_id={other}", {}, 404)),
     ]
     for granted, outside in families:
         for method, path, kwargs, expected in (granted, outside):
             response = await client.request(method, path, headers=inside, **kwargs)
             assert response.status_code == expected, (method, path, response.text)
+
+    dismiss = await client.post(
+        f"/api/v1/workspaces/{target}/app-view/components/missing/contexts/missing/dismiss", headers=inside,
+    )
+    assert dismiss.json()["detail"]["code"] == "component_not_found"
+
+    run_clips = (await client.get(f"/api/v1/media/jobs?run_id={run.id}", headers=inside)).json()
+    assert sorted(job["id"] for job in run_clips) == sorted([ids["clip"], ids["run_clip"]])
+    # The company's clips are not listed without a Workspace, and regenerating (billed) stays closed.
+    assert await status("GET", "/api/v1/media/jobs") == 404
+    assert await status("POST", f"/api/v1/media/jobs/{ids['clip']}/regenerate", json={}) == 403
 
     assert [w["id"] for w in (await client.get("/api/v1/workspaces", headers=inside)).json()] == [target]
     assert await status("GET", f"/api/v1/workspaces/{other}") == 404
@@ -656,6 +693,28 @@ async def test_collaborator_cannot_take_over_an_ownerless_customer_webchat(db_se
             db_session, {"enabled": True, "integration_account_id": "pms"}, user=collaborator, cc=channel, binding=None
         )
     assert refused.value.status == 403 and channel.owner_user_id is None
+
+
+@pytest.mark.asyncio
+async def test_a_run_resolves_to_its_own_workspace_and_an_entity_level_run_to_none(db_session):
+    # Catches: a Workspace-limited token reaching an entity-level run, or another
+    # company's run resolving at all.
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.services.collaborator_scope import workflow_run_workspace_ids_batch
+
+    entity, other, workspace = generate_ulid(), generate_ulid(), generate_ulid()
+    in_workspace, entity_level, elsewhere = (
+        WorkflowRun(workflow_id=generate_ulid(), entity_id=entity, workspace_id=workspace, status="failed"),
+        WorkflowRun(workflow_id=generate_ulid(), entity_id=entity, workspace_id=None, status="failed"),
+        WorkflowRun(workflow_id=generate_ulid(), entity_id=other, workspace_id=workspace, status="failed"),
+    )
+    db_session.add_all([in_workspace, entity_level, elsewhere])
+    await db_session.commit()
+    resolved = await workflow_run_workspace_ids_batch(
+        db_session, [in_workspace.id, entity_level.id, elsewhere.id, None], entity_id=entity,
+    )
+    assert resolved == {in_workspace.id: {workspace}, entity_level.id: set(), elsewhere.id: set()}
 
 
 @pytest.mark.asyncio

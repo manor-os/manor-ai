@@ -18,7 +18,7 @@ from packages.core.services.media_urls import (
 from packages.core.services.workspace_app_data import (
     _with_child_run,
     AppDataError, _launch_label, _normalized_order_value, _page, _present_configured_field, _present_items, _project_rollup,
-    _projects, _source_rows, _validate_component_context, _verified_launch_projects, component_contexts, component_data,
+    _named_records, _project, _projects, _source_rows, _validate_component_context, _verified_launch_projects, component_contexts, component_data,
 )
 from packages.core.stats.service import stat_freshness_status
 
@@ -327,8 +327,9 @@ async def test_calendar_contexts_batch_project_summaries_and_progress_dates(db_s
     assert first_summary["next"] == {
         "id": first_summary["next"]["id"], "label": "Prepare", "status": "scheduled",
         "fields": [{"label": "Due", "format": "date", "value": "2026-11-03T09:00:00+00:00"}],
-        "detail": "course_reminder", "updated_at": None, "execution": None,
+        "detail": None, "updated_at": None, "execution": None,
         "calendar_at": "2026-11-03T09:00:00+00:00", "parent_id": first.id,
+        "revision": 0, "prepare_at": None, "publication_deadline_at": None,
     }
     assert summaries[second.id]["total"] == 1
     assert summaries[second.id]["counts_by_stage"] == {"published": 1}
@@ -356,6 +357,27 @@ async def test_calendar_contexts_batch_project_summaries_and_progress_dates(db_s
     assert [item["calendar_at"] for item in everything["blocks"][0]["items"]] == [
         "2026-11-03T09:00:00+00:00", "2026-11-04T09:00:00+00:00", "2026-11-05T09:00:00+00:00",
     ]
+    # A calendar item is its workflow project: its id, revision and schedule are what a reschedule reads.
+    from sqlalchemy import select
+
+    reminders = (await db_session.execute(select(WorkflowProject).where(
+        WorkflowProject.project_type == "course_reminder", WorkflowProject.workspace_id == workspace.id,
+    ))).scalars().all()
+    scheduled = reminders[0]
+    scheduled.state = {**scheduled.state, "prepare_at": "2026-11-02T07:00:00+00:00",
+                       "publication_deadline_at": "2026-11-03T10:00:00+00:00"}
+    scheduled.revision = 4
+    await db_session.commit()
+    everything = await component_data(db_session, workspace, user=user, component_key="posting",
+                                      context_kind="workspace", context_id=workspace.id)
+    by_id = {row.id: row for row in reminders}
+    for item in everything["blocks"][0]["items"]:
+        assert item["id"] in by_id
+        assert item["revision"] == by_id[item["id"]].revision
+    scheduled_item = next(item for item in everything["blocks"][0]["items"] if item["id"] == scheduled.id)
+    assert scheduled_item["revision"] == 4
+    assert scheduled_item["prepare_at"] == "2026-11-02T07:00:00+00:00"
+    assert scheduled_item["publication_deadline_at"] == "2026-11-03T10:00:00+00:00"
 
 
 @pytest.mark.asyncio
@@ -402,6 +424,174 @@ async def test_project_source_is_scoped_to_selected_workspace_and_context(db_ses
     rows = await _source_rows(db_session, workspace, user, {"deliveries": source}, "deliveries",
                              {"kind": "project", "id": selected.id}, {})
     assert rows[0]["label"] == "Client Delivery"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("project_type", "run_status"), [
+    ("daily_content_batch", "paused"), ("client_delivery", "completed"),
+    ("daily_content_batch", "cancelled"), ("client_delivery", "failed"),
+])
+async def test_dismiss_project_scopes_cancellation_to_selected_item_or_card(db_session, project_type, run_status):
+    from fastapi import HTTPException
+    from apps.api.routers.workspaces import dismiss_workspace_app_project
+    child_type = "daily_post" if project_type == "daily_content_batch" else "client_report"
+
+    entity = Entity(name="Remove App project")
+    db_session.add(entity)
+    await db_session.flush()
+    user = User(entity_id=entity.id, email=f"remove-{project_type}-{run_status}@test.com", password_hash="x", role="owner")
+    workspace = Workspace(entity_id=entity.id, name="Project app", operating_model={})
+    foreign_workspace = Workspace(entity_id=entity.id, name="Unrelated app", operating_model={})
+    db_session.add_all([user, workspace, foreign_workspace])
+    await db_session.flush()
+    workflow = WorkflowDefinition(entity_id=entity.id, workspace_id=workspace.id, created_by=user.id,
+        name="Project work", steps=[{"id": "project", "type": "workflow_project", "config": {
+            "operation": "create", "project_type": project_type, "schema_version": 1,
+            "state_schema": {"type": "object", "properties": {"title": {"type": "string"}}},
+        }}, {"id": "child", "type": "workflow_project", "config": {
+            "operation": "create", "project_type": child_type, "schema_version": 1,
+            "state_schema": {"type": "object", "properties": {"title": {"type": "string"}, "channel": {"type": "string"}, "parent_project_id": {"type": "string"}}},
+        }}])
+    db_session.add(workflow)
+    await db_session.flush()
+    root = WorkflowRun(entity_id=entity.id, workspace_id=workspace.id, workflow_id=workflow.id,
+        status=run_status, started_by=user.id)
+    db_session.add(root)
+    await db_session.flush()
+    child = WorkflowRun(entity_id=entity.id, workspace_id=workspace.id, workflow_id=workflow.id,
+        status="paused", started_by=user.id, trigger_data={"parent_run_id": root.id})
+    finished = WorkflowRun(entity_id=entity.id, workspace_id=workspace.id, workflow_id=workflow.id,
+        status="completed", started_by=user.id, trigger_data={"parent_run_id": root.id})
+    unrelated = WorkflowRun(entity_id=entity.id, workspace_id=workspace.id, workflow_id=workflow.id,
+        status="paused", started_by=user.id)
+    sibling_run = WorkflowRun(entity_id=entity.id, workspace_id=workspace.id, workflow_id=workflow.id,
+        status="paused", started_by=user.id, trigger_data={"parent_run_id": root.id})
+    project = WorkflowProject(entity_id=entity.id, workspace_id=workspace.id, project_type=project_type,
+        current_stage="ready", state={"title": "Selected", "publication_url": "https://example.com/already-published"},
+        created_by=user.id, last_run_id=root.id)
+    other = WorkflowProject(entity_id=entity.id, workspace_id=workspace.id, project_type=project_type,
+        current_stage="ready", state={"title": "Keep me"}, created_by=user.id, last_run_id=unrelated.id)
+    foreign = WorkflowProject(entity_id=entity.id, workspace_id=foreign_workspace.id, project_type=project_type,
+        current_stage="ready", state={"title": "Foreign"}, created_by=user.id)
+    db_session.add_all([child, finished, unrelated, sibling_run, project, other, foreign])
+    await db_session.flush()
+    selected_item = WorkflowProject(entity_id=entity.id, workspace_id=workspace.id, project_type=child_type,
+        current_stage="ready", state={"title": "Selected item", "parent_project_id": project.id, "channel": "email"}, created_by=user.id, last_run_id=child.id)
+    sibling_item = WorkflowProject(entity_id=entity.id, workspace_id=workspace.id, project_type=child_type,
+        current_stage="ready", state={"title": "Sibling item", "parent_project_id": project.id, "channel": "slack"}, created_by=user.id, last_run_id=sibling_run.id)
+    db_session.add_all([selected_item, sibling_item])
+    job = ScheduledJob(entity_id=entity.id, workspace_id=workspace.id, owner_project_id=project.id,
+        job_id=f"follow-up-{project.id}", name="Project follow-up", job_type="workflow",
+        schedule_kind="interval", every_seconds=3600, enabled=True)
+    db_session.add(job)
+    await db_session.flush()
+    item_job = ScheduledJob(entity_id=entity.id, workspace_id=workspace.id, owner_project_id=selected_item.id,
+        job_id=f"item-follow-up-{selected_item.id}", name="Item follow-up", job_type="workflow",
+        schedule_kind="interval", every_seconds=3600, enabled=True)
+    db_session.add(item_job)
+    workspace.operating_model = {"app_view": {
+        "data_sources": {"projects": {"type": "workflow_projects", "project_type": project_type,
+            "schema_versions": [1], "producer_workflows": [f"workflow_definition:{workflow.id}"],
+            "fields": [["title"]], "exclude_stages": ["cancelled"]},
+            "items": {"type": "related_projects", "parent": "projects", "project_type": child_type,
+                "schema_versions": [1], "producer_workflows": [f"workflow_definition:{workflow.id}"],
+                "fields": [["title"], ["channel"]], "exclude_stages": ["cancelled", "ended"]}},
+        "components": [{"type": "data_view", "schema_version": 1, "key": "projects",
+            "context": {"kind": "project", "source": "projects", "display": "cards", "summary": "details",
+                "dismiss": {"label": "Stop and remove", "description": "Stop unfinished work and remove this card."}},
+            "blocks": [{"key": "details", "type": "summary", "source": "projects",
+                "fields": [{"label": "Title", "field": ["title"]},
+                    {"label": "Channels", "source": "items", "field": ["channel"], "format": "provider_list", "hide_when_empty": True}]},
+                {"key": "items", "type": "progress", "source": "items", "fields": [],
+                 "dismiss": {"label": "Cancel", "description": "Cancel only this item.",
+                     "completed": {"stages": ["published", "delivered"], "label": "Remove from list",
+                         "description": "Keep the delivered content and its history."},
+                     "remove_empty_context": True}}]}],
+    }}
+    await db_session.commit()
+    async def card_channels(project_id):
+        contexts = await component_contexts(db_session, workspace, user=user, component_key="projects")
+        card = next(item for item in contexts["items"] if item["id"] == project_id)
+        return [provider["provider"] for field in card["card_fields"] for provider in field.get("providers", [])]
+
+    assert await card_channels(project.id) == ["email", "slack"]
+    assert await card_channels(other.id) == []
+    # A known id from another Workspace and a component without this action
+    # cannot be used to stop or remove work.
+    for component_key, project_id in [("projects", foreign.id), ("missing", project.id)]:
+        with pytest.raises(HTTPException) as denied:
+            await dismiss_workspace_app_project(workspace.id, component_key, project_id, user=user, db=db_session)
+        assert denied.value.status_code == 404
+    user.role = "member"
+    membership = WorkspaceStaff(workspace_id=workspace.id, user_id=user.id, role="viewer")
+    db_session.add(membership)
+    await db_session.commit()
+    with pytest.raises(HTTPException) as denied:
+        await dismiss_workspace_app_project(workspace.id, "projects", project.id, user=user, db=db_session)
+    assert denied.value.status_code == 403
+    with pytest.raises(HTTPException) as denied:
+        await dismiss_workspace_app_project(workspace.id, "projects", selected_item.id,
+            block="items", context_id=project.id, user=user, db=db_session)
+    assert denied.value.status_code == 403
+    assert root.status == run_status and child.status == "paused"
+    user.role = "owner"
+    await db_session.commit()
+
+    # A guessed child id cannot cross its selected parent or use a read-only block.
+    for block, context_id in [("items", other.id), ("details", project.id)]:
+        with pytest.raises(HTTPException) as denied:
+            await dismiss_workspace_app_project(workspace.id, "projects", selected_item.id,
+                block=block, context_id=context_id, user=user, db=db_session)
+        assert denied.value.status_code == 404
+    item_result = await dismiss_workspace_app_project(workspace.id, "projects", selected_item.id,
+        block="items", context_id=project.id, user=user, db=db_session)
+    for row in [root, child, sibling_run, project, selected_item, sibling_item, item_job]:
+        await db_session.refresh(row)
+    assert root.status == run_status and project.current_stage == "ready"
+    assert child.status == "cancelled" and selected_item.current_stage == "cancelled"
+    assert not item_job.enabled
+    assert sibling_run.status == "paused" and sibling_item.current_stage == "ready"
+    assert await card_channels(project.id) == ["slack"]
+    assert await dismiss_workspace_app_project(workspace.id, "projects", selected_item.id,
+        block="items", context_id=project.id, user=user, db=db_session) == item_result
+    data = await component_data(db_session, workspace, user=user, component_key="projects", context_kind="project", context_id=project.id)
+    assert [item["id"] for item in data["blocks"][1]["items"]] == [sibling_item.id]
+
+    # Completed delivery is archived, not relabelled as a cancelled publication.
+    # Removing the final visible item also removes its parent through normal cancellation.
+    sibling_item.current_stage = "published" if project_type == "daily_content_batch" else "delivered"
+    sibling_item.last_run_id = finished.id
+    sibling_item.state = {**sibling_item.state, "publication_url": "https://example.com/receipt"}
+    await db_session.commit()
+    archived = await dismiss_workspace_app_project(workspace.id, "projects", sibling_item.id,
+        block="items", context_id=project.id, user=user, db=db_session)
+    assert archived["removed_context_id"] == project.id
+    await db_session.refresh(sibling_item)
+    assert sibling_item.current_stage == "ended"
+    assert sibling_item.state["publication_url"] == "https://example.com/receipt"
+    assert sibling_item.state["app_removal"]["previous_stage"] in {"published", "delivered"}
+    assert await dismiss_workspace_app_project(workspace.id, "projects", sibling_item.id,
+        block="items", context_id=project.id, user=user, db=db_session) == archived
+
+    result = await dismiss_workspace_app_project(workspace.id, "projects", project.id, user=user, db=db_session)
+    assert result == {"project_id": project.id, "status": "removed"}
+    for row in [root, child, sibling_run, finished, unrelated, project, job]:
+        await db_session.refresh(row)
+    assert root.status == ("completed" if run_status == "completed" else "cancelled")
+    assert child.status == "cancelled"
+    assert sibling_run.status == "cancelled"
+    assert finished.status == "completed" and unrelated.status == "paused"
+    assert project.current_stage == "cancelled" and not job.enabled
+    assert project.state["publication_url"] == "https://example.com/already-published"
+    assert project.state["app_removal"]["removed_by"] == user.id
+    revision = project.revision
+    assert await dismiss_workspace_app_project(workspace.id, "projects", project.id, user=user, db=db_session) == result
+    assert project.revision == revision
+    rows = await component_contexts(db_session, workspace, user=user, component_key="projects")
+    assert [item["id"] for item in rows["items"]] == [other.id]
+    # A batch that never produced children is still removable.
+    assert await dismiss_workspace_app_project(workspace.id, "projects", other.id, user=user, db=db_session) == {"project_id": other.id, "status": "removed"}
+    assert (await component_contexts(db_session, workspace, user=user, component_key="projects"))["items"] == []
 
 
 @pytest.mark.asyncio
@@ -519,6 +709,14 @@ async def test_inspection_records_bind_exact_readable_media_without_publication_
     path, _, query = signed["thumbnail_url"].partition("?")
     assert verify_media_url(path, dict(parse_qsl(query)), {"k1": secret})
     assert "thumbnail_url" not in (await data(projects[0]))["blocks"][0]["items"][0]["media"][0]
+    # External inspection photos use the same recorded local-thumbnail contract.
+    photo.fs_path, photo.file_url, photo.content_sha256 = None, "https://cdn.example/inspection.jpg", None
+    photo.metadata_ = with_recorded_variants({}, version=content_version(photo), variants=["thumb"])
+    await db_session.flush()
+    with media_url_scope(signer):
+        signed = (await data(projects[0]))["blocks"][0]["items"][0]["media"][0]
+    path, _, query = signed["thumbnail_url"].partition("?")
+    assert verify_media_url(path, dict(parse_qsl(query)), {"k1": secret})
     photo.classification = "restricted"
     await db_session.flush()
     with media_url_scope(signer):
@@ -561,7 +759,7 @@ def test_a_failed_publish_time_names_the_step_its_sub_flow_stopped_in():
     parent = {"run_id": "parent", "status": "failed", "current_step_id": "held",
               "error": "The video for this publish time was not made or approved.", "href": "/flows/p/runs/parent"}
     child = SimpleNamespace(
-        id="child", workflow_id="w", status="failed", current_step_id="produce", step_results={},
+        id="child", workflow_id="w", status="failed", current_step_id="produce", step_results={}, variables={},
         error="Workflow execution was interrupted while step 'Generate the shots' (agent) was running. It may ...",
         trigger_data={"_execution_recovery": {"outcome": "failed_effects_unknown", "attempts": 1}},
         definition_snapshot={"nodes": [{"id": "produce", "name": "Generate the shots"}]},
@@ -570,6 +768,34 @@ def test_a_failed_publish_time_names_the_step_its_sub_flow_stopped_in():
     # The card says what stopped and what to do, in the user's words, and links to the run that stopped.
     assert shown["error"] == t("workflow.failure.interrupted", step="Generate the shots")
     assert shown["href"] == "/flows/w/runs/child" and shown["current_step_id"] == "produce"
+
+
+def test_a_publish_time_whose_sub_flow_stopped_for_a_person_waits_for_input_in_that_sub_flow():
+    from types import SimpleNamespace
+
+    from packages.core.services.workspace_app_data import _execution_display_stage
+
+    parent = {"run_id": "parent", "status": "failed", "current_step_id": "held",
+              "error": "The video for this publish time was not made or approved.", "href": "/flows/p/runs/parent"}
+    # The sub-flow fails so its parent's error route runs, but it declares that it waits for a person.
+    child = SimpleNamespace(
+        id="child", workflow_id="w", status="failed", current_step_id="produce", error="No product photos.",
+        variables={"__result": {"status": "needs_input", "summary": "No product photos.",
+                                "next_step": "Add product photos."}},
+        step_results={}, trigger_data={"parent_run_id": "parent"},
+        definition_snapshot={"nodes": [{"id": "produce", "name": "Generate the shots"}]},
+    )
+    shown = _with_child_run(parent, child)
+    assert shown["outcome"] == "needs_input"
+    assert (shown["error"], shown["ask"]) == ("No product photos.", "Add product photos.")
+    # Continuing the sub-flow is what carries the parent on, so the item answers there.
+    assert shown["waiting_run"]["run_id"] == "child" and shown["href"] == "/flows/w/runs/child"
+    assert _execution_display_stage("producing", "failed", frozenset({"published"}), shown["outcome"]) == "producing"
+    assert _execution_display_stage("producing", "failed", frozenset({"published"})) == "failed"
+    # A sub-flow that stopped before it also recorded the outcome is read from its step.
+    older = SimpleNamespace(**{**vars(child), "variables": {}, "step_results": {"produce": {
+        "status": "completed", "needs_person": {"missing": "No product photos.", "ask": "Add product photos."}}}})
+    assert _with_child_run(parent, older)["ask"] == "Add product photos."
 
 
 def test_a_held_publish_time_whose_sub_flow_failed_names_the_step_that_stopped_it():
@@ -583,7 +809,7 @@ def test_a_held_publish_time_whose_sub_flow_failed_names_the_step_that_stopped_i
               "error": "The video for this publish time was not made or approved; its posts were not scheduled.",
               "href": "/flows/p/runs/period"}
     child = SimpleNamespace(
-        id="child", workflow_id="w", status="failed", current_step_id="read_review_keyframe",
+        id="child", workflow_id="w", status="failed", current_step_id="read_review_keyframe", variables={},
         step_results={"read_review_keyframes": {"status": "failed", "error": (
             "'read_review_keyframes' contains inline file data at 0.image.data_url. Save the file as a Document "
             "and keep its document_id; workflow variables cannot hold file contents.")}},
@@ -614,6 +840,26 @@ def test_a_stored_held_reason_shows_only_while_the_item_is_held():
     assert all(field["label"] != "Held" for field in _present_items(block, [running])[0]["fields"])
     held = {**running, "stage": "held", "execution": None}
     assert {"label": "Held", "format": "text", "value": stored["held_reason"]} in _present_items(block, [held])[0]["fields"]
+
+
+def test_a_field_with_stages_shows_only_at_those_stages():
+    # A support ticket's response deadline means something only while it is still being worked on, and its
+    # escalation note only once escalated; neither is a JR Music name or stage.
+    block = {"type": "progress", "fields": [
+        {"field": ["respond_by"], "format": "date", "hide_when_empty": True, "label": "Respond by",
+         "exclude_stages": ["closed", "escalated"]},
+        {"field": ["escalation_note"], "format": "text", "hide_when_empty": True, "label": "Escalated because",
+         "stages": ["escalated"]},
+    ]}
+    stored = {"respond_by": "2026-11-12T08:30:00+00:00", "escalation_note": "Customer asked for a manager."}
+
+    def labels(stage):
+        row = {"id": "ticket", "label": "Refund request", "stage": stage, "fields": stored}
+        return [field["label"] for field in _present_items(block, [row])[0]["fields"]]
+
+    assert labels("open") == ["Respond by"]
+    assert labels("escalated") == ["Escalated because"]
+    assert labels("closed") == []
 
 
 def test_a_working_sub_flow_names_its_workflow_and_the_step_it_is_on():
@@ -832,6 +1078,34 @@ async def test_project_source_can_pin_execution_to_a_declared_state_run_id(db_se
     assert rows[0]["execution"] is None
 
 
+@pytest.mark.asyncio
+async def test_a_progress_line_shows_only_while_the_run_that_wrote_it_is_still_going(db_session):
+    """A card's "being written" line goes away when that run is cancelled, fails or finishes."""
+    entity = Entity(name="Progress line entity")
+    user = User(entity_id="pending", email="progress-line@test.com", password_hash="x", role="owner")
+    db_session.add_all([entity, user])
+    await db_session.flush()
+    user.entity_id = entity.id
+    workspace = Workspace(entity_id=entity.id, name="Progress line", operating_model={})
+    db_session.add(workspace)
+    await db_session.flush()
+    runs = {status: WorkflowRun(entity_id=entity.id, workspace_id=workspace.id, workflow_id="write", status=status)
+            for status in ("paused", "cancelled", "completed")}
+    db_session.add_all(runs.values())
+    await db_session.flush()
+    block = {"type": "progress", "fields": [
+        {"field": ["progress_text"], "label": "Progress", "format": "text", "hide_when_empty": True, "while_run": True},
+        {"field": ["title"], "label": "Title", "format": "text", "hide_when_empty": True}]}
+    rows = [_project(WorkflowProject(id=generate_ulid(), entity_id=entity.id, workspace_id=workspace.id,
+                                     project_type="topic", schema_version=1, current_stage="chosen", last_run_id=run.id,
+                                     state={"title": status, "progress_text": "Posts are being written."}),
+                     [["progress_text"], ["title"]], [["title"]])
+            for status, run in runs.items()]
+    items = _present_items(block, rows, records=await _named_records(db_session, workspace, user, block["fields"], rows))
+    shown = {item["label"]: [field["label"] for field in item["fields"]] for item in items}
+    assert shown == {"paused": ["Progress", "Title"], "cancelled": ["Title"], "completed": ["Title"]}
+
+
 def test_provider_field_shows_logo_key_label_and_first_available_account():
     platform = {"label": "Platform", "field": ["channel", "platform"], "format": "provider", "hide_when_empty": True,
                 "labels": {"tiktok": "TikTok"}, "secondary": [["channel", "account_label"], ["channel", "creator_username"]]}
@@ -844,6 +1118,15 @@ def test_provider_field_shows_logo_key_label_and_first_available_account():
         {"label": "Platform", "format": "provider", "value": "TikTok", "provider": "tiktok", "secondary": "jrmusic"},
     ]
     assert items[1]["fields"] == []
+    platforms = {"label": "Platforms", "field": ["platforms"], "format": "provider_list", "hide_when_empty": True}
+    items = _present_items({"type": "summary", "fields": [platforms]}, [
+        {"id": "a", "fields": {"platforms": "LinkedIn · X"}},
+        {"id": "b", "fields": {"platforms": ["LinkedIn", "X", "LinkedIn"]}},
+        {"id": "c", "fields": {"platforms": ""}},
+    ])
+    assert items[0]["fields"] == items[1]["fields"]
+    assert items[0]["fields"][0]["providers"] == [{"provider": "linkedin", "label": "LinkedIn"}, {"provider": "x", "label": "X"}]
+    assert items[2]["fields"] == []
 
 
 def test_a_status_field_reads_through_the_blocks_stage_labels_then_its_own():
@@ -2192,6 +2475,7 @@ async def test_series_are_cards_showing_their_key_visual_and_how_many_episodes_a
     art = "Workspaces/_by_id/folder3/projects/ghost/references/key.png"
     series = WorkflowProject(entity_id=entity.id, workspace_id=workspace.id, project_type="series", schema_version=1,
                              created_by=owner.id, state={"title": "Ghost", "project_root": "projects/ghost",
+                                                         "synopsis": "Three ghost stories.", "release_date": "2026-11-04",
                                                          "references": {"images": {"key": {"version": 1, "fs_path": art}}}})
     db_session.add(series)
     await db_session.flush()
@@ -2203,21 +2487,29 @@ async def test_series_are_cards_showing_their_key_visual_and_how_many_episodes_a
                             visibility="workspace", owner_id=owner.id, fs_path=art))
     sources = {
         "parents": {"type": "workflow_projects", "project_type": "series", "producer_workflows": ["workflow_definition:make"],
-                    "fields": [["title"]], "label_fields": [["title"]]},
+                    "fields": [["title"], ["synopsis"], ["release_date"]], "label_fields": [["title"]]},
         "children": {"type": "related_projects", "parent": "parents", "project_type": "episode",
                      "producer_workflows": ["workflow_definition:make"], "fields": []},
         "visuals": {"type": "project_references", "parent": "parents", "reference_kind": "images"},
     }
-    blocks = [{"key": "visuals", "type": "references", "source": "visuals"},
+    blocks = [{"key": "about", "type": "summary", "source": "parents", "fields": [
+                  {"field": ["synopsis"], "label": "Synopsis"},
+                  {"field": ["release_date"], "label": "Release", "format": "date"}]},
+              {"key": "visuals", "type": "references", "source": "visuals"},
               {"key": "rollup", "type": "project_rollup", "source": "children", "count_by_stage": True,
                "completion": {"stages": ["made"], "label": "Made"}}]
     component = {"type": "data_view", "schema_version": 1, "key": "series", "blocks": blocks,
-                 "context": {"kind": "project", "source": "parents", "display": "cards", "cover": "visuals", "progress": "rollup"}}
+                 "context": {"kind": "project", "source": "parents", "display": "cards", "cover": "visuals", "progress": "rollup", "summary": "about"}}
     workspace.operating_model = {"app_view": {"data_sources": sources, "components": [component]}}
     await db_session.commit()
     # A cover must be an image reference block; progress a rollup with completion.
     with pytest.raises(ValueError):
         normalize_app_view_data_contract(sources, [{**component, "context": {**component["context"], "cover": "rollup"}}])
+    with pytest.raises(ValueError, match="summary requires cards"):
+        normalize_app_view_data_contract(sources, [{**component, "context": {**component["context"], "summary": "rollup"}}])
+    with pytest.raises(ValueError, match="own project source"):
+        normalize_app_view_data_contract(sources, [{**component, "blocks": [
+            {**blocks[0], "source": "children", "fields": [{"field": ["title"], "label": "Title"}]}, *blocks[1:]]}])
 
     async def catalog(*_args, **_kwargs):
         return {"workflow_definitions": {"make"}, "workflow_bindings": set(), "stat_keys": set(), "workflows": []}
@@ -2228,6 +2520,10 @@ async def test_series_are_cards_showing_their_key_visual_and_how_many_episodes_a
     card = listed["items"][0]
     assert card["label"] == "Ghost" and card["cover"]["title"] == "key.png"
     assert card["progress"] == {"done": 2, "total": 3, "label": "Made"}
+    assert card["card_fields"] == [
+        {"label": "Synopsis", "format": "text", "value": "Three ghost stories."},
+        {"label": "Release", "format": "date", "value": "2026-11-04"},
+    ]
 
 
 SONG_STEPS = [
@@ -2311,6 +2607,26 @@ async def test_a_gallery_shows_the_latest_version_of_each_result_a_flow_made(db_
     night, *finished = data["blocks"][0]["items"]
     assert 1 <= night["progress_percent"] <= 99
     assert all("progress_percent" not in item for item in finished)
+    assert all("downloadable" not in item for item in data["blocks"][0]["items"])
+
+    # Download the completed edition shown on the card, never its failed redo
+    # or just the cover chosen by the page. This contract also serves non-music
+    # deliveries (for example a report with its supporting spreadsheet).
+    collection = {"schema_version": "workflow-file-collection/v1", "delivery_verified": True,
+                  "preparation_completed": True, "files": [{"document_id": kept.id}]}
+    rain.variables = {**rain.variables, "__result": collection}
+    await db_session.flush()
+    data = await component_data(db_session, workspace, user=user, component_key="songs",
+                                context_kind="workspace", context_id=workspace.id)
+    download = next(item for item in data["blocks"][0]["items"] if item.get("downloadable"))
+    assert download["run_id"] == rain.id
+    for invalid in ({"delivery_verified": False}, {"preparation_completed": False}, {"files": []},
+                    {"schema_version": "unverified-files"}):
+        rain.variables = {**rain.variables, "__result": {**collection, **invalid}}
+        await db_session.flush()
+        data = await component_data(db_session, workspace, user=user, component_key="songs",
+                                    context_kind="workspace", context_id=workspace.id)
+        assert not any(item.get("downloadable") for item in data["blocks"][0]["items"])
 
 
 @pytest.mark.asyncio
@@ -2643,7 +2959,8 @@ async def test_a_page_shows_what_the_workflow_says_a_person_should_see(db_sessio
                    "fields": [["name"], ["photo"]], "label_fields": [["name"]]},
     }, "components": [
         {"type": "data_view", "schema_version": 1, "key": "overview", "context": {"kind": "workspace"},
-         "blocks": [{"key": "batches", "type": "progress", "source": "batches"}]},
+         "blocks": [{"key": "batches", "type": "progress", "source": "batches"},
+                    {"key": "dish_list", "type": "progress", "source": "dishes"}]},
         {"type": "data_view", "schema_version": 1, "key": "week", "context": {"kind": "project", "source": "batches", "display": "cards"},
          "blocks": [{"key": "files", "type": "documents", "source": "files"},
                     {"key": "images", "type": "gallery", "source": "posts",
@@ -2664,6 +2981,9 @@ async def test_a_page_shows_what_the_workflow_says_a_person_should_see(db_sessio
     # Its own title, status words and summary, never the brief, the stage key or the project type.
     assert (item["label"], item["status_label"], item["detail"]) == (
         "Winter scents week", "3 posts ready for your review", "Fig, Cedar and Amber, Mon/Wed/Fri at 9am.")
+    # A record its Workflow gave no summary shows nothing under its name, not its type ("Dish").
+    dish_item = next(block for block in overview["blocks"] if block["key"] == "dish_list")["items"][0]
+    assert (dish_item["label"], dish_item.get("detail")) == ("Mapo tofu", None)
     cards = (await component_contexts(db_session, workspace, user=user, component_key="week"))["items"]
     assert (cards[0]["label"], cards[0]["status_label"], cards[0]["cover"]["document_id"]) == (
         "Winter scents week", "3 posts ready for your review", finals[0].id)
@@ -3017,3 +3337,166 @@ async def test_a_sales_pipeline_charts_totals_groups_and_trees_its_records(db_se
     bad = await component_data(db_session, workspace, user=user, component_key="studio", context_kind="workspace",
                                context_id=workspace.id, block_key="tree", tree_parent=series.id, tree_level=3)
     assert bad["blocks"][0]["error"]["code"] == "invalid_tree_level"
+
+
+@pytest.mark.asyncio
+async def test_a_production_run_card_shows_its_run_page_percent(db_session):
+    """Prod 2026-11-13: a music video card read 18% while its run page read 6%.
+
+    A Workflow that declares its production is counted by its weighted stages
+    and its units across the run's versions, as the run page counts it.
+    """
+    from packages.core.models.media_job import MediaJob
+    from packages.core.services.workspace_app_data import _running_progress
+
+    entity = Entity(name="Production progress")
+    db_session.add(entity)
+    await db_session.flush()
+    flow = WorkflowDefinition(id="make-video-flow", entity_id=entity.id, name="Make a video", steps=[
+        {"id": "start", "type": "trigger", "config": {"production": {
+            "unit": {"name": "Shots"}, "units_from": "board.shots", "unit_fields": {"id": "shot_id"},
+            "stages": [{"label": "Storyboard", "steps": ["board"], "weight": 1},
+                       {"label": "Shots", "steps": ["produce"], "counts_units": True, "weight": 3}]}}},
+        {"id": "board", "type": "agent", "config": {}}, {"id": "produce", "type": "agent", "config": {}},
+    ])
+    nodes = [{"id": "start", "type": "trigger", "targets": ["board"]}, {"id": "board", "type": "agent", "targets": ["produce"]},
+             {"id": "produce", "type": "agent"}]
+    first = WorkflowRun(entity_id=entity.id, workflow_id=flow.id, status="failed", current_step_id="produce")
+    db_session.add_all([flow, first])
+    await db_session.flush()
+    retry = WorkflowRun(entity_id=entity.id, workflow_id=flow.id, status="running", current_step_id="produce",
+                        lineage_root_run_id=first.id, retry_of_run_id=first.id, attempt_number=2,
+                        definition_snapshot={"nodes": nodes}, step_results={"board": {"status": "completed"}},
+                        variables={"board": {"shots": [{"shot_id": "S1"}, {"shot_id": "S2"}]}})
+    db_session.add(retry)
+    await db_session.flush()
+    # S1 was made by the first attempt; S2 is generating in the retry.
+    db_session.add_all([
+        MediaJob(id=generate_ulid(), entity_id=entity.id, kind="video", status="completed", prompt="s1",
+                 params={"run_id": first.id, "unit_id": "S1"}),
+        MediaJob(id=generate_ulid(), entity_id=entity.id, kind="video", status="processing", prompt="s2",
+                 params={"run_id": retry.id, "unit_id": "S2", "progress": {"phase": "generating"}}),
+    ])
+    await db_session.commit()
+
+    progress = await _running_progress(db_session, entity.id, [retry.id])
+    # Storyboard done (1) + Shots 3 x (1 + 0.5) / 2, over 4.
+    assert progress == {retry.id: round((1 + 3 * 0.75) / 4 * 100)}
+
+
+@pytest.mark.asyncio
+async def test_a_sales_board_pages_relationship_ledger_customers_without_internal_ids(
+    client, db_session, monkeypatch, tmp_path,
+):
+    """A sales Workspace lists its customers from the relationship Ledger on a board by stage."""
+    import json
+    from types import SimpleNamespace
+
+    from sqlalchemy import select
+
+    from packages.core.services import relationship_ledger
+    from tests.auth_helpers import register_user_and_get_token
+
+    async def ledger_location(**kwargs):
+        root = tmp_path / kwargs["entity_id"] / kwargs["workspace_id"] / kwargs["storage"].directory
+        if not kwargs.get("create", True) and not root.exists():
+            raise ValueError("Nothing has been recorded in this Ledger yet")
+        root.mkdir(parents=True, exist_ok=True)
+        return SimpleNamespace(storage_path="relationship-ledger", display_path="relationship-ledger"), str(root), str(tmp_path)
+
+    async def sync_projection(**_kwargs):
+        return SimpleNamespace(synced=True, document_id=None)
+
+    monkeypatch.setattr(relationship_ledger, "ensure_ledger_location", ledger_location)
+    monkeypatch.setattr(relationship_ledger, "runtime_sync_entity_file_to_knowledge", sync_projection)
+    registered = await register_user_and_get_token(client, json={
+        "username": "ledgerboard", "email": "ledgerboard@test.com",
+        "password": "LedgerBoardTest123!", "entity_name": "Ledger Board Co",
+    })
+    headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+    owner = (await db_session.execute(select(User).where(User.email == "ledgerboard@test.com"))).scalar_one()
+    app_view = {"data_sources": {"customers": {
+        "type": "ledger_records", "ledger": "relationship_ledger", "filter": {"relationship_type": "customer"},
+        "fields": [["identity_key"], ["display_name"], ["stage"], ["payload", "owner"]],
+        "key_field": ["identity_key"], "label_fields": [["display_name"]], "stage_field": ["stage"],
+        "stages": ["lead", "qualified", "won"],
+    }}, "components": [{"type": "data_view", "key": "pipeline", "context": {"kind": "workspace"}, "blocks": [{
+        "key": "customers", "type": "progress", "source": "customers", "view": "board",
+        "fields": [{"label": "Owner", "field": ["payload", "owner"]}],
+        "group_by": [{"by": "stage", "label": "Stage"}],
+        "item_action": {"action": "action:follow_up", "label": "Follow up", "input": "customer",
+                        "prefill": {"customer_name": ["display_name"]}},
+    }]}]}
+    workspace_ids = []
+    for name in ("Sales", "New sales"):
+        created = await client.post("/api/v1/workspaces", headers=headers, json={"name": name})
+        assert created.status_code == 201, created.text
+        workspace_ids.append(created.json()["id"])
+        configured = await client.put(f"/api/v1/workspaces/{workspace_ids[-1]}/ledgers/configuration", headers=headers,
+                                      json={"ledger_contracts": ["manor.relationship_ledger/v1"]})
+        assert configured.status_code == 200, configured.text
+        workspace = await db_session.get(Workspace, workspace_ids[-1])
+        workspace.operating_model = {**(workspace.operating_model or {}), "app_view": app_view}
+    await db_session.commit()
+    sales, empty = workspace_ids
+
+    customers = [("customer:acme", "Acme", "lead"), ("customer:globex", "Globex", "qualified"),
+                 ("customer:initech", "Initech", "won"), ("customer:umbrella", "Umbrella", "lead"),
+                 ("customer:hooli", "Hooli", "lost"), ("customer:stark", "Stark", "qualified")]
+    for identity_key, display_name, stage in customers:
+        await relationship_ledger.record_relationship_event(
+            entity_id=owner.entity_id, workspace_id=sales, identity_key=identity_key, event="recorded",
+            idempotency_key=f"{identity_key}:{stage}", display_name=display_name, relationship_type="customer",
+            stage=stage, payload={"owner": "Dana"}, workflow_run_id="run-internal-0001", task_id="task-internal-0001",
+        )
+    await relationship_ledger.record_relationship_event(
+        entity_id=owner.entity_id, workspace_id=sales, identity_key="partner:wayne", event="recorded",
+        idempotency_key="partner:wayne", display_name="Wayne", relationship_type="partner", stage="lead",
+    )
+
+    async def board(workspace_id, cursor=None):
+        response = await client.get(
+            f"/api/v1/workspaces/{workspace_id}/app-view/components/pipeline/data", headers=headers,
+            params={"context_kind": "workspace", "context_id": workspace_id, "block": "customers", "limit": 2,
+                    **({"cursor": cursor} if cursor else {})})
+        assert response.status_code == 200, response.text
+        return response.json()["blocks"][0]
+
+    pages, cursor = [], None
+    while True:
+        block = await board(sales, cursor)
+        pages.append(block)
+        cursor = block["next_cursor"]
+        if cursor is None:
+            break
+        assert len(cursor) <= 128
+    items = [item for page in pages for item in page["items"]]
+    # Newest first; a lost customer and a partner are not on this board.
+    assert [item["id"] for item in items] == ["customer:stark", "customer:umbrella", "customer:initech",
+                                              "customer:globex", "customer:acme"]
+    assert [len(page["items"]) for page in pages] == [2, 2, 1]
+    assert pages[0]["stages"] == ["lead", "qualified", "won"]
+    first = items[0]
+    assert (first["label"], first["status"], first["groups"]) == ("Stark", "qualified", ["qualified"])
+    assert first["fields"] == [{"label": "Owner", "value": "Dana", "format": "text"}]
+    assert first["action_values"] == {"action:follow_up": {"customer_name": "Stark"}}
+    snapshot = await relationship_ledger.read_relationship_ledger(
+        entity_id=owner.entity_id, workspace_id=sales, create_location=False)
+    shown = json.dumps(pages)
+    internal = {owner.entity_id, sales, "run-internal-0001", "task-internal-0001"}
+    internal |= {value for row in snapshot["rows"] for value in (row["event_id"], row["identity_fingerprint"])}
+    assert not [value for value in internal if value in shown]
+
+    # A Ledger nothing was recorded in yet lists nothing.
+    nothing = await board(empty)
+    assert (nothing["status"], nothing["items"]) == ("empty", [])
+
+    # The Workspace's clients never see its Ledger rows.
+    client_user = User(entity_id=owner.entity_id, email="ledgerboard-client@test.com", password_hash="x", role="client")
+    db_session.add(client_user)
+    await db_session.flush()
+    hidden = await component_data(db_session, await db_session.get(Workspace, sales), user=client_user,
+                                  component_key="pipeline", context_kind="workspace", context_id=sales)
+    assert hidden["blocks"][0]["status"] == "error"
+    assert hidden["blocks"][0]["error"]["code"] == "ledger_not_visible"
+    assert hidden["blocks"][0]["items"] == []

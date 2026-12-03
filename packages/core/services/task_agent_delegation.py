@@ -75,8 +75,17 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc)
 
 
-async def resolve_delegation_mode(db: AsyncSession, *, entity_id: str, user_id: str | None) -> str:
-    """Read the flag once for a root run; any failure keeps delegation inline."""
+
+
+async def resolve_delegation_mode(
+    db: AsyncSession, *, entity_id: str, user_id: str | None, workspace_id: str | None = None,
+) -> str:
+    """Read the mode once for a root run; any failure keeps delegation inline.
+
+    Durable where the flag is on, and wherever a teammate runs on an outside
+    engine: that teammate's work is a run that takes minutes and has to be
+    waited for, which a hand-off nested in its caller's worker cannot do.
+    """
 
     from packages.core.services import feature_flags
 
@@ -227,7 +236,8 @@ def _specs(batch: Any, history: dict[str, AgentRun]) -> list[dict[str, Any]]:
     for index, item in enumerate(batch.items):
         params = item["params"]
         subscription_id = str(params["agent_subscription_id"])
-        previous = history.get(subscription_id)
+        # A Manor AI take-over starts from its request, never from a review.
+        previous = None if params.get("takes_over") is True else history.get(subscription_id)
         specs.append({
             "item_index": index,
             "agent_label": str(item.get("agent") or "")[:255] or None,

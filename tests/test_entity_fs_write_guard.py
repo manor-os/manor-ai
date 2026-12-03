@@ -830,19 +830,21 @@ async def test_cancelled_entity_lock_attempt_releases_late_acquisition(
 ):
     from packages.core.services import entity_fs
 
-    attempt_started = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    attempt_started = asyncio.Event()
     finish_attempt = threading.Event()
-    lock_released = threading.Event()
+    lock_released = asyncio.Event()
     fake_handle = object()
 
     def delayed_attempt(_entity_root):
-        attempt_started.set()
-        finish_attempt.wait(timeout=1)
+        loop.call_soon_threadsafe(attempt_started.set)
+        finish_attempt.wait()
         return fake_handle
 
     def record_release(handle):
         assert handle is fake_handle
-        lock_released.set()
+        loop.call_soon_threadsafe(lock_released.set)
 
     monkeypatch.setattr(entity_fs, "_try_acquire_entity_mutation_lock", delayed_attempt)
     monkeypatch.setattr(entity_fs, "_release_entity_mutation_lock", record_release)
@@ -852,12 +854,18 @@ async def test_cancelled_entity_lock_attempt_releases_late_acquisition(
             raise AssertionError("a cancelled waiter must not enter")
 
     waiter = asyncio.create_task(wait_for_lock())
-    assert await asyncio.to_thread(attempt_started.wait, 1)
-    waiter.cancel()
-    finish_attempt.set()
-    with pytest.raises(asyncio.CancelledError):
-        await waiter
-    assert await asyncio.to_thread(lock_released.wait, 1)
+    try:
+        await asyncio.wait_for(attempt_started.wait(), timeout=1)
+        waiter.cancel()
+        finish_attempt.set()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        await asyncio.wait_for(lock_released.wait(), timeout=1)
+    finally:
+        finish_attempt.set()
+        if not waiter.done():
+            waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
 
 
 def test_all_filesystem_projection_mutations_use_shared_path_locks():
@@ -978,6 +986,50 @@ async def test_google_sync_failure_restores_previous_document_bytes(fs_settings)
         assert file.read() == b"previous report"
 
 
+async def _connect_test_google_drive(user_id: str) -> None:
+    """Give the user a connected Google Drive; sync reads with it server-side."""
+    from datetime import datetime, timedelta, timezone
+
+    from packages.core.database import async_session
+    from packages.core.models.user import OAuthAccount
+
+    async with async_session() as db:
+        db.add(OAuthAccount(
+            user_id=user_id,
+            provider="google_drive",
+            provider_user_id=f"drive-{user_id}",
+            access_token="server-drive-token",
+            refresh_token="server-refresh-token",
+            token_expires_at=datetime.now(timezone.utc) + timedelta(hours=1),
+        ))
+        await db.commit()
+
+
+def _install_google_drive_api(monkeypatch, *, file_id, name, modified_times, media):
+    """Serve Drive metadata (one ``modifiedTime`` per call) and bytes from ``media``."""
+    import httpx
+
+    from apps.api.routers import documents
+
+    times = iter(modified_times)
+
+    async def handler(request):
+        if request.url.params.get("alt") == "media":
+            return await media(request)
+        return httpx.Response(200, json={
+            "id": file_id,
+            "name": name,
+            "mimeType": "text/plain",
+            "modifiedTime": next(times),
+        })
+
+    monkeypatch.setattr(
+        documents,
+        "_google_drive_http_client",
+        lambda: httpx.AsyncClient(transport=httpx.MockTransport(handler)),
+    )
+
+
 @pytest.mark.asyncio
 async def test_google_sync_does_not_recreate_a_document_trashed_during_download(
     client,
@@ -1032,38 +1084,27 @@ async def test_google_sync_does_not_recreate_a_document_trashed_during_download(
             }
         }
         await db.commit()
+    await _connect_test_google_drive(registered.json()["user_id"])
 
-    class DownloadThatTrashesDocument:
-        async def __aenter__(self):
-            return self
+    async def download_that_trashes_document(_request):
+        trashed = await client.post(
+            f"/api/v1/documents/{document_id}/trash",
+            headers=headers,
+        )
+        assert trashed.status_code == 200, trashed.text
+        return httpx.Response(200, content=b"new drive bytes")
 
-        async def __aexit__(self, *_args):
-            return None
-
-        async def get(self, *_args, **_kwargs):
-            trashed = await client.post(
-                f"/api/v1/documents/{document_id}/trash",
-                headers=headers,
-            )
-            assert trashed.status_code == 200, trashed.text
-            return SimpleNamespace(status_code=200, content=b"new drive bytes")
-
-    monkeypatch.setattr(
-        httpx,
-        "AsyncClient",
-        lambda *_args, **_kwargs: DownloadThatTrashesDocument(),
+    _install_google_drive_api(
+        monkeypatch,
+        file_id="drive-file-1",
+        name="drive.txt",
+        modified_times=["new"],
+        media=download_that_trashes_document,
     )
 
     response = await client.post(
         f"/api/v1/documents/{document_id}/sync-google-drive",
         headers=headers,
-        json={
-            "file_id": "drive-file-1",
-            "name": "drive.txt",
-            "mime_type": "text/plain",
-            "modified_time": "new",
-            "access_token": "test-token",
-        },
     )
 
     assert response.status_code == 404, response.text
@@ -1138,32 +1179,21 @@ async def test_google_sync_commits_fresh_bytes_and_metadata(
             }
         }
         await db.commit()
+    await _connect_test_google_drive(registered.json()["user_id"])
 
-    class SuccessfulDownload:
-        async def __aenter__(self):
-            return self
+    async def successful_download(_request):
+        return httpx.Response(200, content=b"fresh bytes")
 
-        async def __aexit__(self, *_args):
-            return None
-
-        async def get(self, *_args, **_kwargs):
-            return SimpleNamespace(status_code=200, content=b"fresh bytes")
-
-    monkeypatch.setattr(
-        httpx,
-        "AsyncClient",
-        lambda *_args, **_kwargs: SuccessfulDownload(),
+    _install_google_drive_api(
+        monkeypatch,
+        file_id="drive-file-2",
+        name="fresh.txt",
+        modified_times=["new"],
+        media=successful_download,
     )
     response = await client.post(
         f"/api/v1/documents/{document_id}/sync-google-drive",
         headers=headers,
-        json={
-            "file_id": "drive-file-2",
-            "name": "fresh.txt",
-            "mime_type": "text/plain",
-            "modified_time": "new",
-            "access_token": "test-token",
-        },
     )
 
     assert response.status_code == 200, response.text
@@ -1248,40 +1278,30 @@ async def test_google_sync_rejects_an_older_download_after_a_newer_sync_commits(
     older_download_started = asyncio.Event()
     release_older_download = asyncio.Event()
 
-    class OrderedDownloads:
-        calls = 0
+    await _connect_test_google_drive(registered.json()["user_id"])
+    download_calls = 0
 
-        async def __aenter__(self):
-            return self
+    async def ordered_downloads(_request):
+        nonlocal download_calls
+        download_calls += 1
+        if download_calls == 1:
+            older_download_started.set()
+            await release_older_download.wait()
+            return httpx.Response(200, content=b"older bytes")
+        return httpx.Response(200, content=b"newest bytes")
 
-        async def __aexit__(self, *_args):
-            return None
-
-        async def get(self, *_args, **_kwargs):
-            self.calls += 1
-            if self.calls == 1:
-                older_download_started.set()
-                await release_older_download.wait()
-                return SimpleNamespace(status_code=200, content=b"older bytes")
-            return SimpleNamespace(status_code=200, content=b"newest bytes")
-
-    downloads = OrderedDownloads()
-    monkeypatch.setattr(
-        httpx,
-        "AsyncClient",
-        lambda *_args, **_kwargs: downloads,
+    # The older sync sees Drive at version-2, the newer one at version-3.
+    _install_google_drive_api(
+        monkeypatch,
+        file_id="drive-file-race",
+        name="versioned.txt",
+        modified_times=["version-2", "version-3"],
+        media=ordered_downloads,
     )
     older_request = asyncio.create_task(
         client.post(
             f"/api/v1/documents/{document_id}/sync-google-drive",
             headers=headers,
-            json={
-                "file_id": "drive-file-race",
-                "name": "versioned.txt",
-                "mime_type": "text/plain",
-                "modified_time": "version-2",
-                "access_token": "test-token",
-            },
         )
     )
     download_started = asyncio.create_task(older_download_started.wait())
@@ -1303,13 +1323,6 @@ async def test_google_sync_rejects_an_older_download_after_a_newer_sync_commits(
             client.post(
                 f"/api/v1/documents/{document_id}/sync-google-drive",
                 headers=headers,
-                json={
-                    "file_id": "drive-file-race",
-                    "name": "versioned.txt",
-                    "mime_type": "text/plain",
-                    "modified_time": "version-3",
-                    "access_token": "test-token",
-                },
             ),
             timeout=10,
         )
@@ -2352,19 +2365,21 @@ async def test_cancelled_path_lock_attempt_releases_late_acquisition(
 ):
     from apps.api.routers import filesystem
 
-    attempt_started = threading.Event()
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    attempt_started = asyncio.Event()
     finish_attempt = threading.Event()
-    lock_released = threading.Event()
+    lock_released = asyncio.Event()
     fake_handle = object()
 
     def delayed_attempt(_root, _rel_path):
-        attempt_started.set()
-        finish_attempt.wait(timeout=1)
+        loop.call_soon_threadsafe(attempt_started.set)
+        finish_attempt.wait()
         return fake_handle
 
     def record_release(handle):
         assert handle is fake_handle
-        lock_released.set()
+        loop.call_soon_threadsafe(lock_released.set)
 
     monkeypatch.setattr(filesystem, "_try_acquire_path_write_lock", delayed_attempt)
     monkeypatch.setattr(filesystem, "_release_path_write_lock", record_release)
@@ -2373,12 +2388,18 @@ async def test_cancelled_path_lock_attempt_releases_late_acquisition(
         str(tmp_path),
         "site/app.ts",
     ))
-    assert await asyncio.to_thread(attempt_started.wait, 1)
-    waiter.cancel()
-    finish_attempt.set()
-    with pytest.raises(asyncio.CancelledError):
-        await waiter
-    assert await asyncio.to_thread(lock_released.wait, 1)
+    try:
+        await asyncio.wait_for(attempt_started.wait(), timeout=1)
+        waiter.cancel()
+        finish_attempt.set()
+        with pytest.raises(asyncio.CancelledError):
+            await waiter
+        await asyncio.wait_for(lock_released.wait(), timeout=1)
+    finally:
+        finish_attempt.set()
+        if not waiter.done():
+            waiter.cancel()
+        await asyncio.gather(waiter, return_exceptions=True)
 
 
 @pytest.mark.asyncio
@@ -5351,6 +5372,96 @@ async def test_url_import_worker_does_not_reindex_ready_filesystem_document(
         assert os.path.isfile(
             os.path.join(fs_settings.MANOR_FS_ROOT, row.entity_id, row.fs_path)
         )
+
+
+@pytest.mark.asyncio
+async def test_url_import_worker_puts_fetched_bytes_through_the_upload_gate(
+    client,
+    fs_settings,
+    monkeypatch,
+):
+    # Catches: a link import storing fetched bytes the upload route would
+    # refuse (a program, a flagged file), or retrying a refusal forever.
+    from packages.core.database import async_session
+    from packages.core.models.document import Document, VectorStatus
+    from packages.core.services import embedding_service, tool_cache_version, upload_security, web_fetch
+    from packages.core.tasks import ai_tasks
+
+    async def no_op(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(tool_cache_version, "bump_tool_cache_version", no_op)
+    monkeypatch.setattr(ai_tasks.fetch_and_index_url_document, "delay", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(embedding_service, "index_document", AsyncMock(return_value=True))
+
+    def raise_original(*, exc, **_kwargs):
+        raise exc
+
+    monkeypatch.setattr(ai_tasks.fetch_and_index_url_document, "retry", raise_original)
+    registered = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "urlgate",
+            "email": "urlgate@test.com",
+            "password": "pass123",
+            "entity_name": "URL Gate Corp",
+        },
+    )
+    assert registered.status_code == 200, registered.text
+    headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+    scanned: list[bytes] = []
+
+    def scan(stream):
+        data = stream.read()
+        scanned.append(data)
+        if b"EICAR" in data:
+            raise upload_security.UploadSecurityError("Upload rejected by malware scanner")
+
+    monkeypatch.setattr(upload_security, "_clamav_scan", scan)
+
+    async def import_url(name: str, content: bytes, content_type: str):
+        created = await client.post(
+            "/api/v1/documents/from-url",
+            headers=headers,
+            json={"url": f"https://example.com/{name}", "name": name},
+        )
+        assert created.status_code == 201, created.text
+        monkeypatch.setattr(
+            web_fetch, "fetch_url",
+            AsyncMock(return_value=SimpleNamespace(content=content, content_type=content_type)),
+        )
+        result = await asyncio.to_thread(
+            ai_tasks.fetch_and_index_url_document.run, created.json()["id"], f"https://example.com/{name}",
+        )
+        async with async_session() as db:
+            return result, await db.get(Document, created.json()["id"])
+
+    for name, content in (
+        ("tool.exe", b"MZ\x90\x00" + b"\x00" * 60),
+        ("report.pdf", b"MZ\x90\x00" + b"\x00" * 60),
+        ("notes.txt", b"plain words EICAR"),
+    ):
+        result, row = await import_url(name, content, "application/octet-stream")
+        assert result["status"] == "rejected", name
+        assert row.vector_status == VectorStatus.FAILED
+        assert row.fs_path is None
+        assert "The file at this link was not added" in row.metadata_["fetch_error"]
+    assert scanned == [b"plain words EICAR"]
+
+    # Unchanged for an ordinary page: scanned, then stored.
+    result, row = await import_url("page.html", b"<!doctype html><p>Hello</p>", "text/html")
+    assert result == {"document_id": row.id, "status": "ready"}
+    assert scanned[-1] == b"<!doctype html><p>Hello</p>"
+    assert os.path.isfile(os.path.join(fs_settings.MANOR_FS_ROOT, row.entity_id, row.fs_path))
+
+    # A scan that could not finish is retried rather than settled as refused.
+    def unavailable(_stream):
+        raise upload_security.UploadSecurityError(upload_security.SCAN_UNAVAILABLE_MESSAGE, status_code=503)
+
+    monkeypatch.setattr(upload_security, "_clamav_scan", unavailable)
+    with pytest.raises(upload_security.UploadSecurityError) as raised:
+        await import_url("later.txt", b"plain words", "text/plain")
+    assert raised.value.status_code == 503
 
 
 @pytest.mark.asyncio

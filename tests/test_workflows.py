@@ -1,6 +1,8 @@
 """E2E tests: workflow definitions, runs, and step execution."""
 import asyncio
+import base64
 import json
+import re
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 
@@ -1981,6 +1983,43 @@ def test_retry_variables_restore_structured_wait_response_without_replacing_rece
     )
 
     assert same_name_variables["materials"] == materials
+
+
+def test_retry_variables_keep_reviews_approved_before_the_review_was_recorded():
+    """Approvals recorded before ``review_written`` kept the edit in the decision or the chat result."""
+    from packages.core.services.workflow_service import _retry_variables
+
+    card = {"title": "Single", "platforms": ""}
+    edited = {"title": "Single", "platforms": "Spotify"}
+    workflow = SimpleNamespace(steps=[
+        {"id": "card", "type": "transform", "config": {"set": {"positioning_review": card}}, "next": ["review"]},
+        {
+            "id": "review", "type": "wait", "next": ["roadmap"],
+            "config": {
+                "wait_type": "approval", "response_variable": "positioning_decision",
+                "review": "{{positioning_review}}", "review_editable_fields": ["platforms"],
+            },
+        },
+        {"id": "roadmap", "type": "transform", "config": {}, "next": []},
+    ])
+
+    def retried(review_result: dict, decision: object) -> dict:
+        prior = SimpleNamespace(
+            variables={"positioning_review": edited, "positioning_decision": decision},
+            step_results={
+                "card": {"status": "completed", "output": {"positioning_review": card}},
+                "review": {"status": "completed", "output": "Waiting for approval", **review_result},
+                "roadmap": {"status": "failed"},
+            },
+        )
+        return _retry_variables(workflow, prior, {"card", "review"}, None, "roadmap")["positioning_review"]
+
+    resumed = {"choice": "approve", "review": edited}
+    assert retried({"review": card}, resumed) == edited
+    chat = {"choice": "approve", "review_edited": True}
+    assert retried({"review": edited, "workflow_response": chat}, chat) == edited
+    # A decision whose review is not this card's shape belongs to another approval.
+    assert retried({}, {"choice": "approve", "review": {"caption": "x"}}) == card
 
 
 def test_retry_variables_replay_collection_wait_clears_prior_customer_answers():
@@ -4404,6 +4443,39 @@ async def test_list_runs(client: AsyncClient):
     assert detail["execution_trace"]
 
 
+def _page_link(raw: str) -> str:
+    return base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+@pytest.mark.asyncio
+async def test_the_run_list_filters_by_statuses_and_window_and_pages_through_a_cursor(client: AsyncClient):
+    headers = await _auth(client, "wfrunlist")
+    wf = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Listed", "steps": _simple_steps(["x"]),
+    })).json()
+    for _ in range(3):
+        assert (await client.post(f"/api/v1/workflows/{wf['id']}/run", headers=headers, json={})).status_code == 201
+
+    first = await client.get("/api/v1/workflows/runs", headers=headers, params={
+        "status": ["completed", "failed"], "since": "2000-01-01T00:00:00Z", "limit": 2,
+    })
+    assert first.status_code == 200 and len(first.json()) == 2
+    cursor = first.headers["X-Next-Cursor"]
+    rest = await client.get("/api/v1/workflows/runs", headers=headers, params={"cursor": cursor, "limit": 2})
+    assert "X-Next-Cursor" not in rest.headers
+    ids = [run["id"] for run in [*first.json(), *rest.json()]]
+    assert len(ids) == len(set(ids)) == 3
+    none = await client.get("/api/v1/workflows/runs", headers=headers, params={"until": "2000-01-01T00:00:00Z"})
+    assert none.json() == []
+    when = "2026-11-20T00:00:00+00:00"
+    for forged in (
+        "not-a-cursor", _page_link(f"{when}|01\x00"), _page_link(f"{when}|{'0' * 27}"), _page_link(f"{when}|"),
+        _page_link("2026-11-20T00:00:00|01"), _page_link("0001-01-01T00:00:00+23:59|01"),
+    ):
+        bad = await client.get("/api/v1/workflows/runs", headers=headers, params={"cursor": forged})
+        assert bad.status_code == 422, forged
+
+
 @pytest.mark.asyncio
 async def test_workflow_run_lineage_is_server_owned_for_manual_and_webhook_starts(
     client: AsyncClient,
@@ -4692,7 +4764,7 @@ async def test_app_run_of_a_plain_binding_reports_in_chat_and_shows_the_files_to
         )
 
     approval = await pending("owner_approval")
-    assert approval["pending_action"]["options"] == ["approve", "revise"]
+    assert approval["pending_action"]["options"] == ["approve", "revise", "reject"]
     assert approval["pending_action"]["review"] == {"files": [reviewed]}
     assert approval["pending_action"]["review_read_only"] is True
     resolved = await client.post(
@@ -4705,7 +4777,7 @@ async def test_app_run_of_a_plain_binding_reports_in_chat_and_shows_the_files_to
     # Nothing new was made since the approval: the confirmation still sees the file.
     confirmation = await pending("confirm_delivery")
     assert confirmation["pending_action"]["review"] == {"files": [reviewed]}
-    assert confirmation["pending_action"]["options"] == ["confirm"]
+    assert confirmation["pending_action"]["options"] == ["confirm", "reject"]
     resolved = await client.post(
         f"/api/v1/workspaces/{workspace_id}/chat/messages/{confirmation['id']}/resolve",
         headers=headers, json={"choice": "confirm"},
@@ -5599,6 +5671,7 @@ async def test_run_history_bulk_authorization_is_bounded_by_workspace(
 async def test_workspace_run_controls_expose_capabilities_and_reject_viewers(
     client: AsyncClient,
     db_session,
+    monkeypatch,
 ):
     from datetime import UTC, datetime
 
@@ -5723,6 +5796,10 @@ async def test_workspace_run_controls_expose_capabilities_and_reject_viewers(
             json={} if endpoint in {"resume", "retry"} else None,
         )
         assert denied.status_code == 403, (endpoint, denied.text)
+    await _devops_on(monkeypatch)
+    for caller, expected in ((viewer_headers, 403), (operator_headers, 200)):
+        trace = await client.get(f"/api/v1/workflows/runs/{run['id']}/trace", headers=caller)
+        assert trace.status_code == expected, trace.text
 
     unchanged = await client.get(
         f"/api/v1/workflows/runs/{run['id']}",
@@ -6026,6 +6103,7 @@ async def test_list_runs_exposes_persisted_history_summary(client: AsyncClient, 
             ],
             "artifact_count": 4,
             "blocker": "Browser disconnected",
+            "result_title": "Launch post",
         },
     }
     await db_session.commit()
@@ -6044,6 +6122,7 @@ async def test_list_runs_exposes_persisted_history_summary(client: AsyncClient, 
     ]
     assert listed["artifact_count"] == 4
     assert listed["history_blocker"] == "Browser disconnected"
+    assert (listed["result_title"], listed["result_summary"]) == ("Launch post", None)
     for heavy_key in ("variables", "step_results", "definition_snapshot", "execution_trace"):
         assert heavy_key not in listed
 
@@ -6067,6 +6146,34 @@ def test_legacy_history_summary_does_not_expose_incompatible_progress_counts():
     assert state["total_count"] is None
     assert state["workflow_steps"] is None
     assert state["artifact_count"] == 1
+
+
+def test_a_runs_row_is_named_by_its_result_in_the_viewers_language():
+    from types import SimpleNamespace
+
+    from apps.api.routers.workflows import _persisted_workflow_history_state
+    from packages.core.i18n import set_locale
+    from packages.core.services.workflow_run_trace import workflow_run_result_headline
+
+    # A podcast episode's result names itself in English, with a Chinese overlay.
+    headline = workflow_run_result_headline({"__result": {
+        "title": "Episode 12: Rain on tin roofs", "summary": "Twelve minutes on how cities sound.",
+        "i18n": {"zh": {"title": "第 12 期：铁皮屋顶上的雨"}}}})
+    assert headline["result_title"] == "Episode 12: Rain on tin roofs"
+    assert headline["result_i18n"] == {"zh": {"result_title": "第 12 期：铁皮屋顶上的雨"}}
+    run = SimpleNamespace(summary_history_state={"artifact_count": 1, **headline})
+    try:
+        set_locale("zh")
+        state = _persisted_workflow_history_state(run)
+        assert (state["result_title"], state["result_summary"]) == (
+            "第 12 期：铁皮屋顶上的雨", "Twelve minutes on how cities sound.")
+        set_locale("en")
+        assert _persisted_workflow_history_state(run)["result_title"] == "Episode 12: Rain on tin roofs"
+    finally:
+        set_locale("en")
+    # A run with no result yet has no headline; its row keeps the entry's name.
+    bare = _persisted_workflow_history_state(SimpleNamespace(summary_history_state={"artifact_count": 0}))
+    assert (bare["result_title"], bare["result_summary"]) == (None, None)
 
 
 @pytest.mark.asyncio
@@ -6442,7 +6549,7 @@ async def test_run_summary_offers_the_review_a_paused_child_workflow_waits_on(
     intervention = summary.json()["intervention"]
     assert intervention["kind"] == "workflow_approval"
     assert intervention["workflow_run_id"] == child["id"]
-    assert intervention["options"] == ["accept", "revise"]
+    assert intervention["options"] == ["accept", "revise", "reject"]
 
 
 @pytest.mark.asyncio
@@ -6761,16 +6868,20 @@ async def test_cancel_run_revokes_claim_and_stops_in_flight_worker(
     )
 
     worker = asyncio.create_task(WorkflowRunner().run(run["id"]))
-    await asyncio.wait_for(work_started.wait(), timeout=2)
-
-    cancelled = await client.post(
-        f"/api/v1/workflows/runs/{run['id']}/cancel",
-        headers=headers,
-    )
-    assert cancelled.status_code == 200, cancelled.text
-    assert cancelled.json()["status"] == "cancelled"
-    assert await asyncio.wait_for(worker, timeout=2) == "executed"
-    assert work_cancelled.is_set()
+    try:
+        await wait_for_signal(work_started, worker)
+        cancelled = await client.post(
+            f"/api/v1/workflows/runs/{run['id']}/cancel",
+            headers=headers,
+        )
+        assert cancelled.status_code == 200, cancelled.text
+        assert cancelled.json()["status"] == "cancelled"
+        assert await asyncio.wait_for(worker, timeout=LIVENESS_TIMEOUT_S) == "executed"
+        assert work_cancelled.is_set()
+    finally:
+        if not worker.done():
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
 
     detail = (await client.get(
         f"/api/v1/workflows/runs/{run['id']}",
@@ -7479,6 +7590,81 @@ async def test_pause_during_in_flight_node_freezes_then_resumes_next_node(
 
 
 @pytest.mark.asyncio
+async def test_resume_from_an_agent_never_answers_a_wait_for_a_person(client: AsyncClient, db_session, monkeypatch):
+    # Catches: an MCP agent approving a run's approval wait by calling resume (R8),
+    # a run that reaches a wait while the agent's request is in flight being completed
+    # by it, or a caller passing platform-owned __ variables.
+    from packages.core.ai.workflow_runner import WorkflowRunner
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.services.auth_service import create_access_token
+    from packages.core.services.workflow_run_control import CONTROL_KEY, MANUAL_PAUSE_STATE
+
+    headers = await _auth(client, "wfagentresume")
+    me = (await client.get("/api/v1/auth/me", headers=headers)).json()
+    agent_token = create_access_token(me["id"], me["entity_id"], "owner", scopes=["mcp"], actor="mcp:x")
+    agent = {"Authorization": f"Bearer {agent_token}"}
+
+    async def paused_at(config: dict) -> str:
+        wf = (await client.post("/api/v1/workflows", headers=headers, json={"name": "Waits", "steps": [
+            {"id": "trigger", "type": "trigger", "next": ["review"]},
+            {"id": "review", "type": "wait", "config": config, "next": ["end"]},
+            {"id": "end", "type": "end", "next": []},
+        ]})).json()
+        run = (await client.post(f"/api/v1/workflows/{wf['id']}/run", headers=headers, json={})).json()
+        assert run["status"] == "paused"
+        return run["id"]
+
+    async def set_control(run_id: str, state: str) -> None:
+        row = await db_session.get(WorkflowRun, run_id, populate_existing=True)
+        row.trigger_data = {**(row.trigger_data or {}), CONTROL_KEY: {"state": state}}
+        await db_session.commit()
+
+    approval = await paused_at({"wait_type": "approval", "review_title": "Check it"})
+    event = await paused_at({"wait_type": "event"})
+    for run_id in (approval, event):
+        refused = await client.post(f"/api/v1/workflows/runs/{run_id}/resume", headers=agent, json={
+            "variables": {"decision": "approved"},
+        })
+        assert refused.status_code == 409, refused.text
+        assert "waiting for a person" in refused.json()["detail"]
+
+    # The run is paused by hand when the agent asks; a person resumes it and it
+    # reaches the event wait before the runner has the row.
+    await set_control(event, MANUAL_PAUSE_STATE)
+    real_resume = WorkflowRunner.resume
+
+    async def resume_after_a_person(run_id, *args, **kwargs):
+        await set_control(run_id, "resumed")
+        return await real_resume(run_id, *args, **kwargs)
+
+    monkeypatch.setattr(WorkflowRunner, "resume", staticmethod(resume_after_a_person))
+    raced = await client.post(f"/api/v1/workflows/runs/{event}/resume", headers=agent, json={})
+    assert raced.status_code == 409 and "waiting for a person" in raced.json()["detail"], raced.text
+    still = (await client.get(f"/api/v1/workflows/runs/{event}", headers=headers)).json()
+    assert still["status"] == "paused" and still["step_results"]["review"]["status"] == "paused"
+
+    seen = []
+
+    async def fake_resume(run_id, variables, **kwargs):
+        seen.append((variables, kwargs["record_verdict"]))
+        return "resumed"
+
+    monkeypatch.setattr(WorkflowRunner, "resume", staticmethod(fake_resume))
+    for caller in (agent, headers):
+        resumed = await client.post(f"/api/v1/workflows/runs/{event}/resume", headers=caller, json={
+            "variables": {"note": "go", "__preapproved": True},
+        })
+        assert resumed.status_code == 200, resumed.text
+    assert seen == [({"note": "go"}, False), ({"note": "go"}, True)]
+
+    # A pause made by hand is the agent's to undo.
+    await set_control(event, MANUAL_PAUSE_STATE)
+    monkeypatch.setattr(WorkflowRunner, "resume", real_resume)
+    undone = await client.post(f"/api/v1/workflows/runs/{event}/resume", headers=agent, json={})
+    assert undone.status_code == 200 and undone.json()["status"] == "running", undone.text
+
+
+@pytest.mark.asyncio
 async def test_resume_continues_paused_run_to_completion(client: AsyncClient):
     from packages.core.ai.workflow_runner import WorkflowRunner
 
@@ -7592,6 +7778,7 @@ async def test_native_final_post_review_rejects_top_level_variable_injection(cli
                         "wait_type": "approval", "response_variable": "decision",
                         "options": ["approve", "request_revision"],
                         "review": "{{final_post_review}}",
+                        "attention_context": {"subject_title": "{{final_post_review.title}}"},
                         "review_editable_fields": ["title", "description", "tags"],
                         "review_revision_field": "video_change_request",
                     },
@@ -7609,6 +7796,11 @@ async def test_native_final_post_review_rejects_top_level_variable_injection(cli
         json={"variables": {"final_post_review": original}},
     )).json()
     assert paused["status"] == "paused"
+    review_detail = (await client.get(
+        f"/api/v1/workflows/runs/{paused['id']}", headers=headers,
+    )).json()
+    assert review_detail["resume_action"]["display_context"]["subject_title"] == "Product demo"
+    assert review_detail["resume_action"]["display_context"]["time_source"] == "request"
 
     injected = await client.post(
         f"/api/v1/workflows/runs/{paused['id']}/resume", headers=headers,
@@ -7899,6 +8091,48 @@ async def test_resume_accepts_structured_approval_choice_for_branching(client: A
     assert completed["variables"]["branch"] == "approved"
     assert completed["step_results"]["approval"]["decision"] == "approve"
     assert completed["step_results"]["approval"]["approved"] is True
+
+
+@pytest.mark.asyncio
+async def test_rejecting_an_approval_stops_the_run(client: AsyncClient):
+    headers = await _auth(client, "wfrejectstops")
+    steps = [
+        {"id": "start", "type": "trigger", "name": "Start", "next": ["approval"]},
+        {
+            "id": "approval",
+            "type": "wait",
+            "name": "Approve",
+            "config": {
+                "wait_type": "approval",
+                "message": "Approve the campaign pack?",
+                "response_variable": "pack_decision",
+                "options": ["accept", "revise"],
+                "approval_values": ["accept"],
+            },
+            "next": ["publish"],
+        },
+        {"id": "publish", "type": "transform", "name": "Publish", "config": {"set": {"published": True}}, "next": []},
+    ]
+    workflow = (await client.post(
+        "/api/v1/workflows", headers=headers, json={"name": "Reject stops", "steps": steps},
+    )).json()
+    paused = (await client.post(f"/api/v1/workflows/{workflow['id']}/run", headers=headers, json={})).json()
+    assert paused["status"] == "paused"
+    detail = (await client.get(f"/api/v1/workflows/runs/{paused['id']}", headers=headers)).json()
+    assert "reject" in detail["resume_action"]["options"]
+
+    response = await client.post(
+        f"/api/v1/workflows/runs/{paused['id']}/resume",
+        headers=headers,
+        json={"variables": {"pack_decision": {"choice": "reject"}}, "expected_step_id": "approval"},
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "cancelled"
+    after = (await client.get(f"/api/v1/workflows/runs/{paused['id']}", headers=headers)).json()
+    assert after["status"] == "cancelled"
+    assert "publish" not in (after["step_results"] or {})
+    assert after.get("resume_action") is None
 
 
 @pytest.mark.asyncio
@@ -8736,6 +8970,135 @@ async def test_successful_child_retry_reconciles_failed_parent_with_linked_attem
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("parent_retried", "retry_from_parent"), [(False, False), (True, False), (True, True)])
+async def test_successful_child_retry_continues_a_parent_that_handled_its_failure(
+    client: AsyncClient,
+    db_session,
+    parent_retried,
+    retry_from_parent,
+):
+    """2026-11-12: a period's video failed at the provider, its Workflow held the
+    period through its error route, and a successful retry of the video (from its
+    production step, keeping the approved storyboard) never reached the period."""
+    from sqlalchemy import select
+
+    from packages.core.models.workflow import WorkflowRun
+
+    headers = await _auth(client, f"wfsubretryhandled{int(parent_retried)}{int(retry_from_parent)}")
+    # Like the video: approved work (a storyboard), then production at a provider that may be down.
+    child = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Handled child", "variables": {"recover": False},
+        "steps": [
+            {"id": "start", "type": "trigger", "next": ["plan"]},
+            {"id": "plan", "type": "transform", "config": {"set": {"plan": "approved storyboard"}}, "next": ["produce"]},
+            {"id": "produce", "type": "transform", "config": {"set": {"produced": "{{recover}}"}},
+             "next": ["produced_ok"]},
+            {"id": "produced_ok", "type": "condition", "config": {"expression": "produced == true"},
+             "true_next": ["finish"], "false_next": ["fail"]},
+            {"id": "finish", "type": "transform", "config": {"set": {"child_value": "recovered"}}, "next": ["end"]},
+            {"id": "fail", "type": "stop", "config": {"message": "provider unavailable"}, "next": []},
+            {"id": "end", "type": "end", "next": []},
+        ],
+    })).json()
+    parent = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Parent holds a failed child",
+        "steps": [
+            {"id": "start", "type": "trigger", "next": ["child"]},
+            {"id": "child", "type": "subworkflow",
+             "config": {"workflow_id": child["id"], "on_error": "continue_error", "error_next": ["hold"]},
+             "next": ["parent_finish"]},
+            {"id": "parent_finish", "type": "transform", "config": {"set": {"parent_value": "{{child.child_value}}"}},
+             "next": ["end"]},
+            {"id": "hold", "type": "transform", "config": {"set": {"held": True}}, "next": ["held"]},
+            {"id": "held", "type": "stop", "config": {"message": "The child's work is held."}, "next": []},
+            {"id": "end", "type": "end", "next": []},
+        ],
+    })).json()
+
+    failed_parent = (await client.post(f"/api/v1/workflows/{parent['id']}/run", headers=headers, json={})).json()
+    assert (failed_parent["status"], failed_parent["current_step_id"]) == ("failed", "held")
+    failed_child_id = failed_parent["step_results"]["child"]["subrun_id"]
+    latest_parent_id = failed_parent["id"]
+    if parent_retried:
+        # The period was retried once from its hold (before a retry there reached
+        # its child) and failed again there, keeping the failed child's receipt.
+        from packages.core.ai.workflow_runner import WorkflowRunner
+        from packages.core.services.workflow_service import retry_workflow_run
+
+        first = await db_session.get(WorkflowRun, failed_parent["id"])
+        again = await retry_workflow_run(db_session, run_id=first.id, entity_id=first.entity_id,
+                                         started_by=first.started_by, from_step_id="hold")
+        await db_session.commit()
+        again_id = again.id
+        await WorkflowRunner().run(again_id)
+        again = await db_session.get(WorkflowRun, again_id, populate_existing=True)
+        assert (again.status, again.current_step_id) == ("failed", "held")
+        assert again.step_results["child"]["subrun_id"] == failed_child_id
+        latest_parent_id = again_id
+
+    # Retry from the held parent's own card retries the child that held it.
+    retried_child = await _execute_created_retry(client, headers, await client.post(
+        f"/api/v1/workflows/runs/{latest_parent_id if retry_from_parent else failed_child_id}/retry",
+        headers=headers,
+        json={"from_step_id": "produce", "variables": {"recover": True}, "execute": False}))
+    assert retried_child["workflow_id"] == child["id"]
+    assert retried_child["status"] == "completed"
+    # It produces again from the approved plan, which it keeps.
+    assert retried_child["retry_from_step_id"] == "produce"
+    assert retried_child["step_results"]["plan"]["status"] == "completed"
+    assert not [entry for entry in retried_child.get("execution_trace") or [] if entry.get("node_id") == "plan"]
+
+    attempts = (await db_session.execute(
+        select(WorkflowRun).where(WorkflowRun.lineage_root_run_id == failed_parent["id"])
+        .order_by(WorkflowRun.attempt_number)
+    )).scalars().all()
+    recovered = attempts[-1]
+    assert len(attempts) == (3 if parent_retried else 2)
+    assert (recovered.retry_of_run_id, recovered.retry_from_step_id) == (latest_parent_id, "child")
+    assert recovered.status == "completed", recovered.error
+    assert recovered.step_results["child"]["subrun_id"] == retried_child["id"]
+    assert recovered.variables["parent_value"] == "recovered"
+    assert "held" not in (recovered.step_results or {})
+
+
+@pytest.mark.asyncio
+async def test_a_parent_that_failed_later_for_another_reason_waits_for_a_person(client: AsyncClient, db_session):
+    from sqlalchemy import func, select
+
+    from packages.core.models.workflow import WorkflowRun
+
+    headers = await _auth(client, "wfsubretrylater")
+    child = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Later child", "variables": {"recover": False},
+        "steps": [
+            {"id": "start", "type": "trigger", "next": ["recoverable"]},
+            {"id": "recoverable", "type": "condition", "config": {"expression": "recover == true"},
+             "true_next": ["end"], "false_next": ["fail"]},
+            {"id": "fail", "type": "stop", "config": {"message": "provider unavailable"}, "next": []},
+            {"id": "end", "type": "end", "next": []},
+        ],
+    })).json()
+    parent = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Parent fails later",
+        "steps": [
+            {"id": "start", "type": "trigger", "next": ["child"]},
+            # Its failure is tolerated on the normal route; a later step fails for its own reason.
+            {"id": "child", "type": "subworkflow", "config": {"workflow_id": child["id"], "on_error": "continue"},
+             "next": ["later"]},
+            {"id": "later", "type": "stop", "config": {"message": "An unrelated check failed."}, "next": []},
+        ],
+    })).json()
+    failed_parent = (await client.post(f"/api/v1/workflows/{parent['id']}/run", headers=headers, json={})).json()
+    assert (failed_parent["status"], failed_parent["current_step_id"]) == ("failed", "later")
+    retried_child = await _execute_created_retry(client, headers, await client.post(
+        f"/api/v1/workflows/runs/{failed_parent['step_results']['child']['subrun_id']}/retry", headers=headers,
+        json={"from_step_id": "recoverable", "variables": {"recover": True}, "execute": False}))
+    assert retried_child["status"] == "completed"
+    assert await db_session.scalar(select(func.count()).select_from(WorkflowRun).where(
+        WorkflowRun.lineage_root_run_id == failed_parent["id"])) == 1
+
+
+@pytest.mark.asyncio
 async def test_child_retry_reconciliation_rejects_mismatched_parent_target(
     client: AsyncClient,
     db_session,
@@ -8963,6 +9326,213 @@ async def test_a_finished_run_is_revised_into_its_next_version_only_where_its_wo
     other = await finished(plain["id"])
     refused = await client.post(f"/api/v1/workflows/runs/{other}/revise", headers=headers, json={"notes": "x"})
     assert refused.status_code == 400
+    # Without a versions input, picked versions alone are refused instead of
+    # reaching the run as an empty note, which would remake the whole result.
+    notes_steps = _simple_steps(["make"])
+    notes_steps[0]["config"] = {
+        "run_inputs": [{"key": "notes", "type": "string", "hidden": True, "default": ""}],
+        "production": {"stages": [{"label": "Make", "steps": ["make"]}],
+                       "revise": {"from_step": "make", "notes_input": "notes"}},
+    }
+    notes_only = (await client.post("/api/v1/workflows", headers=headers,
+                                    json={"name": "Notes only", "steps": notes_steps})).json()
+    third = await finished(notes_only["id"])
+    picked_only = await client.post(f"/api/v1/workflows/runs/{third}/revise", headers=headers,
+                                    json={"unit_versions": {"s1": "job-2"}})
+    assert picked_only.status_code == 400
+    with_note = await client.post(f"/api/v1/workflows/runs/{third}/revise", headers=headers,
+                                  json={"notes": "Brighter", "unit_versions": {"s1": "job-2"}})
+    assert with_note.status_code == 201, with_note.text
+    assert (await db_session.get(WorkflowRun, with_note.json()["id"])).variables["notes"] == "Brighter"
+
+
+@pytest.mark.asyncio
+async def test_a_workspace_agent_revises_only_the_latest_finished_result_of_its_own_workspace(
+    client: AsyncClient,
+    db_session,
+    monkeypatch,
+):
+    import json
+
+    from packages.core.ai.tools import workflow_tools
+    from packages.core.ai.workflow_runner import WorkflowRunner
+    from packages.core.models.workflow import WorkflowRun
+
+    class _Session:
+        async def __aenter__(self):
+            return db_session
+
+        async def __aexit__(self, *_exc):
+            return False
+
+    headers = await _auth(client, "wfrevisetool")
+    me = (await client.get("/api/v1/auth/me", headers=headers)).json()
+    studio = await _create_workspace(client, headers, "Video studio")
+    elsewhere = await _create_workspace(client, headers, "Elsewhere")
+    steps = _simple_steps(["plan", "make"])
+    steps[0]["config"] = {
+        "run_inputs": [{"key": "notes", "type": "string", "hidden": True, "default": ""}],
+        "production": {"stages": [{"label": "Make", "steps": ["make"]}],
+                       "revise": {"from_step": "make", "notes_input": "notes"}},
+    }
+    revisable = (await client.post("/api/v1/workflows", headers=headers,
+                                   json={"name": "Revisable", "steps": steps})).json()
+    plain = (await client.post("/api/v1/workflows", headers=headers,
+                               json={"name": "Plain", "steps": _simple_steps(["make"])})).json()
+    queued: list[str] = []
+    monkeypatch.setattr(workflow_tools, "async_session", _Session)
+    monkeypatch.setattr(WorkflowRunner, "enqueue", staticmethod(lambda run_id, delay_seconds=0: queued.append(run_id) or True))
+
+    async def run_in(workflow_id: str, status: str = "completed") -> str:
+        run = (await client.post(f"/api/v1/workflows/{workflow_id}/run", headers=headers,
+                                 json={"execute": False})).json()
+        row = await db_session.get(WorkflowRun, run["id"])
+        row.status, row.workspace_id = status, studio
+        row.step_results = {"plan": {"status": "completed", "output": {}},
+                            "make": {"status": "completed", "output": {}}}
+        await db_session.commit()
+        return run["id"]
+
+    async def revise(run_id: str, workspace_id: str = studio, notes: str = "Shorter intro") -> dict:
+        return json.loads(await workflow_tools._revise_workflow_result(
+            entity_id=me["entity_id"], user_id=me["id"], run_id=run_id, notes=notes,
+            workspace_id=workspace_id, _user_id_from_context=me["id"],
+        ))
+
+    first = await run_in(revisable["id"])
+    # An agent in another Workspace does not see this Workspace's result.
+    assert (await revise(first, workspace_id=elsewhere))["error"] == "Workflow run not found"
+    result = await revise(first)
+    assert result["ok"] is True and result["version"] == 2 and result["revision_of_run_id"] == first
+    row = await db_session.get(WorkflowRun, result["run_id"])
+    assert queued == [result["run_id"]]
+    assert row.variables["notes"] == "Shorter intro" and row.retry_from_step_id == "make"
+    assert row.trigger_data["_workflow_revision"] == {"of_run_id": first}
+    # Only the latest version changes; an earlier one is refused.
+    assert "newer version" in (await revise(first))["error"]
+    assert "finished run" in (await revise(await run_in(revisable["id"], status="running")))["error"]
+    assert "does not declare" in (await revise(await run_in(plain["id"])))["error"]
+    assert queued == [result["run_id"]]
+
+    # Asked for in the Workspace chat, the next version reports there with a progress row of its own
+    # (live 2026-11-23: a revision started from chat showed nothing more in that chat).
+    from packages.core.models.task import Message
+    from packages.core.services.workflow_chat_projection import workflow_chat_context
+    from packages.core.workspace_chat.service import ensure_main_conversation
+
+    from packages.core.models.workflow import WorkflowBinding
+
+    chat = await ensure_main_conversation(db_session, entity_id=me["entity_id"], workspace_id=studio)
+    # The Workspace's name for the Flow, not its definition's, labels the row.
+    binding = WorkflowBinding(entity_id=me["entity_id"], workflow_id=revisable["id"], workspace_id=studio,
+                              name="Product videos")
+    db_session.add(binding)
+    await db_session.flush()
+    second = await db_session.get(WorkflowRun, result["run_id"])
+    second.status, second.binding_id = "completed", binding.id
+    second.step_results = {"plan": {"status": "completed", "output": {}},
+                           "make": {"status": "completed", "output": {}}}
+    await db_session.commit()
+    chatted = json.loads(await workflow_tools._revise_workflow_result(
+        entity_id=me["entity_id"], user_id=me["id"], run_id=result["run_id"], notes="Brighter ending",
+        workspace_id=studio, conversation_id=chat.id, _user_id_from_context=me["id"],
+    ))
+    assert chatted.get("ok") is True and chatted["version"] == 3, chatted
+    origin = workflow_chat_context(await db_session.get(WorkflowRun, chatted["run_id"]))
+    assert origin["conversation_id"] == chat.id and origin["route_source"] == "agent_tool"
+    activity = await db_session.get(Message, origin["activity_message_id"])
+    assert activity.conversation_id == chat.id and activity.message_kind == "workflow_activity"
+    assert activity.content.startswith("Started Product videos, version 3.")
+
+
+@pytest.mark.asyncio
+async def test_a_change_asked_at_a_review_of_a_run_on_an_older_workflow_is_made_on_the_current_one(
+    client: AsyncClient,
+    db_session,
+    monkeypatch,
+):
+    # Local 2026-11-13: a music video's final review asked for centred lyrics after the Workflow learned
+    # lyric positions; the run answered from its frozen steps and the lyrics stayed at the bottom.
+    from packages.core.ai.workflow_runner import WorkflowRunner
+    from packages.core.models.workflow import WorkflowRun
+
+    headers = await _auth(client, "wfrevisestale")
+    queued: list[str] = []
+    monkeypatch.setattr(WorkflowRunner, "enqueue", staticmethod(lambda run_id, delay_seconds=0: queued.append(run_id) or True))
+
+    def podcast(review_config: dict) -> list[dict]:
+        steps = _simple_steps(["script", "record"])
+        steps[0]["config"] = {
+            "run_inputs": [{"key": "notes", "type": "string", "hidden": True, "default": ""}],
+            "production": {"stages": [{"label": "Record", "steps": ["record"]}],
+                           "revise": {"from_step": ["record"], "notes_input": "notes"}},
+        }
+        steps[2]["next"] = ["review"]
+        steps.insert(3, {"id": "review", "type": "wait", "name": "Your review", "next": ["end"], "config": {
+            "wait_type": "approval", "options": ["approve", "revise"], "response_variable": "decision",
+            **review_config}})
+        return steps
+
+    async def waiting_at_review(workflow_id: str) -> str:
+        run = (await client.post(f"/api/v1/workflows/{workflow_id}/run", headers=headers,
+                                 json={"execute": False})).json()
+        row = await db_session.get(WorkflowRun, run["id"])
+        row.status, row.current_step_id = "paused", "review"
+        row.step_results = {"script": {"status": "completed"}, "record": {"status": "completed"},
+                            "review": {"status": "paused"}}
+        await db_session.commit()
+        return run["id"]
+
+    async def ask(run_id: str, note: str) -> dict:
+        response = await client.post(f"/api/v1/workflows/runs/{run_id}/resume", headers=headers, json={
+            "variables": {"decision": {"choice": "revise", "note": note}}, "expected_step_id": "review"})
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    steps = podcast({"revise_from": "record", "revision_note_variable": "review_note"})
+    workflow = (await client.post("/api/v1/workflows", headers=headers,
+                                  json={"name": "Podcast episode", "steps": steps})).json()
+    # The Workflow unchanged: the run's own review loop makes the change.
+    same = await waiting_at_review(workflow["id"])
+    answered = await ask(same, "Slower intro")
+    assert answered["id"] == same and answered["status"] == "running"
+
+    older = await waiting_at_review(workflow["id"])
+    steps[2]["config"] = {"set": {"record": "done", "voice": "warmer"}}  # The Workflow learns something.
+    assert (await client.put(f"/api/v1/workflows/{workflow['id']}", headers=headers,
+                             json={"steps": steps})).status_code == 200
+    queued.clear()
+    revised = await ask(older, "Slower intro")
+    assert revised["id"] != older and queued == [revised["id"]]
+    row = await db_session.get(WorkflowRun, revised["id"])
+    assert row.effective_retry_of_run_id == older and row.retry_from_step_id == "record"
+    assert row.variables["notes"] == "Slower intro"
+    assert row.execution_snapshot["steps"][2]["config"]["set"]["voice"] == "warmer"
+    set_aside = await db_session.get(WorkflowRun, older)
+    await db_session.refresh(set_aside)
+    assert set_aside.status == "cancelled"
+    shown = (await client.get(f"/api/v1/workflows/runs/{older}", headers=headers)).json()
+    assert shown["superseded_by_run_id"] == revised["id"]
+
+    # A subworkflow's review keeps its frozen flow: its parent waits on that run's own result.
+    nested = await waiting_at_review(workflow["id"])
+    nested_row = await db_session.get(WorkflowRun, nested)
+    nested_row.trigger_data = {**dict(nested_row.trigger_data or {}), "parent_run_id": older}
+    await db_session.commit()
+    steps[2]["config"] = {"set": {"record": "again", "voice": "other"}}
+    assert (await client.put(f"/api/v1/workflows/{workflow['id']}", headers=headers,
+                             json={"steps": steps})).status_code == 200
+    assert (await ask(nested, "Slower intro"))["id"] == nested
+
+    # A review that does not send the work back keeps its own answer.
+    plain = podcast({})
+    plain_workflow = (await client.post("/api/v1/workflows", headers=headers,
+                                        json={"name": "Plain review", "steps": plain})).json()
+    kept = await waiting_at_review(plain_workflow["id"])
+    plain[2]["config"] = {"set": {"record": "again"}}
+    assert (await client.put(f"/api/v1/workflows/{plain_workflow['id']}", headers=headers,
+                             json={"steps": plain})).status_code == 200
+    assert (await ask(kept, "Slower intro"))["id"] == kept
 
 
 @pytest.mark.asyncio
@@ -9175,6 +9745,103 @@ async def test_retry_attempt_restarts_failed_node_with_corrected_input(
     assert unchanged["status"] == "failed"
     assert unchanged["error"] == original_error
     assert unchanged["step_results"]["unstable"]["status"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_retry_after_answered_waits_keeps_the_reviewed_and_answered_values(
+    client: AsyncClient,
+):
+    """An earlier step made the review and the brief; the waits' answers replaced them."""
+    from packages.core.ai.workflow_runner import WorkflowRunner
+
+    headers = await _auth(client, "wfretryreviewed")
+    workflow = (await client.post(
+        "/api/v1/workflows",
+        headers=headers,
+        json={
+            "name": "Retry after review",
+            "steps": [
+                {"id": "start", "type": "trigger", "next": ["card"]},
+                {
+                    "id": "card", "type": "transform", "next": ["review"],
+                    "config": {"set": {
+                        "positioning_review": {"title": "Single", "platforms": ""},
+                        "brief": {"audience": ""},
+                    }},
+                },
+                {
+                    "id": "review", "type": "wait", "next": ["ask"],
+                    "config": {
+                        "wait_type": "approval", "response_variable": "positioning_decision",
+                        "options": ["approve"],
+                        "review": "{{positioning_review}}",
+                        "review_editable_fields": ["platforms"],
+                    },
+                },
+                {
+                    "id": "ask", "type": "wait", "next": ["roadmap"],
+                    "config": {
+                        "wait_type": "input", "response_variable": "brief",
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"audience": {"type": "string", "minLength": 1}},
+                            "required": ["audience"],
+                        },
+                    },
+                },
+                {
+                    "id": "roadmap", "type": "transform", "next": ["end"],
+                    "config": {
+                        "inputs": [{"key": "ready", "value": "{{ready}}"}],
+                        "input_schema": {
+                            "type": "object",
+                            "properties": {"ready": {"type": "string", "minLength": 1}},
+                            "required": ["ready"],
+                        },
+                        "set": {
+                            "roadmap_platforms": "{{positioning_review.platforms}}",
+                            "roadmap_audience": "{{brief.audience}}",
+                        },
+                    },
+                },
+                {"id": "end", "type": "end", "next": []},
+            ],
+            "variables": {"ready": ""},
+        },
+    )).json()
+
+    paused = (await client.post(
+        f"/api/v1/workflows/{workflow['id']}/run", headers=headers, json={},
+    )).json()
+    assert paused["current_step_id"] == "review"
+    edited = {"title": "Single", "platforms": "Spotify, Apple Music"}
+    approved = await client.post(
+        f"/api/v1/workflows/runs/{paused['id']}/resume", headers=headers,
+        json={"expected_step_id": "review", "variables": {
+            "positioning_decision": {"choice": "approve", "review": edited},
+        }},
+    )
+    assert approved.status_code == 200
+    await WorkflowRunner().run(paused["id"])
+    answered = await client.post(
+        f"/api/v1/workflows/runs/{paused['id']}/resume", headers=headers,
+        json={"expected_step_id": "ask", "variables": {"brief": {"audience": "Indie fans"}}},
+    )
+    assert answered.status_code == 200
+    await WorkflowRunner().run(paused["id"])
+    failed = (await client.get(f"/api/v1/workflows/runs/{paused['id']}", headers=headers)).json()
+    assert failed["status"] == "failed" and failed["current_step_id"] == "roadmap"
+
+    response = await client.post(
+        f"/api/v1/workflows/runs/{failed['id']}/retry", headers=headers,
+        json={"from_step_id": "roadmap", "variables": {"ready": "yes"}, "execute": False},
+    )
+    retried = await _execute_created_retry(client, headers, response)
+    assert retried["status"] == "completed"
+    assert retried["variables"]["positioning_review"] == edited
+    assert retried["variables"]["roadmap_platforms"] == "Spotify, Apple Music"
+    assert retried["variables"]["brief"] == {"audience": "Indie fans"}
+    assert retried["variables"]["roadmap_audience"] == "Indie fans"
 
 
 @pytest.mark.asyncio
@@ -9900,8 +10567,9 @@ async def test_retry_on_edited_workflow_resumes_at_checkpoint(
     client: AsyncClient,
     db_session,
 ):
-    """An edited upstream node keeps its receipt, a removed one leaves no output,
-    a node added before the checkpoint runs first, and the checkpoint runs as edited."""
+    """An upstream node only renamed keeps its receipt, an edited one runs again,
+    a removed one leaves no output, a node added before the checkpoint runs, and
+    the checkpoint runs as edited."""
     from packages.core.models.workflow import WorkflowRun
 
     headers = await _auth(client, "wfretryeditedcheckpoint")
@@ -9910,7 +10578,8 @@ async def test_retry_on_edited_workflow_resumes_at_checkpoint(
         headers=headers,
         json={"name": "Retry edited workflow", "steps": [
             {"id": "trigger", "type": "trigger", "next": ["prep"]},
-            {"id": "prep", "type": "transform", "config": {"set": {"prep_value": "v1"}}, "next": ["extra"]},
+            {"id": "prep", "type": "transform", "name": "Prep", "config": {"set": {"prep_value": "v1"}}, "next": ["base"]},
+            {"id": "base", "type": "transform", "config": {"set": {"base_value": "v1"}}, "next": ["extra"]},
             {"id": "extra", "type": "transform", "config": {"set": {"extra_value": "v1"}}, "next": ["work"]},
             {"id": "work", "type": "transform", "config": {"set": {"work_value": "v1"}}, "next": ["end"]},
             {"id": "end", "type": "end", "next": []},
@@ -9925,21 +10594,26 @@ async def test_retry_on_edited_workflow_resumes_at_checkpoint(
     source_fingerprint = failed_row.execution_snapshot["fingerprint"]
     failed_row.status = "failed"
     failed_row.current_step_id = "work"
-    failed_row.variables = {**(failed_row.variables or {}), "prep_value": "v1", "extra_value": "v1"}
-    failed_row.step_results = {
+    failed_row.variables = {
+        **(failed_row.variables or {}), "prep_value": "v1", "base_value": "v1", "extra_value": "v1",
+    }
+    receipts = {
         "trigger": {"status": "completed", "output": {}},
         "prep": {"status": "completed", "output": {"prep_value": "v1"}},
+        "base": {"status": "completed", "output": {"base_value": "v1"}},
         "extra": {"status": "completed", "output": {"extra_value": "v1"}},
         "work": {"status": "failed", "error": "Bad prompt"},
     }
+    failed_row.step_results = receipts
     await db_session.commit()
 
     steps = {step["id"]: step for step in deepcopy(workflow["steps"])}
-    steps["prep"]["config"] = {"set": {"prep_value": "edited"}}
-    steps["prep"]["next"] = ["fresh"]
+    steps["prep"]["name"] = "Prepare"
+    steps["base"]["config"] = {"set": {"base_value": "edited"}}
+    steps["base"]["next"] = ["fresh"]
     steps["work"]["config"] = {"set": {"work_value": "fixed"}}
     fresh = {"id": "fresh", "type": "transform", "config": {"set": {"fresh_value": "added"}}, "next": ["work"]}
-    updated_steps = [steps["trigger"], steps["prep"], fresh, steps["work"], steps["end"]]
+    updated_steps = [steps["trigger"], steps["prep"], steps["base"], fresh, steps["work"], steps["end"]]
     updated = await client.put(
         f"/api/v1/workflows/{workflow['id']}",
         headers=headers,
@@ -9957,7 +10631,7 @@ async def test_retry_on_edited_workflow_resumes_at_checkpoint(
     context = retry_row.trigger_data["_workflow_retry_context"]
     assert context["fingerprint"] == retry_row.execution_snapshot["fingerprint"] != source_fingerprint
     assert context["source_fingerprint"] == source_fingerprint
-    assert context["entry_step_ids"] == ["fresh"]
+    assert context["entry_step_ids"] == ["base"]
     assert context["inherited_step_ids"] == ["trigger", "prep"]
     assert "extra_value" not in retry_row.variables
 
@@ -9965,8 +10639,132 @@ async def test_retry_on_edited_workflow_resumes_at_checkpoint(
     assert result["status"] == "completed"
     assert result["variables"]["prep_value"] == "v1"
     assert result["variables"]["fresh_value"] == "added"
+    assert result["variables"]["base_value"] == "edited"
     assert result["variables"]["work_value"] == "fixed"
     assert "extra_value" not in result["variables"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("acted", ["prep", "publish"])
+async def test_retry_keeps_edited_results_rather_than_repeat_an_external_effect(
+    client: AsyncClient,
+    db_session,
+    acted,
+):
+    """Running an edited step again must not repeat an effect: neither the edited
+    step's own nor one after it. The results are kept, as before."""
+    from packages.core.models.workflow import WorkflowRun
+
+    headers = await _auth(client, f"wfretrykeepeffect{acted}")
+    workflow = (await client.post(
+        "/api/v1/workflows",
+        headers=headers,
+        json={"name": "Retry keeps effects", "steps": _simple_steps(["prep", "publish", "work"])},
+    )).json()
+    failed = (await client.post(
+        f"/api/v1/workflows/{workflow['id']}/run",
+        headers=headers,
+        json={"execute": False},
+    )).json()
+    failed_row = await db_session.get(WorkflowRun, failed["id"])
+    failed_row.status = "failed"
+    failed_row.current_step_id = "work"
+    failed_row.step_results = {
+        "trigger": {"status": "completed", "output": {}},
+        "prep": {"status": "completed", "output": {}},
+        "publish": {"status": "completed", "output": {}},
+        "work": {"status": "failed", "error": "Bad prompt"},
+    }
+    failed_row.step_results[acted]["effect_state"] = "confirmed"
+    await db_session.commit()
+    steps = deepcopy(workflow["steps"])
+    next(step for step in steps if step["id"] == "prep")["config"] = {"set": {"prep": "edited"}}
+    updated = await client.put(f"/api/v1/workflows/{workflow['id']}", headers=headers, json={"steps": steps})
+    assert updated.status_code == 200, updated.text
+
+    retried = await client.post(
+        f"/api/v1/workflows/runs/{failed['id']}/retry",
+        headers=headers,
+        json={"from_step_id": "work", "execute": False},
+    )
+    assert retried.status_code == 201, retried.text
+    retry_row = await db_session.get(WorkflowRun, retried.json()["id"])
+    context = retry_row.trigger_data["_workflow_retry_context"]
+    assert context["inherited_step_ids"] == ["trigger", "prep", "publish"]
+    assert context["entry_step_ids"] == ["work"]
+
+@pytest.mark.asyncio
+async def test_retry_reruns_a_result_an_earlier_attempt_copied_from_an_older_definition(
+    client: AsyncClient,
+    db_session,
+):
+    """An attempt made before edited steps ran again holds the old step's result
+    under the new definition; its next retry runs that step again."""
+    from packages.core.models.workflow import WorkflowRun
+
+    headers = await _auth(client, "wfretrycopiedreceipt")
+    workflow = (await client.post(
+        "/api/v1/workflows",
+        headers=headers,
+        json={"name": "Retry copied receipt", "steps": [
+            {"id": "trigger", "type": "trigger", "next": ["prep"]},
+            {"id": "prep", "type": "transform", "config": {"set": {"prep_value": "v1"}}, "next": ["work"]},
+            {"id": "work", "type": "transform", "config": {"set": {"work_value": "done"}}, "next": ["end"]},
+            {"id": "end", "type": "end", "next": []},
+        ]},
+    )).json()
+    failed = (await client.post(
+        f"/api/v1/workflows/{workflow['id']}/run",
+        headers=headers,
+        json={"execute": False},
+    )).json()
+    failed_row = await db_session.get(WorkflowRun, failed["id"])
+    failed_row.status = "failed"
+    failed_row.current_step_id = "work"
+    failed_row.variables = {**(failed_row.variables or {}), "prep_value": "v1"}
+    receipts = {
+        "trigger": {"status": "completed", "output": {}},
+        "prep": {"status": "completed", "output": {"prep_value": "v1"}},
+        "work": {"status": "failed", "error": "Bad prompt"},
+    }
+    failed_row.step_results = deepcopy(receipts)
+    await db_session.commit()
+    steps = deepcopy(workflow["steps"])
+    next(step for step in steps if step["id"] == "prep")["config"] = {"set": {"prep_value": "edited"}}
+    updated = await client.put(f"/api/v1/workflows/{workflow['id']}", headers=headers, json={"steps": steps})
+    assert updated.status_code == 200, updated.text
+    created = await client.post(
+        f"/api/v1/workflows/runs/{failed['id']}/retry",
+        headers=headers,
+        json={"from_step_id": "work", "execute": False},
+    )
+    assert created.status_code == 201, created.text
+    # Shape it as earlier retries left it: the old prep result copied forward
+    # onto the edited definition, and that attempt failed at work again.
+    attempt = await db_session.get(WorkflowRun, created.json()["id"])
+    context = attempt.trigger_data["_workflow_retry_context"]
+    attempt.trigger_data = {**attempt.trigger_data, "_workflow_retry_context": {
+        **context, "entry_step_ids": ["work"], "inherited_step_ids": ["trigger", "prep"],
+        "invalidated_step_ids": ["work", "end"],
+        "source_run_ids": {"trigger": failed["id"], "prep": failed["id"]},
+    }}
+    attempt.status = "failed"
+    attempt.current_step_id = "work"
+    attempt.variables = {**(attempt.variables or {}), "prep_value": "v1"}
+    attempt.step_results = deepcopy(receipts)
+    await db_session.commit()
+
+    retried = await client.post(
+        f"/api/v1/workflows/runs/{attempt.id}/retry",
+        headers=headers,
+        json={"from_step_id": "work", "execute": False},
+    )
+    assert retried.status_code == 201, retried.text
+    retry_row = await db_session.get(WorkflowRun, retried.json()["id"])
+    assert retry_row.trigger_data["_workflow_retry_context"]["entry_step_ids"] == ["prep"]
+    result = await _execute_created_retry(client, headers, retried)
+    assert result["status"] == "completed"
+    assert result["variables"]["prep_value"] == "edited"
 
 
 @pytest.mark.asyncio
@@ -10599,6 +11397,99 @@ async def test_retry_refuses_to_write_a_project_back_over_a_newer_run(
 
 
 @pytest.mark.asyncio
+async def test_a_later_run_that_finishes_a_failed_runs_project_closes_its_retry_card(
+    client: AsyncClient,
+    db_session,
+):
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.task import Conversation, Message
+    from packages.core.models.workflow import WorkflowProject, WorkflowRun
+    from packages.core.services.workflow_chat_projection import project_workflow_run_status
+    from packages.core.workspace_chat.pending_actions import count_pending_actions_by_workspace
+
+    headers = await _auth(client, "wflaterrunfinishes")
+    state_schema = {"type": "object", "additionalProperties": True}
+    project_step = {"project_type": "episode", "schema_version": 1, "state_schema": state_schema, "output_var": "project"}
+    workflow = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Make an episode",
+        "steps": [
+            {"id": "start", "type": "trigger", "next": ["open"]},
+            {"id": "open", "type": "workflow_project", "next": ["make"],
+             "config": {**project_step, "operation": "create", "state": {"take": ""}}},
+            {"id": "make", "type": "transform", "next": ["finish"], "config": {"set": {"made": "yes"}}},
+            {"id": "finish", "type": "workflow_project", "next": [],
+             "config": {**project_step, "operation": "patch", "project_id": "{{project.project_id}}",
+                        "expected_revision": "{{project.revision}}", "patch": {"take": "first"}}},
+        ],
+    })).json()
+    workspace = (await client.post("/api/v1/workspaces", headers=headers, json={"name": "Episodes"})).json()
+    binding = (await client.post("/api/v1/workflows/bindings", headers=headers, json={
+        "workflow_id": workflow["id"], "workspace_id": workspace["id"], "trigger_type": "manual",
+    })).json()
+
+    async def run(*, entry: bool, failed: bool):
+        done = await _execute_queued_binding_run(client, headers, await client.post(
+            f"/api/v1/workflows/bindings/{binding['id']}/run", headers=headers, json={},
+        ))
+        row = await db_session.get(WorkflowRun, done["id"])
+        if not entry:
+            # Started without the Workspace entry, as a direct or agent run is.
+            row.binding_id = None
+        if failed:
+            # Say it failed while making, before it finished its project.
+            row.status, row.current_step_id = "failed", "make"
+            row.step_results = {key: value for key, value in row.step_results.items() if key not in {"make", "finish"}}
+        await db_session.commit()
+        return row
+
+    failed = await run(entry=True, failed=True)
+    # A later run from another entry finished the failed run's project.
+    later = await run(entry=False, failed=False)
+    project = await db_session.get(WorkflowProject, failed.step_results["open"]["output"]["project_id"])
+    project.revision, project.last_run_id = project.revision + 1, later.id
+    later.step_results = {**later.step_results, "finish": {**later.step_results["finish"], "output": {
+        **later.step_results["finish"]["output"], "project_id": project.id, "revision": project.revision,
+    }}}
+    # Another stopped run of the same Flow, on a project of its own.
+    other = await run(entry=False, failed=True)
+    conversation = Conversation(
+        id=generate_ulid(), entity_id=failed.entity_id, workspace_id=workspace["id"],
+        title="Workspace", channel="workspace", scope="workspace_main",
+    )
+    cards = {
+        stopped.id: Message(
+            id=generate_ulid(), conversation_id=conversation.id, role="assistant",
+            content="Make an episode stopped", author_kind="system", message_kind="workflow_activity",
+            pending_action={"kind": "workflow_retry", "workflow_run_id": stopped.id, "options": ["retry", "cancel"]},
+        )
+        for stopped in (failed, other)
+    }
+    db_session.add_all([conversation, *cards.values()])
+    await db_session.commit()
+
+    async def needs_you() -> int:
+        counts = await count_pending_actions_by_workspace(
+            db_session, entity_id=failed.entity_id, workspace_ids=[workspace["id"]],
+        )
+        return counts[workspace["id"]]["chat_pending_actions"]
+
+    assert await needs_you() == 2
+    await project_workflow_run_status(db_session, run=later)
+    await db_session.commit()
+
+    for message in cards.values():
+        await db_session.refresh(message)
+    closed = cards[failed.id]
+    assert closed.resolved_at is not None
+    assert closed.resolution == {
+        "choice": "superseded", "superseded_by_run_id": later.id, "note": "A later run finished this.",
+    }
+    # The other failure worked on its own project: it still needs the person.
+    assert cards[other.id].resolved_at is None
+    assert await needs_you() == 1
+
+
+@pytest.mark.asyncio
 async def test_foreach_subworkflow_preserves_item_order(client: AsyncClient):
     headers = await _auth(client, "wfforeachorder")
     child = (await client.post(
@@ -10912,7 +11803,8 @@ async def test_a_chat_cancel_stops_at_a_step_that_handles_its_child_failing(clie
 
 
 @pytest.mark.asyncio
-async def test_subworkflow_continue_error_holds_when_the_child_fails_after_pausing(client: AsyncClient):
+@pytest.mark.parametrize("pause_first", [False, True], ids=["inline", "resumed"])
+async def test_subworkflow_continue_error_exposes_partial_output(client: AsyncClient, pause_first: bool):
     from packages.core.ai.workflow_runner import WorkflowRunner
 
     headers = await _auth(client, "wfsubcontinueerror")
@@ -10920,12 +11812,12 @@ async def test_subworkflow_continue_error_holds_when_the_child_fails_after_pausi
         "/api/v1/workflows",
         headers=headers,
         json={
-            "name": "Approve then fail",
+            "name": "Prepare a report then fail delivery",
             "steps": [
-                {"id": "start", "type": "trigger", "next": ["approval"]},
-                {"id": "approval", "type": "wait", "config": {"wait_type": "approval"}, "next": ["draft"]},
-                {"id": "draft", "type": "transform", "config": {"set": {"post_text": "Shipped today."}}, "next": ["blocked"]},
-                {"id": "blocked", "type": "stop", "config": {"message": "Not signed in"}, "next": []},
+                {"id": "start", "type": "trigger", "next": ["approval" if pause_first else "draft"]},
+                *([{"id": "approval", "type": "wait", "config": {"wait_type": "approval"}, "next": ["draft"]}] if pause_first else []),
+                {"id": "draft", "type": "transform", "config": {"set": {"report_text": "This month's customer report."}}, "next": ["blocked"]},
+                {"id": "blocked", "type": "stop", "config": {"message": "Report delivery account unavailable"}, "next": []},
             ],
         },
     )).json()
@@ -10960,20 +11852,21 @@ async def test_subworkflow_continue_error_holds_when_the_child_fails_after_pausi
     parent_run = (await client.post(
         f"/api/v1/workflows/{parent['id']}/run", headers=headers, json={},
     )).json()
-    assert parent_run["status"] == "paused", parent_run
-    child_id = parent_run["step_results"]["publish"]["subrun_id"]
-    resumed = await client.post(
-        f"/api/v1/workflows/runs/{child_id}/resume", headers=headers, json={"variables": {"decision": "approved"}},
-    )
-    assert resumed.status_code == 200, resumed.text
-    await WorkflowRunner().run(child_id)
+    if pause_first:
+        assert parent_run["status"] == "paused", parent_run
+        child_id = parent_run["step_results"]["publish"]["subrun_id"]
+        resumed = await client.post(
+            f"/api/v1/workflows/runs/{child_id}/resume", headers=headers, json={"variables": {"decision": "approved"}},
+        )
+        assert resumed.status_code == 200, resumed.text
+        await WorkflowRunner().run(child_id)
 
     finished = (await client.get(f"/api/v1/workflows/runs/{parent_run['id']}", headers=headers)).json()
     assert finished["status"] == "completed", finished
     assert finished["variables"]["outcome"] == "failed"
-    assert "Not signed in" in finished["variables"]["reason"]
+    assert "Report delivery account unavailable" in finished["variables"]["reason"]
     # The error route also sees what the child made before it stopped.
-    assert finished["variables"]["publish_run"]["post_text"] == "Shipped today."
+    assert finished["variables"]["publish_run"]["report_text"] == "This month's customer report."
     assert "record_success" not in finished["step_results"]
 
 
@@ -12273,7 +13166,8 @@ async def test_inbound_webhook_fires_binding(client: AsyncClient):
         "workflow_id": wf["id"], "workspace_id": workspace_id, "trigger_type": "webhook",
     })).json()
     token = binding["trigger_config"]["webhook_token"]
-    assert token  # auto-generated
+    # Auto-generated from 256 random bits, not a time-ordered id.
+    assert len(token) >= 43 and re.fullmatch(r"[A-Za-z0-9_-]+", token)
 
     # inbound POST is unauthenticated — the token is the secret
     resp = await client.post(f"/api/v1/workflows/webhook/{token}", json={"order_id": "O-1"})
@@ -12293,6 +13187,85 @@ async def test_inbound_webhook_fires_binding(client: AsyncClient):
     # an unknown token fires nothing
     none = await client.post("/api/v1/workflows/webhook/bogus-token", json={})
     assert none.json()["started"] == 0
+
+    # A token issued before tokens were random (a ULID) keeps working.
+    import packages.core.database as db_module
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.workflow import WorkflowBinding
+
+    legacy_token = generate_ulid()
+    async with db_module.async_session() as db:
+        row = await db.get(WorkflowBinding, binding["id"])
+        row.trigger_config = {**(row.trigger_config or {}), "webhook_token": legacy_token}
+        await db.commit()
+    legacy = await client.post(f"/api/v1/workflows/webhook/{legacy_token}", json={})
+    assert legacy.json()["started"] == 1
+    assert (await client.post(f"/api/v1/workflows/webhook/{token}", json={})).json()["started"] == 0
+
+
+@pytest.mark.asyncio
+async def test_caller_supplied_webhook_token_must_be_strong_and_unused(client: AsyncClient):
+    """A webhook token a caller names is as strong as a generated one and opens
+    no other binding; the stored token sent back (legacy ones included) and an
+    omitted token both keep the binding's URL working."""
+    import packages.core.database as db_module
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.workflow import WorkflowBinding
+
+    headers = await _auth(client, "wh_token_rules")
+    wf = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "WH token flow", "steps": _simple_steps(["s1"]),
+    })).json()
+    workspace_id = (await client.post(
+        "/api/v1/workspaces", headers=headers, json={"name": "Webhook tokens"},
+    )).json()["id"]
+
+    async def create(token):
+        return await client.post("/api/v1/workflows/bindings", headers=headers, json={
+            "workflow_id": wf["id"], "workspace_id": workspace_id, "trigger_type": "webhook",
+            "trigger_config": {"webhook_token": token},
+        })
+
+    for weak in ("short-token", "x" * 42, "y" * 43 + "!", 12345):
+        rejected = await create(weak)
+        assert rejected.status_code == 400, (weak, rejected.text)
+
+    strong = "Wh_" + "k9-Z" * 10  # 43 URL-safe characters
+    created = await create(strong)
+    assert created.status_code == 201, created.text
+    binding_id = created.json()["id"]
+    assert created.json()["trigger_config"]["webhook_token"] == strong
+    assert (await client.post(f"/api/v1/workflows/webhook/{strong}", json={})).json()["started"] == 1
+
+    duplicate = await create(strong)
+    assert duplicate.status_code == 409, duplicate.text
+
+    async def update(trigger_config):
+        return await client.put(
+            f"/api/v1/workflows/bindings/{binding_id}", headers=headers,
+            json={"trigger_config": trigger_config},
+        )
+
+    # Omitting the token on edit keeps the URL callers already use.
+    kept = await update({"note": "edited"})
+    assert kept.status_code == 200, kept.text
+    assert kept.json()["trigger_config"]["webhook_token"] == strong
+
+    legacy_token = generate_ulid()
+    async with db_module.async_session() as db:
+        row = await db.get(WorkflowBinding, binding_id)
+        row.trigger_config = {**(row.trigger_config or {}), "webhook_token": legacy_token}
+        await db.commit()
+    resubmitted = await update({"webhook_token": legacy_token, "note": "round trip"})
+    assert resubmitted.status_code == 200, resubmitted.text
+    assert resubmitted.json()["trigger_config"]["webhook_token"] == legacy_token
+
+    assert (await update({"webhook_token": "still-too-short"})).status_code == 400
+    other = await create(None)
+    assert other.status_code == 201
+    other_token = other.json()["trigger_config"]["webhook_token"]
+    assert len(other_token) >= 43
+    assert (await update({"webhook_token": other_token})).status_code == 409
 
 
 @pytest.mark.asyncio
@@ -12689,3 +13662,579 @@ async def test_a_run_its_own_flow_cannot_advance_offers_no_retry(client, db_sess
     await db_session.commit()
     summary = (await client.get(f"/api/v1/workflows/runs/{run['id']}?detail=false", headers=headers)).json()
     assert summary["intervention"]["kind"] == "workflow_retry"
+
+
+@pytest.mark.asyncio
+async def test_a_sub_flow_that_needs_input_offers_its_own_retry(client, db_session):
+    """A sub-flow's Chat cards belong to its host, so its own retry comes from the run, not a card."""
+    from packages.core.models.workflow import WorkflowRun
+
+    headers = await _auth(client, "wfnestedretry")
+    workflow = (await client.post(
+        "/api/v1/workflows", headers=headers,
+        json={"name": "Platform post", "steps": _simple_steps(["work"])},
+    )).json()
+    run = (await client.post(
+        f"/api/v1/workflows/{workflow['id']}/run", headers=headers, json={"execute": False},
+    )).json()
+    row = await db_session.get(WorkflowRun, run["id"])
+    row.status, row.current_step_id = "completed", "end"
+    row.step_results = {
+        "trigger": {"status": "completed"},
+        "work": {"status": "completed"},
+        "end": {"status": "completed", "retry_state": {
+            "retry_from_step_id": "work", "observed_problem": "Sign in to the account, then retry.",
+        }},
+    }
+    row.variables = {**(row.variables or {}), "__result": {"status": "needs_input"}}
+    origin = {"enabled": True, "conversation_id": "host-chat", "activity_message_id": "host-activity"}
+    row.trigger_data = {**(row.trigger_data or {}), "_workflow_chat_origin": {**origin, "nested": True}}
+    await db_session.commit()
+
+    path = f"/api/v1/workflows/runs/{run['id']}?detail=false"
+    action = (await client.get(path, headers=headers)).json()["intervention"]
+    assert action["kind"] == "workflow_retry" and action["retry_from_step_id"] == "work"
+    # A run that owns its Chat row offers the retry through its card there.
+    row.trigger_data = {**row.trigger_data, "_workflow_chat_origin": origin}
+    await db_session.commit()
+    assert (await client.get(path, headers=headers)).json()["intervention"] is None
+
+
+@pytest.mark.asyncio
+async def test_a_run_executes_in_the_scope_of_its_own_row(client: AsyncClient, monkeypatch):
+    # Catches: the runner entry not binding the run, so nothing it writes names the run.
+    from packages.core.ai.workflow_runner import WorkflowRunner
+    from packages.core.execution_scope import ExecutionScope, current_scope
+
+    headers = await _auth(client, "wfscope")
+    wf = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Scoped", "steps": _simple_steps(["work"]),
+    })).json()
+    seen = []
+    original = WorkflowRunner._execute_step
+
+    async def recording(self, step, run, db, **kwargs):
+        scope = current_scope()
+        seen.append((step["id"], scope.workflow_run_id, scope.step_id, scope.workspace_id))
+        return await original(self, step, run, db, **kwargs)
+
+    monkeypatch.setattr(WorkflowRunner, "_execute_step", recording)
+    run = (await client.post(f"/api/v1/workflows/{wf['id']}/run", headers=headers, json={})).json()
+
+    assert ("work", run["id"], "work", None) in seen
+    assert current_scope() == ExecutionScope()
+
+
+@pytest.mark.asyncio
+async def test_a_settled_run_keeps_its_usage_summary_out_of_ordinary_run_responses(client: AsyncClient, db_session):
+    # Catches: the summary never written at settlement, or spend leaking into App/client-visible endpoints (R7).
+    from packages.core.models.workflow import WorkflowRun
+
+    headers = await _auth(client, "wfusage")
+    wf = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Summarized", "steps": _simple_steps(["work"]),
+    })).json()
+    run = (await client.post(f"/api/v1/workflows/{wf['id']}/run", headers=headers, json={})).json()
+
+    row = await db_session.get(WorkflowRun, run["id"])
+    await db_session.refresh(row)
+    assert row.usage_summary["schema_version"] == 1
+    for body in (run, (await client.get(f"/api/v1/workflows/runs/{run['id']}", headers=headers)).json(),
+                 *(await client.get("/api/v1/workflows/runs", headers=headers)).json()):
+        assert "usage_summary" not in body and "cost_usd" not in json.dumps(body)
+
+
+@pytest.mark.asyncio
+async def test_every_claimed_run_is_recorded_started(client: AsyncClient, db_session):
+    # Catches: runs never recorded started, so automation-health shows 0 dispatched; a
+    # sub-workflow child is created running and never passes "pending", so it is the case to watch.
+    from sqlalchemy import select
+
+    from packages.core.ledger import event_types as et
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.models.workspace_event import WorkspaceEvent
+
+    headers = await _auth(client, "wfstarted")
+    workspace_id = await _create_workspace(client, headers, "Started")
+    child = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Child", "steps": _simple_steps(["work"]), "workspace_id": workspace_id,
+    })).json()
+    wf = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Started", "workspace_id": workspace_id, "steps": [
+            {"id": "start", "type": "trigger", "next": ["sub"]},
+            {"id": "sub", "type": "subworkflow", "config": {"workflow_id": child["id"]}, "next": ["end"]},
+            {"id": "end", "type": "end", "next": []},
+        ],
+    })).json()
+    run = (await client.post(f"/api/v1/workflows/{wf['id']}/run", headers=headers, json={})).json()
+    assert run["status"] == "completed", run
+    child_run_id = (await db_session.execute(select(WorkflowRun.id).where(
+        WorkflowRun.trigger_data["parent_run_id"].as_string() == run["id"],
+    ))).scalar_one()
+
+    for run_id in (run["id"], child_run_id):
+        events = (await db_session.execute(select(WorkspaceEvent.event_type).where(
+            WorkspaceEvent.run_id == run_id,
+        ))).scalars().all()
+        assert et.WORKFLOW_RUN_STARTED in events and et.WORKFLOW_RUN_COMPLETED in events, (run_id, events)
+
+
+@pytest.mark.asyncio
+async def test_query_runs_pages_by_keyset_without_gaps_and_leaves_test_runs_out(db_session):
+    # Catches: a cursor page repeating or skipping runs created in the same instant,
+    # or test runs showing in an ordinary run list (S3).
+    from datetime import datetime, timezone
+
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.services.workflow_service import list_runs, query_runs
+
+    entity_id = generate_ulid()
+    same_instant = datetime(2026, 11, 20, 12, 0, tzinfo=timezone.utc)
+    ids = sorted(generate_ulid() for _ in range(5))
+    for run_id in ids:
+        db_session.add(WorkflowRun(
+            id=run_id, workflow_id="wf", entity_id=entity_id, lineage_root_run_id=run_id, attempt_number=1,
+            status="completed", variables={}, step_results={}, trigger_data={}, created_at=same_instant,
+        ))
+    test_id = generate_ulid()
+    db_session.add(WorkflowRun(
+        id=test_id, workflow_id="wf", entity_id=entity_id, lineage_root_run_id=test_id, attempt_number=1,
+        status="completed", variables={}, step_results={}, trigger_data={}, execution_mode="test",
+    ))
+    await db_session.flush()
+
+    first, total = await query_runs(db_session, entity_id, limit=2, include_count=False)
+    second, _ = await query_runs(
+        db_session, entity_id, limit=10, include_count=False,
+        after_key=(first[-1].created_at, first[-1].id),
+    )
+    assert total is None
+    assert [run.id for run in [*first, *second]] == list(reversed(ids))
+    # Ordinary readers (App history, agent tools) go through list_runs and never ask for test runs.
+    assert test_id not in {run.id for run in await list_runs(db_session, entity_id, limit=10)}
+    every, count = await query_runs(db_session, entity_id, limit=10, include_test=True)
+    assert test_id in {run.id for run in every} and count == 6
+
+
+async def _devops_on(monkeypatch, enabled: bool = True) -> None:
+    async def is_enabled(_db, key, *, entity_id=None, user_id=None, fallback=False):
+        return enabled if key == "workspace_devops" else fallback
+
+    monkeypatch.setattr("packages.core.services.feature_flags.is_enabled", is_enabled)
+
+
+@pytest.mark.asyncio
+async def test_a_run_trace_lists_each_steps_calls_with_credits_but_no_platform_cost(
+    client: AsyncClient, db_session, monkeypatch,
+):
+    # Catches: a step's calls missing or on the wrong step, secrets in tool args, platform
+    # cost leaking (R7), or the route visible without the developer flag.
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.billing import CreditUsageLog
+    from packages.core.models.usage import TokenUsageLog, ToolCallLog
+
+    headers = await _auth(client, "wftrace")
+    wf = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Traced", "steps": _simple_steps(["draft"]),
+    })).json()
+    run = (await client.post(f"/api/v1/workflows/{wf['id']}/run", headers=headers, json={})).json()
+    token_ids = [generate_ulid(), generate_ulid()]
+    db_session.add_all([
+        TokenUsageLog(id=token_ids[0], entity_id=run["entity_id"], model="m", prompt_tokens=10,
+                      completion_tokens=2, total_tokens=12, cost_usd=0.5, workflow_run_id=run["id"], step_id="draft"),
+        # A parallel sub-step's call counts toward the step.
+        TokenUsageLog(id=token_ids[1], entity_id=run["entity_id"], model="m", prompt_tokens=20, completion_tokens=2,
+                      total_tokens=22, workflow_run_id=run["id"], step_id="draft_sub_1"),
+        # Another step's, though its name starts the same.
+        TokenUsageLog(id=generate_ulid(), entity_id=run["entity_id"], model="m", prompt_tokens=30, completion_tokens=2,
+                      total_tokens=32, workflow_run_id=run["id"], step_id="draft_sub_x"),
+        CreditUsageLog(entity_id=run["entity_id"], total_credit=7, token_usage_log_id=token_ids[0],
+                       workflow_run_id=run["id"], step_id="draft"),
+        ToolCallLog(id=generate_ulid(), entity_id=run["entity_id"], tool_name="web_search",
+                    workflow_run_id=run["id"], step_id="draft", success=False, outcome="error",
+                    error="timed out", tool_args={"query": "x", "api_key": "sk-live-secret", "_ctx": "internal",
+                                                  "items": [{"keep": 1, "_hidden": "internal"}]}),
+    ])
+    await db_session.commit()
+
+    await _devops_on(monkeypatch, False)
+    hidden = await client.get(f"/api/v1/workflows/runs/{run['id']}/trace", headers=headers)
+    assert hidden.status_code == 404
+
+    await _devops_on(monkeypatch)
+    trace = (await client.get(f"/api/v1/workflows/runs/{run['id']}/trace", headers=headers)).json()
+    draft = next(step for step in trace["steps"] if step["step_id"] == "draft")
+    assert [call["tokens_in"] for call in draft["llm_calls"]] == [10, 20]
+    [tool] = draft["tool_calls"]
+    assert tool["args"]["query"] == "x" and "internal" not in json.dumps(tool["args"])
+    assert tool["args"]["items"] == [{"keep": 1}] and "sk-live-secret" not in json.dumps(tool)
+    assert tool["success"] is False and tool["error"]
+    assert "cost_usd" not in json.dumps(trace)
+    assert trace["run"]["usage_summary"]["own"]["llm_calls"] == 3
+    assert trace["capture"] == {"mode": "summary", "expires_at": None, "state": "none"}
+
+    other = await _auth(client, "wftraceother")
+    assert (await client.get(f"/api/v1/workflows/runs/{run['id']}/trace", headers=other)).status_code == 404
+
+    # The credit ledger is Cloud-only.
+    monkeypatch.setenv("DEPLOYMENT_MODE", "cloud")
+    charged = (await client.get(f"/api/v1/workflows/runs/{run['id']}/trace", headers=headers)).json()
+    draft = next(step for step in charged["steps"] if step["step_id"] == "draft")
+    assert [call["credits"] for call in draft["llm_calls"]] == [7, None]
+
+
+@pytest.mark.asyncio
+async def test_a_run_trace_pages_steps_and_a_steps_calls(client: AsyncClient, db_session, monkeypatch):
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.usage import ToolCallLog
+
+    headers = await _auth(client, "wftracepage")
+    wf = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Paged", "steps": _simple_steps(["a", "b"]),
+    })).json()
+    run = (await client.post(f"/api/v1/workflows/{wf['id']}/run", headers=headers, json={})).json()
+    db_session.add_all([
+        ToolCallLog(id=generate_ulid(), entity_id=run["entity_id"], tool_name=f"t{i}",
+                    workflow_run_id=run["id"], step_id="a")
+        for i in range(3)
+    ])
+    await db_session.commit()
+    await _devops_on(monkeypatch)
+    url = f"/api/v1/workflows/runs/{run['id']}/trace"
+
+    page = (await client.get(url, headers=headers, params={"limit": 1})).json()
+    assert len(page["steps"]) == 1 and page["next_cursor"]
+    calls = (await client.get(url, headers=headers, params={"step_id": "a", "calls_limit": 2})).json()
+    assert len(calls["steps"][0]["tool_calls"]) == 2 and calls["steps"][0]["tool_calls_truncated"] is True
+    more = (await client.get(url, headers=headers, params={
+        "step_id": "a", "calls_limit": 2, "cursor": calls["next_cursor"],
+    })).json()
+    assert [call["tool_name"] for call in more["steps"][0]["tool_calls"]] == ["t2"]
+    # Only the first page of the whole run counts usage live; the calls above were
+    # written after the run settled, so the other pages show the stored summary.
+    later = (await client.get(url, headers=headers, params={"cursor": page["next_cursor"]})).json()
+    counted = [reply["run"]["usage_summary"]["own"]["tool_calls"] for reply in (page, later, calls, more)]
+    assert counted == [3, 0, 0, 0]
+
+    for step, forged in (
+        ("a", {"calls": 10**30}), ("a", {"calls": 2**40}), ("a", {"steps": 1}), ("a", {"calls": 1, "x": 1}),
+        ("a", {"calls": -1}), (None, {"steps": 10**30}), (None, {"calls": 1}), (None, {}),
+    ):
+        bad = await client.get(url, headers=headers, params={
+            "cursor": _page_link(json.dumps(forged)), **({"step_id": step} if step else {}),
+        })
+        assert bad.status_code == 422, (step, forged, bad.text)
+
+
+_FORGED_MODE = {
+    "execution_mode": "test", "test_run_id": "forged", "test_attempt_id": "forged", "capture": "full",
+    "_workflow_runtime_context": {"capture": "full", "test_attempt_id": "forged", "task_id": "forged"},
+}
+
+
+@pytest.mark.asyncio
+async def test_a_test_run_stays_a_test_through_its_children_and_its_retry(client: AsyncClient, db_session):
+    # Catches: a child or a retry of a test run doing its work live, and a full record no purge ever finds.
+    from sqlalchemy import select
+
+    from packages.core.ai.workflow_runner import WorkflowRunner
+    from packages.core.models.workflow import WorkflowBinding, WorkflowRun
+    from packages.core.services import workflow_service as svc
+
+    headers = await _auth(client, "wfrunmode")
+    child = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Mode child", "steps": _simple_steps(["work"]),
+    })).json()
+    parent = (await client.post("/api/v1/workflows", headers=headers, json={"name": "Mode parent", "steps": [
+        {"id": "start", "type": "trigger", "next": ["one"]},
+        {"id": "one", "type": "subworkflow", "config": {"workflow_id": child["id"]}, "next": ["each"]},
+        {"id": "each", "type": "foreach_subworkflow", "next": ["blocked"], "config": {
+            "workflow_id": child["id"], "over": [{"id": "a"}, {"id": "b"}], "output_var": "made",
+        }},
+        {"id": "blocked", "type": "stop", "config": {"message": "Not ready"}},
+    ]})).json()
+    binding = WorkflowBinding(
+        entity_id=parent["entity_id"], workflow_id=parent["id"], trigger_type="manual", enabled=True, status="active",
+    )
+    db_session.add(binding)
+    await db_session.flush()
+    mode = {"execution_mode": "test", "test_run_id": "tr_1", "capture": "full"}
+    context = {"test_attempt_id": "ta_1"}
+    bound = await svc.start_workflow_from_binding(db_session, binding, trusted_runtime_context=context, **mode)
+    run = await svc.start_workflow(
+        db_session, parent["entity_id"], parent["id"], trusted_runtime_context=context, **mode,
+    )
+    assert context == {"test_attempt_id": "ta_1"}
+    await db_session.commit()
+    await WorkflowRunner().run(run.id)
+    await db_session.refresh(run)
+    assert run.status == "failed", run.step_results
+    run.capture_expires_at = datetime.now(timezone.utc) + timedelta(days=1)
+    await db_session.commit()
+    retry =await svc.retry_workflow_run(
+        db_session, run_id=run.id, entity_id=run.entity_id, started_by=run.started_by, from_step_id="blocked",
+    )
+    children = (await db_session.scalars(select(WorkflowRun).where(
+        WorkflowRun.trigger_data["parent_run_id"].as_string() == run.id,
+    ))).all()
+    assert len(children) == 3
+    for row in (bound, retry, *children):
+        assert (row.execution_mode, row.test_run_id) == ("test", "tr_1")
+        assert row.trigger_data["_workflow_runtime_context"] == {"test_attempt_id": "ta_1", "capture": "full"}
+        left = row.capture_expires_at - datetime.now(timezone.utc)
+        assert timedelta(days=6, hours=23) < left <= timedelta(days=7)
+
+    # Only the capture argument decides what a run records: a full context without it would never be purged.
+    plain = await svc.start_workflow(
+        db_session, parent["entity_id"], parent["id"], trigger_data=_FORGED_MODE,
+        trusted_runtime_context={"task_id": "t", "capture": "full"},
+    )
+    assert plain.trigger_data["_workflow_runtime_context"] == {"task_id": "t"}
+    assert (plain.execution_mode, plain.test_run_id, plain.capture_expires_at) == ("live", None, None)
+
+
+@pytest.mark.asyncio
+async def test_a_caller_cannot_make_a_run_a_test_or_a_full_record(client: AsyncClient, db_session, monkeypatch):
+    # Catches: a run's mode set through the request body, the trigger payload, or an input the author
+    # aimed at the run's server-owned context.
+    from packages.core.execution_scope import ExecutionScope, scope_for_run
+    from packages.core.models.workflow import WorkflowRun
+
+    await _devops_on(monkeypatch)
+    headers = await _auth(client, "wfforgemode")
+    workspace_id = await _create_workspace(client, headers, "Forged mode")
+    wf = (await client.post("/api/v1/workflows", headers=headers, json={"name": "Forged", "steps": [
+        {"id": "trigger", "type": "trigger", "name": "Start", "next": ["end"], "config": {"run_inputs": [
+            {"key": "mode", "type": "string", "label": "Mode", "required": True,
+             "target": "_workflow_runtime_context.capture"},
+        ]}},
+        {"id": "end", "type": "end", "name": "Done", "config": {}, "next": []},
+    ]})).json()
+    binding = (await client.post("/api/v1/workflows/bindings", headers=headers, json={
+        "workflow_id": wf["id"], "workspace_id": workspace_id, "trigger_type": "manual",
+        "config": {"workspace_attached": True,
+                   "chat_entrypoint": {"enabled": True, "title": "Forged", "wait_bridge": True}},
+    })).json()
+    body = {**_FORGED_MODE, "capture": "summary", "execute": False}
+
+    async def live(run_id: str) -> None:
+        row = await db_session.get(WorkflowRun, run_id)
+        await db_session.refresh(row)
+        assert scope_for_run(row) == ExecutionScope(workflow_run_id=run_id, workspace_id=row.workspace_id)
+        assert row.capture_expires_at is None
+
+    direct = await client.post(f"/api/v1/workflows/{wf['id']}/run", headers=headers, json={
+        **body, "trigger_data": {**_FORGED_MODE, "mode": "full"},
+    })
+    assert direct.status_code == 201, direct.text
+    await live(direct.json()["id"])
+
+    bound = await client.post(f"/api/v1/workflows/bindings/{binding['id']}/run", headers=headers, json={
+        **body, "trigger_data": {**_FORGED_MODE, "workspace_manual": True},
+    })
+    assert bound.status_code == 201, bound.text
+    await live(bound.json()["id"])
+
+    messages = (await client.get(f"/api/v1/workspaces/{workspace_id}/chat/messages", headers=headers)).json()
+    starter = next(
+        message for message in messages
+        if (message.get("pending_action") or {}).get("kind") == "workflow_starter_input"
+    )
+    answered = await client.post(
+        f"/api/v1/workspaces/{workspace_id}/chat/messages/{starter['id']}/resolve",
+        headers=headers, json={"choice": "run", "payload": {"inputs": {"mode": "full"}}},
+    )
+    assert answered.status_code == 200, answered.text
+    await live(bound.json()["id"])
+
+
+@pytest.mark.asyncio
+async def test_a_full_record_run_needs_a_developer_account_and_storage(client: AsyncClient, db_session, monkeypatch):
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.services import object_store
+
+    headers = await _auth(client, "wfcapture")
+    wf = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Captured", "steps": _simple_steps(["work"]),
+    })).json()
+    url = f"/api/v1/workflows/{wf['id']}/run"
+    # Only whether there is storage is asked: nothing in this run makes a call to record.
+    monkeypatch.setattr(object_store, "object_store", lambda: object())
+    await _devops_on(monkeypatch, False)
+    refused = await client.post(url, headers=headers, json={"capture": "full"})
+    assert refused.status_code == 422 and "not available" in refused.json()["detail"]
+
+    await _devops_on(monkeypatch)
+    monkeypatch.setattr(object_store, "object_store", lambda: None)
+    refused = await client.post(url, headers=headers, json={"capture": "full"})
+    assert refused.status_code == 422 and "storage" in refused.json()["detail"]
+    assert (await client.get("/api/v1/workflows/runs", headers=headers)).json() == []
+
+    monkeypatch.setattr(object_store, "object_store", lambda: object())
+    started = await client.post(url, headers=headers, json={
+        "capture": "full", "trigger_data": {"_workflow_runtime_context": {"capture": "summary"}},
+    })
+    assert started.status_code == 201, started.text
+    row = await db_session.get(WorkflowRun, started.json()["id"])
+    assert row.trigger_data["_workflow_runtime_context"] == {"capture": "full"}
+    assert row.execution_mode == "live" and row.capture_expires_at is not None
+
+
+async def _full_run(client: AsyncClient, db_session, monkeypatch, username: str):
+    """A settled full-record run with one model call and one tool call that each kept a record."""
+
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.usage import TokenUsageLog, ToolCallLog
+    from packages.core.services import object_store, run_capture
+
+    await _devops_on(monkeypatch)
+    monkeypatch.setattr(object_store, "object_store", lambda: object())
+    headers = await _auth(client, username)
+    wf = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Kept", "steps": _simple_steps(["a", "b"]),
+    })).json()
+    run = (await client.post(f"/api/v1/workflows/{wf['id']}/run", headers=headers, json={"capture": "full"})).json()
+    llm_id, tool_id, unkept_id = (generate_ulid() for _ in range(3))
+    db_session.add_all([
+        TokenUsageLog(id=llm_id, entity_id=run["entity_id"], model="m", prompt_tokens=1, completion_tokens=1,
+                      total_tokens=2, workflow_run_id=run["id"], step_id="a"),
+        ToolCallLog(id=tool_id, entity_id=run["entity_id"], tool_name="t", workflow_run_id=run["id"], step_id="a"),
+        ToolCallLog(id=unkept_id, entity_id=run["entity_id"], tool_name="u", workflow_run_id=run["id"], step_id="a"),
+    ])
+    await db_session.commit()
+    records = {(run["entity_id"], run["id"]): {
+        llm_id: {"kind": "llm", "model": "m"}, tool_id: {"kind": "tool", "args": {"q": 1}},
+    }}
+    listings = []
+
+    async def listed(entity_id, run_id):
+        listings.append(run_id)
+        return {key: record["kind"] for key, record in records.get((entity_id, run_id), {}).items()}
+
+    async def loaded(entity_id, run_id, record_id):
+        return records.get((entity_id, run_id), {}).get(record_id)
+
+    monkeypatch.setattr(run_capture, "list_run_captures", listed)
+    monkeypatch.setattr(run_capture, "load_run_capture", loaded)
+    return SimpleNamespace(
+        headers=headers, run=run, workflow_id=wf["id"], llm_id=llm_id, tool_id=tool_id, listings=listings,
+        trace=f"/api/v1/workflows/runs/{run['id']}/trace",
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_full_runs_trace_points_at_its_records_and_reads_one(client: AsyncClient, db_session, monkeypatch):
+    # Catches: a trace that lists storage per call, a record read through another run or
+    # entity, or one read without the developer flag or control of the run.
+    full = await _full_run(client, db_session, monkeypatch, "wfcaptrace")
+    trace = (await client.get(full.trace, headers=full.headers)).json()
+    step = next(step for step in trace["steps"] if step["step_id"] == "a")
+    assert [call["capture_id"] for call in step["llm_calls"]] == [full.llm_id]
+    assert [call["capture_id"] for call in step["tool_calls"]] == [full.tool_id, None]
+    assert trace["capture"]["mode"] == "full" and trace["capture"]["state"] == "available"
+    assert trace["capture"]["expires_at"] and full.listings == [full.run["id"]]
+
+    url = f"{full.trace}/captures/{full.tool_id}"
+    read = await client.get(url, headers=full.headers)
+    assert read.status_code == 200 and read.json() == {"kind": "tool", "args": {"q": 1}}
+
+    plain = (await client.post(f"/api/v1/workflows/{full.workflow_id}/run", headers=full.headers, json={})).json()
+    for missing in (
+        f"{full.trace}/captures/other", f"{full.trace}/captures/..%2F{full.tool_id}",
+        f"/api/v1/workflows/runs/{plain['id']}/trace/captures/{full.tool_id}",
+    ):
+        assert (await client.get(missing, headers=full.headers)).status_code == 404, missing
+
+    other = await _auth(client, "wfcaptraceother")
+    hidden = await client.get(url, headers=other)
+    assert hidden.status_code == 404 and hidden.json()["detail"] == "Run not found"
+    with monkeypatch.context() as patch:
+        await _devops_on(patch, False)
+        hidden = await client.get(url, headers=full.headers)
+        assert hidden.status_code == 404 and hidden.json()["detail"] == "Run not found"
+    with monkeypatch.context() as patch:
+        async def no_control(_db, _run, _user):
+            return False
+
+        patch.setattr("apps.api.routers.workflows._run_can_control", no_control)
+        assert (await client.get(url, headers=full.headers)).status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_a_record_that_cannot_be_read_says_why_in_plain_words(
+    client: AsyncClient, db_session, monkeypatch, caplog,
+):
+    # Catches: an outage told as "gone" (the developer stops looking), or a damaged record as an outage (they retry).
+    from packages.core.credentials import CredentialError
+    from packages.core.services import object_store, run_capture
+
+    full = await _full_run(client, db_session, monkeypatch, "wfcapfail")
+    url = f"{full.trace}/captures/{full.tool_id}"
+
+    def failing(error):
+        async def fail(*_args):
+            raise error
+
+        return fail
+
+    for error, status in (
+        (ValueError("plain-secret"), 410), (CredentialError("plain-secret"), 503),
+        (ConnectionError("plain-secret"), 503),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(run_capture, "load_run_capture", failing(error))
+            reply = await client.get(url, headers=full.headers)
+        assert reply.status_code == status, error
+        assert "plain-secret" not in reply.text and type(error).__name__ not in reply.text
+    assert "plain-secret" not in caplog.text
+
+    with monkeypatch.context() as patch:
+        patch.setattr(run_capture, "list_run_captures", failing(ConnectionError("down")))
+        trace = await client.get(full.trace, headers=full.headers)
+    assert trace.status_code == 200 and trace.json()["capture"]["state"] == "unavailable"
+    with monkeypatch.context() as patch:
+        # Storage taken out of the settings: the records are still there, so they are not "gone".
+        async def nothing(*_args):
+            return None
+
+        patch.setattr(object_store, "object_store", lambda: None)
+        patch.setattr(run_capture, "load_run_capture", nothing)
+        assert (await client.get(full.trace, headers=full.headers)).json()["capture"]["state"] == "unavailable"
+        assert (await client.get(url, headers=full.headers)).status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_a_purged_runs_trace_says_its_records_expired_and_a_retry_never_had_any(
+    client: AsyncClient, db_session, monkeypatch,
+):
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.services import run_capture
+    from packages.core.services import workflow_service as svc
+    from packages.core.tasks.ai_tasks import _purge_expired_captures
+
+    full = await _full_run(client, db_session, monkeypatch, "wfcapgone")
+    row = await db_session.get(WorkflowRun, full.run["id"])
+    row.capture_expires_at = datetime.now(timezone.utc) - timedelta(minutes=1)
+    row.status = "failed"
+    await db_session.commit()
+
+    async def deleted(_entity_id, _run_id):
+        return None
+
+    monkeypatch.setattr(run_capture, "purge_run_captures", deleted)
+    assert await _purge_expired_captures() == 1
+
+    trace = (await client.get(full.trace, headers=full.headers)).json()
+    assert trace["capture"] == {"mode": "full", "expires_at": None, "state": "expired"}
+    assert full.listings == [] and full.tool_id in json.dumps(trace)
+    gone = await client.get(f"{full.trace}/captures/{full.tool_id}", headers=full.headers)
+    assert gone.status_code == 404 and "7 days" in gone.json()["detail"]
+
+    await db_session.refresh(row)
+    retry = await svc.retry_workflow_run(
+        db_session, run_id=row.id, entity_id=row.entity_id, started_by=row.started_by, from_step_id="a",
+    )
+    await db_session.commit()
+    trace = (await client.get(f"/api/v1/workflows/runs/{retry.id}/trace", headers=full.headers)).json()
+    assert trace["capture"] == {"mode": "summary", "expires_at": None, "state": "none"}

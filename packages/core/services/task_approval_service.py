@@ -1,6 +1,7 @@
 """Shared state transition for approval-type Tasks."""
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Optional
@@ -18,6 +19,8 @@ from packages.core.constants.task_actors import TaskActor
 from packages.core.models.task import Task, TaskLog
 from packages.core.services.task_service import add_task_log, update_task
 from packages.core.services.task_state_machine import TERMINAL_STATUSES
+
+logger = logging.getLogger(__name__)
 
 
 class TaskApprovalDecisionError(ValueError):
@@ -61,6 +64,11 @@ async def apply_task_approval_decision(
         raise TaskApprovalDecisionError(400, "Task is not an approval task")
     if task.status in TERMINAL_STATUSES:
         raise TaskApprovalDecisionError(409, "Approval task is already closed")
+    from packages.core.services.document_review import document_ids_in, record_document_review
+    from packages.core.services.task_chat_hitl import task_review_material
+
+    # Read before update_task replaces actual_output with the decision summary.
+    reviewed = document_ids_in(task_review_material(task))
 
     normalized = (choice or "").strip().lower()
     allowed = {member.value for member in TaskApprovalChoice}
@@ -106,6 +114,20 @@ async def apply_task_approval_decision(
     )
     if updated is None:  # defensive: the caller loaded this row already
         raise TaskApprovalDecisionError(404, "Task not found")
+    if reviewed:
+        try:
+            # A verdict that cannot be recorded rolls back to here and never fails the decision.
+            async with db.begin_nested():
+                await record_document_review(
+                    db, entity_id=task.entity_id, document_ids=reviewed,
+                    status="accepted" if approved else "rejected",
+                    reason=clean_note or ("" if approved else "Changes requested in review"),
+                    actor_id=user_id, source_kind="approval", source_id=task.id,
+                    # The card authorizes the decision; its files come from agent-written material.
+                    check_access="filter", skip_missing=True,
+                )
+        except Exception:
+            logger.warning("Approval task %s verdict not recorded", task.id, exc_info=True)
     log = await add_task_log(
         db,
         task.id,

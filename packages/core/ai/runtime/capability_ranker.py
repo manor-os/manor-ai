@@ -19,7 +19,6 @@ from packages.core.ai.runtime.capability_matcher import MAX_MATCHES, CapabilityS
 from packages.core.ai.runtime.capability_search_metadata import capability_search_terms
 from packages.core.ai.runtime.capability_search import _SEARCH_STOPWORDS
 
-_IDENTIFIER_BREAK = re.compile(r"(?<=[a-z])(?=[A-Z])|[^A-Za-z0-9]+")
 _ENGLISH_WORD = re.compile(r"[A-Za-z]{2,}")
 _NAME_WEIGHT = 3
 # A query that names a capability ("Chrome", "an X post", "gmail") should reach
@@ -112,11 +111,26 @@ def _kept(part: str, *, identifier: bool) -> bool:
     return part.casefold() not in _ONE_LETTER_WORDS and (identifier or part.isupper())
 
 
+_WORD_BREAK = re.compile(r"[^A-Za-z0-9]+")
+_CAMEL_BREAK = re.compile(r"(?<=[a-z])(?=[A-Z])")
+
+
+def _word_parts(word: str) -> tuple[str, ...]:
+    """A camel-case identifier ("createTask") is its words. A capitalised
+    brand ("LinkedIn", "WeChat", "YouTube") also counts whole: the provider is
+    registered as "linkedin", and "linked" alone never reaches it."""
+    parts = _CAMEL_BREAK.split(word)
+    if len(parts) == 1:
+        return (word,)
+    return (word, *parts) if word[0].isupper() else tuple(parts)
+
+
 @lru_cache(maxsize=16_384)
 def _ranking_terms(text: str, identifier: bool = False) -> tuple[str, ...]:
     return tuple(
         _stem(part.casefold())
-        for part in _IDENTIFIER_BREAK.split(text)
+        for word in _WORD_BREAK.split(text)
+        for part in _word_parts(word)
         if part and _kept(part, identifier=identifier) and part.casefold() not in _FUNCTION_WORDS
     )
 
@@ -201,7 +215,18 @@ def rank_runtime_capabilities(
         scored.sort(key=lambda entry: (-entry[0], entry[1]))
         return [(key, hits) for _score, key, hits in scored]
 
-    rankings = [[(key, hits, text) for key, hits in ranked(terms, required)] for text, terms, required in parsed]
+    rankings = []
+    relaxed: dict[str, list[str]] = {}
+    for text, terms, required in parsed:
+        ranking = ranked(terms, required)
+        if not ranking and required:
+            # No capability is named by the required words (often an
+            # identifier the model guessed). An empty answer ends the search;
+            # rank without them and say so, so the model can judge the rest.
+            ranking = ranked(terms, frozenset())
+            if ranking:
+                relaxed[text] = list(dict.fromkeys(_REQUIRED_WORD.findall(text)))
+        rankings.append([(key, hits, text) for key, hits in ranking])
     order: dict[str, tuple[list[str], str]] = {}
     for position in range(max(map(len, rankings), default=0)):
         for ranking in rankings:
@@ -212,10 +237,13 @@ def rank_runtime_capabilities(
         {"id": key, "assessment": {
             "source": "lexical_rank", "fit": "unassessed", "rank": rank,
             "reason": (
-                f"Matches {', '.join(hits)} in its name or description; read the "
+                (f"No capability is named by required word(s) {', '.join(relaxed[text])}; "
+                 "ranked without them. " if text in relaxed else "")
+                + f"Matches {', '.join(hits)} in its name or description; read the "
                 "description and schema to decide whether it does the job."
             ),
             **({"query": text} if len(searches) > 1 else {}),
+            **({"relaxed_required": relaxed[text]} if text in relaxed else {}),
         }}
         for rank, (key, (hits, text)) in enumerate(list(order.items())[:limit])
     )

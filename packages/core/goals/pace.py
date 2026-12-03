@@ -9,13 +9,22 @@ Returns one of:
   'behind'     — 0.60 - 0.90
   'at_risk'    — < 0.60
   'achieved'   — current_value has reached the target in the baseline→target direction
-  'unknown'    — missing inputs (no baseline / no deadline)
+  'unknown'    — missing inputs (no baseline / no deadline or period)
+
+A recurring Goal (``period`` set) is judged per calendar period: its value is
+the current period's amount. Early in a period the finished previous period
+speaks for it; from half way through, the current period's own pace does.
 """
 from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Optional
+
+from packages.core.goals.period import elapsed_fraction
+
+# Before this share of a period has passed, its own count says too little.
+PERIOD_JUDGE_FROM = 0.5
 
 
 def compute_pace(
@@ -26,10 +35,27 @@ def compute_pace(
     created_at: datetime,
     deadline: Optional[date],
     today: Optional[date] = None,
+    period: Optional[str] = None,
+    measured_at: Optional[datetime] = None,
+    previous_period_value: Optional[Decimal] = None,
+    rolling: bool = False,
 ) -> str:
     """Classify a Goal's pace given its progress and timeline."""
     if current_value is None or target_value is None:
         return "unknown"
+    if period is not None:
+        return _compute_period_pace(
+            current=Decimal(current_value),
+            previous=(
+                Decimal(previous_period_value)
+                if previous_period_value is not None else None
+            ),
+            baseline=Decimal(baseline_value) if baseline_value is not None else None,
+            target=Decimal(target_value),
+            elapsed=1.0 if rolling else elapsed_fraction(
+                period, measured_at or datetime.now().astimezone(),
+            ),
+        )
 
     current = Decimal(current_value)
     target = Decimal(target_value)
@@ -78,7 +104,10 @@ def compute_pace(
             return "at_risk"
         return "unknown"
 
-    ratio = progress_frac / elapsed_frac
+    return _classify(progress_frac / elapsed_frac)
+
+
+def _classify(ratio: float) -> str:
     if ratio >= 1.10:
         return "ahead"
     if ratio >= 0.90:
@@ -86,3 +115,34 @@ def compute_pace(
     if ratio >= 0.60:
         return "behind"
     return "at_risk"
+
+
+def _compute_period_pace(
+    *,
+    current: Decimal,
+    previous: Optional[Decimal],
+    baseline: Optional[Decimal],
+    target: Decimal,
+    elapsed: float,
+) -> str:
+    """Pace of a Goal whose target restarts each period.
+
+    Values are per-period amounts, so progress is measured from zero. A
+    baseline above the target marks a cap ("at most 3 incidents a week").
+    """
+    if baseline is not None and target < baseline:
+        if current > target:
+            return "at_risk"
+        if elapsed < PERIOD_JUDGE_FROM and previous is not None and previous > target:
+            return _classify(float(target / previous)) if previous > 0 else "on_track"
+        return "on_track"
+
+    if target <= 0:
+        return "unknown"
+    if current >= target:
+        return "achieved"
+    if elapsed >= PERIOD_JUDGE_FROM:
+        return _classify(float(current / target) / elapsed)
+    if previous is not None:
+        return _classify(float(previous / target))
+    return "unknown"

@@ -1,4 +1,5 @@
 import ChatMarkdown from "./ChatMarkdown";
+import { localizeReplyNotices } from "../lib/replyNotices";
 import CollapsibleSentMessage from "./chat/CollapsibleSentMessage";
 import { useEffect, useMemo, useState } from "react";
 import type { CSSProperties } from "react";
@@ -12,6 +13,8 @@ import type {
   SubAgentEvent,
   ToolCall,
 } from "../lib/chatStream";
+import type { RuntimeExternalAgentFeed } from "../lib/chatStream";
+import ExternalAgentFeed from "./chat/ExternalAgentFeed";
 import {
   formatByokProviderErrorMessage,
   formatFilePermissionErrorMessage,
@@ -400,6 +403,9 @@ function processVerb(step: AssistantProcessStep) {
   }
   if (name === "search_tasks") {
     return t("component.assistant_process.tool.workspace.search", { target: genericTarget || "workspace" });
+  }
+  if (name === "workspace_data_read" || name === "workspace_data_write") {
+    return t(name === "workspace_data_read" ? "component.assistant_process.tool.workspace.data_read" : "component.assistant_process.tool.workspace.data_write");
   }
   if (name.startsWith("workspace_")) {
     if (name === "workspace_search" || name === "workspace_list_knowledge" || name === "rag") {
@@ -853,7 +859,7 @@ function sanitizeAssistantBlocks(blocks?: AssistantBlock[] | null): AssistantBlo
     if (block.type === "text") {
       return [{
         ...block,
-        text: stripInternalProtocolText(block.text),
+        text: localizeReplyNotices(stripInternalProtocolText(block.text)),
       }];
     }
     if (block.type === "visualization") {
@@ -968,6 +974,8 @@ function AssistantProcessBlock({
   subAgentRuns = [],
   streaming = false,
   queueStatus,
+  queueActivity,
+  queueFeed,
   enableFileCards,
 }: {
   block: Extract<AssistantBlock, { type: "process" }>;
@@ -980,6 +988,10 @@ function AssistantProcessBlock({
   subAgentRuns?: SubAgentEvent[];
   streaming?: boolean;
   queueStatus?: string;
+  /** With `queueStatus`: someone is working on the turn right now; these are its latest steps. */
+  queueActivity?: string[];
+  /** With `queueStatus`: the whole turn so far, when the server sends it. Shown instead of `queueActivity`. */
+  queueFeed?: RuntimeExternalAgentFeed;
   enableFileCards?: boolean;
 }) {
   const steps = block.steps || [];
@@ -1143,7 +1155,7 @@ function AssistantProcessBlock({
 
   const headerContent = (
     <>
-      {(queueStatus || isLiveTurn) && <span aria-hidden="true"><AgentActivityOrb activity={activity} label={title} iconOnly paused={Boolean(queueStatus)} /></span>}
+      {(queueStatus || isLiveTurn) && <span aria-hidden="true"><AgentActivityOrb activity={activity} label={title} iconOnly paused={Boolean(queueStatus) && !queueActivity} /></span>}
       <span className="assistant-process-flow-title" aria-live={queueStatus ? undefined : "polite"}>{title}</span>
       {duration && <span className="assistant-process-flow-duration">{duration}</span>}
       {timeline.length > 0 && (
@@ -1164,6 +1176,14 @@ function AssistantProcessBlock({
       >
         {headerContent}
       </button> : <div className="assistant-process-flow-header" role="status">{headerContent}</div>}
+      {queueStatus && queueFeed && queueFeed.entries.length > 0 && <ExternalAgentFeed feed={queueFeed} />}
+      {queueStatus && !(queueFeed && queueFeed.entries.length > 0) && queueActivity && queueActivity.length > 0 && (
+        <ul className="assistant-process-flow-activity" aria-live="polite">
+          {queueActivity.map((line, index) => (
+            <li key={`${index}:${line}`} className={index === queueActivity.length - 1 ? "is-latest" : undefined}>{line}</li>
+          ))}
+        </ul>
+      )}
       {expanded && timeline.length > 0 && (
         <div className="assistant-process-flow-body">
           {timelineGroups.map((group) => {
@@ -1220,6 +1240,8 @@ export default function AssistantMessageBlocks({
   pendingActionKind = null,
   hitlRequests,
   queueStatus,
+  queueActivity,
+  queueFeed,
   enableFileCards,
   part = "all",
 }: {
@@ -1243,6 +1265,8 @@ export default function AssistantMessageBlocks({
   hitlRequests?: AssistantProcessHITLRequest[] | null;
   /** Current resource/worker wait, projected inside the shared process card. */
   queueStatus?: string;
+  queueActivity?: string[];
+  queueFeed?: RuntimeExternalAgentFeed;
   /** Group files are delivered through room-scoped attachment controls. */
   enableFileCards?: boolean;
   /** Workspace chat keeps user-facing progress and tool labels, hiding raw
@@ -1258,7 +1282,7 @@ export default function AssistantMessageBlocks({
 }) {
   const hasLiveProcess = streaming && !isUser && !pendingActionKind;
   const activeQueueStatus = hasLiveProcess ? queueStatus : undefined;
-  const content = isUser ? rawContent : stripInternalProtocolText(rawContent);
+  const content = isUser ? rawContent : localizeReplyNotices(stripInternalProtocolText(rawContent));
   const blocks = useMemo(() => {
     const sanitized = isUser
       ? sanitizeAssistantBlocks(rawBlocks)
@@ -1338,6 +1362,8 @@ export default function AssistantMessageBlocks({
         subAgentRuns={subAgentRuns}
         streaming={streaming}
         queueStatus={!hasFinalOutput && index === lastProcessIndex ? activeQueueStatus : undefined}
+        queueActivity={!hasFinalOutput && index === lastProcessIndex && activeQueueStatus ? queueActivity : undefined}
+        queueFeed={!hasFinalOutput && index === lastProcessIndex && activeQueueStatus ? queueFeed : undefined}
         enableFileCards={enableFileCards}
       />
     );

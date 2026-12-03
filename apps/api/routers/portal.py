@@ -1,9 +1,12 @@
 """Client portal endpoints — external-facing self-service API.
 
-Clients authenticate via X-Portal-Token header (NOT JWT).
-Admin endpoints use standard JWT auth.
+Clients authenticate via X-Portal-Token header (NOT JWT). Tokens are stored
+only as SHA-256 digests and expire (``PORTAL_TOKEN_TTL_DAYS``, default 30);
+see ``portal_service``. Admin endpoints use standard JWT auth.
 """
 from __future__ import annotations
+
+from datetime import datetime
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
@@ -16,12 +19,14 @@ from packages.core.services.portal_service import (
     authenticate_portal,
     generate_portal_token,
     revoke_portal_token,
+    rotate_portal_token,
     submit_ticket,
     list_client_tickets,
     get_client_ticket,
     add_ticket_comment,
 )
-from apps.api.deps import get_current_user
+from apps.api.deps import require_permission
+from packages.core.permissions import Permission
 
 router = APIRouter(prefix="/api/v1/portal", tags=["portal"])
 
@@ -66,8 +71,10 @@ class ClientProfileResponse(BaseModel):
 
 
 class PortalTokenResponse(BaseModel):
+    # Shown once: only its SHA-256 digest is stored.
     token: str
     client_id: str
+    expires_at: datetime
 
 
 # ── Portal auth dependency ──
@@ -76,10 +83,10 @@ async def _get_portal_client(
     x_portal_token: str = Header(...),
     db: AsyncSession = Depends(get_db),
 ) -> Client:
-    """Portal auth dependency — validates portal token."""
+    """Portal auth dependency — validates portal token (unknown or expired → 401)."""
     client = await authenticate_portal(db, x_portal_token)
     if not client:
-        raise HTTPException(401, "Invalid portal token")
+        raise HTTPException(401, "Invalid or expired portal token")
     return client
 
 
@@ -170,26 +177,43 @@ async def portal_profile(
     )
 
 
+@router.post("/token/rotate", response_model=PortalTokenResponse)
+async def portal_rotate_token(
+    portal_client: Client = Depends(_get_portal_client),
+    db: AsyncSession = Depends(get_db),
+):
+    """Exchange the current portal token for a fresh one; the old one stops working."""
+    token, expires_at = await rotate_portal_token(db, portal_client)
+    return PortalTokenResponse(token=token, client_id=portal_client.id, expires_at=expires_at)
+
+
 # ── Admin endpoints (JWT auth) ──
+#
+# A portal token is a credential an outside party signs in with, so issuing
+# or revoking one takes the same admin permission as issuing staff login
+# links (``admin.settings``: admin and owner roles). Clients of another
+# entity stay 404.
+
+_require_portal_admin = require_permission(Permission.ADMIN_SETTINGS)
 
 @router.post("/tokens/{client_id}", response_model=PortalTokenResponse)
 async def admin_generate_portal_token(
     client_id: str,
-    user: User = Depends(get_current_user),
+    user: User = Depends(_require_portal_admin),
     db: AsyncSession = Depends(get_db),
 ):
-    """Admin generates a portal token for a client."""
+    """Admin generates (or rotates) a client's portal token; any previous token stops working."""
     try:
-        token = await generate_portal_token(db, client_id, user.entity_id)
+        token, expires_at = await generate_portal_token(db, client_id, user.entity_id)
     except ValueError:
         raise HTTPException(404, "Client not found")
-    return PortalTokenResponse(token=token, client_id=client_id)
+    return PortalTokenResponse(token=token, client_id=client_id, expires_at=expires_at)
 
 
 @router.delete("/tokens/{client_id}", status_code=204)
 async def admin_revoke_portal_token(
     client_id: str,
-    user: User = Depends(get_current_user),
+    user: User = Depends(_require_portal_admin),
     db: AsyncSession = Depends(get_db),
 ):
     """Admin revokes a client's portal token."""

@@ -46,6 +46,7 @@ import WorkflowErrorText from "../workflows/WorkflowErrorText";
 import { workflowRunInputPageSchema, workflowRunInputPages, type WorkflowRunInputPage } from "../workflows/workflowRunInputPages";
 import {
   formatWorkflowDuration,
+  formatWorkflowError,
   workflowRunDurationMs,
   workflowRunBackgroundWait,
   workflowRunTechnicalDetails,
@@ -70,6 +71,8 @@ import {
 
 type Run = {
   id: string;
+  /** Set aside so a change asked at its review is made on the current Workflow: the run making it. */
+  superseded_by_run_id?: string | null;
   workflow_id?: string;
   workspace_id?: string | null;
   binding_id?: string | null;
@@ -81,6 +84,9 @@ type Run = {
   attempt_number?: number;
   status: string;
   business_outcome?: string;
+  /** What the run made, by name (in the viewer's language when the result has it): its row's heading. */
+  result_title?: string | null;
+  result_summary?: string | null;
   capabilities?: { can_control?: boolean };
   intervention?: WorkflowRunAction | null;
   error?: string | null;
@@ -113,6 +119,11 @@ function fieldSchema(input: WorkspaceAppActionInput): WorkflowInputSchema {
     default: base.default ?? input.default,
     "x-ui": { ...(base["x-ui"] || {}), ...(input.hidden ? { hidden: true } : {}) },
   };
+}
+
+/** A past run's status as its list shows it: paused only for background work (a render, child Flows) is still running. */
+function historyStatus(run: Run): string {
+  return workflowRunBackgroundWait(run) ? "running" : run.status;
 }
 
 function runFiles(run?: Run): Array<{ id: string; name: string; path: string; fileType: string; mimeType: string; isFinal?: boolean; group?: string; role?: string }> {
@@ -409,6 +420,12 @@ function resultBody(record: Record<string, unknown> | null): string {
   return typeof text === "string" ? text.trim() : "";
 }
 
+/** What a run made, by name, so its row tells it from the others; empty until it has a result. */
+function runHeadline(run: Pick<Run, "result_title" | "result_summary">): string {
+  const text = (run.result_title || run.result_summary || "").trim();
+  return text.length > 80 ? `${text.slice(0, 79)}…` : text;
+}
+
 /** Where a run came from; empty for the usual case, a person starting it from this App. */
 function runSourceLabel(source?: string | null, bindingId?: string | null): string {
   if (source === "manual" && !bindingId) return t("component.workspace_app_view.source_direct_workflow");
@@ -470,6 +487,17 @@ export default function WorkspaceAppActionFlow({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [runId, setRunId] = useState<string | null>(() => restoredApp?.workspaceId === workspaceId
     && restoredApp?.actionKey === action.key ? restoredApp.runId || null : null);
+  // A run opened from elsewhere while this entry is open (a chat row's Request
+  // changes) replaces the one shown. Other navigations carry the same opened
+  // record along and leave the run the person moved to.
+  const appliedOpen = useRef(restoredApp);
+  useEffect(() => {
+    if (!restoredApp || restoredApp === appliedOpen.current) return;
+    appliedOpen.current = restoredApp;
+    if (restoredApp.workspaceId === workspaceId && restoredApp.actionKey === action.key && restoredApp.runId) {
+      setRunId(restoredApp.runId);
+    }
+  }, [restoredApp, workspaceId, action.key]);
   const [showAllFiles, setShowAllFiles] = useState(false);
   const [fileBusy, setFileBusy] = useState(false);
   const resultPanelRef = useRef<HTMLDivElement | null>(null);
@@ -546,6 +574,12 @@ export default function WorkspaceAppActionFlow({
     refetchOnWindowFocus: "always",
   });
   storedRun.useSave(run.data, run.dataUpdatedAt);
+  // A change asked at the review of a run on an older Workflow is made by its next version: show that one.
+  const successorId = run.data?.id === runId ? run.data?.superseded_by_run_id : null;
+  const refetchRecent = recent.refetch;
+  useEffect(() => {
+    if (successorId) { setRunId(successorId); void refetchRecent(); }
+  }, [successorId, refetchRecent]);
   const runUnavailable = run.isError && !run.data;
   const terminal = ["completed", "failed", "cancelled"].includes(run.data?.status || "");
   const runMismatch = Boolean(run.data && !isActionRun(run.data));
@@ -762,6 +796,46 @@ export default function WorkspaceAppActionFlow({
   const setupDetails = setupQuestionParts?.[2] || "";
   const setupHref = `/workspaces/${encodeURIComponent(workspaceId)}?tab=${needsMaterials ? "documents" : "settings"}${needsMaterials ? "" : "&setup=1"}`;
   const setupFailure = start.error instanceof Error && start.error.message.includes("Workspace setup is incomplete");
+  // A run that finished asking the person for something leads with what it
+  // asks and how to answer, above whatever it made so far.
+  const waitingOnPerson = !runMismatch && visibleRun?.status === "completed"
+    && /needs_input|revision_required/.test(visibleRun.business_outcome || "");
+  const intervention = run.data?.intervention;
+  const truncated = t("component.workflow_run.error_truncated");
+  // A step may report several problems as a list: one line each.
+  const attentionText = (value: unknown) => Array.isArray(value)
+    ? value.map((item) => formatWorkflowError(item, truncated)).filter(Boolean).join("\n")
+    : formatWorkflowError(value, truncated);
+  const attentionProblem = waitingOnPerson ? attentionText(intervention?.observed_problem) || resultSummary : "";
+  const attentionChange = waitingOnPerson ? attentionText(intervention?.required_change) : "";
+  const madeSoFar = Boolean(production) || files.length > 0;
+  const summaryOnTop = Boolean(production && settledRun && resultSummary);
+  const retryOffered = Boolean(runId && !runMismatch && run.data?.capabilities?.can_control
+    && (run.data.status === "failed" || (run.data.status === "cancelled" && (
+      (intervention?.kind === "workflow_retry" && intervention.options?.includes("retry"))
+      || (intervention?.kind === "workflow_effect_review" && intervention.options?.some((option) => option === "review" || option === "review_applied"))
+    )) || (
+      // A finished run that is waiting on the person (e.g. missing
+      // material) continues from its own form, not a fresh run.
+      run.data.status === "completed"
+      && (run.data.business_outcome === "needs_input" || run.data.business_outcome === "revision_required")
+      && intervention?.kind === "workflow_retry" && intervention.options?.includes("retry")
+    )));
+  const retryControl = retryOffered && runId && run.data ? <WorkflowRunRetryControl
+    reviewRequired={intervention?.kind === "workflow_effect_review" && intervention.options?.some((option) => option === "review" || option === "review_applied")}
+    key={runId}
+    runId={runId}
+    workspaceId={workspaceId}
+    bindingId={action.binding_id}
+    workflowId={action.workflow_id}
+    businessOutcome={run.data.business_outcome}
+    connectionProvider={intervention?.kind === "workflow_retry" ? intervention.connection_provider || "" : ""}
+    connectionLabel={intervention?.kind === "workflow_retry" ? intervention.connection_label || "" : ""}
+    disabled={!canStart || runUnavailable}
+    size={waitingOnPerson ? "md" : "sm"}
+    title={run.data.business_outcome === "needs_input" ? t("component.workflow_run.input_guidance") : t("component.workspace_app_view.retry_help")}
+    onRetried={(retried) => { setRunId(retried.id); void recent.refetch(); }}
+  /> : null;
   return <div className="workspace-app-flow">
     <button type="button" className="workspace-app-flow__back" onClick={onBack}><IconArrowLeft size={16} />{t("component.workspace_app_view.all_actions")}</button>
     <header className="workspace-app-flow__header">
@@ -843,12 +917,12 @@ export default function WorkspaceAppActionFlow({
           <Button variant="primary" onClick={() => start.mutate()} disabled={!canStart || !action.binding_id || start.isPending} loading={start.isPending}>{t("component.workspace_app_view.run")}</Button>
         </div>
       </div>}
-    </> : <div ref={resultPanelRef} className={`workspace-app-flow__panel${shownStatus === "paused" ? " workspace-app-flow__panel--attention" : ""}`} role="status">
+    </> : <div ref={resultPanelRef} className={`workspace-app-flow__panel${shownStatus === "paused" || waitingOnPerson ? " workspace-app-flow__panel--attention" : ""}`} role="status">
       {/* A finished result needs no "Result" or "Completed" over it; a state still going on or waiting does. */}
       {!settledRun && <span className="workspace-app-flow__kicker">{t("component.workspace_app_view.step_result")}</span>}
       {!settledRun && <h3 className={isRunning ? "workspace-app-flow__running-heading" : undefined}>
         {isRunning && <span className="workspace-app-flow__running-indicator" aria-hidden="true" />}
-        {shownStatus === "paused" && <span className="workspace-app-flow__attention-dot" aria-hidden="true" />}
+        {(shownStatus === "paused" || waitingOnPerson) && <span className="workspace-app-flow__attention-dot" aria-hidden="true" />}
         {runMismatch ? t("component.workspace_app_view.run_mismatch") : runUnavailable ? t("component.workspace_app_view.status_unavailable") : run.isPending ? t("component.workspace_app_view.loading_run") : backgroundWait ? t("component.workspace_app_view.queued")
           // A run that makes something says so while it works.
           : production && shownStatus === "running" ? t("component.workspace_app_view.generating")
@@ -856,7 +930,11 @@ export default function WorkspaceAppActionFlow({
       </h3>}
       {!runMismatch && visibleRun && <p>{[runSourceLabel(visibleRun.trigger_source, visibleRun.binding_id), runTime(visibleRun.started_at || visibleRun.created_at)].filter(Boolean).join(" · ")}</p>}
       {/* What waits for the person says so; otherwise the step the run is on. */}
-      {(waitingDecision?.summary || visibleRun?.current_step_name) && !terminal && <p>{waitingDecision?.summary || visibleRun?.current_step_name}</p>}
+      {/* What waits for the person; else the step at work, unless the production's stages already name it. */}
+      {(waitingDecision?.summary || (!production && visibleRun?.current_step_name)) && !terminal
+        && <p>{waitingDecision?.summary || visibleRun?.current_step_name}</p>}
+      {/* A finished production says what it made above it, not under its shots. */}
+      {summaryOnTop && <p className="workspace-app-flow__result-title">{resultSummary}</p>}
       {isRunning && !production && <div
         className={`workspace-app-flow__run-progress${hasRunProgress ? " is-determinate" : ""}`}
         role="progressbar"
@@ -869,6 +947,14 @@ export default function WorkspaceAppActionFlow({
         {hasRunProgress && <span className="workspace-app-flow__run-progress-count" aria-hidden="true">{Math.floor(shownPercent)}%</span>}
       </div>}
       {!isRunning && !production && visibleRun?.status !== "completed" && hasRunProgress && <p>{Math.floor(shownPercent)}%</p>}
+      {waitingOnPerson && (attentionProblem || retryControl) && <section className="workspace-app-flow__attention" aria-label={t("component.workspace_app_view.attention_label")}>
+        {attentionProblem && <p className="workspace-app-flow__attention-problem">{attentionProblem}</p>}
+        {attentionChange && attentionChange !== attentionProblem && <p className="workspace-app-flow__attention-change">
+          <strong>{t("component.workspace_app_view.attention_next")}</strong> {attentionChange}
+        </p>}
+        {madeSoFar && <p>{t("component.workspace_app_view.attention_kept")}</p>}
+        {retryControl && <div className="workspace-app-flow__buttons workspace-app-flow__result-actions">{retryControl}</div>}
+      </section>}
       {visibleRun?.error && <WorkflowErrorText className="workspace-app-flow__error" text={visibleRun.error} />}
       {technicalDetails && <details className="workspace-app-flow__raw">
         <summary>{t("component.workflow_run.technical_details")}</summary>
@@ -879,7 +965,7 @@ export default function WorkspaceAppActionFlow({
       {runId && !runMismatch && (production
         ? <RunProduction runId={runId} config={production} steps={workflowSteps} currentStepId={visibleRun?.current_step_id || null}
           status={backgroundWait ? "queued" : shownStatus || "pending"} startedAt={visibleRun?.started_at || visibleRun?.created_at} finalResult={finalResult}
-          canRevise={run.data?.capabilities?.can_control === true}
+          canRevise={run.data?.capabilities?.can_control === true} waitingOnPerson={waitingOnPerson}
           onOpenRun={(id) => { setRunId(id); void recent.refetch(); }} />
         : <RunMediaClips runId={runId} running={!terminal} />)}
       {browsedFiles.length > 0 && <DeliveryFileBrowser files={browsedFiles} />}
@@ -889,7 +975,7 @@ export default function WorkspaceAppActionFlow({
       </div>)}
       {hasPrimaryFiles && partitionGeneratedResultFiles(cardFiles).primary.length > 0 && <GeneratedResultFiles files={cardFiles} />}
       {result && <section>
-        {resultSummary && <p className="workspace-app-flow__summary">{resultSummary}</p>}
+        {resultSummary && resultSummary !== attentionProblem && !summaryOnTop && <p className="workspace-app-flow__summary">{resultSummary}</p>}
         {resultTitle && <p className="workspace-app-flow__result-title">{resultTitle}</p>}
         {body && <article className="workspace-app-flow__article">
           {bodyTitle && <h2 className="workspace-app-flow__article-title">{bodyTitle}</h2>}
@@ -950,30 +1036,8 @@ export default function WorkspaceAppActionFlow({
       {terminal && !detail.isPending && !detail.isError && !result && files.length === 0 && (visibleRun?.artifact_count || 0) === 0 && !visibleRun?.error && <p>{t("component.workspace_app_view.no_output")}</p>}
       {terminal && !detail.isPending && !detail.isError && (visibleRun?.artifact_count || 0) > 0 && files.length === 0 && <p>{t("component.workspace_app_view.no_viewable_files")}</p>}
       <div className="workspace-app-flow__buttons workspace-app-flow__result-actions">
-          {runId && !runMismatch && run.data?.capabilities?.can_control
-            && (run.data.status === "failed" || (run.data.status === "cancelled" && (
-              (run.data.intervention?.kind === "workflow_retry" && run.data.intervention.options?.includes("retry"))
-              || (run.data.intervention?.kind === "workflow_effect_review" && run.data.intervention.options?.some((option) => option === "review" || option === "review_applied"))
-            )) || (
-              // A finished run that is waiting on the person (e.g. missing
-              // material) continues from its own form, not a fresh run.
-              run.data.status === "completed"
-              && (run.data.business_outcome === "needs_input" || run.data.business_outcome === "revision_required")
-              && run.data.intervention?.kind === "workflow_retry" && run.data.intervention.options?.includes("retry")
-            )) &&
-            <WorkflowRunRetryControl
-              reviewRequired={run.data?.intervention?.kind === "workflow_effect_review" && run.data.intervention.options?.some((option) => option === "review" || option === "review_applied")}
-              key={runId}
-              runId={runId}
-              workspaceId={workspaceId}
-              bindingId={action.binding_id}
-              workflowId={action.workflow_id}
-              businessOutcome={run.data.business_outcome}
-              disabled={!canStart || runUnavailable}
-              size="sm"
-              title={run.data.business_outcome === "needs_input" ? t("component.workflow_run.input_guidance") : t("component.workspace_app_view.retry_help")}
-              onRetried={(retried) => { setRunId(retried.id); void recent.refetch(); }}
-            />}
+          {/* What the run waits on is answered from its card at the top. */}
+          {!waitingOnPerson && retryControl}
           {terminal &&
             <Button variant="ghost" size="sm" title={t("component.workspace_app_view.new_run_help")} onClick={() => { setRunId(null); setStep(0); start.reset(); }}>
               {t("component.workspace_app_view.run_again")}
@@ -1020,7 +1084,7 @@ export default function WorkspaceAppActionFlow({
         <span className="workspace-app-flow__history-count mono">{historyRuns.length}</span>
         <span className="workspace-app-flow__history-tally">
           {Object.entries(historyRuns.reduce<Record<string, number>>((tally, item) => {
-            const label = runStatusLabel(item.status, item.business_outcome);
+            const label = runStatusLabel(historyStatus(item), item.business_outcome);
             tally[label] = (tally[label] || 0) + 1;
             return tally;
           }, {})).map(([label, count]) => `${count} ${label}`).join(" · ")}
@@ -1039,7 +1103,7 @@ export default function WorkspaceAppActionFlow({
           : setRunId(item.id)}
           aria-current={runId === item.id ? "true" : undefined}>
           <span className="workspace-app-flow__history-copy">
-            <span className="workspace-app-flow__history-heading"><strong>{action.title}</strong></span>
+            <span className="workspace-app-flow__history-heading"><strong>{runHeadline(item) || action.title}</strong></span>
             <span className="workspace-app-flow__history-meta">
               {runSourceLabel(item.trigger_source, item.binding_id) && <span>{runSourceLabel(item.trigger_source, item.binding_id)}</span>}
               {time && <time dateTime={item.started_at || item.created_at || undefined}>{time}</time>}
@@ -1050,7 +1114,7 @@ export default function WorkspaceAppActionFlow({
             {item.current_step_name && ["pending", "running", "paused", "failed"].includes(item.status) && <span className="workspace-app-flow__history-step">{t(item.status === "failed"
               ? "component.workflow_run_history.failed_node" : "component.workflow_run_history.current_node")}: {item.current_step_name}</span>}
           </span>
-          <span className="workspace-app-flow__history-status" data-status={item.status}>{runStatusLabel(item.status, item.business_outcome)}</span>
+          <span className="workspace-app-flow__history-status" data-status={historyStatus(item)}>{runStatusLabel(historyStatus(item), item.business_outcome)}</span>
           <IconArrowRight size={14} aria-hidden="true" />
         </button>;
       })}

@@ -93,8 +93,12 @@ async def runtime_park_on_exec_slot(
     execution_id: str,
     wait_seconds: int,
     continuation: dict[str, Any] | None = None,
+    until_ended: bool = False,
 ) -> Any | None:
-    """The Runtime suspension of a parked command, or None (then wait in-process)."""
+    """The Runtime suspension of a parked command, or None (then wait in-process).
+
+    ``until_ended``: the command is running and the run resumes once it has ended.
+    """
 
     from packages.core.ai.tools import sandbox_tools
 
@@ -104,7 +108,25 @@ async def runtime_park_on_exec_slot(
         execution_id=execution_id,
         wait_seconds=wait_seconds,
         continuation=continuation,
+        until_ended=until_ended,
     )
+
+
+def runtime_park_timing() -> tuple[float, int]:
+    """(seconds a durable run waits in its worker for a running command before
+    it parks on it, seconds after which a parked run looks again by itself)."""
+
+    from packages.core.ai.tools import sandbox_tools
+
+    return sandbox_tools.PARK_AFTER_SECONDS, sandbox_tools.PARKED_RECHECK_SECONDS
+
+
+def runtime_parked_on_running_command(parked: dict[str, Any] | None) -> bool:
+    """Whether a resumed call's ticket was for a command that was already running."""
+
+    from packages.core.ai.tools import sandbox_tools
+
+    return sandbox_tools._parked_on_running_command(parked)
 
 
 async def runtime_consume_exec_slot_wait(runtime_context: Any) -> None:
@@ -119,10 +141,13 @@ async def runtime_await_sandbox_execution(
     sandbox_id: str,
     execution_id: str,
     first: Any,
-    budget_seconds: float,
+    budget_seconds: float | None,
     runtime_context: Any = None,
 ) -> tuple[Any, str]:
     """Long-poll one execution until it ends: ``(final status, last status seen)``.
+
+    ``budget_seconds`` comes from ``runtime_command_wait_budget``: None waits
+    for as long as the command runs.
 
     With a ``runtime_context`` inside a Workflow step, the command's progress
     is reported on that step while it runs.
@@ -139,6 +164,15 @@ async def runtime_await_sandbox_execution(
         budget_seconds=budget_seconds,
         on_status=sandbox_activity_recorder(runtime_context),
     )
+
+
+async def runtime_command_wait_budget(sandbox_id: str, seconds: float) -> float | None:
+    """How long to wait for a command in ``sandbox_id``: None (for as long as it
+    runs) where its runner ends a command only once it has gone quiet, else ``seconds``."""
+
+    from packages.core.ai.tools import sandbox_tools
+
+    return await sandbox_tools.command_wait_budget(sandbox_id, seconds)
 
 
 async def runtime_stop_sandbox_execution(sandbox_id: str, execution_id: str) -> bool:

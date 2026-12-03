@@ -150,6 +150,154 @@ async def test_install_native_read_reexport_and_second_install(db_session, entit
     assert "error" in denied
 
 
+
+
+async def test_a_flow_value_naming_a_knowledge_file_installs_as_the_workspaces_own_copy(
+    db_session, entity_id, fs_settings,
+):
+    """Local install 2026-11-29: a plan gate's binding read the menu through
+    an address, which travelled as a package asset; every install checked the
+    menu as it was on export day, never the Workspace's own menu.csv."""
+    from packages.core.models.workflow import WorkflowBinding
+    from packages.core.services.generated_file_refs import entity_fs_open_url
+
+    installed = await install_blueprint(db_session, entity_id=entity_id, payload=payload(), mode=InstallMode.LIVE)
+    await db_session.commit()
+    doc = (await db_session.scalars(select(Document).where(Document.entity_id == entity_id))).one()
+    workflow = (await db_session.scalars(select(WorkflowDefinition).where(
+        WorkflowDefinition.workspace_id == installed.workspace_id))).one()
+    binding = (await db_session.scalars(select(WorkflowBinding).where(
+        WorkflowBinding.workspace_id == installed.workspace_id))).one()
+    # A binding variable in the fs form, and a step argument in the /documents form.
+    binding.variables = {**(binding.variables or {}), "watchlist_path": entity_fs_open_url(entity_id, doc.fs_path),
+                         "outside": "/api/v1/fs/other-entity/notes.md"}
+    steps = copy.deepcopy(workflow.steps)
+    next(step for step in steps if step["id"] == "read")["config"]["arguments"] = {"path": f"/documents/{doc.id}"}
+    workflow.steps = steps
+    await db_session.commit()
+
+    exported = await export_workspace(db_session, workspace_id=installed.workspace_id, title="Template test",
+                                      context=ExportContext(knowledge_pack_mode="inline_text"))
+    validate_payload(exported)
+    [spec] = exported["recipe"]["workflows"]
+    variables = {row["key"]: row["default"] for row in spec["variables"]}
+    assert variables["watchlist_path"] == {"knowledge_document_address": "watchlist", "form": "fs"}
+    assert variables["outside"] == "/api/v1/fs/other-entity/notes.md"
+    assert next(step for step in spec["steps"] if step["id"] == "read")["config"]["arguments"]["path"] == {"knowledge_document_address": "watchlist", "form": "documents"}
+    assert doc.id not in json.dumps(exported) and doc.fs_path not in json.dumps(exported)
+
+    copy_ = await install_blueprint(db_session, entity_id=entity_id, payload=exported, mode=InstallMode.LIVE)
+    await db_session.commit()
+    own = (await db_session.scalars(select(Document).join(
+        DocumentGroupMember, DocumentGroupMember.document_id == Document.id).join(
+        DocumentGroup, DocumentGroup.id == DocumentGroupMember.group_id).where(
+        DocumentGroup.workspace_id == copy_.workspace_id))).one()
+    assert own.id != doc.id
+    installed_binding = (await db_session.scalars(select(WorkflowBinding).where(
+        WorkflowBinding.workspace_id == copy_.workspace_id))).one()
+    assert installed_binding.variables["watchlist_path"] == entity_fs_open_url(entity_id, own.fs_path)
+    installed_workflow = (await db_session.scalars(select(WorkflowDefinition).where(
+        WorkflowDefinition.workspace_id == copy_.workspace_id))).one()
+    assert next(step for step in installed_workflow.steps if step["id"] == "read")["config"]["arguments"]["path"] == f"/documents/{own.id}"
+
+    # Exported again, the copy describes the same Blueprint.
+    again = await export_workspace(db_session, workspace_id=copy_.workspace_id, title="Template test",
+                                   context=ExportContext(knowledge_pack_mode="inline_text"))
+    assert again["recipe"]["workflows"] == exported["recipe"]["workflows"]
+
+    # A Knowledge address with no included starter is refused before install.
+    dangling = copy.deepcopy(exported)
+    dangling["recipe"]["workflows"][0]["variables"].append(
+        {"key": "x", "default": {"knowledge_document_address": "not-included"}})
+    with pytest.raises(PayloadError):
+        validate_payload(dangling)
+
+
+async def test_a_flow_reading_a_workspace_file_installs_reading_the_new_workspaces_own_copy(
+    db_session, entity_id, fs_settings,
+):
+    """A file in the Workspace's own folder that is no Knowledge starter (a
+    .json accounts list cannot be one) travelled as a shared fixed copy: after
+    the owner connected an account, the plan gate still read the old list."""
+    from packages.core.blueprints.installer import _materialize_workspace_file_refs
+    from packages.core.blueprints.package import (
+        FileEmbedder, WORKSPACE_FILE_PREFIX, pack, restore_assets, store_assets, unpack,
+    )
+    from packages.core.models.workflow import WorkflowBinding
+    from packages.core.models.workspace import Workspace
+    from packages.core.services.generated_file_refs import entity_fs_open_url
+    from packages.core.services.workspace_artifacts import workspace_artifact_storage_base
+
+    installed = await install_blueprint(db_session, entity_id=entity_id, payload=payload(), mode=InstallMode.LIVE)
+    await db_session.commit()
+    source = await db_session.get(Workspace, installed.workspace_id)
+    base = workspace_artifact_storage_base(source.artifact_folder_id)
+    channels, assets_index = b'{"accounts": []}\n', b"document_id,kind\n"
+    write_entity_file_atomic(entity_id, f"{base}/channels.json", channels)
+    write_entity_file_atomic(entity_id, f"{base}/Marketing/assets-index.csv", assets_index)
+    index_doc = Document(entity_id=entity_id, name="assets-index.csv", fs_path=f"{base}/Marketing/assets-index.csv",
+                         mime_type="text/csv", visibility="workspace", classification="internal",
+                         quarantine_status="clean", folder_id=source.artifact_folder_id,
+                         metadata_={"origin": {"workspace_id": installed.workspace_id}})
+    db_session.add(index_doc)
+    binding = (await db_session.scalars(select(WorkflowBinding).where(
+        WorkflowBinding.workspace_id == installed.workspace_id))).one()
+    binding.variables = {**(binding.variables or {}),
+                         "channels_path": entity_fs_open_url(entity_id, f"{base}/channels.json")}
+    workflow = (await db_session.scalars(select(WorkflowDefinition).where(
+        WorkflowDefinition.workspace_id == installed.workspace_id))).one()
+    steps = copy.deepcopy(workflow.steps)
+    next(step for step in steps if step["id"] == "read")["config"]["arguments"] = {
+        "path": f"/documents/{index_doc.id}"}
+    workflow.steps = steps
+    await db_session.commit()
+
+    from packages.core.models.user import User, UserMembership
+
+    user = User(entity_id=entity_id, email=f"{generate_ulid()}@test.com", display_name="Owner",
+                password_hash="x", role="owner", status="active")
+    db_session.add(user)
+    await db_session.flush()
+    db_session.add(UserMembership(user_id=user.id, entity_id=entity_id, role="owner", status="active", is_primary=True))
+    await db_session.commit()
+    embedder = FileEmbedder(db_session, entity_id=entity_id, user=user, workspace_id=installed.workspace_id)
+    exported = await export_workspace(db_session, workspace_id=installed.workspace_id, title="Files",
+                                      context=ExportContext(file_embedder=embedder))
+    [spec] = exported["recipe"]["workflows"]
+    variables = {row["key"]: row["default"] for row in spec["variables"]}
+    assert variables["channels_path"].startswith(WORKSPACE_FILE_PREFIX)
+    assert variables["channels_path"].endswith("/channels.json")
+    assert next(step for step in spec["steps"] if step["id"] == "read")["config"]["arguments"]["path"].endswith("/Marketing/assets-index.csv")
+    assert source.artifact_folder_id not in str(exported["recipe"]["workflows"])
+
+    unpacked, carried = unpack(pack(exported, sorted(embedder.assets.values(), key=lambda a: a.sha256)))
+    restored = restore_assets(unpacked, await store_assets(entity_id, carried))
+    copy_ = await install_blueprint(db_session, entity_id=entity_id, payload=restored, mode=InstallMode.LIVE)
+    await db_session.commit()
+    target = await db_session.get(Workspace, copy_.workspace_id)
+    own = workspace_artifact_storage_base(target.artifact_folder_id)
+    installed_binding = (await db_session.scalars(select(WorkflowBinding).where(
+        WorkflowBinding.workspace_id == copy_.workspace_id))).one()
+    assert installed_binding.variables["channels_path"] == entity_fs_open_url(entity_id, f"{own}/channels.json")
+    installed_workflow = (await db_session.scalars(select(WorkflowDefinition).where(
+        WorkflowDefinition.workspace_id == copy_.workspace_id))).one()
+    assert next(step for step in installed_workflow.steps if step["id"] == "read")["config"]["arguments"]["path"] == entity_fs_open_url(
+        entity_id, f"{own}/Marketing/assets-index.csv")
+    root = Path(fs_settings.MANOR_FS_ROOT, entity_id)
+    assert (root / own / "channels.json").read_bytes() == channels
+    assert (root / own / "Marketing/assets-index.csv").read_bytes() == assets_index
+    assert (await db_session.scalars(select(Document).where(
+        Document.fs_path == f"{own}/channels.json"))).one().source == "blueprint"
+
+    # The Workspace's own edits survive another install of the same package.
+    edited = b'{"accounts": [{"platform": "instagram"}]}\n'
+    write_entity_file_atomic(entity_id, f"{own}/channels.json", edited)
+    again = await _materialize_workspace_file_refs(
+        db_session, entity_id=entity_id, workspace_id=copy_.workspace_id, node=variables["channels_path"])
+    assert again == entity_fs_open_url(entity_id, f"{own}/channels.json")
+    assert (root / own / "channels.json").read_bytes() == edited
+
+
 async def test_initial_support_handoff_excludes_runtime_content_and_unmarked_artifacts(
     db_session, entity_id, fs_settings, isolated_test_redis,
 ):

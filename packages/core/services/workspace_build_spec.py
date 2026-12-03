@@ -24,6 +24,11 @@ from typing import Any
 
 SPEC_FIELD = "_build_spec"
 SPEC_VERSION = 1
+# The person's go-ahead for the plan (the spec), kept beside it: nothing is
+# built before it, and it holds only for the plan they saw.
+PLAN_CONFIRMED_FIELD = "_plan_confirmed"
+PHASE_PLAN = "plan"
+PHASE_BUILD = "build"
 
 # A spec with at most this many units of work (an Agent, a Workflow, an
 # Automation or a Knowledge net each count one) and no Workflow of
@@ -33,10 +38,10 @@ MULTI_STAGE_STAGES = 3
 # A part sent back this many times with feedback goes to the lead.
 MAX_SENDBACKS = 2
 
-LIMITS = {"services": 5, "agents": 5, "workflows": 12, "stats": 12, "automations": 12,
-          "routines": 12, "knowledge": 6, "integrations": 12}
 DELIVERABLES = ("docx", "pptx", "xlsx", "pdf", "image", "video", "audio", "website")
 STAGE_KINDS = ("agent", "approval")
+# Who gives a routine's figures: the person (entered as records the report reads) or the Workspace's own work.
+FIGURE_SOURCES = ("person", "work")
 # Parts a spec can give work to, in the order results are reported.
 SPEC_PARTS = ("agents", "knowledge", "workflows", "automations", "app")
 # A part in these states no longer holds up the parts that depend on it.
@@ -67,6 +72,88 @@ def build_spec(fields: dict[str, Any]) -> dict[str, Any] | None:
     return spec if isinstance(spec, dict) and spec.get("version") == SPEC_VERSION else None
 
 
+# ── The plan and its confirmation ───────────────────────────────────────────
+
+def plan_promises(spec: dict[str, Any]) -> dict[str, Any]:
+    """What the person confirms, by section and key: who does each service and
+    what it makes, each Workflow's stages, when things run, the Knowledge nets
+    and what must be connected. Not the words written for the designers
+    (briefs, purposes, stage descriptions), nor how far the build got: a spec
+    reworded while it is built is still the plan they said yes to."""
+    def rows(name: str) -> list[dict[str, Any]]:
+        return [row for row in spec.get(name) or [] if isinstance(row, dict)]
+
+    return {
+        "basics": {"language": spec.get("language"), "timezone": spec.get("timezone")},
+        "services": {_text(row.get("key")): True for row in rows("services")},
+        "agents": {_text(row.get("service_key")): {
+            "deliverables": sorted(row.get("deliverables") or []), "integrations": sorted(row.get("integrations") or []),
+            "reuse_agent_id": row.get("reuse_agent_id") or None} for row in rows("agents")},
+        "workflows": {_text(row.get("slug")): {
+            "service_key": row.get("service_key"),
+            "stages": [":".join(filter(None, [_text(stage.get("kind")) or "agent", _text(stage.get("service_key"))]))
+                       for stage in row.get("stages") or [] if isinstance(stage, dict)],
+            "run_inputs": row.get("run_inputs") or [], "stat_keys": sorted(row.get("stat_keys") or []),
+            "dated": bool(row.get("dated")), "publishes_to": sorted(row.get("publishes_to") or []),
+            "keeps_records": bool(row.get("keeps_records")), "reads": sorted(row.get("reads") or [])}
+            for row in rows("workflows")},
+        "stats": {_text(row.get("key")): row.get("workflow") or None for row in rows("stats")},
+        "automations": {_text(row.get("key")): {
+            "cadence": row.get("cadence"), "timezone": row.get("timezone") or None,
+            "runs": row.get("workflow") or row.get("service_key") or None} for row in rows("automations")},
+        "routines": {_text(row.get("said")): row.get("automation") or None for row in rows("routines")},
+        "knowledge": {_text(row.get("key")): {
+            "name": row.get("name"), "for_services": sorted(row.get("for_services") or []),
+            "source_ids": sorted(row.get("source_ids") or [])} for row in rows("knowledge")},
+        "integrations": {_text(row.get("provider")): sorted(row.get("required_by") or []) for row in rows("integrations")},
+    }
+
+
+def plan_fingerprint(spec: dict[str, Any]) -> str:
+    return _fingerprint(plan_promises(spec))
+
+
+def promise_changes(confirmed: dict[str, Any], proposed: dict[str, Any]) -> list[dict[str, Any]]:
+    """Where ``proposed`` promises something else than the ``confirmed`` spec:
+    one row per section entry, with what was confirmed (``None``: not in the
+    plan) and what the proposal says (``None``: dropped)."""
+    before, after = plan_promises(confirmed), plan_promises(proposed)
+    return [
+        {"what": f"{section}.{key}", "confirmed": before[section].get(key), "yours": after[section].get(key)}
+        for section in before
+        for key in sorted({*before[section], *after[section]})
+        if before[section].get(key) != after[section].get(key)
+    ]
+
+
+def confirm_plan(fields: dict[str, Any], *, by: str | None, at: str) -> bool:
+    """Record the person's go-ahead for the current spec; False when there is none."""
+    spec = build_spec(fields)
+    if spec is None:
+        return False
+    from packages.core.services.workspace_page_draft import current_page_version
+
+    shown = current_page_version(fields)
+    fields[PLAN_CONFIRMED_FIELD] = {"plan": plan_fingerprint(spec), "by": by, "at": at,
+                                    # The page they saw beside the plan is the page they approved.
+                                    **({"page": shown["digest"], "page_version": shown["n"]} if shown else {})}
+    return True
+
+
+def plan_confirmed(fields: dict[str, Any]) -> bool:
+    """Whether the person confirmed the spec as it stands now. A spec changed
+    since (they asked for something else, or the build could not keep a
+    promise) is a new plan to confirm."""
+    spec, confirmed = build_spec(fields), fields.get(PLAN_CONFIRMED_FIELD)
+    return (spec is not None and isinstance(confirmed, dict)
+            and confirmed.get("plan") == plan_fingerprint(spec))
+
+
+def build_phase(fields: dict[str, Any]) -> str:
+    """``plan`` until the person confirms the spec, then ``build``."""
+    return PHASE_BUILD if plan_confirmed(fields) else PHASE_PLAN
+
+
 # ── Validation ──────────────────────────────────────────────────────────────
 
 def validate_build_spec(value: Any, fields: dict[str, Any]) -> tuple[dict[str, Any] | None, list[str]]:
@@ -88,8 +175,6 @@ def validate_build_spec(value: Any, fields: dict[str, Any]) -> tuple[dict[str, A
             elif name in seen:
                 errors.append(f"{section}: {key} {name!r} is listed twice")
             seen.append(name)
-        if len(rows) > LIMITS[section]:
-            errors.append(f"{section}: at most {LIMITS[section]}, got {len(rows)}")
         return seen
 
     timezone = _text(value.get("timezone")) or "UTC"
@@ -111,8 +196,6 @@ def validate_build_spec(value: Any, fields: dict[str, Any]) -> tuple[dict[str, A
 
     agents = _rows(value.get("agents"))
     agent_services = [_text(row.get("service_key")) for row in agents]
-    if len(agents) > LIMITS["agents"]:
-        errors.append(f"agents: at most {LIMITS['agents']}, got {len(agents)}")
     for row, key in zip(agents, agent_services):
         if key not in known_services:
             errors.append(f"agents: service_key {key!r} is not a service of the spec")
@@ -180,8 +263,10 @@ def validate_build_spec(value: Any, fields: dict[str, Any]) -> tuple[dict[str, A
             except ValueError:
                 errors.append(f"automations.{key}: timezone {row['timezone']!r} is not an IANA time zone")
     routines = _rows(value.get("routines"))
-    if len(routines) > LIMITS["routines"]:
-        errors.append(f"routines: at most {LIMITS['routines']}, got {len(routines)}")
+    automation_rows = {_text(row.get("key")): row for row in automations}
+    stats_of_workflow = {_text(row.get("slug")): _keys(row.get("stat_keys")) for row in workflows}
+    reads_of_workflow = {_text(row.get("slug")): _keys(row.get("reads")) for row in workflows if _keys(row.get("reads"))}
+    record_keepers = {_text(row.get("slug")) for row in workflows if row.get("keeps_records")}
     for row in routines:
         said, automation = _text(row.get("said")), _text(row.get("automation"))
         if not said:
@@ -191,6 +276,33 @@ def validate_build_spec(value: Any, fields: dict[str, Any]) -> tuple[dict[str, A
                           "ws_ask_user, then commit the spec again")
         elif automation not in automation_keys:
             errors.append(f"routines: {said!r} names automation {automation!r}, which automations does not list")
+        # Numbers a routine reports are kept only when something records them: a report an Agent
+        # writes holds them in its text, where no page, trend or Goal can read them (bakery, 2026-11-20).
+        if said and "figures" not in row:
+            errors.append(f"routines: say in figures which numbers {said!r} keeps track of, in the person's words "
+                          "(\"三店当天销售额\"), or [] when it reports none")
+        figures = _keys(row.get("figures"))
+        if figures and automation in automation_rows:
+            workflow = _text(automation_rows[automation].get("workflow"))
+            if not workflow or not stats_of_workflow.get(workflow):
+                errors.append(
+                    f"routines: {said!r} keeps track of {figures}, so they are recorded as Stats: run it with a "
+                    f"Workflow (automations.{automation}.workflow) whose stat_keys name them in stats, such as the "
+                    "Stat report pattern; an Agent alone leaves them in its report's text")
+            figures_from = _text(row.get("figures_from"))
+            if figures_from not in FIGURE_SOURCES:
+                errors.append(f"routines: say in figures_from who gives the figures of {said!r}: person (they "
+                              "enter or paste them) or work (the Workspace's own work and accounts yield them)")
+            elif figures_from == "person" and workflow and not set(reads_of_workflow.get(workflow) or []) & record_keepers:
+                # What a person pastes in a chat is found by a scheduled run only by luck (bakery, 2026-11-20).
+                errors.append(
+                    f"routines: the person gives the figures of {said!r}, so they enter them as records the report "
+                    f"reads: plan a Workflow with keeps_records (the record collection pattern) and name it in "
+                    f"workflows.{workflow}.reads")
+    for slug, reads in reads_of_workflow.items():
+        for read in reads:
+            if read not in record_keepers:
+                errors.append(f"workflows.{slug}: reads names {read!r}, which is not a Workflow with keeps_records")
 
     knowledge = _rows(value.get("knowledge"))
     unique("knowledge", knowledge, "key")
@@ -205,13 +317,14 @@ def validate_build_spec(value: Any, fields: dict[str, Any]) -> tuple[dict[str, A
                 errors.append(f"knowledge.{key}: source {source!r} is not a ready source of this Draft")
 
     integrations = _rows(value.get("integrations"))
-    if len(integrations) > LIMITS["integrations"]:
-        errors.append(f"integrations: at most {LIMITS['integrations']}, got {len(integrations)}")
 
     briefs = {part: _text(text) for part, text in (value.get("briefs") or {}).items()
               if part in SPEC_PARTS and _text(text)} if isinstance(value.get("briefs"), dict) else {}
     spec = {
-        "version": SPEC_VERSION, "language": _text(value.get("language")) or "en", "timezone": timezone,
+        # The draft's language is settled before the plan (the person's choice or
+        # their account's setting); the lead's own value only fills in for a draft without one.
+        "version": SPEC_VERSION,
+        "language": _text(fields.get("language")) or _text(value.get("language")) or "en", "timezone": timezone,
         "business": {key: _text((value.get("business") or {}).get(key))
                      for key in ("summary", "audience", "success_signal")} if isinstance(value.get("business"), dict)
         else {"summary": "", "audience": "", "success_signal": ""},
@@ -227,7 +340,9 @@ def validate_build_spec(value: Any, fields: dict[str, Any]) -> tuple[dict[str, A
                                       if _text(stage.get("service_key")) else {})}
                                   for stage in _rows(row.get("stages"))],
                        "run_inputs": _rows(row.get("run_inputs")), "stat_keys": _keys(row.get("stat_keys")),
-                       "dated": bool(row.get("dated")), "publishes_to": _keys(row.get("publishes_to"))}
+                       "dated": bool(row.get("dated")), "publishes_to": _keys(row.get("publishes_to")),
+                       **({"keeps_records": True} if row.get("keeps_records") else {}),
+                       **({"reads": _keys(row.get("reads"))} if _keys(row.get("reads")) else {})}
                       for row in workflows],
         "stats": [{"key": _text(row.get("key")), "name": _text(row.get("name")),
                    **({"workflow": _text(row["workflow"])} if _text(row.get("workflow")) else {})} for row in stats],
@@ -235,7 +350,10 @@ def validate_build_spec(value: Any, fields: dict[str, Any]) -> tuple[dict[str, A
                          **{name: _text(row[name]) for name in ("workflow", "service_key", "timezone", "why")
                             if _text(row.get(name))}}
                         for row in automations],
-        "routines": [{"said": _text(row.get("said")), "automation": _text(row.get("automation"))} for row in routines],
+        "routines": [{"said": _text(row.get("said")), "automation": _text(row.get("automation")),
+                      "figures": _keys(row.get("figures")),
+                      **({"figures_from": _text(row.get("figures_from"))} if _keys(row.get("figures")) else {})}
+                     for row in routines],
         "knowledge": [{"key": _text(row.get("key")), "name": _text(row.get("name")) or _text(row.get("key")),
                        "purpose": _text(row.get("purpose")), "for_services": _keys(row.get("for_services")),
                        "source_ids": _keys(row.get("source_ids"))} for row in knowledge],
@@ -324,6 +442,9 @@ def commit_spec(fields: dict[str, Any], spec: dict[str, Any], depends_on: dict[s
     stored = {**copy.deepcopy(spec), "mode": build_mode(spec), "progress": progress, "sendbacks": sendbacks,
               "dirty": dirty}
     fields[SPEC_FIELD] = stored
+    if not plan_confirmed(fields):
+        # A plan changed since the person's go-ahead is one nobody confirmed.
+        fields.pop(PLAN_CONFIRMED_FIELD, None)
     return stored
 
 

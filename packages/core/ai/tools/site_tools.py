@@ -13,9 +13,11 @@ PUBLISH_SITE_SCHEMA = {
     "function": {
         "name": "publish_site",
         "description": (
-            "Publish a static website to a public URL: a static_site code project "
-            "(project_id), a folder whose root contains index.html, or a single .html "
-            "file (path). Snapshot semantics: later file edits go live only after "
+            "Publish to a public URL: a code project (project_id), a folder whose root "
+            "contains index.html, or a single .html file (path). Any code project can be "
+            "published: with an index.html it is that site; without one its own web page "
+            "is served at the address, and a project with no web page gets a page that "
+            "shows its files (text and images in place, other files as links). Snapshot semantics: later file edits go live only after "
             "calling publish_site again for the same project or path, which keeps the "
             "same URL. A site is not connected to any Workspace unless workspace_id is "
             "given. Only "
@@ -105,6 +107,7 @@ async def _publish_site_handler(
         from packages.core.services.site_access import (
             SitePublishAccessDenied,
             require_site_publish_access,
+            resolve_site_publish_target,
             user_can_manage_site,
         )
         from sqlalchemy import select
@@ -126,12 +129,21 @@ async def _publish_site_handler(
                         f"a {project.profile} project cannot be published as a site"
                     )
                 path = project.root_path
-            target = sp.resolve_publish_target(entity_id, path)
+            target, path_project = await resolve_site_publish_target(
+                session, entity_id=entity_id, path=path,
+            )
             if target is None:
                 raise sp.SitePublishError(
-                    f"{path!r} is not publishable: publish a folder whose root contains "
-                    "index.html, or a single .html file"
+                    f"{path!r} is not publishable: publish a code project that has at least "
+                    "one file, a folder whose root contains index.html, or a single .html file"
                 )
+            if project is None and path_project is not None and path_project.root_path == target.root_rel:
+                project = path_project
+            # Read before the session is released for the file copy below.
+            project_ref = (
+                SimpleNamespace(id=project.id, workspace_id=project.workspace_id)
+                if project is not None else None
+            )
             user = await session.scalar(
                 select(User).where(User.id == user_id, User.status == "active")
             )
@@ -215,13 +227,15 @@ async def _publish_site_handler(
                             raise SitePublishAccessDenied(
                                 "Only a Workspace owner can connect or move this site"
                             )
-                if project is None:
-                    project = await session.scalar(
+                if project_ref is None:
+                    found = await session.scalar(
                         select(CodeProject).where(
                             CodeProject.entity_id == entity_id,
                             CodeProject.root_path == target.root_rel,
                         )
                     )
+                    if found is not None:
+                        project_ref = SimpleNamespace(id=found.id, workspace_id=found.workspace_id)
                 connections = await _connections_for_publish(
                     session,
                     actor=actor,
@@ -241,7 +255,7 @@ async def _publish_site_handler(
                     manage_as_user=actor,
                     prepared=prepared,
                     workspace_id=workspace_id,
-                    project_id=project.id if project is not None else None,
+                    project_id=project_ref.id if project_ref is not None else None,
                     connections=connections,
                 )
                 prepared = None
@@ -265,12 +279,17 @@ async def _publish_site_handler(
     }
     if (
         result.site.workspace_id is None
-        and project is not None
-        and project.workspace_id
+        and project_ref is not None
+        and project_ref.workspace_id
     ):
         # Never connect implicitly: a site's Workspace is independent of where
         # its source lives. Surface the option instead.
-        payload["connectable_workspace_id"] = project.workspace_id
+        payload["connectable_workspace_id"] = project_ref.workspace_id
+    if target.index == "listing":
+        payload["front_page"] = (
+            "This project has no web page of its own, so the public address shows a page "
+            "Manor made that lists and shows the project's files."
+        )
     if result.excluded:
         payload["note"] = (
             "excluded_files were not published (not browser-ready static assets); "

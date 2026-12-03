@@ -55,6 +55,12 @@ INTERNAL_LIBRARY_EXPECTATIONS = {
     "workspace.workflows.runs": 4,
     # completed / (completed + failed): the cancelled run is nobody's failure.
     "workspace.workflows.success_rate": 50,
+    # The completed run went through untouched; the failed one had its review rejected.
+    "workspace.flows.unattended_rate": 50,
+    # One run reviewed, and its work was turned down.
+    "workspace.flows.revision_rate": 100,
+    # Nearest-rank 90th percentile of 30 and 10 credits.
+    "workspace.flows.cost_per_run": 30,
     # Four legacy agent steps plus three agent-loop delegations.
     "workspace.agents.runs": 7,
     # Delivered / judged: done + delivered child over done, failed, delivered
@@ -189,10 +195,15 @@ async def test_every_internal_library_stat_records_the_documented_value(db_sessi
         ),
     ]
 
+    run_extras = {
+        "completed": {"usage_summary": {"total": {"credits": 30}}},
+        "failed": {"usage_summary": {"total": {"credits": 10}},
+                   "variables": {"__reviewed_files": {"review": {"document_ids": ["doc"], "approved": False}}}},
+    }
     workflow_rows = [
         WorkflowRun(
             id=generate_ulid(), workflow_id=generate_ulid(), entity_id=workspace.entity_id,
-            workspace_id=workspace.id, status=status, created_at=current,
+            workspace_id=workspace.id, status=status, created_at=current, **run_extras.get(status, {}),
         )
         for status in ("completed", "failed", "cancelled", "running")
     ]

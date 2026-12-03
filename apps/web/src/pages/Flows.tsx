@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { displayNameOf } from "../lib/readableName";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { api } from "../lib/api";
 import { t } from "../lib/i18n";
@@ -724,6 +725,35 @@ const WORKFLOW_RUN_STATUS_KEYS: Record<string, string> = {
 function workflowRunStatusLabel(status: string | undefined): string {
   const key = status ? WORKFLOW_RUN_STATUS_KEYS[status] : undefined;
   return key ? t(key) : status || "";
+}
+
+type FlowGroup = { key: string; workspaceId: string | null; name: string; label: string; flows: any[] };
+
+function groupFlowsByWorkspace(flows: any[]): FlowGroup[] {
+  const groups = new Map<string, FlowGroup>();
+  for (const flow of flows) {
+    const workspaceId = flow.workspace_id || null;
+    const key = workspaceId || "";
+    let group = groups.get(key);
+    if (!group) {
+      group = { key: key || "personal", workspaceId, name: flow.workspace_name || "", label: "", flows: [] };
+      groups.set(key, group);
+    }
+    group.flows.push(flow);
+  }
+  // Two Workspaces can share a name (a copy installed twice); those headings
+  // add the end of the Workspace id so each group is told apart.
+  const nameCounts = new Map<string, number>();
+  for (const group of groups.values()) nameCounts.set(group.name, (nameCounts.get(group.name) || 0) + 1);
+  for (const group of groups.values()) {
+    group.label = group.workspaceId && (nameCounts.get(group.name) || 0) > 1
+      ? `${group.name} · ${group.workspaceId.slice(-6)}`
+      : group.name;
+  }
+  return [...groups.values()].sort((a, b) => {
+    if (!a.workspaceId !== !b.workspaceId) return a.workspaceId ? -1 : 1;
+    return a.name.localeCompare(b.name);
+  });
 }
 
 export default function Flows({ run, onBack, embedded = false }: { run?: WorkflowHistoryRun; onBack?: () => void; embedded?: boolean } = {}) {
@@ -2526,12 +2556,24 @@ export default function Flows({ run, onBack, embedded = false }: { run?: Workflo
             description={t("page.flows.no_flows_desc")}
           />
         ) : (
+          // A Workflow belongs to the Workspace that runs it, so the list reads
+          // Workspace by Workspace; the ones no Workspace uses come last.
+          <div style={{ display: "flex", flexDirection: "column", gap: 28 }}>
+            {groupFlowsByWorkspace(filtered).map((group) => (
+            <section key={group.key} className="config-group" style={{ margin: 0 }}>
+              <div className="config-group-head">
+                <h3 className="config-group-title">
+                  {group.workspaceId
+                    ? <Link className="scheduled-group-link" to={`/workspaces/${group.workspaceId}`}>{group.label}</Link>
+                    : t("page.scheduled_jobs.personal")}
+                </h3>
+              </div>
           <div style={{
             display: "grid",
             gridTemplateColumns: "repeat(auto-fill, minmax(min(100%, 340px), 1fr))",
-            gap: 24,
+            gap: 12,
           }}>
-            {filtered.map((flow: any) => {
+            {group.flows.map((flow: any) => {
               return (
                 <CompactCard
                   key={flow.id}
@@ -2543,12 +2585,10 @@ export default function Flows({ run, onBack, embedded = false }: { run?: Workflo
                   title={
                     <HoverMarqueeText
                       className="compact-card-title"
-                      text={flow.name}
+                      text={displayNameOf(flow)}
                     />
                   }
-                  subtitle={flow.workspace_name && flow.workspace_id
-                    ? <span title={flow.description || undefined}>{flow.workspace_id.slice(-6)} · {flow.workspace_name}</span>
-                    : flow.description || t(TRIGGER_LABELS[flow.trigger] || flow.trigger)}
+                  subtitle={flow.description || t(TRIGGER_LABELS[flow.trigger] || flow.trigger)}
                   meta={
                     <>
                       <span className="mono" style={{ fontSize: 11, color: "var(--text-faint)", fontWeight: 600 }}>
@@ -2596,6 +2636,9 @@ export default function Flows({ run, onBack, embedded = false }: { run?: Workflo
                 />
               );
             })}
+          </div>
+            </section>
+            ))}
           </div>
         )}
       </div>

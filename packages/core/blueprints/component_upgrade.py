@@ -49,7 +49,7 @@ from packages.core.models.workflow import (
     WorkflowBinding, WorkflowDefinition, WorkflowTemplateInstallation,
 )
 from packages.core.models.workspace import Agent, AgentSubscription, AgentToolBinding, ToolDefinition
-from packages.core.revisions import bump_revision
+from packages.core.revisions import TARGET_KIND_BY_TABLE, bump_revision, record_created, record_deleted, row_label
 from packages.core.services.agent_runtime_config import normalize_agent_runtime_config
 from packages.core.services.marketplace_resource_links import rekey_marketplace_resource_link
 from packages.core.services.reusable_resource_locks import (
@@ -58,9 +58,11 @@ from packages.core.services.reusable_resource_locks import (
     reusable_resource_ids_from_payload,
 )
 from packages.core.services.sensitive_data import sanitize_sensitive_payload
+from packages.core.services.viewer_language import without_machine_translations
 
 
 _MODELS = {"agent": Agent, "skill": Skill, "workflow": WorkflowDefinition}
+_KIND_LABELS = {"agent": "agent", "skill": "skill", "workflow": "flow"}
 _AGENT_FIELDS = ("name", "slug", "description", "system_prompt", "config", "category", "tags", "version", "status")
 _SKILL_FIELDS = ("name", "slug", "display_name", "description", "system_prompt", "tools", "input_schema", "output_format", "category", "tags", "version", "config", "status")
 _FLOW_FIELDS = ("name", "description", "trigger_type", "trigger_config", "steps", "variables", "category", "tags", "is_active", "version", "status")
@@ -454,9 +456,11 @@ async def plan_components(db, *, workspace, payload: dict, baseline: dict | None
     specs = _specs(payload)
     items = []
     for key in sorted(set(specs) | set(baseline or {})):
-        before = (current.get(key) or {}).get("content")
-        prior = (baseline or {}).get(key)
-        desired = _desired(key.split(":", 1)[0], specs[key], current=before) if key in specs else None
+        # Translation overlays are derived display data, not customer edits.
+        # Keep the raw capture below for the preview/apply concurrency fence.
+        before = without_machine_translations((current.get(key) or {}).get("content"))
+        prior = without_machine_translations((baseline or {}).get(key))
+        desired = without_machine_translations(_desired(key.split(":", 1)[0], specs[key], current=before)) if key in specs else None
         if prior and prior.get("source") is None and desired is None:
             continue  # Already retired by an earlier reviewed upgrade.
         if before == desired:
@@ -504,7 +508,32 @@ def _snapshot(row) -> dict:
     # Overrides stay in their existing credential/setup rows. A digest still
     # detects a later edit before undo could remove a newly created binding.
     guard = {field: getattr(row, field) for field in ("config", "config_override") if hasattr(row, field)}
-    return {"model": model, "identity": primary, "values": values, "revision": getattr(row, "revision", None), "local_config_fingerprint": _hash(guard)}
+    return {"model": model, "identity": primary, "values": values, "revision": getattr(row, "revision", None),
+            "local_config_fingerprint": _hash(guard),
+            "authored_local_config_fingerprint": _hash(without_machine_translations(guard))}
+
+
+# Their revision also moves for things the update did not write: another Skill,
+# tool or connected app, saved credentials, a pause that was resumed. Content,
+# local config and the journalled bindings say whether the update was edited.
+_REVISION_IS_NOT_CONTENT = frozenset({"Agent", "Skill", "WorkflowBinding"})
+
+
+def _matches_restore(row, expected: dict) -> bool:
+    actual = _snapshot(row)
+    if actual["model"] in _REVISION_IS_NOT_CONTENT:
+        actual = {**actual, "revision": None}
+        expected = {**expected, "revision": None}
+    if "authored_local_config_fingerprint" not in expected:
+        # Legacy receipts cannot distinguish translated config from private
+        # edits. Preserve their strict guard instead of weakening it on upgrade.
+        actual.pop("authored_local_config_fingerprint")
+        return actual == expected
+    actual = without_machine_translations(actual)
+    expected = without_machine_translations(expected)
+    actual.pop("local_config_fingerprint")
+    expected.pop("local_config_fingerprint")
+    return actual == expected
 
 
 async def _component_state_fingerprint(db, *, workspace, key, row):
@@ -523,6 +552,7 @@ async def _component_state_fingerprint(db, *, workspace, key, row):
             column.key: getattr(candidate, column.key if column.key != "metadata" else "metadata_")
             for column in candidate.__table__.columns
             if column.key not in {"created_at", "updated_at"}
+            and not (column.key == "revision" and type(candidate).__name__ in _REVISION_IS_NOT_CONTENT)
         }})
     return _hash(_ordered(values))
 
@@ -651,6 +681,7 @@ async def _isolate(db, *, workspace, key, row, source_id, by_user_id):
     clone = _MODELS[kind](id=generate_ulid(), **values)
     db.add(clone)
     await db.flush()
+    await record_created(db, clone, summary=f"Copied the {_KIND_LABELS[kind]} “{clone.name}” for this Workspace")
     if kind == "agent":
         for model in (AgentToolBinding, AgentSkillBinding, AgentMCPBinding):
             for binding in await _rows(db, model, model.agent_id == row.id):
@@ -670,7 +701,7 @@ async def _isolate(db, *, workspace, key, row, source_id, by_user_id):
     else:
         for binding in await _rows(db, WorkflowBinding, WorkflowBinding.workspace_id == workspace.id, WorkflowBinding.workflow_id == row.id, lock=True):
             if (binding.config or {}).get("source") == "blueprint":
-                binding.workflow_id = clone.id
+                await _assign(db, binding, {"workflow_id": clone.id}, by_user_id=by_user_id)
         for installation in await _rows(db, WorkflowTemplateInstallation, WorkflowTemplateInstallation.workflow_id == row.id, lock=True):
             if installation.template_id == blueprint_workflow_installation_source_id(source_id, workspace.id):
                 installation.workflow_id = clone.id
@@ -680,14 +711,21 @@ async def _isolate(db, *, workspace, key, row, source_id, by_user_id):
 
 async def _assign(db, row, values: dict, *, by_user_id=None):
     patch = {}
+    before = {}
     for field, value in values.items():
         if field in {"config", "trigger_config", "metadata_"}:
             value = _replace_portable(getattr(row, field, None), value)
         if getattr(row, field, None) != value:
+            before[field] = deepcopy(getattr(row, field, None))
             patch[field] = deepcopy(value)
             setattr(row, field, deepcopy(value))
     if patch and hasattr(row, "revision"):
-        await bump_revision(db, row, patch=patch, changed_by_kind="user" if by_user_id else "system", changed_by_id=by_user_id)
+        await bump_revision(db, row, patch=patch, before=before,
+                            changed_by_kind="user" if by_user_id else "system", changed_by_id=by_user_id)
+
+
+def _revisioned(row) -> bool:
+    return getattr(getattr(row, "__table__", None), "name", None) in TARGET_KIND_BY_TABLE
 
 
 async def _retire(db, *, workspace, key, row, by_user_id):
@@ -960,7 +998,7 @@ async def validate_components_restore(db, *, workspace, restore: list, actor=Non
         if entry.get("after") is None:
             if row is not None:
                 raise BlueprintUpgradePlanChangedError("Removed component binding was recreated after upgrade")
-        elif row is None or _snapshot(row) != entry["after"]:
+        elif row is None or not _matches_restore(row, entry["after"]):
             raise BlueprintUpgradePlanChangedError("Blueprint component changed after upgrade; review before undoing")
         if row is not None and snap["model"] in {"Agent", "Skill", "WorkflowDefinition"}:
             kind = {"Agent": "agent", "Skill": "skill", "WorkflowDefinition": "workflow"}[snap["model"]]
@@ -1004,6 +1042,8 @@ async def revert_components(db, *, workspace, restore: list, actor=None, by_user
         if snap["model"] in {"Agent", "Skill", "WorkflowDefinition"}:
             await _assign(db, row, {"status": "inactive", **({"is_active": False} if snap["model"] == "WorkflowDefinition" else {})}, by_user_id=by_user_id)
         else:
+            if _revisioned(row):
+                await record_deleted(db, row, summary=f"Removed {row_label(row)} while undoing the Blueprint update")
             await db.delete(row)
     await db.flush()
     for entry in restore:
@@ -1013,7 +1053,11 @@ async def revert_components(db, *, workspace, restore: list, actor=None, by_user
         model = _JOURNAL_MODELS[snap["model"]]
         row = await db.get(model, snap["identity"])
         if row is None:
-            db.add(model(**{**deepcopy(snap["identity"]), **deepcopy(snap["values"])}))
+            restored = model(**{**deepcopy(snap["identity"]), **deepcopy(snap["values"])})
+            db.add(restored)
+            if _revisioned(restored):
+                # A put-back id has a logged history: the row lands above it.
+                await record_created(db, restored, summary=f"Put back {row_label(restored)}")
         else:
             await _assign(db, row, snap["values"], by_user_id=by_user_id)
     await db.flush()

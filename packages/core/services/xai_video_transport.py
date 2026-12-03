@@ -121,8 +121,9 @@ def xai_credential_binding(*, entity_id: str, model: str, base_url: str, api_key
 
 def require_xai_job_binding(
     binding: Any, *, entity_id: str, model: str, base_url: str, api_key: str, is_byok: bool,
+    is_platform_relay: bool = False,
 ) -> str:
-    if not model.startswith("xai/") or not is_byok or not api_key or not isinstance(binding, dict):
+    if not model.startswith("xai/") or not (is_byok or is_platform_relay) or not api_key or not isinstance(binding, dict):
         raise XaiTransportError(_BINDING_ERROR)
     expected = xai_credential_binding(entity_id=entity_id, model=model, base_url=base_url, api_key=api_key)
     if any(binding.get(key) != expected[key] for key in ("provider", "model", "base_url")) or not hmac.compare_digest(

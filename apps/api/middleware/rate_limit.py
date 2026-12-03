@@ -10,7 +10,7 @@ from dataclasses import dataclass
 
 from fastapi import Request
 from fastapi.responses import JSONResponse
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
 
@@ -189,7 +189,7 @@ def client_ip(request: Request) -> str:
     return request.client.host if request.client and request.client.host else "unknown"
 
 
-class ChatRateLimitMiddleware(BaseHTTPMiddleware):
+class ChatRateLimitMiddleware:
     """Per-user/IP rate limiter with stricter limits for chat endpoints.
 
     This supplements the global per-IP rate limiter in middleware.py with
@@ -197,9 +197,24 @@ class ChatRateLimitMiddleware(BaseHTTPMiddleware):
     more expensive to serve.
     """
 
-    async def dispatch(self, request: Request, call_next):
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        response = await self._limited(Request(scope))
+        if response is not None:
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+    @staticmethod
+    async def _limited(request: Request) -> JSONResponse | None:
+        """The 429 response for a request over its bucket's limit, else None."""
         if not CHAT_RATE_LIMIT_ENABLED or request.url.path in _HEALTH_PATHS:
-            return await call_next(request)
+            return None
 
 
         # Dependencies authenticate after middleware. Verify the bearer token
@@ -229,4 +244,4 @@ class ChatRateLimitMiddleware(BaseHTTPMiddleware):
                 headers={"X-Request-ID": rid, "Retry-After": str(result.retry_after or window)},
             )
 
-        return await call_next(request)
+        return None

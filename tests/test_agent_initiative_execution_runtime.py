@@ -770,13 +770,14 @@ async def test_successful_scheduled_one_shot_completes_and_closes_driver(
     import packages.core.revisions as revisions
     from packages.core.services.scheduler_service import ScheduledJobMutationFactory
 
-    initiative = SimpleNamespace(status="muted", trigger_config=_at_trigger())
+    initiative = SimpleNamespace(status="muted", name="Launch reminder", trigger_config=_at_trigger())
     run = SimpleNamespace(id="run-1", status="succeeded", trigger_type="at")
     driver = SimpleNamespace(enabled=True, next_run_at=datetime.now(timezone.utc))
     events: list[tuple[str, object]] = []
 
     async def bump_revision(_db, record, **kwargs):
         events.append(("initiative", kwargs["patch"]))
+        assert kwargs["before"] == {"status": "muted"}
         assert record is initiative
 
     async def apply_locked(_db, record, updates, **_kwargs):
@@ -933,7 +934,10 @@ async def test_a_workspace_runtime_schedule_backs_off_instead_of_pausing(
     """Staging 2026-11-03: one budget-check outage paused review jobs, and three Workspaces went unwatched for a month."""
     from packages.core.services import scheduler_service
 
-    runs = [SimpleNamespace(id=f"run-{index}", status="error", trigger_type="cron") for index in range(3)]
+    runs = [
+        SimpleNamespace(id=f"run-{index}", status="error", trigger_type="cron", result=None, error="PERMISSION_DENIED")
+        for index in range(3)
+    ]
     job = SimpleNamespace(
         job_id=job_id, execution_type=execution_type, execution_target={}, agent_initiative_id=None,
         delete_after_run=False, enabled=True, consecutive_errors=2, last_status="running",

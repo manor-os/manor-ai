@@ -1435,6 +1435,34 @@ async def runtime_manor_create_task(
     return json.dumps(result, default=str)
 
 
+async def _runtime_task_write_denied(
+    db: Any,
+    *,
+    entity_id: str,
+    task: Any,
+    user_id: str | None,
+    runtime_workspace_id: str | None,
+) -> bool:
+    """Whether this caller may not change a Task fetched by id.
+
+    A ``task_id`` is model-chosen, so the Task's own Workspace is checked:
+    a person needs write access there, and a user-less run may only touch
+    Tasks of its own Workspace. Company Tasks outside any Workspace keep
+    the entity-level check the gate already made.
+    """
+
+    task_workspace_id = str(getattr(task, "workspace_id", None) or "")
+    if not task_workspace_id:
+        return False
+    if user_id:
+        from packages.core.services.workspace_access import user_can_write_workspace_id
+
+        return not await user_can_write_workspace_id(
+            db, workspace_id=task_workspace_id, entity_id=entity_id, user_id=user_id,
+        )
+    return task_workspace_id != str(runtime_workspace_id or "")
+
+
 async def runtime_manor_update_task(
     db: Any,
     *,
@@ -1444,6 +1472,7 @@ async def runtime_manor_update_task(
     workspace_id: str = "",
     task_id: str | None = None,
     runtime_tool_kwargs: dict[str, Any] | None = None,
+    authorization_workspace_id: str | None = None,
 ) -> str:
     """Update a task via the Runtime Manor task boundary."""
 
@@ -1459,7 +1488,10 @@ async def runtime_manor_update_task(
             "required_params": ["task_id"],
         })
     existing_task = await get_task(db, target_task_id, entity_id)
-    if not existing_task:
+    if not existing_task or await _runtime_task_write_denied(
+        db, entity_id=entity_id, task=existing_task, user_id=user_id,
+        runtime_workspace_id=authorization_workspace_id,
+    ):
         return json.dumps({"error": "Task not found"})
     update_fields, update_info, update_error = await _prepare_task_update_fields(
         db,
@@ -1520,6 +1552,7 @@ async def runtime_manor_assign_task(
     task_id: str | None = None,
     user_id: str | None = None,
     runtime_tool_kwargs: dict[str, Any] | None = None,
+    authorization_workspace_id: str | None = None,
 ) -> str:
     """Assign a task via the Runtime Manor task boundary."""
 
@@ -1534,7 +1567,10 @@ async def runtime_manor_assign_task(
             "required_params": _TASK_ASSIGNEE_REQUIRED_PARAMS,
         })
     existing_task = await get_task(db, target_task_id, entity_id)
-    if not existing_task:
+    if not existing_task or await _runtime_task_write_denied(
+        db, entity_id=entity_id, task=existing_task, user_id=user_id,
+        runtime_workspace_id=authorization_workspace_id,
+    ):
         return json.dumps({"error": "Task not found"})
     assignment_fields, assignment_info, assignment_error = await _resolve_task_assignment(
         db,
@@ -1592,6 +1628,7 @@ async def runtime_manor_add_task_comment(
     params: Mapping[str, Any] | None = None,
     actor_agent_id: str | None = None,
     user_id: str | None = None,
+    authorization_workspace_id: str | None = None,
 ) -> str:
     """Add a task comment/log entry via the Runtime Manor task boundary.
 
@@ -1600,9 +1637,14 @@ async def runtime_manor_add_task_comment(
     """
 
     from packages.core.constants.task import TaskLogType
-    from packages.core.services.task_service import add_task_log, agent_log_authorship
+    from packages.core.services.task_service import add_task_log, agent_log_authorship, get_task
 
     raw_params = params or {}
+    task = await get_task(db, str(raw_params.get("task_id") or ""), entity_id)
+    if task is None or await _runtime_task_write_denied(
+        db, entity_id=entity_id, task=task, user_id=user_id, runtime_workspace_id=authorization_workspace_id,
+    ):
+        return json.dumps({"error": "Task not found"})
     created_by, meta, actor = await agent_log_authorship(db, actor_agent_id, fallback=user_id)
     log = await add_task_log(
         db,
@@ -3707,7 +3749,9 @@ async def runtime_manor_create_scheduled_job(
         ),
         conversation_id=conversation_id or str(raw_params.get("conversation_id") or "") or None,
         user_id=user_id or None,
-        default_delivery_mode=raw_params.get("default_delivery_mode"),
+        deliver_to=raw_params.get("deliver_to"),
+        # "here" is the runtime's conversation, never one named in params.
+        origin_conversation_id=conversation_id or None,
         execution_target=raw_params.get("execution_target"),
         output_kind=str(raw_params.get("output_kind") or ""),
         file_kind=str(raw_params.get("file_kind") or ""),
@@ -3811,6 +3855,29 @@ async def runtime_manor_toggle_scheduled_job(
     )
 
 
+async def runtime_manor_update_scheduled_job(
+    *,
+    entity_id: str,
+    user_id: str | None = None,
+    workspace_id: str | None = None,
+    params: Mapping[str, Any] | None = None,
+    runtime_kwargs: Mapping[str, Any] | None = None,
+) -> str:
+    """Change a scheduled job via the Runtime Manor action boundary."""
+
+    from packages.core.ai.runtime.scheduling import runtime_update_scheduled_job_action
+
+    raw_params = dict(params or {})
+    return await runtime_update_scheduled_job_action(
+        entity_id=entity_id,
+        job_id=str(raw_params.get("job_id") or ""),
+        changes=raw_params,
+        user_id=user_id,
+        workspace_id=workspace_id,
+        runtime_kwargs=runtime_kwargs,
+    )
+
+
 async def runtime_manor_run_scheduled_job_now(
     *,
     entity_id: str,
@@ -3874,7 +3941,7 @@ async def runtime_manor_list_notifications(
     }, default=str)
 
 
-async def _runtime_chat_history_reader(
+async def runtime_chat_history_reader(
     db: Any,
     *,
     entity_id: str,
@@ -3889,17 +3956,39 @@ async def _runtime_chat_history_reader(
     conversation stays narrow even when the context carries no Workspace.
     """
 
-    from sqlalchemy import select
-
-    from packages.core.models.task import Conversation
     from packages.core.services.chat_history_access import ChatHistoryInvalid, ChatHistoryReader
-    from packages.core.services.conversation_records import CHANNEL_HISTORY_CHANNELS
     from packages.core.services.runtime_authorization import collaborator
 
     if not user_id:
         raise ChatHistoryInvalid("Chat records can only be read for a signed-in person.")
     if await collaborator.is_runtime_collaborator(user_id, entity_id):
         raise ChatHistoryInvalid("Chat records are not available to external collaborators.")
+    workspace_id = await runtime_turn_audience(
+        db, entity_id=entity_id, workspace_ids=workspace_ids, conversation_id=conversation_id, shared_run=shared_run,
+    )
+    return ChatHistoryReader(user_id=user_id, entity_id=entity_id, workspace_id=workspace_id)
+
+
+async def runtime_turn_audience(
+    db: Any,
+    *,
+    entity_id: str,
+    workspace_ids: Any = (),
+    conversation_id: str | None = None,
+    shared_run: bool = False,
+) -> str | None:
+    """The one Workspace whose people see this turn's answer, or None for the speaker alone.
+
+    Raises ChatHistoryInvalid when the audience is unclear, and
+    ChatHistoryUnscopedRun for a Task or Workflow without a Workspace.
+    """
+
+    from sqlalchemy import select
+
+    from packages.core.models.task import Conversation
+    from packages.core.services.chat_history_access import ChatHistoryInvalid, ChatHistoryUnscopedRun
+    from packages.core.services.conversation_records import CHANNEL_HISTORY_CHANNELS
+
     scopes = {str(value) for value in workspace_ids if value}
     if conversation_id:
         conversation = await db.scalar(select(Conversation).where(
@@ -3913,12 +4002,12 @@ async def _runtime_chat_history_reader(
             if conversation.thread_ref_kind == "task":
                 shared_run = True
                 if not conversation.workspace_id:
-                    raise ChatHistoryInvalid("Chat records in a Task or Workflow require a Workspace scope.")
+                    raise ChatHistoryUnscopedRun("Chat records in a Task or Workflow require a Workspace scope.")
     if len(scopes) > 1:
         raise ChatHistoryInvalid("This turn belongs to more than one Workspace, so chat records stay closed.")
     if shared_run and not scopes:
-        raise ChatHistoryInvalid("Chat records in a Task or Workflow require a Workspace scope.")
-    return ChatHistoryReader(user_id=user_id, entity_id=entity_id, workspace_id=next(iter(scopes), None))
+        raise ChatHistoryUnscopedRun("Chat records in a Task or Workflow require a Workspace scope.")
+    return next(iter(scopes), None)
 
 
 async def _runtime_chat_history_answer(
@@ -3939,7 +4028,7 @@ async def _runtime_chat_history_answer(
     )
 
     try:
-        reader = await _runtime_chat_history_reader(
+        reader = await runtime_chat_history_reader(
             db, entity_id=entity_id, user_id=user_id, workspace_ids=workspace_ids, conversation_id=conversation_id,
             shared_run=shared_run,
         )
@@ -4059,6 +4148,62 @@ async def runtime_manor_read_memory(
     return json.dumps(result, ensure_ascii=False)
 
 
+async def runtime_manor_recall(
+    db: Any,
+    *,
+    entity_id: str,
+    user_id: str | None = None,
+    params: Mapping[str, Any] | None = None,
+    runtime_envelope: Any = None,
+    workspace_ids: Any = (),
+    conversation_id: str | None = None,
+    shared_run: bool = False,
+) -> str:
+    """Search memory, chat, Knowledge and decisions this turn may read, in one call."""
+    from packages.core.memory.layer_prompt import speaker_is_collaborator
+    from packages.core.memory.layers import memory_scope_has_speaker_in_workspace, memory_turn_scope
+    from packages.core.services.chat_history_access import UNTRUSTED_NOTE
+    from packages.core.services.recall import SOURCES, TOOL, recall, recall_scope
+
+    args = dict(params or {})
+    query = str(args.get("query") or "").strip()
+    if not 2 <= len(query) <= 500:
+        return json.dumps({"error": "query must be 2 to 500 characters"})
+    named = args.get("sources")
+    named = [named] if isinstance(named, str) else list(named or [])
+    # A hit's source names one decision; either spelling selects the source.
+    named = ["decisions" if s == "decision" else s for s in named]
+    sources = [s for s in named if s in SOURCES] or None
+    memory = memory_turn_scope(runtime_envelope, user_id=user_id)
+    if memory_scope_has_speaker_in_workspace(memory):
+        memory = memory_turn_scope(runtime_envelope, user_id=user_id, collaborator=await speaker_is_collaborator(
+            db, entity_id=entity_id, user_id=memory.speaker_id,
+        ))
+    scope = await recall_scope(
+        db, entity_id=entity_id, user_id=user_id, memory=memory,
+        stated_workspace_id=next((str(w) for w in workspace_ids if w), None) or memory.workspace_id,
+        workspace_ids=workspace_ids, conversation_id=conversation_id, shared_run=shared_run,
+        person_in_chat=bool(memory.speaker_id), unscoped_run_keeps_sources=True,
+    )
+    if scope is None:
+        return json.dumps({"error": "Records cannot be searched from this conversation."})
+    try:
+        limit = max(1, min(int(args.get("limit") or TOOL.per_source), TOOL.per_source))
+    except (TypeError, ValueError):
+        limit = TOOL.per_source
+    result = await recall(
+        db, scope, query, mode=TOOL, sources=sources, after=args.get("after"), before=args.get("before"),
+        limit=limit,
+    )
+    skipped = list(result.skipped)
+    if scope.chat_reader is None and "chat" not in scope.denied and (sources is None or "chat" in sources):
+        skipped.append({"source": "chat", "reason": "closed in this conversation"})
+    return json.dumps({
+        "query": result.query, "terms": result.terms, "hits": [hit.as_dict() for hit in result.hits],
+        "skipped": skipped, "note": UNTRUSTED_NOTE,
+    }, ensure_ascii=False, default=str)
+
+
 async def runtime_file_chat_mentions(
     db: Any,
     *,
@@ -4083,7 +4228,7 @@ async def runtime_file_chat_mentions(
     )
 
     try:
-        reader = await _runtime_chat_history_reader(
+        reader = await runtime_chat_history_reader(
             db, entity_id=entity_id, user_id=user_id, workspace_ids=workspace_ids, conversation_id=conversation_id,
             shared_run=shared_run,
         )

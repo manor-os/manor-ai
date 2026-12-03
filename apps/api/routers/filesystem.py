@@ -53,6 +53,7 @@ from apps.api.file_responses import (
     entity_filesystem_read_boundary as _entity_filesystem_read_boundary,
 )
 from packages.core.database import get_db
+from packages.core.database_runtime import release_read_transaction
 from packages.core.models.document import Document
 from packages.core.models.staff import Staff
 from packages.core.models.user import User
@@ -265,6 +266,13 @@ def _release_path_mutation_locks(handles) -> None:
 def _file_not_found() -> HTTPException:
     """Return an uncacheable 404 for file-serving misses."""
     return HTTPException(404, "File not found", headers={"Cache-Control": "no-store"})
+
+
+def _resolve_entity_file(entity_id: str, path: str) -> tuple[_Path, _Path, bool]:
+    """Resolve a raw file under its entity root; blocking filesystem work."""
+    entity_root = _Path(get_entity_root(entity_id)).resolve()
+    file_path = (entity_root / path).resolve()
+    return entity_root, file_path, file_path.is_file()
 
 
 async def _require_path_write_access(
@@ -1414,13 +1422,22 @@ async def search_files(
     root = _entity_root(user.entity_id)
     async with _entity_filesystem_read_boundary(root):
         try:
+            # The caller's text is only ever a value: the glob rides on its flag,
+            # the query follows -e, and "--" ends option parsing before the root,
+            # so neither can be read as a ripgrep option (--pre runs a program).
             proc = await asyncio.create_subprocess_exec(
-                "rg", "--json", "--max-count", "3", "--glob", glob_pattern,
-                "--max-filesize", "1M", query, root,
+                "rg", "--no-config", "--json", "--max-count", "3", f"--glob={glob_pattern}",
+                "--max-filesize", "1M", "-e", query, "--", root,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                cwd=root,
             )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+            try:
+                stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=10)
+            except asyncio.TimeoutError:
+                proc.kill()
+                await proc.wait()
+                raise
         except asyncio.TimeoutError:
             return {"results": [], "error": "Search timed out"}
         except FileNotFoundError:
@@ -1864,15 +1881,16 @@ async def serve_entity_file(
     """
     _require_fs()
 
-    entity_root = _Path(get_entity_root(entity_id)).resolve()
-    file_path = (entity_root / path).resolve()
+    entity_root, file_path, found = await asyncio.to_thread(
+        _resolve_entity_file, entity_id, path,
+    )
 
     # Security: ensure path doesn't escape entity root.
     try:
         rel_path_obj = file_path.relative_to(entity_root)
     except ValueError:
         raise HTTPException(403, "Access denied")
-    if not file_path.is_file():
+    if not found:
         # Self-healing: if the missing path is an avatar, schedule a
         # fire-and-forget task to null out any User / Staff rows still
         # referencing it so we don't 404 on every future render. The
@@ -1905,10 +1923,14 @@ async def serve_entity_file(
             db, entity_id=entity_id, user_id=user.id, fs_path=rel_path,
         ) is None:
             raise HTTPException(403, "Access denied")
+        # Do not keep this transaction (and its admission slot) open while
+        # waiting for the filesystem read lock; the document check below
+        # re-reads under that lock in a transaction of its own.
+        await release_read_transaction(db)
         read_boundary = _entity_filesystem_read_boundary(str(entity_root))
         await read_boundary.__aenter__()
         try:
-            if not file_path.is_file():
+            if not await asyncio.to_thread(file_path.is_file):
                 raise _file_not_found()
             # A Knowledge document served as raw bytes must still honor
             # Document.visibility — otherwise a same-entity member could fetch a

@@ -1,8 +1,13 @@
 """Published static sites.
 
 public_router (unauthenticated):
-  GET /api/v1/site-host/{path}   host-routed static serving — Caddy's catch-all
-                                 block rewrites any unknown-Host request here
+  *   /api/v1/site-host/{path}   host-routed serving — Caddy's catch-all block
+                                 rewrites any unknown-Host request here. A site
+                                 serves its published files (GET/HEAD) or passes
+                                 every request to its Workspace's server; a
+                                 members-only site first asks for sign-in
+  GET /api/v1/site-host/__manor/access    the sign-in pass back on the site's host
+  GET /api/v1/site-host/__manor/sign-out  ends the visitor's session there
   GET /api/v1/sites/tls-check    Caddy on_demand_tls ``ask`` endpoint — only
                                  hosts registered in the sites table get certs
 
@@ -10,6 +15,7 @@ router (JWT auth, entity-scoped):
   POST   /api/v1/sites/publish        publish/republish a folder or html file
   GET    /api/v1/sites/for-path       publishability + site for a workspace path
   POST   /api/v1/sites/{id}/status    take online/offline
+  POST   /api/v1/sites/{id}/pass      a one-time sign-in pass to a members-only site
   POST   /api/v1/sites/{id}/domain    bind a custom domain (status: pending)
   POST   /api/v1/sites/{id}/domain/check  verify DNS points at us → active
   DELETE /api/v1/sites/{id}/domain    unbind
@@ -26,7 +32,7 @@ from typing import Any
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse, RedirectResponse, Response
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, RedirectResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -36,7 +42,7 @@ from apps.api.middleware.rate_limit import RateLimiter
 from apps.api.web_base import public_web_base
 from packages.core.config import get_settings
 from packages.core.database import get_db
-from packages.core.models import CodeProject, Site, SiteEvent
+from packages.core.models import Site, SiteEvent
 from packages.core.models.channel import ChannelConfig
 from packages.core.models.document import Channel, Document
 from packages.core.models.user import User
@@ -44,11 +50,14 @@ from packages.core.models.workflow import WorkflowBinding
 from packages.core.models.workspace import Workspace
 from packages.core.services import site_connections
 from packages.core.services import site_publisher as sp
+from packages.core.services import site_visitors as sv
 from packages.core.permissions import effective_user_role_name, user_is_effective_entity_admin
 from packages.core.services.document_access import user_can_edit_document
 from packages.core.services.site_access import (
     SitePublishAccessDenied,
     require_site_publish_access,
+    resolve_site_publish_target,
+    target_entry_path,
     user_can_manage_site,
 )
 from packages.core.services.workspace_access import (
@@ -89,6 +98,7 @@ _SITE_CONTENT_SECURITY_POLICY = (
     "connect-src 'self' http: https: ws: wss:"
 )
 _site_event_limiter = RateLimiter()
+_site_request_limiter = RateLimiter()
 
 
 def _manor_app_origins() -> list[str]:
@@ -141,8 +151,17 @@ def _request_host(request: Request) -> str:
     return host.split(":")[0].strip().lower().rstrip(".")
 
 
+def _manor_app_hosts() -> set[str]:
+    """Hostnames the Manor app itself is served on.
+
+    A site carries its author's scripts, so it is never served on, or bound to,
+    a host where the app keeps a signed-in user's session.
+    """
+    return {urlsplit(origin).hostname or "" for origin in _manor_app_origins()} - {""}
+
+
 async def _site_for_host(db: AsyncSession, host: str) -> Site | None:
-    if not host:
+    if not host or host in _manor_app_hosts():
         return None
     domain = _sites_domain()
     if domain and host.endswith("." + domain):
@@ -355,9 +374,18 @@ class SiteEventBody(BaseModel):
 
 async def _active_site_from_request(request: Request, db: AsyncSession) -> Site:
     site = await _site_for_host(db, _request_host(request))
-    if site is None or site.status != "active" or site.revision < 1:
+    if not _serving(site):
         raise HTTPException(status_code=404, detail="Site not found")
     return site
+
+
+def _serving(site: Site | None) -> bool:
+    """Online, and with something to serve: a published snapshot, or a Workspace server."""
+    if site is None or site.status != "active":
+        return False
+    if site.target == "workspace_server":
+        return bool(site.workspace_id)
+    return site.revision >= 1
 
 
 @public_router.get("/api/v1/site-host/__manor/runtime.js")
@@ -505,15 +533,248 @@ async def record_site_event(
     }
 
 
-@public_router.get("/api/v1/site-host/{path:path}")
+# ── Members-only sites: sign-in through the app, a session on the site's host ──
+
+
+def _request_is_https(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or request.url.scheme or "").split(",")[0].strip().lower()
+    return proto == "https"
+
+
+def _site_origin_for_host(site: Site, host: str) -> str | None:
+    """The origin a visitor used for this site, when ``host`` is one of its own addresses."""
+    host = (host or "").strip().lower().rstrip(".")
+    if site.custom_domain and host == site.custom_domain:
+        return f"https://{host}"
+    platform = sp.site_platform_url(site)
+    if platform and urlsplit(platform).hostname == host:
+        return platform
+    return None
+
+
+def _sign_in_url(request: Request, site: Site, path: str) -> str:
+    query = urlencode({"site": site.id, "host": _request_host(request), "next": sv.safe_next(path)})
+    return f"{_runtime_app_base(request)}/site-access?{query}"
+
+
+def _ask_to_sign_in(request: Request, site: Site, path: str) -> Response:
+    """A browser goes to the app to sign in; anything else is told to."""
+    url = _sign_in_url(request, site, path)
+    if request.method == "GET" and "text/html" in (request.headers.get("accept") or ""):
+        return RedirectResponse(url, status_code=302, headers={"Cache-Control": "no-store"})
+    return Response(
+        content=json.dumps({"code": "sign_in_required", "message": "Sign in to open this site.", "sign_in": url}),
+        status_code=401, media_type="application/json", headers={"Cache-Control": "no-store"},
+    )
+
+
+async def _site_visitor(request: Request, db: AsyncSession, site: Site) -> dict[str, str] | None:
+    held = sv.read_session(request.cookies.get(sv.SESSION_COOKIE), site_id=site.id)
+    if held is None:
+        return None
+    return await sv.member_identity(db, site=site, user_id=held[0], token_version=held[1])
+
+
+@public_router.get("/api/v1/site-host/__manor/access")
+async def site_access_return(
+    request: Request, code: str = Query(""), next: str = Query("/"), db: AsyncSession = Depends(get_db),
+):
+    """Take a one-time sign-in pass made by the app and start the visitor's session on this host."""
+    site = await _active_site_from_request(request, db)
+    held = await sv.take_pass(code, site_id=site.id)
+    if held is None:
+        return PlainTextResponse("This sign-in link has expired or was already used. Open the site again to sign in.",
+                                 status_code=400, headers={"Cache-Control": "no-store"})
+    response = RedirectResponse(sv.safe_next(next), status_code=303, headers={"Cache-Control": "no-store"})
+    response.set_cookie(
+        sv.SESSION_COOKIE, sv.sign_session(site_id=site.id, user_id=held[0], token_version=held[1]),
+        max_age=sv.SESSION_SECONDS, httponly=True, secure=_request_is_https(request), samesite="lax", path="/",
+    )
+    return response
+
+
+@public_router.get("/api/v1/site-host/__manor/sign-out")
+async def site_sign_out(request: Request, db: AsyncSession = Depends(get_db)):
+    await _active_site_from_request(request, db)
+    response = RedirectResponse("/", status_code=303, headers={"Cache-Control": "no-store"})
+    response.delete_cookie(sv.SESSION_COOKIE, path="/")
+    return response
+
+
+# ── Sites that serve a Workspace's server ──
+
+_MAX_SERVER_REQUEST_BYTES = 10 * 1024 * 1024
+# Not passed on: hop-by-hop headers, and what the platform sets itself.
+_HOP_HEADERS = frozenset({
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer",
+    "trailers", "transfer-encoding", "upgrade", "host", "content-length", "forwarded", "x-forwarded-for",
+    "x-forwarded-host", "x-forwarded-proto", "x-real-ip",
+})
+_SITE_METHODS = ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+
+
+def _without_session_cookie(value: str) -> str:
+    kept = [part for part in value.split(";") if part.strip().split("=", 1)[0] != sv.SESSION_COOKIE]
+    return ";".join(kept).strip()
+
+
+def _inbound_headers(request: Request, site: Site, visitor: dict[str, str] | None) -> dict[str, str]:
+    """What the server is told: the visitor's headers, minus the platform's; who it is when signed in.
+
+    ``X-Manor-*`` headers come only from Manor: a visitor cannot send them.
+    """
+    headers: dict[str, str] = {}
+    for name, value in request.headers.items():
+        lower = name.lower()
+        if lower in _HOP_HEADERS or lower.startswith("x-manor-") or lower.startswith("cf-"):
+            continue
+        if lower == "cookie":
+            value = _without_session_cookie(value)
+            if not value:
+                continue
+        headers[lower] = value
+    headers["x-forwarded-for"] = _client_ip(request)
+    headers["x-forwarded-host"] = _request_host(request)
+    headers["x-forwarded-proto"] = "https" if _request_is_https(request) else "http"
+    headers["x-manor-access"] = site.access
+    # Which company's address this is: a server its author runs for everyone keeps each company's data apart by it.
+    headers["x-manor-company"] = site.entity_id
+    if site.workspace_id:
+        headers["x-manor-workspace"] = str(site.workspace_id)
+    if visitor:
+        headers["x-manor-user-id"] = visitor["id"]
+        headers["x-manor-user-email"] = visitor["email"]
+    return headers
+
+
+def _outbound_headers(answer) -> list[tuple[bytes, bytes]]:
+    """The server's answer headers, minus hop-by-hop ones and any attempt to set the visitor's session.
+
+    A server that sends no Content-Security-Policy gets the website policy that
+    published sites use; without it the API's ``default-src 'none'`` baseline
+    would block every script, style and request the server's pages make.
+    """
+    kept: list[tuple[bytes, bytes]] = []
+    decoded = answer.is_stream_consumed
+    has_policy = False
+    for name, value in answer.headers.multi_items():
+        lower = name.lower()
+        if lower in _HOP_HEADERS or lower in {"date", "server"} or (decoded and lower == "content-encoding"):
+            continue
+        if lower == "set-cookie" and value.strip().split("=", 1)[0] == sv.SESSION_COOKIE:
+            continue
+        has_policy = has_policy or lower == "content-security-policy"
+        kept.append((lower.encode("latin-1"), value.encode("latin-1", errors="replace")))
+    if not has_policy:
+        kept.append((b"content-security-policy", _site_content_security_policy().encode("latin-1")))
+    return kept
+
+
+def _raw_target(request: Request, path: str) -> str:
+    """The path and query as the visitor sent them (still percent-encoded)."""
+    raw = request.scope.get("raw_path")
+    prefix = b"/api/v1/site-host"
+    if isinstance(raw, bytes) and raw.startswith(prefix):
+        target = raw[len(prefix):].decode("latin-1") or "/"
+    else:
+        target = "/" + (path or "").lstrip("/")
+    if not target.startswith("/"):
+        target = "/" + target
+    query = request.url.query
+    return target + (f"?{query}" if query else "")
+
+
+def _server_unavailable(error) -> Response:
+    # The reason is the owner's to read (the server page, its log); visitors get a plain line.
+    logger.warning("[site] server of site could not answer: %s %s", error.code, error.message[:200])
+    status = {"no_server": 503, "no_runner": 503, "credits_exhausted": 503,
+              "credit_check_unavailable": 503, "not_hosted": 503}.get(error.code, 502)
+    messages = {
+        "no_server": "This app has not been released yet.",
+        "no_runner": "This app cannot start right now. Try again in a moment.",
+        "credits_exhausted": "This app is paused for now. Try again later.",
+        "not_hosted": "This app is no longer available.",
+        "credit_check_unavailable": "This app cannot start right now. Try again in a moment.",
+    }
+    return PlainTextResponse(messages.get(error.code, "This app could not be reached. Try again in a moment."),
+                             status_code=status, headers={"Cache-Control": "no-store", "Retry-After": "5"})
+
+
+async def _pass_to_server(request: Request, db: AsyncSession, site: Site, path: str,
+                          visitor: dict[str, str] | None) -> Response:
+    """Pass the request to the Workspace's server (waking it when it sleeps) and stream its answer back."""
+    from packages.core.database import async_session
+    from packages.core.services import workspace_server_runner as server
+
+    limit = int(get_settings().SITE_SERVER_REQUESTS_PER_MINUTE or 0)
+    if limit > 0:
+        verdict = await _site_request_limiter.check(f"site-request:{site.id}:{_client_ip(request)}", limit, 60)
+        if not verdict.allowed:
+            return PlainTextResponse("Too many requests. Slow down and try again shortly.", status_code=429,
+                                     headers={"Retry-After": str(verdict.retry_after or 60)})
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > _MAX_SERVER_REQUEST_BYTES:
+            return PlainTextResponse("The request is larger than 10 MB.", status_code=413)
+    try:
+        # Its own Workspace's server, or the author's it was installed from (run by the author for everyone).
+        entity_id, workspace_id = await server.entry_target(db, site)
+    except server.ServerError as error:
+        return _server_unavailable(error)
+    headers = _inbound_headers(request, site, visitor)
+    target = _raw_target(request, path)
+    # The answer can take as long as the server needs: hold no transaction meanwhile.
+    await db.commit()
+    opened = server.open_request(async_session, entity_id=entity_id, workspace_id=workspace_id,
+                                 method=request.method, path=target, headers=headers, body=body)
+    try:
+        answer = await opened.__aenter__()
+    except server.ServerError as error:
+        return _server_unavailable(error)
+    closed = False
+
+    async def close() -> None:
+        nonlocal closed
+        if not closed:
+            closed = True
+            await opened.__aexit__(None, None, None)
+
+    async def chunks():
+        try:
+            if answer.is_stream_consumed:
+                yield answer.content
+            else:
+                async for piece in answer.aiter_raw():
+                    yield piece
+        finally:
+            await close()
+
+    from starlette.background import BackgroundTask
+
+    response = StreamingResponse(chunks(), status_code=answer.status_code, background=BackgroundTask(close))
+    response.raw_headers = _outbound_headers(answer)
+    return response
+
+
+@public_router.api_route("/api/v1/site-host/{path:path}", methods=_SITE_METHODS)
 async def serve_site(path: str, request: Request, db: AsyncSession = Depends(get_db)):
     site = await _site_for_host(db, _request_host(request))
-    if site is None or site.status != "active" or site.revision < 1:
+    if not _serving(site):
         raise HTTPException(status_code=404, detail="Site not found")
-    root = os.path.realpath(sp.site_serving_root(site.entity_id, site))
     rel = (path or "").strip("/")
     if rel == "__manor" or rel.startswith("__manor/"):
         raise HTTPException(status_code=404, detail="Not found")
+    visitor = None
+    if site.access == "members":
+        visitor = await _site_visitor(request, db, site)
+        if visitor is None:
+            return _ask_to_sign_in(request, site, _raw_target(request, path))
+    if site.target == "workspace_server":
+        return await _pass_to_server(request, db, site, path, visitor)
+    if request.method not in ("GET", "HEAD"):
+        raise HTTPException(status_code=405, detail="Method not allowed", headers={"Allow": "GET, HEAD"})
+    root = os.path.realpath(sp.site_serving_root(site.entity_id, site))
     full = None
     for candidate in sp.site_path_candidates(rel):
         candidate_path = os.path.realpath(os.path.join(root, candidate))
@@ -551,8 +812,10 @@ async def serve_site(path: str, request: Request, db: AsyncSession = Depends(get
                 raise HTTPException(status_code=404, detail="Not found")
     ctype = mimetypes.guess_type(full)[0] or "application/octet-stream"
     is_html = ctype.startswith("text/html")
+    # A members-only site's files are never kept by shared caches.
+    shared = "private" if site.access == "members" else "public"
     headers = {
-        "Cache-Control": "no-cache" if is_html else "public, max-age=3600",
+        "Cache-Control": "no-cache" if is_html else f"{shared}, max-age=3600",
         "X-Content-Type-Options": "nosniff",
     }
     if is_html:
@@ -609,6 +872,8 @@ def _site_payload(site: Site) -> dict:
         "domain_status": site.domain_status,
         "published_at": site.published_at.isoformat() if site.published_at else None,
         "source_path": site.source_path,
+        "target": site.target,
+        "access": site.access,
         "workspace_id": site.workspace_id,
         "connections": {
             "customer_service_channel_config_id": connections.get(
@@ -637,9 +902,7 @@ async def _owned_site(db: AsyncSession, site_id: str, user: User) -> Site:
 
 
 def _target_entry_path(target: sp.PublishTarget) -> str:
-    if target.kind == "file":
-        return target.root_rel
-    return f"{target.root_rel.rstrip('/')}/{target.entry}"
+    return target_entry_path(target)
 
 
 async def _documents_for_paths(
@@ -839,17 +1102,22 @@ async def publish_site(
 ):
     _require_hosting_configured()
     try:
-        target = sp.resolve_publish_target(user.entity_id, body.path)
+        target, project = await resolve_site_publish_target(
+            db, entity_id=user.entity_id, path=body.path,
+        )
     except sp.SitePublishError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     if target is None:
         raise HTTPException(
             status_code=422,
             detail=(
-                f"{body.path!r} is not publishable: publish a folder whose root contains "
-                "index.html, or a single .html file"
+                f"{body.path!r} is not publishable: publish a code project, a folder whose "
+                "root contains index.html, or a single .html file"
             ),
         )
+    project_id = (
+        project.id if project is not None and project.root_path == target.root_rel else None
+    )
     try:
         prepared = await asyncio.to_thread(
             sp.prepare_publication,
@@ -913,12 +1181,7 @@ async def publish_site(
             workspace_id=workspace.id if workspace else None,
             connections=connections,
             prepared=prepared,
-            project_id=await db.scalar(
-                select(CodeProject.id).where(
-                    CodeProject.entity_id == user.entity_id,
-                    CodeProject.root_path == target.root_rel,
-                )
-            ),
+            project_id=project_id,
         )
         prepared = None
     except SitePublishAccessDenied as e:
@@ -944,7 +1207,9 @@ async def site_for_path(
     db: AsyncSession = Depends(get_db),
 ):
     try:
-        target = sp.resolve_publish_target(user.entity_id, path)
+        target, _project = await resolve_site_publish_target(
+            db, entity_id=user.entity_id, path=path,
+        )
     except sp.SitePublishError:
         target = None
     site = None
@@ -1196,7 +1461,7 @@ async def set_status(
     site = await _owned_site(db, site_id, user)
     if body.status not in ("active", "offline"):
         raise HTTPException(status_code=422, detail="status must be active|offline")
-    if body.status == "active" and site.status != "active":
+    if body.status == "active" and site.status != "active" and site.target == "files":
         prepared: sp.PreparedPublication | None = None
         try:
             target = sp.resolve_publish_target(user.entity_id, site.source_path)
@@ -1252,6 +1517,65 @@ class DomainBody(BaseModel):
     domain: str
 
 
+class PassBody(BaseModel):
+    host: str
+    next: str = "/"
+
+
+@router.post("/{site_id}/pass")
+async def site_pass(
+    site_id: str,
+    body: PassBody,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """A one-time pass to a members-only site, for its member; the address that takes it on the site's host."""
+    site = await db.scalar(select(Site).where(Site.id == site_id))
+    if not _serving(site) or site.access != "members":
+        raise HTTPException(status_code=404, detail="site not found")
+    origin = _site_origin_for_host(site, body.host)
+    if origin is None:
+        raise HTTPException(status_code=422, detail="not an address of this site")
+    token_version = int(getattr(user, "token_version", 0) or 0)
+    if await sv.may_enter(db, site=site, user_id=user.id, token_version=token_version) is None:
+        raise HTTPException(status_code=403, detail={
+            "code": "not_a_member", "message": "Only members of this site's Workspace can open it.",
+        })
+    code = await sv.issue_pass(site_id=site.id, user_id=user.id, token_version=token_version)
+    if code is None:
+        raise HTTPException(status_code=503, detail="Sign-in is unavailable right now. Try again shortly.")
+    query = urlencode({"code": code, "next": sv.safe_next(body.next)})
+    return {"url": f"{origin}/__manor/access?{query}", "name": site.name}
+
+
+async def assign_custom_domain(db: AsyncSession, site: Site, raw: str) -> None:
+    """Bind a custom domain to the site (pending until its DNS points here). Raises HTTPException when refused."""
+    base = _require_hosting_configured()
+    domain = raw.strip().lower().rstrip(".")
+    if not _DOMAIN_RE.match(domain):
+        raise HTTPException(status_code=422, detail="invalid domain")
+    if (base and (domain == base or domain.endswith("." + base))) or domain in _manor_app_hosts():
+        raise HTTPException(status_code=422, detail="cannot bind a platform domain")
+    taken = await db.scalar(
+        select(Site.id).where(Site.custom_domain == domain, Site.id != site.id)
+    )
+    if taken:
+        raise HTTPException(status_code=409, detail="domain already bound to another site")
+    if site.custom_domain != domain:
+        site.custom_domain = domain
+        site.domain_status = "pending"
+
+
+async def refresh_domain_status(site: Site) -> None:
+    """Mark the custom domain active once its DNS points at the sites domain."""
+    if not site.custom_domain:
+        raise HTTPException(status_code=422, detail="no domain bound")
+    if site.domain_status != "active" and await sp.dns_points_at_us(
+        site.custom_domain, _sites_domain()
+    ):
+        site.domain_status = "active"
+
+
 @router.post("/{site_id}/domain")
 async def bind_domain(
     site_id: str,
@@ -1260,19 +1584,7 @@ async def bind_domain(
     db: AsyncSession = Depends(get_db),
 ):
     site = await _owned_site(db, site_id, user)
-    base = _require_hosting_configured()
-    domain = body.domain.strip().lower().rstrip(".")
-    if not _DOMAIN_RE.match(domain):
-        raise HTTPException(status_code=422, detail="invalid domain")
-    if base and (domain == base or domain.endswith("." + base)):
-        raise HTTPException(status_code=422, detail="cannot bind a platform domain")
-    taken = await db.scalar(
-        select(Site.id).where(Site.custom_domain == domain, Site.id != site.id)
-    )
-    if taken:
-        raise HTTPException(status_code=409, detail="domain already bound to another site")
-    site.custom_domain = domain
-    site.domain_status = "pending"
+    await assign_custom_domain(db, site, body.domain)
     await db.commit()
     return _site_payload(site)
 
@@ -1284,13 +1596,8 @@ async def check_domain(
     db: AsyncSession = Depends(get_db),
 ):
     site = await _owned_site(db, site_id, user)
-    if not site.custom_domain:
-        raise HTTPException(status_code=422, detail="no domain bound")
-    if site.domain_status != "active" and await sp.dns_points_at_us(
-        site.custom_domain, _sites_domain()
-    ):
-        site.domain_status = "active"
-        await db.commit()
+    await refresh_domain_status(site)
+    await db.commit()
     return _site_payload(site)
 
 

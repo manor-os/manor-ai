@@ -69,7 +69,7 @@ from packages.core.database import get_db
 from packages.core.models.base import generate_ulid
 from packages.core.models.user import Entity
 from packages.core.services.auth_service import get_user_by_id
-from packages.core.services.oauth_provider_service import verify_client_credentials
+from packages.core.services.oauth_provider_service import is_public_client, verify_client_credentials
 
 logger = logging.getLogger(__name__)
 
@@ -130,7 +130,10 @@ async def _resolve_client_principal(
 ) -> GatewayPrincipal:
     client_secret = (request.headers.get("x-manor-client-secret") or "").strip()
     client = await verify_client_credentials(db, client_id, client_secret)
-    if client is None:
+    # A public client proves itself with PKCE at the token endpoint and holds no
+    # secret. Here the client headers are the whole credential, and anyone can
+    # self-register a public client, so only a confidential client may spend.
+    if client is None or is_public_client(client):
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "invalid_client")
 
     entity_id = (request.headers.get("x-manor-entity-id") or "").strip()

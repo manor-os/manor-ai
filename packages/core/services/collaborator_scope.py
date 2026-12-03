@@ -165,6 +165,27 @@ async def workflow_workspace_ids(db, *, workflow_id: str | None, entity_id: str)
     return batch.get(str(workflow_id or ""), set())
 
 
+async def workflow_run_workspace_ids_batch(
+    db, run_ids: Iterable[str | None], *, entity_id: str
+) -> dict[str, set[str]]:
+    """Each run's Workspace (empty for an entity-level run, which a Workspace-limited token never reaches)."""
+    from packages.core.models.workflow import WorkflowRun
+
+    ids = _ids(run_ids)
+    result: dict[str, set[str]] = {run_id: set() for run_id in ids}
+    if not ids:
+        return result
+    rows = await db.execute(
+        select(WorkflowRun.id, WorkflowRun.workspace_id).where(
+            WorkflowRun.id.in_(ids), WorkflowRun.entity_id == entity_id,
+        )
+    )
+    for run_id, workspace_id in rows.all():
+        if workspace_id:
+            result[str(run_id)].add(str(workspace_id))
+    return result
+
+
 async def _skill_workspace_ids(db, skill_ids: list[str], *, entity_id: str) -> dict[str, set[str]]:
     """A skill belongs to its own Workspace and to the Workspaces of Agents it is bound to."""
     from packages.core.models.skill import AgentSkillBinding, Skill

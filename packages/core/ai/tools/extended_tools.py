@@ -7,6 +7,7 @@ Ported from manor-multi-agent's runtime/extended_tools.py.
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import functools
 import json
 import hashlib
@@ -22,6 +23,9 @@ from urllib.parse import unquote, urlsplit
 if TYPE_CHECKING:
     from PIL import Image
 
+    from packages.core.services.metering import UsageEvent
+
+from packages.core.constants.models import catalog_min_video_duration
 from packages.core.contracts.audio_generation import (
     AudioGenerationCompletedResult,
     AudioGenerationErrorCode,
@@ -49,6 +53,7 @@ from packages.core.services.model_gateway import (
     resolve_official_model_route as _resolve_official_model_route,
 )
 from packages.core.services.model_provider_handlers import vercel_catalog_model_type
+from packages.core.services.video_routes import admin_video_route as _admin_video_route
 from packages.core.services.file_refs import file_ref, parse_file_reference
 from packages.core.services.document_service import StorageLimitExceeded
 from packages.core.services.generated_file_refs import entity_fs_open_url, parse_entity_fs_url
@@ -321,6 +326,48 @@ def _pin_byok_job_payer(job, entity_id: str, workspace_id: str | None) -> None:
         job.params = {**(job.params or {}), "payer_entity_id": payer}
 
 
+def _media_job_usage_scope(entity_id: str, user_id: str | None, runtime_context: Any, *, kind: str) -> dict[str, str]:
+    """The usage scope a media job archives when it is created, as job params.
+
+    The worker settles the job later, outside this call's billing context, so
+    the scope is resolved now. The Workspace is always the tool's own (None
+    included): the job's reservation, and so its payer, was resolved for it.
+    The bound context's user, agent, conversation, run and Task are used, with
+    gaps filled from the tool, only when it is for this entity and the same
+    Workspace; otherwise the tool's own scope is used. The tool's run and Task
+    win when set, as the job's
+    ``workflow_run_id``/``task_id`` params always have. The payer is never
+    archived: the reservation and the job's ``payer_entity_id`` param pin it.
+    """
+    import dataclasses
+
+    from packages.core.services.metering import (
+        UsageScope, current_usage_scope, tool_usage_scope, with_execution_scope,
+    )
+
+    workspace_id = runtime_context.workspace_id or None
+    own = UsageScope(
+        entity_id=entity_id, workspace_id=workspace_id, user_id=user_id or None,
+        agent_id=runtime_context.agent_id or None, conversation_id=runtime_context.conversation_id or None,
+    )
+    # Logs the fallback when no context is bound, like any in-loop tool.
+    scope = tool_usage_scope(
+        entity_id=entity_id, workspace_id=own.workspace_id, user_id=own.user_id,
+        agent_id=own.agent_id, conversation_id=own.conversation_id, kind=kind,
+    )
+    context = current_usage_scope()
+    if context is None or context.entity_id != entity_id or (context.workspace_id or None) != workspace_id:
+        # A context for another Workspace: its user, run and Task are not this job's.
+        scope = own
+    return with_execution_scope(dataclasses.replace(
+        scope,
+        workspace_id=workspace_id,
+        payer_entity_id=None,
+        operation_id=runtime_context.workflow_run_id or scope.operation_id,
+        task_id=runtime_context.task_id or scope.task_id,
+    )).to_params()
+
+
 async def _resolve_user_api_key(user_id: str, entity_id: str, role: str | None = None) -> tuple[str, bool]:
     """Resolve the API key for media tools.
 
@@ -502,6 +549,28 @@ async def _resolve_managed_media_route(
     else:
         route_kwargs["provider_chain"] = chain
     return await _resolve_official_model_route(model, **route_kwargs)
+
+
+async def _video_route_has_platform_key(route: str, *, model: str, provider: str, api_key: str) -> bool:
+    """Whether Manor holds a key for a managed video route to ``model``.
+
+    ``api_key`` is the platform key the media resolver already returned
+    (OpenRouter's, when the Account has no key of its own).
+    """
+    if route == "openrouter":
+        return _is_openrouter_credential(api_key)
+    if route == "native":
+        return bool(await _platform_native_media_key_async(provider))
+    if route == "vercel":
+        try:
+            vercel = await _resolve_official_model_route(
+                model, vercel_reason="media.video.vercel_gateway_key", gateway_provider="vercel",
+            )
+        except Exception:
+            logger.debug("Managed Vercel video route lookup failed", exc_info=True)
+            return False
+        return bool(vercel and vercel.api_key)
+    return False
 
 
 async def _platform_native_media_key_async(provider: str) -> str:
@@ -1505,6 +1574,20 @@ def _native_image_usage_cost_usd(usage: dict | None, model: str) -> float | None
     return cost if basis == "official_tokens" else None
 
 
+def _image_usage_event(*, model: str, usage: dict | None, size: str, is_byok: bool, units: int = 1) -> "UsageEvent":
+    """An image call's usage event: priced in metering on the provider's image tokens, else the per-image price."""
+    from packages.core.services.metering import UsageEvent
+    from packages.core.services.model_pricing_gateway import image_usage_details
+
+    image_usage = image_usage_details(usage) or {}
+    return UsageEvent(
+        kind="image", model=model, source="tool:image", byok=is_byok, units=units,
+        provider_usage=usage or {}, size=size,
+        prompt_tokens=image_usage.get("text_in", 0) + image_usage.get("image_in", 0),
+        completion_tokens=image_usage.get("text_out", 0) + image_usage.get("image_out", 0),
+    )
+
+
 async def _save_generated_image_bytes(
     *,
     entity_id: str,
@@ -1525,11 +1608,18 @@ async def _save_generated_image_bytes(
     save_to_knowledge: bool = True,
     sandbox_path: str | None = None,
     workspace_shared: bool = False,
+    units: int = 1,
+    pricing_size: str | None = None,
+    meter: bool = True,
 ) -> str:
     """Persist an AI-generated image and optionally register it as a document.
 
     ``sandbox_binding_key`` scopes the sandbox delivery lookup only; every
     persistence argument below keeps the run's real ``conversation_id``.
+    ``units`` is the number of billed image calls behind the file: one, or a
+    reference GIF's frame count. ``pricing_size`` is the size those calls were
+    priced at when it differs from the file's ``size``. ``meter=False`` is for
+    a caller that already metered the calls.
     """
     import base64
 
@@ -1594,34 +1684,25 @@ async def _save_generated_image_bytes(
                 image_bytes=image_bytes,
             )
 
-    # The provider's image tokens at per-kind token rates; without tokens, the
-    # official per-image list price. Flare publishes no per-image price, so a
-    # response that omits usage is recorded unpriced rather than guessed.
-    from packages.core.services.model_pricing_gateway import image_call_cost_usd
+    from packages.core.services.metering import price_usage
+    from packages.core.services.model_pricing_gateway import image_usage_details
 
-    cost_usd, image_cost_basis = image_call_cost_usd(model, usage, size=size)
-    if cost_usd is None or (model == "openai/gpt-image-2.6-flare" and image_cost_basis != "official_tokens"):
-        logger.warning("Image model %s returned no billable usage and has no list price", model)
-        cost_usd, image_cost_basis = None, "unpriced"
-    if is_byok and cost_usd is None:
-        cost_usd = 0.0
-
-    await _bill_media(
-        entity_id=entity_id,
-        user_id=user_id,
-        kind="image",
-        model=model,
-        cost_usd=cost_usd,
-        units=1,
-        workspace_id=workspace_id,
-        agent_id=agent_id,
-        conversation_id=conversation_id,
-        byok=is_byok,
-        # Provider-reported tokens (gpt-image) for the BYOK token row.
-        prompt_tokens=_usage_token_count((usage or {}).get("prompt_tokens")),
-        completion_tokens=_usage_token_count((usage or {}).get("completion_tokens")),
-        pricing_source=image_cost_basis,
+    image_usage = image_usage_details(usage) or {}
+    image_event = _image_usage_event(
+        model=model, usage=usage, size=pricing_size or size, is_byok=is_byok, units=units,
     )
+    # The basis the generated file records is the one metering bills on.
+    try:
+        image_cost_basis = price_usage(image_event).basis
+    except Exception:
+        logger.warning("Image pricing failed for %s", model, exc_info=True)
+        image_cost_basis = "unpriced"
+    if meter:
+        await _meter_media(
+            image_event,
+            entity_id=entity_id, user_id=user_id, workspace_id=workspace_id,
+            agent_id=agent_id, conversation_id=conversation_id,
+        )
 
     if group_scope is not None:
         return image_url
@@ -1681,7 +1762,8 @@ async def _save_generated_image_bytes(
                     "user_id": user_id,
                     "tool_name": "generate_image",
                 },
-                generation={"prompt": prompt, "model": model, "params": {"size": size}},
+                generation={"prompt": prompt, "model": model, "params": {"size": size},
+                            "usage": image_usage, "pricing_source": image_cost_basis},
             )
             await db.commit()
             if workspace_id:
@@ -1790,6 +1872,12 @@ async def _audio_model_route(
     role_value = str(role)
     if not model:
         return ""
+    if not is_byok:
+        from packages.core.services.model_gateway import resolve_platform_model_relay
+
+        relay = await resolve_platform_model_relay(role_value, model)
+        if relay:
+            return relay.provider
     if _is_lyria_music_model(model, role_value):
         route, _key, _base = await _resolve_lyria_music_route(api_key, base_url, is_byok)
         return route
@@ -2474,26 +2562,17 @@ async def _save_generated_audio_bytes(
     # The provider has billed us once it returned audio, so charge before any
     # validation or storage that could still fail.
     if bill_media and entity_id:
-        audio_cost, audio_basis = _generated_audio_cost_usd(
-            model,
-            purpose=purpose,
-            prompt=prompt,
-            provider_cost_usd=provider_cost_usd,
-            audio_bytes=audio_bytes,
-            audio_format=audio_format,
-        )
-        await _bill_media(
-            entity_id=entity_id,
-            user_id=user_id,
-            kind="audio",
-            model=model,
-            cost_usd=0.0 if is_byok and audio_cost is None else audio_cost,
-            units=1,
-            workspace_id=workspace_id,
-            agent_id=agent_id,
-            conversation_id=conversation_id,
-            byok=is_byok,
-            pricing_source=audio_basis,
+        from packages.core.services.metering import UsageEvent
+
+        await _meter_media(
+            UsageEvent(
+                kind="audio", model=model, source="tool:audio", byok=is_byok, units=1,
+                characters=len(prompt or ""),
+                seconds=_audio_bytes_duration_seconds(audio_bytes, audio_format),
+                provider_cost_usd=provider_cost_usd,
+            ),
+            entity_id=entity_id, user_id=user_id, workspace_id=workspace_id,
+            agent_id=agent_id, conversation_id=conversation_id,
         )
 
     # Name and MIME follow the bytes: a caller that skipped conversion must not
@@ -2807,6 +2886,7 @@ async def _vercel_speech_request(
     import base64
     import binascii
     import httpx
+    from packages.core.services.platform_model_relays import active_relay_http_options
 
     headers = {
         "Authorization": f"Bearer {api_key}",
@@ -2818,7 +2898,7 @@ async def _vercel_speech_request(
         "ai-model-id": str(model or "").strip(),
     }
 
-    async with httpx.AsyncClient(timeout=timeout) as client:
+    async with httpx.AsyncClient(timeout=timeout, **await active_relay_http_options()) as client:
         if kind == "speech":
             begin_speech_provider_request()
         response = await client.post(
@@ -2894,6 +2974,7 @@ async def _openrouter_speech_bytes(
     language: str = "",
 ) -> bytes:
     import httpx
+    from packages.core.services.platform_model_relays import active_model_relay, active_relay_http_options
 
     payload: dict[str, Any] = {
         "model": model,
@@ -2918,12 +2999,14 @@ async def _openrouter_speech_bytes(
     ):
         payload["instructions"] = voice_instructions
     max_attempts = 3
-    async with httpx.AsyncClient(timeout=180.0) as client:
+    relay = active_model_relay.get()
+    base = relay.base_url if relay else "https://openrouter.ai/api/v1"
+    async with httpx.AsyncClient(timeout=180.0, **await active_relay_http_options()) as client:
         for attempt in range(1, max_attempts + 1):
             try:
                 begin_speech_provider_request()
                 resp = await client.post(
-                    "https://openrouter.ai/api/v1/audio/speech",
+                    f"{base}/audio/speech",
                     headers={
                         "Authorization": f"Bearer {api_key}",
                         "Content-Type": "application/json",
@@ -3101,6 +3184,7 @@ async def _openai_compatible_speech_bytes(
     voice_instructions: str = "",
 ) -> bytes:
     import httpx
+    from packages.core.services.platform_model_relays import active_relay_http_options
 
     native_model = _native_media_model(model, kind="audio", provider="openai")
     payload: dict[str, Any] = {
@@ -3112,7 +3196,7 @@ async def _openai_compatible_speech_bytes(
         payload["voice"] = voice
     if voice_instructions and _speech_model_supports_instructions(model):
         payload["instructions"] = voice_instructions
-    async with httpx.AsyncClient(timeout=180.0) as client:
+    async with httpx.AsyncClient(timeout=180.0, **await active_relay_http_options()) as client:
         begin_speech_provider_request()
         resp = await client.post(
             f"{(base_url or 'https://api.openai.com/v1').rstrip('/')}/audio/speech",
@@ -3344,14 +3428,15 @@ async def _openai_compatible_chat_audio_bytes(
     import base64
     import binascii
     import httpx
+    from packages.core.services.platform_model_relays import active_model_relay, active_relay_http_options
 
     endpoint = (base_url or "https://api.openai.com/v1").rstrip("/")
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-    async with httpx.AsyncClient(timeout=180.0) as client:
-        chat_audio_model = await _discover_openai_compatible_chat_audio_model(
+    async with httpx.AsyncClient(timeout=180.0, **await active_relay_http_options()) as client:
+        chat_audio_model = model.split("/", 1)[-1] if active_model_relay.get() else await _discover_openai_compatible_chat_audio_model(
             client=client,
             api_key=api_key,
             base_url=endpoint,
@@ -3472,6 +3557,7 @@ async def _google_speech_bytes(
     """
     import base64
     import httpx
+    from packages.core.services.platform_model_relays import active_relay_http_options
 
     native_model = _native_media_model(model, kind="audio", provider="google")
     endpoint = _native_media_base_url(
@@ -3491,7 +3577,7 @@ async def _google_speech_bytes(
             },
         },
     }
-    async with httpx.AsyncClient(timeout=180.0) as client:
+    async with httpx.AsyncClient(timeout=180.0, **await active_relay_http_options()) as client:
         begin_speech_provider_request()
         resp = await client.post(
             f"{endpoint}/models/{native_model}:generateContent",
@@ -3556,6 +3642,7 @@ async def _google_music_bytes(
     import base64
     import binascii
     import httpx
+    from packages.core.services.platform_model_relays import active_relay_http_options
 
     native_model = _native_media_model(model, kind="audio", provider="google")
     endpoint_base = _native_media_base_url(
@@ -3572,7 +3659,7 @@ async def _google_music_bytes(
     if "pro" in native_model.lower() and requested_format == "wav":
         payload["response_format"] = {"type": "audio"}
 
-    async with httpx.AsyncClient(timeout=420.0) as client:
+    async with httpx.AsyncClient(timeout=420.0, **await active_relay_http_options()) as client:
         resp = await client.post(
             endpoint,
             headers={
@@ -3625,6 +3712,7 @@ async def _zyphra_speech_bytes(
 ) -> bytes:
     """Generate speech through Zyphra's official Zonos TTS API."""
     import httpx
+    from packages.core.services.platform_model_relays import active_relay_http_options
 
     native_model = _native_media_model(model, kind="audio", provider="zyphra")
     endpoint_base = (base_url or "https://api.zyphracloud.com/api/v1").strip().rstrip("/")
@@ -3651,7 +3739,7 @@ async def _zyphra_speech_bytes(
     if selected_voice and selected_voice.lower() != "random":
         payload["default_voice_name" if legacy_api else "voice"] = selected_voice
 
-    async with httpx.AsyncClient(timeout=180.0) as client:
+    async with httpx.AsyncClient(timeout=180.0, **await active_relay_http_options()) as client:
         begin_speech_provider_request()
         resp = await client.post(
             endpoint,
@@ -4262,6 +4350,11 @@ async def _generate_live_audio(
         entity_id,
         role=role,
     )
+    from packages.core.services.model_gateway import resolve_platform_model_relay
+
+    platform_relay = await resolve_platform_model_relay(str(role), model) if not is_byok else None
+    if platform_relay:
+        api_key, base_url_override = platform_relay.api_key, platform_relay.base_url
     # A Primary chat key must not silently override an Official media
     # selection. Media BYOK is role-scoped: only an explicitly configured
     # Voice/Music key may bypass Manor's managed Vercel route. This keeps the
@@ -4274,13 +4367,14 @@ async def _generate_live_audio(
         and provider == "openai"
         and api_key
         and not _is_openrouter_base_url(base_url_override)
-        and (not api_key.startswith("sk-or-") or (is_byok and bool(base_url_override)))
+        and (platform_relay or not api_key.startswith("sk-or-") or (is_byok and bool(base_url_override)))
     )
     managed_vercel_voice = False
     if (
         role == AudioGenerationRole.VOICE
         and provider in {"openai", "google"}
         and not is_byok
+        and not platform_relay
         and os.getenv("DEPLOYMENT_MODE", "oss").strip().lower() == "cloud"
     ):
         try:
@@ -4314,7 +4408,8 @@ async def _generate_live_audio(
         and api_key
         and not _is_openrouter_base_url(base_url_override)
         and (
-            not api_key.startswith("sk-or-")
+            platform_relay
+            or not api_key.startswith("sk-or-")
             or (
                 is_byok
                 and bool(base_url_override)
@@ -4322,7 +4417,9 @@ async def _generate_live_audio(
         )
     )
     if role == AudioGenerationRole.VOICE and provider in {"google", "zyphra"}:
-        if is_byok:
+        if platform_relay:
+            native_voice_provider = provider
+        elif is_byok:
             if not _is_native_key_for_provider(api_key, provider):
                 provider_label = "Google/Gemini" if provider == "google" else "Zyphra"
                 return json.dumps(
@@ -4351,11 +4448,12 @@ async def _generate_live_audio(
     # with 0 credits, or Manor's managed OpenRouter key with credits).
     openrouter_music = False
     if lyria_music:
-        lyria_route, api_key, base_url_override = await _resolve_lyria_music_route(
-            api_key,
-            base_url_override,
-            is_byok,
-        )
+        if platform_relay:
+            lyria_route = "google"
+        else:
+            lyria_route, api_key, base_url_override = await _resolve_lyria_music_route(
+                api_key, base_url_override, is_byok,
+            )
         if lyria_route == "google":
             native_music_provider = "google"
         elif lyria_route == "openrouter":
@@ -4380,10 +4478,12 @@ async def _generate_live_audio(
 
     vercel_music_auth = "api-key"
     if vercel_music:
-        vercel_route, api_key, base_url_override, vercel_music_auth = await _resolve_vercel_music_route(
-            model,
-            is_byok,
-        )
+        if platform_relay:
+            vercel_route = "vercel"
+        else:
+            vercel_route, api_key, base_url_override, vercel_music_auth = await _resolve_vercel_music_route(
+                model, is_byok,
+            )
         if not vercel_route:
             return json.dumps(
                 _audio_error_payload(
@@ -4411,6 +4511,7 @@ async def _generate_live_audio(
         and not native_music_provider
         and not openrouter_music
         and not vercel_music
+        and not platform_relay
     ):
         if not api_key or not api_key.startswith("sk-or-"):
             return json.dumps(
@@ -4450,10 +4551,14 @@ async def _generate_live_audio(
             entity_id,
             source=RUNTIME_GENERATE_AUDIO_TOOL_SOURCE,
             workspace_id=workspace_id or None,
+            platform_key=True,
         )
 
     # Gateway-reported cost for this generation when the provider returns one.
     provider_cost_usd: float | None = None
+    from packages.core.services.platform_model_relays import active_model_relay
+
+    relay_token = active_model_relay.set(platform_relay)
     try:
         lyria_prompt = _audio_prompt_for_purpose(
             prompt,
@@ -4536,7 +4641,7 @@ async def _generate_live_audio(
             try:
                 audio_bytes = await _openai_compatible_speech_bytes(**openai_audio_kwargs)
             except _OpenAICompatibleSpeechEndpointUnavailable as exc:
-                if narration_profile is not None:
+                if narration_profile is not None or platform_relay:
                     raise _OpenAICompatibleAudioProviderBlocker(str(exc)) from exc
                 chat_audio_kwargs = {**openai_audio_kwargs, "audio_format": "wav"}
                 audio_bytes = await _openai_compatible_chat_audio_bytes(**chat_audio_kwargs)
@@ -4722,7 +4827,7 @@ async def _generate_live_audio(
         return json.dumps(
             _audio_error_payload(
                 code=AudioGenerationErrorCode.AUDIO_PROVIDER_UNAVAILABLE,
-                error=str(exc),
+                error="The configured audio relay is unavailable. Check its settings and retry." if platform_relay else str(exc),
                 purpose=purpose,
                 provider=exc.provider,
                 retryable=True,
@@ -4735,11 +4840,11 @@ async def _generate_live_audio(
             ensure_ascii=False,
         )
     except _OpenAICompatibleAudioProviderBlocker as exc:
-        logger.warning("OpenAI-compatible audio provider blocker: %s", exc)
+        logger.warning("OpenAI-compatible audio provider blocker: %s", type(exc).__name__ if platform_relay else exc)
         return json.dumps(
             _audio_error_payload(
                 code=AudioGenerationErrorCode.PROVIDER_BLOCKER,
-                error=str(exc),
+                error="The configured audio relay returned unusable audio. Check its protocol and model support." if platform_relay else str(exc),
                 purpose=purpose,
                 provider=generation_provider,
                 model=model,
@@ -4748,6 +4853,13 @@ async def _generate_live_audio(
     except Exception as exc:  # noqa: BLE001 - tool should return structured errors
         from packages.core.services.media_prompt_declined import declined_message, provider_declined_prompt
 
+        if platform_relay:
+            logger.warning("Platform audio relay failed: model=%s error_type=%s", model, type(exc).__name__)
+            return json.dumps(_audio_error_payload(
+                code=AudioGenerationErrorCode.AUDIO_GENERATION_FAILED,
+                error="The configured audio relay failed. Check its protocol, model support, and credentials.",
+                purpose=purpose, provider=generation_provider, model=model,
+            ))
         if provider_declined_prompt(str(exc)):
             logger.info("Audio provider declined the description: %s", exc)
             kind = "music" if purpose == AudioGenerationPurpose.MUSIC else "audio"
@@ -4771,6 +4883,8 @@ async def _generate_live_audio(
                 model=model,
             )
         )
+    finally:
+        active_model_relay.reset(relay_token)
 
 
 # ── transcribe_audio ──────────────────────────────────────────────────────────
@@ -4844,14 +4958,10 @@ async def _load_audio_reference_bytes(ref: str, entity_id: str) -> tuple[str, by
         raise ValueError("Empty audio reference")
 
     if text.startswith(("http://", "https://")):
-        import httpx
-
-        async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
-            resp = await client.get(text)
-            resp.raise_for_status()
-        mime = (resp.headers.get("content-type") or "audio/mpeg").split(";", 1)[0]
+        content, content_type = await _fetch_public_reference(text, max_bytes=200 * 1024 * 1024)
+        mime = (content_type or "audio/mpeg").split(";", 1)[0]
         name = os.path.basename(urlsplit(text).path) or "audio"
-        return name, resp.content, mime
+        return name, content, mime
 
     if not entity_id:
         raise ValueError(f"Audio reference requires an entity filesystem: {text}")
@@ -4899,6 +5009,7 @@ async def _transcribe_audio_handler(
         filename, audio_bytes, mime = await _load_audio_reference_bytes(audio_path, entity_id)
     except Exception as exc:  # noqa: BLE001 - tool returns structured errors
         return json.dumps({"error": f"Could not load audio: {exc}"})
+    whole_audio = audio_bytes
 
     from packages.core.services.voice.whisper import WHISPER_MAX_UPLOAD_BYTES
 
@@ -4962,63 +5073,138 @@ async def _transcribe_audio_handler(
         "language": language,
         "user_api_key": user_key,
     }
-    if not user_key:
-        # A platform call is charged, so the account must have credit before it is made.
-        from packages.core.ai.runtime import RUNTIME_AUDIO_TRANSCRIBE_SOURCE, runtime_assert_credit_available
+    reference_text = str(kwargs.get("reference_text") or "").strip()
 
-        await runtime_assert_credit_available(
-            entity_id, source=RUNTIME_AUDIO_TRANSCRIBE_SOURCE, workspace_id=runtime_context.workspace_id,
-        )
-    try:
+    async def assert_credit() -> None:
+        if not user_key:
+            # A platform call is charged, so the account must have credit before it is made.
+            from packages.core.ai.runtime import RUNTIME_AUDIO_TRANSCRIBE_SOURCE, runtime_assert_credit_available
+
+            await runtime_assert_credit_available(
+                entity_id, source=RUNTIME_AUDIO_TRANSCRIBE_SOURCE, workspace_id=runtime_context.workspace_id,
+            )
+
+    async def heard(**extra: Any) -> Any:
+        """One speech-to-text call, billed like the other transcription paths."""
         try:
             # Timings come first: the default chat-audio model only transcribes text,
             # so ask the timestamp-capable model and route that align_subtitles uses.
             result = await transcribe_blob(
                 audio_bytes,
                 **request,
+                **extra,
                 resolved_model=stt_model if explicit_model else timestamped_stt_model(stt_model),
                 require_timestamps=True,
             )
         except WhisperTimestampError:
             # No route can time speech here; text alone is still a transcript.
             result = await transcribe_blob(audio_bytes, **request, resolved_model=stt_model)
+        # Billed like the other transcription paths: a platform call is charged, a BYOK call is logged only.
+        try:
+            from packages.core.ai.runtime import RUNTIME_AUDIO_TRANSCRIBE_SOURCE
+            from packages.core.database import async_session
+            from packages.core.services.metering import UsageEvent, meter_usage, tool_usage_scope, whisper_token_counts
+
+            scope = tool_usage_scope(
+                entity_id=entity_id, workspace_id=runtime_context.workspace_id, user_id=user_id,
+                agent_id=runtime_context.agent_id, conversation_id=runtime_context.conversation_id,
+                kind="whisper",
+            )
+            async with async_session() as db:
+                await meter_usage(
+                    db,
+                    UsageEvent(
+                        kind="whisper", model=result.model, source=RUNTIME_AUDIO_TRANSCRIBE_SOURCE,
+                        byok=bool(user_key), seconds=float(result.duration_seconds or 0),
+                        units=int(result.duration_seconds or 0), **whisper_token_counts(getattr(result, "usage", None)),
+                        provider_usage=getattr(result, "usage", None),
+                    ),
+                    scope=scope,
+                )
+                await db.commit()
+        except Exception:  # noqa: BLE001 - the transcript is already made; billing is best-effort here
+            logger.debug("transcribe_audio usage billing failed (best-effort)", exc_info=True)
+        return result
+
+    def window_time(items: list[dict] | None) -> list[dict]:
+        # A window's times are measured from its start; report them in the file's own time.
+        return [
+            {**item, "start": round(float(item["start"]) + start_seconds, 3),
+             "end": round(float(item["end"]) + start_seconds, 3)}
+            for item in items or []
+            if isinstance(item, dict) and item.get("start") is not None and item.get("end") is not None
+        ]
+
+    await assert_credit()
+    try:
+        result = await heard()
     except WhisperError as exc:
         return json.dumps({"error": str(exc)})
     except Exception as exc:  # noqa: BLE001 - tool returns structured errors
         logger.exception("transcribe_audio failed")
         return json.dumps({"error": str(exc)})
-    # Billed like the other transcription paths: a platform call is charged, a BYOK call is logged only.
-    try:
-        from packages.core.ai.runtime import RUNTIME_AUDIO_TRANSCRIBE_SOURCE
-        from packages.core.database import async_session
-        from packages.core.services.usage_service import record_media_usage
-        from packages.core.services.voice.whisper import whisper_cost_usd
+    alignment: dict[str, Any] = {}
+    if reference_text:
+        from packages.core.services.voice import reference_alignment as known
 
-        async with async_session() as db:
-            await record_media_usage(
-                db,
-                entity_id=entity_id,
-                kind="whisper",
-                model=result.model,
-                cost_usd=whisper_cost_usd(result.duration_seconds, result.model, getattr(result, "usage", None)),
-                units=int(result.duration_seconds or 0),
-                workspace_id=runtime_context.workspace_id,
-                user_id=user_id or None,
-                agent_id=runtime_context.agent_id,
-                conversation_id=runtime_context.conversation_id,
-                source=RUNTIME_AUDIO_TRANSCRIBE_SOURCE,
-                byok=bool(user_key),
-            )
-            await db.commit()
-    except Exception:  # noqa: BLE001 - the transcript is already made; billing is best-effort here
-        logger.debug("transcribe_audio usage billing failed (best-effort)", exc_info=True)
+        def heard_words(attempt: Any) -> list[dict]:
+            # Word times when the route gives them, else its measured segments. Word timing is never
+            # asked for here: a gateway asked for words over a song returned one made-up word.
+            return window_time(getattr(attempt, "words", None) or attempt.segments or [])
 
-    # A window's segments are timed from its start; report them in the file's own time.
-    segments = [
-        {**segment, "start": round(float(segment["start"]) + start_seconds, 3),
-         "end": round(float(segment["end"]) + start_seconds, 3)}
-        for segment in result.segments or []
-    ]
+        def aligned(attempt: Any, words: list[dict] | None = None) -> list[dict]:
+            source = "measured_stt_words" if getattr(attempt, "words", None) else "measured_stt_segments"
+            return known.align_reference_lines(
+                reference_text, heard_words(attempt) if words is None else words, timing_source=source)
+
+        lines = aligned(result)
+        attempts: list[dict[str, Any]] = [
+            {"hinted": False, "heard_words": len(heard_words(result)), "lines": len(lines)}]
+        # Hearing singing over a mix is not repeatable: the same excerpt can come back as every sung line
+        # once and as a made-up "please subscribe" the next time. A made-up hearing matches none of the
+        # known words, so hearing again is safe; only a hearing that matches them times a line.
+        while not lines and len(attempts) < known.PLAIN_HEARINGS:
+            await assert_credit()
+            try:
+                again = await heard()
+            except Exception as exc:  # noqa: BLE001 - the earlier hearing still stands
+                logger.warning("transcribe_audio hearing again failed: %s", exc)
+                attempts.append({"hinted": False, "error": str(exc)[:200]})
+                break
+            lines = aligned(again)
+            attempts.append({"hinted": False, "heard_words": len(heard_words(again)), "lines": len(lines)})
+            if lines:
+                result = again
+        if not lines and known.segments_report_confidence(result.segments):
+            # With the known words as the recogniser's hint, only what the recogniser itself is confident
+            # it heard is kept. The hint favours the known words near where the heard part sits in the file.
+            around = 0.0
+            if windowed:
+                import asyncio
+
+                from packages.core.services.voice.whisper import _blob_duration_seconds
+
+                song_seconds = await asyncio.to_thread(_blob_duration_seconds, whole_audio)
+                around = (start_seconds + (end_seconds or song_seconds)) / 2 / song_seconds
+            await assert_credit()
+            try:
+                hinted = await heard(prompt=known.recognition_hint(reference_text, around))
+                words = known.confident_words(heard_words(hinted), window_time(hinted.segments or []))
+                lines = aligned(hinted, words)
+                attempts.append({"hinted": True, "heard_words": len(words), "lines": len(lines)})
+            except Exception as exc:  # noqa: BLE001 - the first hearing still stands
+                logger.warning("transcribe_audio hinted retry failed: %s", exc)
+                attempts.append({"hinted": True, "error": str(exc)[:200]})
+        alignment = {
+            "reference_lines": lines,
+            "reference_alignment": {
+                "lines_heard": len(lines),
+                "lines_known": len(known.reference_lines(reference_text)),
+                "attempts": attempts,
+            },
+        }
+
+    segments = window_time(result.segments)
     window = {"start_seconds": start_seconds, "end_seconds": end_seconds} if windowed else {}
     if segments:
         payload = {
@@ -5029,6 +5215,7 @@ async def _transcribe_audio_handler(
             "srt": _srt_from_segments(segments),
             "timestamps_available": True,
             **window,
+            **alignment,
         }
     else:
         payload = {
@@ -5043,6 +5230,7 @@ async def _transcribe_audio_handler(
                 "transcription returns text only."
             ),
             **window,
+            **alignment,
         }
     return json.dumps(payload, ensure_ascii=False)
 
@@ -5059,7 +5247,14 @@ TRANSCRIBE_AUDIO_SCHEMA = {
             "document. Uses a timestamp-capable STT route when one is available; otherwise it "
             "returns text only (timestamps_available=false). Give start_seconds/end_seconds to "
             "transcribe only that part (for example the excerpt a video uses); its segment times "
-            "stay in the file's own time. Long or large files are sent as compact speech audio."
+            "stay in the file's own time. Long or large files are sent as compact speech audio. "
+            "Give reference_text when the words are already known (a song's lyrics, a narration "
+            "script): reference_lines then lists each known line heard in the audio, in its own "
+            "words, with start/end measured from the words heard (file time). Lines that were not "
+            "heard are left out, never given an estimated time. Hearing singing is not repeatable, so "
+            "when none of the known words are heard it listens again (up to three times), and where the "
+            "route reports its confidence once more with the known words as its hint, keeping only what "
+            "it is confident it heard. reference_alignment says how many known lines were heard and how."
         ),
         "parameters": {
             "type": "object",
@@ -5089,6 +5284,14 @@ TRANSCRIBE_AUDIO_SCHEMA = {
                     "minimum": 0,
                     "description": "Optional: transcribe up to this second of the file (after start_seconds).",
                 },
+                "reference_text": {
+                    "type": "string",
+                    "description": (
+                        "Optional: the words known to be in the audio, one line per line (for example "
+                        "the lyrics the customer pasted, all of them). Part labels like [Chorus] are "
+                        "ignored. The audio may hold only some of them."
+                    ),
+                },
             },
             "required": ["audio_path"],
         },
@@ -5096,9 +5299,40 @@ TRANSCRIBE_AUDIO_SCHEMA = {
 }
 
 
-async def _download_image_bytes(url: str) -> tuple[bytes, str]:
+async def _fetch_public_reference(url: str, *, max_bytes: int) -> tuple[bytes, str]:
+    """Download a reference whose URL the model or the user supplied.
+
+    The request leaves from the API or worker, which sits beside internal
+    services, so the address goes through the shared public-address fetcher:
+    private, loopback and link-local targets are refused on every redirect hop.
+    """
+    from packages.core.services.web_fetch import fetch_url
+
+    result = await fetch_url(url, timeout=120.0, max_bytes=max_bytes)
+    return result.content, result.content_type
+
+
+async def _download_image_bytes(url: str, *, public_https_only: bool = False) -> tuple[bytes, str]:
     import httpx
 
+    if public_https_only:
+        from packages.core.services.dashboard_http import create_public_https_transport, resolve_public_https_target
+
+        target = await resolve_public_https_target(url)
+        async with httpx.AsyncClient(
+            timeout=120.0, follow_redirects=False, trust_env=False,
+            transport=create_public_https_transport(target),
+        ) as client:
+            # A relay's result URL receives no API key and cannot address the private network.
+            async with client.stream("GET", target.url) as resp:
+                resp.raise_for_status()
+                chunks, total = [], 0
+                async for chunk in resp.aiter_bytes():
+                    total += len(chunk)
+                    if total > 50 * 1024 * 1024:
+                        raise ValueError("Relay image exceeds the download limit.")
+                    chunks.append(chunk)
+                return b"".join(chunks), resp.headers.get("content-type", "image/png")
     async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
         resp = await client.get(url)
         resp.raise_for_status()
@@ -5196,7 +5430,8 @@ async def _load_image_reference_bytes(ref: str, entity_id: str) -> tuple[str, by
         return f"reference{ext}", base64.b64decode(b64_data), mime
 
     if text.startswith(("http://", "https://")):
-        image_bytes, mime = await _download_image_bytes(text)
+        image_bytes, content_type = await _fetch_public_reference(text, max_bytes=50 * 1024 * 1024)
+        mime = (content_type or "image/png").split(";", 1)[0]
         name = os.path.basename(urlsplit(text).path) or f"reference{_image_mime_to_ext(mime)}"
         return name, image_bytes, mime
 
@@ -5678,6 +5913,138 @@ async def _xai_image_bytes(
         return b"", "", "Grok returned invalid base64 image data."
 
 
+# Reference GIF frames run a few at a time through the gateway, not all nine at once.
+_VERCEL_GIF_FRAME_CONCURRENCY = 3
+_VERCEL_GIF_FRAME_DRAW_SIZE = "1024x1024"
+
+
+class _ReferenceGifFrames(NamedTuple):
+    """The frames a reference GIF's gateway calls returned.
+
+    ``made`` counts every call the gateway answered, so billed, including a
+    frame whose image could not be decoded; ``usage`` sums those calls' tokens.
+    ``pricing_size`` is the size the frames were drawn at. ``pictures`` holds
+    the decoded frames in loop order, and is complete only without ``error``.
+    """
+
+    pictures: list[Any]
+    usage: dict[str, int]
+    made: int
+    pricing_size: str
+    error: str
+
+
+async def _vercel_reference_gif_frames(
+    *, api_key: str, base_url: str | None, model: str, auth_method: str, prompt: str,
+    reference_urls: list[str], entity_id: str, gif_options: dict[str, int], size: str, quality: str,
+) -> _ReferenceGifFrames:
+    """Draw a reference GIF's frames through the managed gateway.
+
+    The gateway hands GIF output to the OpenAI edit protocol, which does not take
+    it. So each frame is one PNG edit from the same references at its own step of
+    the loop, and ``_assemble_reference_gif`` makes the animation from them.
+    Every frame is its own image call and is billed as one.
+    """
+    import base64
+    import io
+
+    from PIL import Image
+
+    from packages.core.services.vercel_ai_gateway import vercel_gateway_post
+
+    references = await _load_image_references_for_upload(reference_urls, entity_id)
+    files = [
+        {"type": "file", "mediaType": mime, "data": base64.b64encode(data).decode("ascii")}
+        for _name, data, mime in references
+    ]
+    frame_count = gif_options["frame_count"]
+    gate = asyncio.Semaphore(_VERCEL_GIF_FRAME_CONCURRENCY)
+
+    async def frame(index: int) -> tuple[dict[str, Any], Any]:
+        """(usage, picture), where the picture is the decode error of a billed frame without a usable image."""
+        request: dict[str, Any] = {
+            "prompt": (
+                f"{prompt}\n"
+                f"Frame {index + 1} of {frame_count} of one seamless loop. The loop runs from the starting pose (0%), "
+                "through the furthest point of the movement (50%), back to the starting pose (100%). "
+                f"This frame is at {index / frame_count:.0%}: draw the character in the pose of that moment, with the "
+                "movement clearly visible. Keep the character identical to the reference pictures, with the same "
+                "background, colours and framing."
+            ),
+            "n": 1,
+            "files": files,
+            "providerOptions": {"openai": {"quality": quality}},
+        }
+        if size != "auto":
+            # The gateway's edit protocol refuses frames under its minimum pixel budget, so each frame is drawn at
+            # a size it accepts and shrunk to the GIF's own size below.
+            request["size"] = _VERCEL_GIF_FRAME_DRAW_SIZE
+        async with gate:
+            data = await vercel_gateway_post(
+                api_key=api_key, base_url=base_url, model=model, protocol="image",
+                payload=request, auth_method=auth_method,
+            )
+        # The gateway answered, so it billed this frame: its usage counts even if the image is unusable.
+        usage = data.get("usage") or {}
+        usage = usage if isinstance(usage, dict) else {}
+        try:
+            generated = data.get("images") or []
+            encoded = generated[0] if isinstance(generated, list) and generated else ""
+            if not isinstance(encoded, str) or not encoded.strip():
+                raise ValueError("Vercel AI Gateway image response did not include image data.")
+            return usage, Image.open(io.BytesIO(base64.b64decode(encoded, validate=True))).convert("RGB")
+        except Exception as exc:  # noqa: BLE001 - reported as the GIF's error below
+            return usage, exc
+
+    results = await asyncio.gather(*(frame(index) for index in range(frame_count)), return_exceptions=True)
+    made: list[tuple[dict[str, Any], Any]] = []
+    failures: list[BaseException] = []
+    for result in results:
+        if isinstance(result, BaseException):
+            failures.append(result)  # the gateway call itself failed: nothing was billed
+            continue
+        made.append(result)
+        if isinstance(result[1], BaseException):
+            failures.append(result[1])
+    usage: dict[str, int] = {}
+    for key in ("inputTokens", "outputTokens"):
+        # Only counts a frame reported: an absent count leaves the frames at their per-image price.
+        if any(key in item for item, _picture in made):
+            usage[key] = sum(_usage_token_count(item.get(key)) for item, _picture in made)
+    with_tokens = sum(1 for item, _picture in made if "inputTokens" in item or "outputTokens" in item)
+    if 0 < with_tokens < len(made):
+        logger.warning(
+            "Reference GIF on %s: %d of %d billed frames reported tokens; the rest are not priced",
+            model, with_tokens, len(made),
+        )
+    pictures = [picture for _item, picture in made if not isinstance(picture, BaseException)]
+    # Frames are priced at the size they were drawn at, not the GIF's.
+    if size != "auto":
+        pricing_size = _VERCEL_GIF_FRAME_DRAW_SIZE
+    elif pictures:
+        pricing_size = f"{pictures[0].size[0]}x{pictures[0].size[1]}"
+    else:
+        pricing_size = size
+    error = f"Image generation failed for a GIF frame: {failures[0]}" if failures else ""
+    return _ReferenceGifFrames(pictures, usage, len(made), pricing_size, error)
+
+
+def _assemble_reference_gif(pictures: list[Any], *, size: str, frame_duration_ms: int) -> bytes:
+    """A looping GIF of a reference GIF's frames, shrunk to the GIF's own size unless it is ``auto``."""
+    import io
+
+    from PIL import Image
+
+    frame_size = pictures[0].size
+    if size != "auto":
+        width, height = (int(value) for value in size.lower().split("x", 1))
+        frame_size = (width, height)
+    frames = [picture if picture.size == frame_size else picture.resize(frame_size, Image.LANCZOS) for picture in pictures]
+    buffer = io.BytesIO()
+    frames[0].save(buffer, format="GIF", save_all=True, append_images=frames[1:], duration=frame_duration_ms, loop=0)
+    return buffer.getvalue()
+
+
 async def _generate_image_handler(
     entity_id: str = "",
     user_id: str = "",
@@ -5869,7 +6236,19 @@ async def _generate_image_handler(
         api_key, base_url_override, is_byok = await _resolve_user_media_credentials(
             user_id, entity_id, role="image", require_saved_base=True,
         )
-    if provider == "xai" and is_byok and api_key:
+    from packages.core.services.model_gateway import resolve_platform_model_relay
+
+    platform_relay = await resolve_platform_model_relay("image", model) if not is_byok else None
+    if platform_relay:
+        api_key, base_url_override = platform_relay.api_key, platform_relay.base_url
+    if provider == "xai" and (is_byok or platform_relay) and api_key:
+        if not is_byok:
+            unbillable = _unbillable_platform_model_error(model, "image")
+            if unbillable:
+                return json.dumps({"error": unbillable, "code": "model_not_billable"})
+            await runtime_assert_credit_available(entity_id, source=RUNTIME_GENERATE_IMAGE_TOOL_SOURCE,
+                                                  workspace_id=runtime_context.workspace_id or None,
+                                                  platform_key=True)
         image_bytes, mime, error = await _xai_image_bytes(
             api_key=api_key, base_url=base_url_override, model=model, prompt=prompt, aspect_ratio=aspect_ratio,
             size=size, quality=quality, reference_urls=reference_urls, entity_id=entity_id,
@@ -5881,7 +6260,7 @@ async def _generate_image_handler(
             size = actual_size
         image_url = await _save_generated_image_bytes(
             entity_id=entity_id, user_id=user_id, prompt=prompt, output_name=output_name, model=model, size=size,
-            image_bytes=image_bytes, mime=mime, is_byok=True, usage={},
+            image_bytes=image_bytes, mime=mime, is_byok=is_byok, usage={},
             workspace_id=runtime_context.workspace_id, task_id=runtime_context.task_id,
             agent_id=runtime_context.agent_id, conversation_id=runtime_context.conversation_id,
             sandbox_binding_key=runtime_context.sandbox_binding_key, save_to_knowledge=save_to_knowledge,
@@ -5898,6 +6277,7 @@ async def _generate_image_handler(
     vercel_auth_method = "api-key"
     if (
         not is_byok
+        and not platform_relay
         and os.getenv("DEPLOYMENT_MODE", "oss").strip().lower() == "cloud"
     ):
         try:
@@ -5920,7 +6300,7 @@ async def _generate_image_handler(
                 == "VERCEL_OIDC_TOKEN"
                 else "api-key"
             )
-    if not managed_vercel_image and not is_byok and provider in {"openai", "google"}:
+    if not platform_relay and not managed_vercel_image and not is_byok and provider in {"openai", "google"}:
         native_key, native_base_url = await _platform_native_media_credential_async(provider)
         if native_key:
             api_key = native_key
@@ -5947,10 +6327,11 @@ async def _generate_image_handler(
             entity_id,
             source=RUNTIME_GENERATE_IMAGE_TOOL_SOURCE,
             workspace_id=runtime_context.workspace_id or None,
+            platform_key=True,
         )
 
-    is_openrouter = _is_openrouter_credential(api_key, base_url_override)
-    if not managed_vercel_image and not is_openrouter and provider in {"openai", "google"}:
+    is_openrouter = not platform_relay and _is_openrouter_credential(api_key, base_url_override)
+    if not platform_relay and not managed_vercel_image and not is_openrouter and provider in {"openai", "google"}:
         from packages.core.services.model_resolver import detect_llm_provider_from_key
 
         key_provider = detect_llm_provider_from_key(api_key)
@@ -5969,49 +6350,77 @@ async def _generate_image_handler(
         if managed_vercel_image:
             from packages.core.services.vercel_ai_gateway import vercel_gateway_post
 
-            request: dict[str, Any] = {"prompt": prompt, "n": 1}
-            if gif_options:
-                request["size"] = size
-                request["providerOptions"] = {"openai": {
-                    "outputFormat": "gif",
-                    "frameCount": gif_options["frame_count"],
-                    "frameDurationMs": gif_options["frame_duration_ms"],
-                    "quality": quality,
-                }}
-            elif aspect_ratio:
-                request["aspectRatio"] = aspect_ratio
-            elif size:
-                request["size"] = size
-            if reference_urls:
-                images = await _load_image_references_for_upload(reference_urls, entity_id)
-                request["files"] = [
-                    {
-                        "type": "file",
-                        "mediaType": mime,
-                        "data": base64.b64encode(image_bytes).decode("ascii"),
-                    }
-                    for _name, image_bytes, mime in images
-                ]
-            data = await vercel_gateway_post(
-                api_key=api_key,
-                base_url=base_url_override,
-                model=model,
-                protocol="image",
-                payload=request,
-                auth_method=vercel_auth_method,
-            )
-            generated = data.get("images") or []
-            encoded = generated[0] if isinstance(generated, list) and generated else ""
-            if not isinstance(encoded, str) or not encoded.strip():
-                return json.dumps(
-                    {"error": "Vercel AI Gateway image response did not include image data."}
+            image_units = 1
+            pricing_size: str | None = None
+            meter_on_save = True
+            if gif_options and reference_urls:
+                frames = await _vercel_reference_gif_frames(
+                    api_key=api_key, base_url=base_url_override, model=model, auth_method=vercel_auth_method,
+                    prompt=prompt, reference_urls=reference_urls, entity_id=entity_id, gif_options=gif_options,
+                    size=size, quality=quality,
                 )
-            try:
-                image_bytes = base64.b64decode(encoded, validate=True)
-            except Exception:
-                return json.dumps(
-                    {"error": "Vercel AI Gateway returned invalid base64 image data."}
+                # Each frame is its own image call, billed by the gateway once it answered. Meter them all
+                # now, once, so no later failure (assembly, validation, saving) leaves them unmetered.
+                image_units, pricing_size, meter_on_save = frames.made, frames.pricing_size, False
+                if frames.made:
+                    await _meter_media(
+                        _image_usage_event(
+                            model=model, usage=frames.usage, size=frames.pricing_size, is_byok=False,
+                            units=frames.made,
+                        ),
+                        entity_id=entity_id, user_id=user_id, workspace_id=runtime_context.workspace_id,
+                        agent_id=runtime_context.agent_id, conversation_id=runtime_context.conversation_id,
+                    )
+                if frames.error:
+                    return json.dumps({"error": frames.error})
+                image_bytes = _assemble_reference_gif(
+                    frames.pictures, size=size, frame_duration_ms=gif_options["frame_duration_ms"],
                 )
+                data = {"usage": frames.usage}
+            else:
+                request: dict[str, Any] = {"prompt": prompt, "n": 1}
+                if gif_options:
+                    request["size"] = size
+                    request["providerOptions"] = {"openai": {
+                        "outputFormat": "gif",
+                        "frameCount": gif_options["frame_count"],
+                        "frameDurationMs": gif_options["frame_duration_ms"],
+                        "quality": quality,
+                    }}
+                elif aspect_ratio:
+                    request["aspectRatio"] = aspect_ratio
+                elif size:
+                    request["size"] = size
+                if reference_urls:
+                    images = await _load_image_references_for_upload(reference_urls, entity_id)
+                    request["files"] = [
+                        {
+                            "type": "file",
+                            "mediaType": mime,
+                            "data": base64.b64encode(image_bytes).decode("ascii"),
+                        }
+                        for _name, image_bytes, mime in images
+                    ]
+                data = await vercel_gateway_post(
+                    api_key=api_key,
+                    base_url=base_url_override,
+                    model=model,
+                    protocol="image",
+                    payload=request,
+                    auth_method=vercel_auth_method,
+                )
+                generated = data.get("images") or []
+                encoded = generated[0] if isinstance(generated, list) and generated else ""
+                if not isinstance(encoded, str) or not encoded.strip():
+                    return json.dumps(
+                        {"error": "Vercel AI Gateway image response did not include image data."}
+                    )
+                try:
+                    image_bytes = base64.b64decode(encoded, validate=True)
+                except Exception:
+                    return json.dumps(
+                        {"error": "Vercel AI Gateway returned invalid base64 image data."}
+                    )
             gif_details: dict[str, Any] = {}
             if gif_options:
                 gif_details, gif_response_error = _validated_gif_details(image_bytes)
@@ -6054,6 +6463,9 @@ async def _generate_image_handler(
                 save_to_knowledge=save_to_knowledge,
                 sandbox_path=sandbox_path,
                 workspace_shared=bool(workspace_asset_key) or bool(kwargs.get("_workspace_shared_from_context")),
+                units=image_units,
+                pricing_size=pricing_size,
+                meter=meter_on_save,
             )
             payload = await _generated_image_result_payload(
                 image_url=image_url,
@@ -6175,10 +6587,16 @@ async def _generate_image_handler(
             )
 
         if provider == "openai":
-            if not api_key.startswith("sk-") or api_key.startswith("sk-or-"):
+            if not platform_relay and (not api_key.startswith("sk-") or api_key.startswith("sk-or-")):
                 return json.dumps({"error": "The selected OpenAI image model requires an OpenAI API key."})
             native_model = _native_media_model(model, kind="image", provider=provider)
             native_base_url = base_url_override or "https://api.openai.com/v1"
+            native_http_options: dict[str, Any] = {"timeout": 180.0}
+            if platform_relay:
+                from packages.core.services.dashboard_http import create_public_https_transport, resolve_public_https_target
+
+                target = await resolve_public_https_target(native_base_url)
+                native_http_options.update(transport=create_public_https_transport(target), trust_env=False, follow_redirects=False)
             if reference_urls:
                 if native_model == "dall-e-3":
                     return json.dumps(
@@ -6198,7 +6616,7 @@ async def _generate_image_handler(
                 if gif_options:
                     # Multipart fields are strings; the GIF fields match the JSON generation request.
                     form_data.update({key: str(value) for key, value in _gif_request_fields(gif_options).items()})
-                async with httpx.AsyncClient(timeout=180.0) as client:
+                async with httpx.AsyncClient(**native_http_options) as client:
                     resp = await client.post(
                         f"{native_base_url}/images/edits",
                         headers={"Authorization": f"Bearer {api_key}"},
@@ -6207,6 +6625,8 @@ async def _generate_image_handler(
                     )
                     data, parse_err = _image_response_json(resp, provider="OpenAI")
                 if parse_err:
+                    if platform_relay:
+                        parse_err = f"Model relay returned an invalid image response (HTTP {resp.status_code})."
                     return json.dumps({"error": f"Image edit failed: {parse_err}"})
             else:
                 request_body: dict[str, Any] = {
@@ -6218,7 +6638,7 @@ async def _generate_image_handler(
                 }
                 if gif_options:
                     request_body.update(_gif_request_fields(gif_options))
-                async with httpx.AsyncClient(timeout=180.0) as client:
+                async with httpx.AsyncClient(**native_http_options) as client:
                     resp = await client.post(
                         f"{native_base_url}/images/generations",
                         headers={
@@ -6229,11 +6649,15 @@ async def _generate_image_handler(
                     )
                     data, parse_err = _image_response_json(resp, provider="OpenAI")
                 if parse_err:
+                    if platform_relay:
+                        parse_err = f"Model relay returned an invalid image response (HTTP {resp.status_code})."
                     return json.dumps({"error": f"Image generation failed: {parse_err}"})
 
             if resp.status_code != 200:
                 err = data.get("error", {})
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
+                if platform_relay:
+                    msg = "Check the platform relay configuration and API key."
                 return json.dumps({"error": f"OpenAI image generation failed ({resp.status_code}): {msg}"})
 
             first = (data.get("data") or [{}])[0]
@@ -6242,7 +6666,9 @@ async def _generate_image_handler(
                 image_bytes = base64.b64decode(b64_data)
                 mime = "image/gif" if output_format == "gif" else "image/png"
             elif first.get("url"):
-                image_bytes, mime = await _download_image_bytes(first["url"])
+                image_bytes, mime = await _download_image_bytes(
+                    first["url"], **({"public_https_only": True} if platform_relay else {}),
+                )
             else:
                 return json.dumps({"error": "OpenAI image response did not include image data."})
             gif_details: dict[str, Any] = {}
@@ -6316,7 +6742,10 @@ async def _generate_image_handler(
                             }
                         }
                     )
-            async with httpx.AsyncClient(timeout=180.0) as client:
+            from packages.core.services.platform_model_relays import relay_http_options
+
+            google_http_options = await relay_http_options(native_base_url) if platform_relay else {}
+            async with httpx.AsyncClient(timeout=180.0, **google_http_options) as client:
                 resp = await client.post(
                     f"{native_base_url}/models/{native_model}:generateContent",
                     headers={
@@ -6330,9 +6759,13 @@ async def _generate_image_handler(
                 )
                 data, parse_err = _image_response_json(resp, provider="Google")
             if parse_err:
+                if platform_relay:
+                    return json.dumps({"error": "The configured image relay returned an invalid response."})
                 return json.dumps({"error": f"Google image generation failed: {parse_err}"})
 
             if resp.status_code != 200:
+                if platform_relay:
+                    return json.dumps({"error": f"The configured image relay failed (HTTP {resp.status_code}). Check its settings."})
                 err = data.get("error", {})
                 msg = err.get("message", "") if isinstance(err, dict) else str(err)
                 return json.dumps({"error": f"Google image generation failed ({resp.status_code}): {msg}"})
@@ -6401,6 +6834,9 @@ async def _generate_image_handler(
     except httpx.TimeoutException:
         return json.dumps({"error": "Image generation timed out (180s). Try a simpler prompt."})
     except Exception as e:
+        if platform_relay:
+            logger.warning("Platform image relay request failed (%s)", type(e).__name__)
+            return json.dumps({"error": "Platform image relay request failed. Check the relay configuration and API key."})
         logger.error("generate_image failed: %s", e, exc_info=True)
         return json.dumps({"error": f"Image generation failed: {e}"})
 
@@ -6780,10 +7216,10 @@ GENERATE_VIDEO_SCHEMA = {
                 },
                 "duration": {
                     "type": "integer",
-                    "minimum": 4,
+                    "minimum": catalog_min_video_duration(4),
                     "maximum": 30,
                     "default": 5,
-                    "description": "Single-clip duration in seconds. Seedance 2.5 supports 4-30; other catalog models support at most 15. Default 5.",
+                    "description": "Single-clip duration in seconds. The selected model decides what it makes (plan_video_segments reports it; Gemini Omni 3-10, Seedance 2.5 4-30, others at most 15); a length it cannot make is fitted to the nearest one it can. Default 5.",
                 },
                 "expected_model": {
                     "type": "string",
@@ -7719,7 +8155,110 @@ def _video_references_requiring_public_urls(
     return [str(ref or "") for ref in refs if str(ref or "").strip()]
 
 
+def _fit_video_duration(
+    model: str,
+    generation_mode: str,
+    raw_duration: Any,
+    *,
+    tool_min: int,
+    tool_max: int,
+) -> tuple[Any, list[int]]:
+    """The duration a take is generated at, within what the model accepts.
+
+    A request outside the model's range is adjusted, never refused: the
+    shortest supported length that covers it, else the longest one. A take is
+    trimmed to its cuts afterwards, so a longer take is the safe direction.
+    Returns the duration to send (the request itself when it already fits or
+    names no duration) and the supported lengths.
+    """
+    import math
+
+    supported = _supported_integer_video_durations(_video_duration_schema(model, generation_mode))
+    if supported is None:
+        supported = list(range(tool_max, tool_min - 1, -1))
+    if raw_duration is None or isinstance(raw_duration, bool):
+        return raw_duration, supported
+    text = str(raw_duration).strip().lower()
+    for suffix in ("seconds", "second", "secs", "sec", "s"):
+        if text.endswith(suffix):
+            text = text[: -len(suffix)].strip()
+            break
+    try:
+        requested = float(text)
+    except ValueError:
+        return raw_duration, supported
+    if not math.isfinite(requested) or (requested.is_integer() and int(requested) in supported):
+        return raw_duration, supported
+    longer = [value for value in supported if value >= requested]
+    return (min(longer) if longer else max(supported)), supported
+
+
+async def selected_video_duration_limits(user_id: str, entity_id: str, task_id: str | None = None) -> dict[str, Any]:
+    """The take lengths the Account's selected video model makes, per mode.
+
+    The same resolution and fitting ``generate_video`` uses, for planners
+    (a storyboard, a shot list) that must size takes before any video exists.
+    """
+    from packages.core.tasks.media_tasks import VIDEO_DURATION_MAX_SECONDS, VIDEO_DURATION_MIN_SECONDS
+
+    actor_id = await _resolve_media_task_user_id(user_id, entity_id, task_id)
+    model = await _resolve_user_video_model(actor_id, entity_id)
+    tool_max = 30 if model == "bytedance/seedance-2.5" else VIDEO_DURATION_MAX_SECONDS
+    limits: dict[str, Any] = {"model": model}
+    for mode in ("image_to_video", "text_to_video"):
+        _duration, supported = _fit_video_duration(
+            model, mode, None, tool_min=VIDEO_DURATION_MIN_SECONDS, tool_max=tool_max,
+        )
+        limits[mode] = {
+            "min_seconds": min(supported),
+            "max_seconds": max(supported),
+            "durations_seconds": sorted(supported),
+        }
+    return limits
+
+
+_VIDEO_JOB_STARTED: contextvars.ContextVar[dict[str, bool] | None] = contextvars.ContextVar(
+    "_video_job_started", default=None,
+)
+
+
+def _mark_video_job_started() -> None:
+    """The call's first write: from here on a failure may have changed something."""
+    state = _VIDEO_JOB_STARTED.get()
+    if state is not None:
+        state["started"] = True
+
+
 async def _generate_video_handler(
+    entity_id: str = "",
+    user_id: str = "",
+    **kwargs: Any,
+) -> str:
+    """Start one video job; a failure before its first write changed nothing.
+
+    That failure is minted as host proof (``RuntimeSettledToolResult``), so a
+    refused request is never treated as an effect someone has to verify.
+    """
+    from packages.core.ai.runtime.tool_results import RuntimeSettledToolResult
+
+    state = {"started": False}
+    token = _VIDEO_JOB_STARTED.set(state)
+    try:
+        result = await _start_video_job(entity_id, user_id, **kwargs)
+    finally:
+        _VIDEO_JOB_STARTED.reset(token)
+    if state["started"] or not isinstance(result, str) or isinstance(result, RuntimeSettledToolResult):
+        return result
+    try:
+        payload = json.loads(result)
+    except (TypeError, ValueError):
+        return result
+    if isinstance(payload, dict) and payload.get("error") and not payload.get("job_id"):
+        return RuntimeSettledToolResult.not_applied(result, "before_video_job")
+    return result
+
+
+async def _start_video_job(
     entity_id: str = "",
     user_id: str = "",
     **kwargs: Any,
@@ -7878,36 +8417,37 @@ async def _generate_video_handler(
         snapshot_video_reference_urls,
     )
 
-    raw_duration = kwargs.get("duration", 5)
-    requested_duration = parse_video_duration(raw_duration)
+    requested_raw_duration = kwargs.get("duration", 5)
+    requested_duration = parse_video_duration(requested_raw_duration)
     max_duration = 30 if model == "bytedance/seedance-2.5" else VIDEO_DURATION_MAX_SECONDS
+    # A length the model cannot make is fitted to one it can, and the result
+    # says so; the call never fails over it.
+    raw_duration, supported_durations = _fit_video_duration(
+        model,
+        "image_to_video" if first_frame_url or last_frame_url else "text_to_video",
+        requested_raw_duration,
+        tool_min=VIDEO_DURATION_MIN_SECONDS,
+        tool_max=max_duration,
+    )
     duration = normalize_video_duration(raw_duration, model)
-    duration_adjusted = requested_duration is not None and requested_duration != duration
-    if requested_duration is not None and requested_duration > max_duration:
-        return _video_error_result(
-            (
-                f"Single video generation supports only {VIDEO_DURATION_MIN_SECONDS}-"
-                f"{max_duration}s clips. Requested {requested_duration}s. "
-                "Do not start a shortened clip. Segment the total runtime into multiple "
-                "provider clip jobs from plan_video_segments, call wait_media_jobs, then "
-                "trim and merge them to the requested duration with merge_videos."
-            ),
-            prompt=prompt,
-            model=model,
-        )
+    duration_adjusted = requested_duration is not None and (
+        requested_duration != duration or raw_duration is not requested_raw_duration
+    )
     requested_resolution = normalize_video_resolution(None, raw_resolution)
     resolution = normalize_video_resolution(model, raw_resolution)
     resolution_adjusted = requested_resolution != resolution
+    model_adjustments: list[str] = []
     if model == "bytedance/seedance-2.5":
-        if seed is not None or camera_fixed is not None or frames is not None:
-            return _video_error_result(
-                "Seedance 2.5 API does not support seed, camera_fixed, or frames.",
-                prompt=raw_prompt, model=model,
-            )
+        # Options the model does not take are left out, and the result says so.
+        unsupported = [name for name, value in (("seed", seed), ("camera_fixed", camera_fixed), ("frames", frames))
+                       if value is not None]
+        if unsupported:
+            seed = camera_fixed = frames = None
+            model_adjustments.append(f"Seedance 2.5 does not take {', '.join(unsupported)}; left out.")
         if draft and resolution != "480p":
-            return _video_error_result(
-                "Seedance 2.5 draft requires 480p resolution.", prompt=raw_prompt, model=model,
-            )
+            model_adjustments.append(f"Seedance 2.5 drafts are 480p; requested {resolution}.")
+            resolution = "480p"
+            resolution_adjusted = True
         if first_frame_url or last_frame_url or kwargs.get("aspect_ratio") is None:
             aspect_ratio = "adaptive"
 
@@ -7950,8 +8490,14 @@ async def _generate_video_handler(
     # is one, and otherwise on the managed Vercel AI Gateway below.
     if provider == "xai" and route_preference == "vercel":
         api_key, _base_url_override, is_byok = "", "", False
+    from packages.core.services.model_gateway import resolve_platform_model_relay
+
+    platform_relay = await resolve_platform_model_relay("video", model) if not is_byok else None
+    if platform_relay:
+        api_key, _base_url_override = platform_relay.api_key, platform_relay.base_url
+        route_preference = "native"
     xai_binding = None
-    if provider == "xai" and is_byok:
+    if provider == "xai" and (is_byok or platform_relay):
         from packages.core.services.xai_video_transport import XaiTransportError, xai_credential_binding
 
         try:
@@ -7969,6 +8515,20 @@ async def _generate_video_handler(
             prompt=raw_prompt,
             model=model,
         )
+    # A route an admin pinned in Admin -> Models decides a managed call's route,
+    # over the caller's route_provider. The Account's own key is never routed by it.
+    pinned_route, own_pin = (
+        await _admin_video_route(model)
+        if not is_byok and not platform_relay and os.getenv("DEPLOYMENT_MODE", "oss").strip().lower() == "cloud"
+        else ("", False)
+    )
+    if pinned_route and not own_pin and not await _video_route_has_platform_key(
+        pinned_route, model=model, provider=provider, api_key=api_key,
+    ):
+        # The all-models pin moves only the models its route can run.
+        pinned_route = ""
+    if pinned_route:
+        route_preference = pinned_route
     route_provider = provider
     vercel_auth_method = "api-key"
     if route_preference == "vercel" or (
@@ -8004,19 +8564,37 @@ async def _generate_video_handler(
                 prompt=raw_prompt,
                 model=model,
             )
-    if provider == "xai" and route_provider != "vercel" and not is_byok:
+    if provider == "xai" and route_provider != "vercel" and not is_byok and not platform_relay:
         return _video_error_result(
             "Grok Imagine Video is unavailable right now: the managed gateway has no "
             "credentials and no Grok key is saved in Settings → AI Models.",
             prompt=raw_prompt,
             model=model,
         )
-    if route_provider != "vercel":
-        if not is_byok and provider in {"bytedance", "kwaivgi"}:
+    if route_provider != "vercel" and not platform_relay:
+        if pinned_route == "openrouter":
+            # A pinned route never falls through to another one.
+            if not _is_openrouter_credential(api_key):
+                return _video_error_result(
+                    f"Video generation for {model} is set to the OpenRouter route, which has "
+                    "no platform key configured. Ask a platform admin to add the key or "
+                    "change the route.",
+                    prompt=raw_prompt,
+                    model=model,
+                )
+        elif not is_byok and provider in {"bytedance", "kwaivgi"}:
             native_key = await _platform_native_media_key_async(provider)
             if native_key:
                 api_key = native_key
                 is_byok = False
+            elif pinned_route == "native":
+                return _video_error_result(
+                    f"Video generation for {model} is set to its provider's own API, which "
+                    f"has no platform {provider} key configured. Ask a platform admin to add "
+                    "the key or change the route.",
+                    prompt=raw_prompt,
+                    model=model,
+                )
         else:
             api_key, is_byok = _prefer_native_video_credentials(api_key, provider, is_byok)
     if not api_key and route_provider != "vercel":
@@ -8037,19 +8615,19 @@ async def _generate_video_handler(
     # not proxy or bill these calls. Without a user-supplied Atlas key the
     # resolved credential would be Manor's OpenRouter default, which cannot
     # serve Atlas-hosted models.
-    if provider == "atlascloud" and not is_byok:
+    if provider == "atlascloud" and not is_byok and not platform_relay:
         return _video_error_result(
             "This model requires your own Atlas Cloud API key. Save it as your "
             "video provider key in Settings → AI Models, or pick another video model.",
             prompt=raw_prompt,
             model=model,
         )
-    mismatch = None if route_provider == "vercel" else _media_key_provider_mismatch(api_key, provider)
+    mismatch = None if route_provider == "vercel" or platform_relay else _media_key_provider_mismatch(api_key, provider)
     if mismatch:
         return _video_error_result(mismatch, prompt=raw_prompt, model=model)
 
     route_warnings: list[str] = []
-    omitted_seedance_inputs = _seedance_openrouter_native_only_inputs(
+    omitted_seedance_inputs = [] if platform_relay else _seedance_openrouter_native_only_inputs(
         provider=provider,
         api_key=api_key,
         reference_video_urls=reference_video_urls,
@@ -8091,6 +8669,7 @@ async def _generate_video_handler(
         model=model,
         provider=route_provider,
         api_key=api_key,
+        **({"is_platform_relay": True} if platform_relay else {}),
     )
     if not adapter:
         if model == "bytedance/seedance-2.5":
@@ -8106,7 +8685,7 @@ async def _generate_video_handler(
             prompt=raw_prompt,
             model=model,
         )
-    adapter_meta = video_adapter_metadata(model, route_provider, api_key)
+    adapter_meta = video_adapter_metadata(model, route_provider, api_key, **({"is_platform_relay": True} if platform_relay else {}))
 
     public_url_references = _video_references_requiring_public_urls(
         adapter,
@@ -8238,6 +8817,8 @@ async def _generate_video_handler(
             task_id=runtime_context.task_id,
             plan=receipt.media_output_plan,
         ).to_dict()
+    # The reference snapshot is this call's first write.
+    _mark_video_job_started()
     try:
         snap = snapshot_video_reference_urls(
             entity_id=entity_id,
@@ -8297,6 +8878,10 @@ async def _generate_video_handler(
             "audio_reference_url": audio_reference_url or None,
             "seed": seed,
         }
+        if platform_relay:
+            from packages.core.services.platform_model_relays import MODEL_RELAY_BINDING_KEY, model_relay_binding
+
+            video_params[MODEL_RELAY_BINDING_KEY] = model_relay_binding(platform_relay, entity_id=entity_id, model=model)
         if xai_binding is not None:
             from packages.core.services.xai_video_transport import XAI_BINDING_KEY
 
@@ -8320,6 +8905,8 @@ async def _generate_video_handler(
             video_params["task_id"] = runtime_context.task_id
             # A parked Task agent loop is woken by this job's completion.
             video_params.update(_media_job_lineage(runtime_context.task_id, kwargs))
+        # Who the job is billed to when the worker settles it, outside this call's context.
+        video_params["usage_scope"] = _media_job_usage_scope(entity_id, user_id or None, runtime_context, kind="video")
         if inferred_inline_references:
             video_params["inferred_inline_references"] = inferred_inline_references
         video_params.update(_video_job_origin(kwargs))
@@ -8424,9 +9011,16 @@ async def _generate_video_handler(
             requested_bits.append(requested_resolution)
         message = (
             f"Requested {' '.join(requested_bits)}, but the selected video model supports "
-            f"{VIDEO_DURATION_MIN_SECONDS}-{max_duration}s and not every resolution. "
+            f"{min(supported_durations)}-{max(supported_durations)}s and not every resolution. "
             f"Starting a {duration}s {resolution} video instead."
         )
+        if duration_adjusted and requested_duration is not None and duration < requested_duration:
+            message += (
+                f" This clip is {requested_duration - duration}s shorter than asked: generate "
+                "another clip for the rest, or trim the edit to this length."
+            )
+    if model_adjustments:
+        message = f"{message} {' '.join(model_adjustments)}"
 
     # Return immediately with placeholder — frontend renders a pending VideoCard
     result = {
@@ -8542,104 +9136,32 @@ def _audio_bytes_duration_seconds(audio_bytes: bytes, audio_format: str) -> floa
     return duration if duration > 0 else None
 
 
-def _generated_audio_cost_usd(
-    model: str,
-    *,
-    purpose: str,
-    prompt: str,
-    provider_cost_usd: float | None = None,
-    audio_bytes: bytes = b"",
-    audio_format: str = "",
-) -> tuple[float | None, str]:
-    """USD charged for one generated audio file on a managed route, and its basis.
-
-    Priced on the provider's own billing unit: characters for character-priced
-    speech, tokens (or the official token rate over the measured length) for
-    token-priced speech, measured seconds for per-second music, the official
-    price per asset otherwise. The gateway's reported cost is billed only when
-    nothing prices the model; with neither, the call is recorded unpriced.
-    """
-    from packages.core.services.model_pricing_gateway import audio_call_cost_usd
-
-    cost, basis = audio_call_cost_usd(
-        model,
-        characters=len(prompt or ""),
-        seconds=_audio_bytes_duration_seconds(audio_bytes, audio_format),
-    )
-    if cost is not None:
-        return cost, basis
-    if provider_cost_usd is not None and provider_cost_usd > 0:
-        logger.warning("Audio model %s has no price; billing the gateway's reported cost", model)
-        return float(provider_cost_usd), "gateway_cost_fallback"
-    return None, "unpriced"
-
-
-async def _bill_media(
+async def _meter_media(
+    event: "UsageEvent",
     *,
     entity_id: str,
-    user_id: str,
-    kind: str,
-    model: str,
-    cost_usd: float | None,
-    units: int,
+    user_id: str | None = None,
     workspace_id: str | None = None,
     agent_id: str | None = None,
     conversation_id: str | None = None,
-    byok: bool = False,
-    prompt_tokens: int = 0,
-    completion_tokens: int = 0,
-    pricing_source: str | None = None,
 ) -> None:
-    """Record a media-generation call (image / audio) against the entity.
+    """Meter one in-loop media call, billed to the bound context.
 
-    Unlike embedding/TTS this path doesn't depend on the LLM billing context —
-    the tool already has ``entity_id`` from the Runtime Harness tool execution
-    context. A BYOK call is passed through even at zero cost:
-    ``record_media_usage`` writes its token-log row, its only record. A
-    platform call with no known cost (``cost_usd`` None) still leaves a
-    flagged, uncharged row instead of nothing.
+    The tool's own runtime fields are only a fallback for a call made with no
+    billing context bound. That path is logged so it can be bound at its entry.
     """
     if not entity_id:
         return
     try:
         from packages.core.database import async_session
-        from packages.core.services.usage_service import (
-            record_media_call_unknown_cost,
-            record_media_usage,
-        )
+        from packages.core.services.metering import meter_usage, tool_usage_scope
 
+        scope = tool_usage_scope(
+            entity_id=entity_id, workspace_id=workspace_id, user_id=user_id,
+            agent_id=agent_id, conversation_id=conversation_id, kind=event.kind,
+        )
         async with async_session() as db:
-            if cost_usd is None and not byok:
-                await record_media_call_unknown_cost(
-                    db,
-                    entity_id,
-                    kind=kind,
-                    model=model,
-                    workspace_id=workspace_id,
-                    user_id=user_id or None,
-                    agent_id=agent_id,
-                    conversation_id=conversation_id,
-                    units=units,
-                    pricing_source=pricing_source or "unpriced",
-                )
-            elif byok or (cost_usd or 0) > 0:
-                await record_media_usage(
-                    db,
-                    entity_id=entity_id,
-                    kind=kind,
-                    model=model,
-                    cost_usd=float(cost_usd or 0),
-                    units=units,
-                    workspace_id=workspace_id,
-                    user_id=user_id or None,
-                    agent_id=agent_id,
-                    conversation_id=conversation_id,
-                    source=f"tool:{kind}",
-                    byok=byok,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    pricing_source=pricing_source,
-                )
+            await meter_usage(db, event, scope=scope)
             await db.commit()
     except Exception:
-        logger.warning("media billing failed kind=%s model=%s", kind, model, exc_info=True)
+        logger.warning("media billing failed kind=%s model=%s", event.kind, event.model, exc_info=True)

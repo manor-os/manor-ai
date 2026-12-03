@@ -14,7 +14,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.deps import get_current_user, get_db
+from apps.api.deps import get_current_user, get_db, require_workspace_readable
 from packages.core.config import get_settings
 from packages.core.contracts.media_job_output import public_media_job_params
 from packages.core.models.base import generate_ulid
@@ -707,14 +707,13 @@ async def get_job(
     db: AsyncSession = Depends(get_db),
 ):
     """Get the status of a media generation job."""
-    job = (await db.execute(
-        select(MediaJob).where(
-            MediaJob.id == job_id,
-            MediaJob.entity_id == user.entity_id,
-        )
-    )).scalar_one_or_none()
+    from packages.core.services.media_job_access import media_job_by_id, media_job_workspace_id
+
+    job = await media_job_by_id(db, job_id=job_id, entity_id=user.entity_id)
     if not job:
         raise HTTPException(404, "Job not found")
+    # A job made in a Workspace is read through it; a collaborator reads no other job.
+    await require_workspace_readable(db, user, await media_job_workspace_id(db, job))
     return (await _job_responses(db, user.entity_id, [job]))[0]
 
 
@@ -735,6 +734,16 @@ async def list_jobs(
     ``lineage_root`` returns every version of one clip, oldest first, so a
     viewer can number them v1, v2, v3.
     """
+    from packages.core.services.media_job_access import media_job_list_workspace_ids
+
+    # A list filtered to a Workspace (directly, by a Workflow run, or by a
+    # clip's versions) is read through that Workspace; a collaborator must name one.
+    workspace_ids = await media_job_list_workspace_ids(
+        db, entity_id=user.entity_id, workspace_id=workspace_id, run_id=run_id, lineage_root=lineage_root,
+    )
+    if len(workspace_ids) > 1:
+        raise HTTPException(404, "Workspace not found")
+    await require_workspace_readable(db, user, next(iter(workspace_ids), None))
     q = select(MediaJob).where(MediaJob.entity_id == user.entity_id)
     if kind:
         q = q.where(MediaJob.kind == kind)
@@ -807,20 +816,36 @@ async def _start_video_job(
     Credits, BYOK routing and the reservation are all decided there; a refusal
     (no credits, unsupported model or reference) comes back as a 422 the user
     can act on.
-    """
-    from packages.core.ai.runtime import runtime_generate_video_media
 
-    raw = await runtime_generate_video_media(
-        entity_id=user.entity_id,
+    The caller's billing context is bound as an agent turn binds its own: the
+    job's usage scope comes from it, and the payer (the provider during a
+    client delivery trial) is resolved and pinned at first use, so the model,
+    key and credit hold all belong to the same payer.
+    """
+    from packages.core.ai.runtime import (
+        RUNTIME_GENERATE_VIDEO_TOOL_SOURCE,
+        runtime_generate_video_media,
+        runtime_llm_billing_context,
+    )
+
+    async with runtime_llm_billing_context(
+        user.entity_id,
         user_id=user.id,
-        prompt=prompt,
-        name=name,
-        params=params,
         workspace_id=workspace_id,
         conversation_id=conversation_id,
-        workflow_context=workflow_context,
-        lineage=lineage,
-    )
+        source=RUNTIME_GENERATE_VIDEO_TOOL_SOURCE,
+    ):
+        raw = await runtime_generate_video_media(
+            entity_id=user.entity_id,
+            user_id=user.id,
+            prompt=prompt,
+            name=name,
+            params=params,
+            workspace_id=workspace_id,
+            conversation_id=conversation_id,
+            workflow_context=workflow_context,
+            lineage=lineage,
+        )
     try:
         result = json.loads(raw)
     except (TypeError, ValueError):

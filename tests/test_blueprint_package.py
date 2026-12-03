@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gzip
 import io
+import re
 import tarfile
 
 import pytest
@@ -17,6 +18,7 @@ from packages.core.blueprints.exporter import ExportContext, export_workspace
 from packages.core.blueprints.installer import InstallMode, install_blueprint
 from packages.core.blueprints.package import (
     FileEmbedder,
+    PackageAssetRejected,
     PackageError,
     asset_from_bytes,
     embed_assets,
@@ -64,6 +66,55 @@ def test_a_package_is_the_same_bytes_for_the_same_content_and_refuses_tampering(
         unpack(gzip.compress(tampered.getvalue()))
     with pytest.raises(PackageError, match="names files"):
         unpack(pack(payload, []))
+
+
+def _packed_with(asset) -> bytes:
+    payload, assets = embed_assets(_payload("/api/v1/fs/e/file"), lambda text: asset if text == "/api/v1/fs/e/file" else None)
+    return pack(payload, assets)
+
+
+@pytest.mark.parametrize("name,data", [
+    ("cover.png", b"MZ\x90\x00" + b"\x00" * 60),        # a program named as a picture
+    ("install.sh", b"#!/bin/sh\necho hi\n"),           # not a type a package carries
+    ("teaser.mp4", b"<script>alert(1)</script>"),        # not the video it claims to be
+])
+def test_a_package_carrying_an_unexpected_file_is_refused_naming_it(name, data):
+    # Catches: install writing whatever bytes a package carries, under any extension.
+    asset = asset_from_bytes(data, name=name, mime_type=None)
+    with pytest.raises(PackageAssetRejected, match=re.escape(repr(name))) as raised:
+        unpack(_packed_with(asset))
+    assert raised.value.status_code == 400
+
+
+@pytest.mark.asyncio
+async def test_installing_assets_scans_every_file_before_writing_any(monkeypatch):
+    # Catches: a flagged file installed, files before it already written, or a
+    # missing scanner in cloud mode letting the package through.
+    from packages.core.services import upload_security
+
+    written: list[str] = []
+    monkeypatch.setattr("packages.core.services.entity_fs.write_entity_file_atomic",
+                        lambda entity_id, rel, data, **_kw: written.append(rel))
+    clean = asset_from_bytes(PICTURE, name="cover.webp", mime_type="image/webp")
+    flagged = asset_from_bytes(b"\x89PNG\r\n\x1a\nEICAR", name="flagged.png", mime_type="image/png")
+
+    def scan(stream):
+        if b"EICAR" in stream.read():
+            raise upload_security.UploadSecurityError("Upload rejected by malware scanner")
+
+    monkeypatch.setattr(upload_security, "_clamav_scan", scan)
+    with pytest.raises(PackageAssetRejected, match="'flagged.png'.*malware scanner") as raised:
+        await store_assets("entity", [clean, flagged])
+    assert raised.value.status_code == 400 and written == []
+
+    monkeypatch.undo()
+    monkeypatch.setattr("packages.core.services.entity_fs.write_entity_file_atomic",
+                        lambda entity_id, rel, data, **_kw: written.append(rel))
+    monkeypatch.setattr(upload_security, "_av_required", lambda: True)
+    monkeypatch.delenv("CLAMAV_HOST", raising=False)
+    with pytest.raises(PackageAssetRejected) as raised:
+        await store_assets("entity", [clean])
+    assert raised.value.status_code == 503 and written == []
 
 
 @pytest.mark.asyncio

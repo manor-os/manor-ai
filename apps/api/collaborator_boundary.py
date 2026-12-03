@@ -67,6 +67,7 @@ WORKSPACE_ADMIN_DENY = frozenset({
     ("POST", f"{_WS}/collaboration/{{grant_id}}/{{action}}"),
     ("PUT", f"{_WS}/collaboration-group"),
     ("POST", f"{_WS}/delivery-phase"),
+    ("PUT", f"{_WS}/delivery-auto-sync"),
     # The provider team's own trials of a source Workspace: opened from home, never from a scoped token.
     ("GET", f"{_WS}/client-trials"),
     ("POST", f"{_WS}/client-trials/{{delivery_id}}/session"),
@@ -76,6 +77,19 @@ WORKSPACE_ADMIN_DENY = frozenset({
     ("POST", f"{_WS}/export-blueprint-payload"),
     ("POST", f"{_WS}/export-blueprint-package"),
     ("POST", f"{_WS}/export-blueprint"),
+    # The customer's own data: a provider may look at a table during the
+    # trial, but may not take it away or run a query of its own.
+    ("POST", f"{_WS}/database/query"),
+    ("GET", f"{_WS}/database/tables/{{table}}/export"),
+    # Calling the customer's service reads and changes the customer's data as the caller.
+    ("POST", f"{_WS}/service/call"),
+    # Likewise a request to the customer's own server, and its environment (its secrets).
+    ("POST", f"{_WS}/server/try"),
+    ("PUT", f"{_WS}/server/env"),
+    # Who may open the customer's server, and at which domain, is the customer's to decide.
+    ("PUT", f"{_WS}/server/entry"),
+    # GitHub's push signal for the linked repository: signed with the link's secret, never a person's token.
+    ("POST", f"{_WS}/repository/hook"),
 })
 
 
@@ -97,12 +111,14 @@ WORKSPACE_ROUTES_REVIEWED = _routes("""
     PUT ~
     GET ~/activity
     GET ~/attention-items
+    GET ~/tracking
     GET ~/agents
     POST ~/agents
     GET ~/agents/assignable
     DELETE ~/agents/{service_key}
     GET ~/app-view
     GET ~/app-view/components/{component_key}/contexts
+    POST ~/app-view/components/{component_key}/contexts/{project_id}/dismiss
     GET ~/app-view/components/{component_key}/data
     GET ~/app-view/sections/{section_id}
     GET ~/app-view/design/audience
@@ -110,8 +126,37 @@ WORKSPACE_ROUTES_REVIEWED = _routes("""
     GET ~/app-view/test
     POST ~/apply-template
     GET ~/automation-health
+    GET ~/database
+    POST ~/database
+    POST ~/database/migrations
+    POST ~/database/revert
+    GET ~/database/tables/{table}/rows
+    GET ~/service
+    POST ~/service/releases
+    POST ~/service/switch
+    POST ~/service/sleep
+    GET ~/service/log
+    POST ~/server/builds
+    GET ~/repository
+    PUT ~/repository
+    PATCH ~/repository
+    DELETE ~/repository
+    POST ~/repository/inspect
+    POST ~/repository/deploys
+    POST ~/repository/deploys/{deploy_id}/rollback
+    GET ~/server/builds
+    GET ~/server/builds/{build_id}
+    GET ~/server
+    POST ~/server/releases
+    POST ~/server/switch
+    POST ~/server/sleep
+    GET ~/server/logs
+    POST ~/server/entry/domain-check
+    GET ~/rehearsals
+    POST ~/rehearsals
     POST ~/blueprint-startup/reconcile
     POST ~/blueprint/revert
+    GET ~/blueprint/releases
     POST ~/blueprint/releases
     GET ~/blueprint/upgrade
     POST ~/blueprint/upgrade
@@ -124,6 +169,9 @@ WORKSPACE_ROUTES_REVIEWED = _routes("""
     GET ~/budget
     PUT ~/budget
     GET ~/capabilities
+    GET ~/changes
+    GET ~/changes/{change_id}
+    POST ~/changes/{change_id}/revert
     GET ~/channels
     POST ~/channels
     GET ~/channels/available
@@ -154,6 +202,7 @@ WORKSPACE_ROUTES_REVIEWED = _routes("""
     PUT ~/documents/groups/{group_id}
     POST ~/documents/groups/{group_id}/members
     DELETE ~/documents/groups/{group_id}/members/{document_id}
+    GET ~/drift
     GET ~/evaluation
     PUT ~/goals
     GET ~/governance
@@ -204,6 +253,7 @@ WORKSPACE_ROUTES_REVIEWED = _routes("""
     GET ~/simulation-report
     GET ~/staff
     GET ~/stats
+    GET ~/flow-quality
     POST ~/stats
     POST ~/stats/assessed-metrics
     GET ~/stats/quick-view
@@ -426,6 +476,25 @@ def _with_body_agent(resolve):
     return wrapped
 
 
+async def _media_jobs(request, db, scope):
+    from packages.core.services.media_job_access import media_job_list_workspace_ids
+
+    targets = await media_job_list_workspace_ids(
+        db, entity_id=scope.entity_id,
+        workspace_id=_value(request.query_params.get("workspace_id")),
+        run_id=_value(request.query_params.get("run_id")),
+        lineage_root=_value(request.query_params.get("lineage_root")),
+    )
+    return targets if len(targets) == 1 else set()
+
+
+async def _media_job(request, db, scope):
+    from packages.core.services.media_job_access import media_job_by_id, media_job_workspace_id
+
+    job = await media_job_by_id(db, job_id=request.path_params.get("job_id"), entity_id=scope.entity_id)
+    return {await media_job_workspace_id(db, job)} if job is not None else set()
+
+
 _TASK = _row(Task, "task_id")
 _GOAL = _row(Goal, "goal_id")
 _RUN = _row(WorkflowRun, "run_id")
@@ -503,6 +572,10 @@ WORKSPACE_FILTERED_ROUTES = {
     ("GET", "/api/v1/workflows/runs"): _query,
     ("GET", "/api/v1/workflows/runs/{run_id}"): _RUN,
     ("GET", "/api/v1/workflows/runs/{run_id}/family"): _RUN,
+    # _traceable_run (get_run_trace, get_run_capture): _require_run_read, the developer flag, then
+    # _require_run_control. A capture id is only looked up among the run's own records.
+    ("GET", "/api/v1/workflows/runs/{run_id}/trace"): _RUN,
+    ("GET", "/api/v1/workflows/runs/{run_id}/trace/captures/{capture_id}"): _RUN,
     ("POST", "/api/v1/workflows/runs/{run_id}/cancel"): _RUN,
     ("POST", "/api/v1/workflows/runs/{run_id}/pause"): _RUN,
     ("POST", "/api/v1/workflows/runs/{run_id}/resume"): _RUN,
@@ -531,6 +604,9 @@ WORKSPACE_FILTERED_ROUTES = {
     ("POST", "/api/v1/chat/messages/{message_id}/resolve"): _message,
     # documents.py list_my_documents: list_visible_documents(workspace_id=...) under the Document ACL.
     ("GET", "/api/v1/documents"): _query,
+    # Browser-only batch grants: the handler filters each Document through the
+    # live ACL and explicitly intersects its Workspace links with the session.
+    ("POST", "/api/v1/documents/media-urls"): _handler,
     # documents.py get_one_document / preview_document_content / get_document_content_endpoint /
     # download_document / document_thumbnail: get_visible_document (Document ACL).
     ("GET", "/api/v1/documents/{doc_id}"): _document_path,
@@ -538,6 +614,8 @@ WORKSPACE_FILTERED_ROUTES = {
     ("GET", "/api/v1/documents/{doc_id}/content"): _document_path,
     ("GET", "/api/v1/documents/{doc_id}/download"): _document_path,
     ("GET", "/api/v1/documents/{doc_id}/thumbnail"): _document_path,
+    ("GET", "/api/v1/documents/{doc_id}/stream-url"): _document_path,
+    ("GET", "/api/v1/documents/{doc_id}/stream"): _document_path,
     # filesystem.py read_file: _assert_raw_file_openable, which for a collaborator also
     # requires a Document at that path linked to a granted Workspace.
     ("GET", "/api/v1/fs/read"): _fs_read,
@@ -560,6 +638,11 @@ WORKSPACE_FILTERED_ROUTES = {
     # agents.py list/bind_subscription_worker_endpoint: _owned_subscription (Workspace read/write).
     ("GET", "/api/v1/agents/subscriptions/{subscription_id}/workers"): _row(AgentSubscription, "subscription_id"),
     ("POST", "/api/v1/agents/subscriptions/{subscription_id}/workers"): _row(AgentSubscription, "subscription_id"),
+    # media.py list_jobs / get_job: require_workspace_readable on the Workspace the filters or the
+    # job name (media_job_access). A run's clips list names its Workflow run; a clip names its
+    # Workspace or run. Regenerating (billed) stays closed.
+    ("GET", "/api/v1/media/jobs"): _media_jobs,
+    ("GET", "/api/v1/media/jobs/{job_id}"): _media_job,
 }
 
 
@@ -574,12 +657,18 @@ def route_access(key: tuple[str, str], path_params) -> str:
     return "deny"
 
 
-async def enforce_collaborator_route(request: Request, allowed_workspace_ids, db, entity_id: str, user_id: str) -> None:
-    """Admit a collaborator request only to a route this module allows."""
+async def enforce_collaborator_route(
+    request: Request, allowed_workspace_ids, db, entity_id: str, user_id: str, *, refusal: str = NOT_AVAILABLE,
+) -> None:
+    """Admit a request limited to some Workspaces only to a route this module allows.
+
+    A scoped collaborator session and an access token made for one Workspace
+    both come through here; ``refusal`` is what a closed route says.
+    """
     route = request.scope.get("route")
     path = getattr(route, "path_format", None)
     if not path:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, NOT_AVAILABLE)
+        raise HTTPException(status.HTTP_403_FORBIDDEN, refusal)
     key = (request.method.upper(), path)
     access = route_access(key, request.path_params)
     if access == "self":
@@ -590,7 +679,7 @@ async def enforce_collaborator_route(request: Request, allowed_workspace_ids, db
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Not found")
         return
     if access == "deny":
-        raise HTTPException(status.HTTP_403_FORBIDDEN, NOT_AVAILABLE)
+        raise HTTPException(status.HTTP_403_FORBIDDEN, refusal)
     workspace_id = next(request.path_params[name] for name in WORKSPACE_PATH_PARAMS if name in request.path_params)
     if workspace_id not in allowed_workspace_ids:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Workspace not found")

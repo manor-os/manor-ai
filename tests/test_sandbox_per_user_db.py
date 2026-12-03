@@ -422,6 +422,43 @@ async def test_one_user_seven_conversations_one_container_four_slots_fifo_and_cl
     assert await free() == {sandbox_id}, "once all of the user's work ended, the queue may take it"
 
 
+@pytest.mark.asyncio
+async def test_a_run_parks_on_its_running_command_and_collects_it_once_it_has_ended(env, ids, monkeypatch):
+    """Nothing ends a working command by the clock, so a turn does not wait for one
+    inside its worker either: it parks on the command and resumes when the runner
+    no longer lists it as running. Against the real runner's own status report."""
+    from packages.core.ai.runtime.control import RuntimeToolSuspension
+    from packages.core.ai.tools import sandbox_tools
+    from packages.core.models.runtime_run import RuntimeRun, RuntimeRunStatus
+
+    factory, runner, host = env["factory"], env["runner"], env["host"]
+    monkeypatch.setattr(sandbox_tools, "PARK_AFTER_SECONDS", 0.5)
+    conversation = f"01L{ids['suffix']}AAAAAAA"[:26]
+    run_id = await _new_run(factory, ids, conversation)
+    [sandbox_id] = await _open_for_runs(env, ids, [(run_id, conversation)])
+
+    parked = await sandbox_tools._sandbox_exec(
+        sandbox_id=sandbox_id, command="render", **_ctx(ids, run_id, conversation, "exec-long"),
+    )
+    assert isinstance(parked, RuntimeToolSuspension), parked
+    assert parked.reason == "sandbox_exec_running"
+    await _park(factory, run_id, parked)
+    async with factory() as db:
+        run = await db.get(RuntimeRun, run_id)
+        assert (run.status, run.status_reason) == (RuntimeRunStatus.WAITING_RESOURCE.value, "sandbox_exec_running")
+        # Stopping the turn stops exactly this command.
+        assert run.active_execution_id in runner._sandboxes[sandbox_id].active_execution_ids
+    assert await _wake(env) == 0, "still running: the run stays parked"
+
+    host.release("render")
+    await _until(lambda: _wake_and_check(env, run_id))
+    result = await sandbox_tools._sandbox_exec(
+        sandbox_id=sandbox_id, command="render", **_ctx(ids, run_id, conversation, "exec-long", attempt=2),
+    )
+    assert result == "out:render\n\n[exit_code: 0]"
+    assert len(host.launches) == 1, "the resumed call collected its command; it never started it again"
+
+
 async def _wake_and_check(env, run_id: str) -> bool:
     await _wake(env)
     return await _resumable(env["factory"], run_id)

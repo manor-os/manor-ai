@@ -6,6 +6,8 @@ from sqlalchemy import select
 
 from packages.core.models.base import generate_ulid
 from packages.core.models.media_job import MediaJob
+from packages.core.models.workspace import Workspace
+from packages.core.services.media_job_control import WORKSPACE_DELETED_MESSAGE
 from packages.core.tasks import media_tasks
 
 
@@ -84,3 +86,34 @@ async def test_the_recovery_sweep_leaves_a_job_a_worker_is_processing(db_session
     assert job_id not in resumed
     await db_session.refresh(job)
     assert job.status == "processing" and job.error is None
+
+
+@pytest.mark.asyncio
+async def test_a_queued_job_for_a_deleted_workspace_never_reaches_the_provider(db_session, monkeypatch):
+    entity_id = generate_ulid()
+    deleted = Workspace(id=generate_ulid(), entity_id=entity_id, name="Deleted",
+                        deleted_at=datetime.now(timezone.utc))
+    live = Workspace(id=generate_ulid(), entity_id=entity_id, name="Live")
+    db_session.add_all([deleted, live])
+    await db_session.flush()
+    deleted_job = MediaJob(id=generate_ulid(), entity_id=entity_id, kind="video", status="pending",
+                           prompt="A clip", model="bytedance/seedance-2.0", params={"workspace_id": deleted.id})
+    live_job = MediaJob(id=generate_ulid(), entity_id=entity_id, kind="video", status="pending",
+                        prompt="A clip", model="bytedance/seedance-2.0", params={"workspace_id": live.id})
+    db_session.add_all([deleted_job, live_job])
+    await db_session.commit()
+
+    provider_calls: list[str] = []
+
+    async def provider_call(job_id: str) -> dict:
+        provider_calls.append(job_id)
+        return {"result_url": "/never.mp4"}
+
+    monkeypatch.setattr(media_tasks, "_call_video_api", provider_call)
+    await media_tasks.process_video_job(deleted_job.id)
+
+    assert provider_calls == []
+    await db_session.refresh(deleted_job)
+    assert deleted_job.status == "failed" and deleted_job.error == WORKSPACE_DELETED_MESSAGE
+    # A job in a live workspace is still claimed for its worker.
+    assert await media_tasks._mark_video_job_processing(live_job.id) is True

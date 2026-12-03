@@ -440,7 +440,10 @@
             "block": "outputs",
             "source": "workspace",
             "view": "gallery",
-            "limit": 8,
+            "limit": 12,
+            "mime_types": [
+              "image/gif"
+            ],
             "title": "Your GIFs"
           }
         ],

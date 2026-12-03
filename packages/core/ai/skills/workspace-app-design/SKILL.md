@@ -37,7 +37,13 @@ design note for that agent.
    is not a failure. `errors` lists every problem it found, each naming the field
    and what is allowed: fix them all in one pass and keep the rest of the page,
    since no check asks you to drop what it does not name. Submit again until it
-   passes. Only a passing candidate reaches the other agent.
+   passes. A candidate that passes is then drawn as the person sees it, on a
+   phone and on a desktop. Words your page wrote that do not fit (a short
+   label cut off, a title squeezed into a narrow column) come back under
+   `errors`, naming the part and the screen size: say them shorter or put fewer
+   things side by side. A long line cut off comes back as a warning. Colours
+   and how parts sit are the platform's and never come back to you. Only a
+   passing candidate reaches the other agent.
 5. Reply with the design note: first who the page is for and what their
    first screen shows, then the recipes you used and why, in one line each,
    and anything in the brief the page cannot do (say which module is missing,
@@ -88,7 +94,12 @@ on first: ..."). Build their first screen, top to bottom:
    the main job of their role. Entries only another role uses go after it.
 4. **Fields that hold something.** Show the fields projects fill. A
    `never_filled` field shows only when a later stage fills it (a final
-   deliverable), with `hide_when_empty`; otherwise leave it out.
+   deliverable), with `hide_when_empty`; otherwise leave it out. A field true
+   only at some stages (a deadline automatic retries work toward, a blocked
+   item's reason) adds `"stages": [...]` or `"exclude_stages": [...]`. A
+   progress line about a run in progress ("Posts are being written") adds
+   `"while_run": true`, so it goes away when the run that last updated the
+   record finishes, fails or is cancelled.
 5. **What they keep asking for.** A recurring chat ask an entry or a block
    could answer belongs on the page; when no module can, name it in the note.
 
@@ -127,9 +138,9 @@ person), **functions** (what they can start), **data** (how things stand),
 | `layout: feature` | One main thing to start | The hero is large; the rest are smaller entries |
 | `layout: list` | Several equal entries (a catalogue of kinds) | No entry dominates |
 | `layout: cover` | A visual studio whose output is the point, once there is a picture (`cover_image_url`, `uploaded_pictures` or `workspace_cover`) | Pair with `visual: image`; without a picture it opens on an empty panel and the check rejects it |
-| `visual` | `auto`; `image` or `motion` only with a picture | `plain` for text or data work |
+| `visual` | `auto`; `image` or `motion` only with a picture | `plain` for text or data work. A `feature` page opens on the Workspace's brand cover, which always shows its picture: a new Workspace with none gets one made in its `theme.accent` after it is created, so never link a picture from elsewhere |
 | `cover_image_url` | A picture the App itself opens under | Shown when the Workspace has no cover of its own; with `visual: motion`, `motion_cover_source_url` names this picture. `uploaded_pictures` lists pictures uploaded to this Workspace: `current_app_view` leaves them out, and they stay on the page unless you name a new one or set `visual: plain` |
-| `theme` | The App's own look: `accent` (#rrggbb), `surface` (`neutral`, `tinted`, `deep`), `radius` (`sharp`, `soft`, `round`) | Always set `accent`: the brand's colour from the brief, Knowledge or its pictures, else one that fits the trade (warm amber for a candle shop, not a default blue). Covers without a picture and the calendar's cards take their colour from it. Set `surface` and `radius` only when the brief asks for a look; the platform derives shades and keeps text readable |
+| `theme` | The App's own look: `accent` (#rrggbb), `surface` (`neutral`, `tinted`, `deep`), `radius` (`sharp`, `soft`, `round`) | Always set `accent`: the brand's colour from the brief, Knowledge or its pictures, else one that fits the trade (warm amber for a candle shop, not a default blue). Covers without a picture and the calendar's cards take their colour from it. Set `surface` and `radius` only when the brief asks for a look; the platform derives shades and keeps text readable. Every page keeps the platform's neutral canvas and white cards whatever its layout (`tinted` reads as `neutral`; `deep` makes the page dark): the accent shows on its main action, attention marks and numbers |
 
 ### Sections (`sections`, omit to keep the default page)
 
@@ -158,13 +169,15 @@ metrics: add a `metrics` section to show them.
 | `presets` | One Flow offered as several entries, each prefilling inputs (deck types, podcast formats, "new series" vs "next episode") |
 | `asks` | An entry that asks for Flow inputs the Flow keeps hidden elsewhere (which series to continue) |
 | `forms` | Questions an Agent entry asks before it starts (Workflow entries use the Flow's own run inputs) |
+| `one_page_forms` | Entries whose form shows every question on one page instead of one per step: a short form whose answers belong together (what to make, a style, the files to use) |
 | `prompts` | The command an Agent entry sends |
 | `icons` | An entry's glyph by name, from `entry_icons` in the module catalog. Give every shown entry its own: guessed from names, "Customer care" and "Instagram" get the same speech bubble |
 
 ### Data views (data zone, `data_sources` + `components`)
 
 A data view shows records the Workflows keep, never a query. Every source
-reads a producer Workflow's declared state.
+reads a producer Workflow's declared state, except `ledger_records`, which
+reads an installed Workspace Ledger's current rows.
 
 | Source | Reads |
 |---|---|
@@ -177,6 +190,7 @@ reads a producer Workflow's declared state.
 | `publication_stats` | Observed metrics per publication receipt |
 | `workspace_stats` | The Workspace's Stats |
 | `owned_automations` | Automations a project owns |
+| `ledger_records` | The current rows of a Ledger the Workspace installed (brands and customers in `relationship_ledger`, each ad's lifecycle in `content_ledger`), read-only; see "Ledger rows" |
 
 | Block | Shows |
 |---|---|
@@ -220,6 +234,12 @@ block:
   that removes or cancels something. That action asks first, then runs in
   place without its form, so the record plus `prefill` must fill every input
   the Workflow requires.
+- A card may also open a chat entry (an Agent target, "Continue this ad's
+  plan"): its `input` and `prefill` answer that entry's `forms` questions, so
+  each must be a question key of its form. With every required question
+  answered it opens at the review step; the person still sends it. A chat
+  entry never takes `confirm`, `add_action` or `result_action`, which run a
+  Workflow.
 - Hide the entries these buttons open from the tiles. When the Workspace has
   no edit or archive Workflow for a collection the brief says people change,
   name it in the design note; never add one yourself.
@@ -353,6 +373,36 @@ A `progress` block over projects lays its records out by `view`
 - A list over a thousand records stays smooth: only the rows near the screen
   are drawn.
 
+### Ledger rows
+
+When the Workspace keeps its records in an installed Ledger (its
+`ledger_contracts`: brands and customers in `relationship_ledger`, each ad or
+post in `content_ledger`, candidates in `recruiting_ledger`, money in
+`finance_ledger`), a `ledger_records` source lists the Ledger's current rows,
+read-only, newest first (at most 500):
+
+```json
+"brands": {"type": "ledger_records", "ledger": "relationship_ledger",
+  "filter": {"relationship_type": "brand"},
+  "fields": [["identity_key"], ["display_name"], ["stage"], ["payload", "owner"], ["recorded_at"]],
+  "key_field": ["identity_key"], "label_fields": [["display_name"]],
+  "stage_field": ["stage"], "stages": ["lead", "active"]}
+```
+
+- `filter` uses the `query_ledger` filter language. `fields` are the row's
+  own business fields (`identity_key`, `display_name`, `stage`, `status`,
+  `recorded_at`, ...) or `["payload", <name>]`; ids, provenance and evidence
+  are refused.
+- `key_field` (one of `fields`) names each row: it is the item id, so an
+  `item_action` fills its `input` with it (continue this ad's plan). The item
+  shows its `label_fields`, its `stage_field` value as its status (a board's
+  columns follow `stages`).
+- Only a workspace view's `progress` (`list`, `table` or `board`, with
+  `group_by`, `select`, `export`, `item_action`) or `records` block reads it.
+  `filters`, `search`, `totals`, `add_action`, `tree`, `dismiss`, a `chart`,
+  `gallery`, `summary`, `preview` or a context source cannot.
+- The Workspace's clients never see Ledger rows: their list shows an error.
+
 ### Charts
 
 One `chart` block draws any chart; `chart` says what
@@ -379,7 +429,9 @@ One `chart` block draws any chart; `chart` says what
   layers, several lines, a heatmap's rows); at most 5 show, the rest as Other.
 - `format`: `number` (with `unit`), `money` (with `currency`), `percent` (with
   `scale` 1 or 100), `duration` (seconds). `labels` names stored values;
-  `stage_labels` on the block names stages.
+  `stage_labels` on the block names stages. In a Workspace that is not in
+  English, a `progress` block names every stage it shows in that language, or
+  it is sent back.
 - `target: {value, label}` or `{goal: <goal key>}` draws a dashed line across a
   line, area or bar chart (a Goal's target, by its key).
 - Over `workspace_stats` each Stat is a line of its readings in the page's
@@ -508,7 +560,7 @@ fields on its `project_records` source (`fields: [["decision"], ...]`) and
 shows them as block fields, a date as `format: "date"`.
 
 A component's `context` is `workspace` (no selection), `project` (pick a
-project: `display:"select"` or `display:"cards"` with `cover` and `progress`)
+project: `display:"select"` or `display:"cards"` with `cover`, `progress` and `summary`)
 or `launch_run` (pick a run). Each project in the picker is named by its
 source's `label_fields` (1–3 of its `fields`, joined with " · "), such as
 `[["client"], ["topic"]]`; without them every one reads as its project
@@ -518,7 +570,14 @@ option such as `daily`. If the project has nothing readable, ask for a
 
 Never delete something the person needs to get past an error: fix what the error
 names. Once a candidate passes with no warnings, stop submitting. `display.layout` is `stack` (block order) or
-`tabs` (groups covering every block once). `display.calendar` turns dated
+`tabs` (groups covering every block once). A view with nothing to show (no
+project to pick yet, every block empty) reads "Awaiting data", which looks
+broken on a list that is simply empty. Give it `display.empty_message`, what
+the empty view means ("Nothing is being made right now. Start an ad above."),
+or `display.hide_when_empty: true` for a view that only matters once it has
+something (not both, and not on a `display.calendar`). Translate the message
+in the page's `i18n` like its title. A block's own `empty_message` speaks for
+that block inside a view that shows others. `display.calendar` turns dated
 projects into a read-only calendar: in a `project` view it is one period's
 calendar (recipe 7); in a `workspace` view it is one calendar of every dated
 project, with no period to pick: its `block` is a `progress` block over a
@@ -529,6 +588,13 @@ optional count-by-stage `project_rollup` over the same source as
 A gallery tile with one plain field (text or a date) shows it as its caption,
 without the field's label: give pictures their one field that matters, such as
 when the post goes out.
+
+For item cards (posts, reports, inspections), make the items the context's
+project source. `context.summary` names a `summary` block reading that same
+source: its fields preview the content, date or provider on the card. Clicking
+opens the item's detail blocks. Hide a redundant preview block with
+`display.hidden_blocks`. Display a saved publication outcome separately from
+execution status; completing a run does not prove publication.
 
 ## Recipes
 
@@ -576,7 +642,10 @@ Each recipe starts from signals you can see in `app_read_context`.
    given stages. When dated items have no period project, put them on a
    `workspace` view's calendar instead (see `display.calendar` above). A
    project with a date in `date_fields` belongs on a calendar, not only in a
-   list.
+   list, unless it is `kept_only`: records a person only keeps (a day's
+   figures, a log entry), whose date says which day they are about. List
+   those newest first or chart their numbers by date; a calendar of them is
+   refused.
 8. **Tracking.** Signal: the brief asks to follow numbers. Add a `metrics`
    section whose `items` name the Stats or Goals that matter, most important
    first; add a `workspace_stats` view only when the tiles are not enough.

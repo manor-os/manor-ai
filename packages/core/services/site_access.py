@@ -17,7 +17,11 @@ from packages.core.services.document_access import (
     user_can_edit_document,
     user_can_share_document_externally,
 )
-from packages.core.services.site_publisher import PublishTarget
+from packages.core.services.site_publisher import (
+    PublishTarget,
+    resolve_project_publish_target,
+    resolve_publish_target,
+)
 from packages.core.services.workspace_access import user_can_manage_workspace
 
 
@@ -81,9 +85,52 @@ async def user_can_manage_site(
 
 
 def target_entry_path(target: PublishTarget) -> str:
+    """The source file that stands for a target: its entry page, or, when
+    Manor writes the front page, the project file the page is made from."""
     if target.kind == "file":
         return target.root_rel
-    return f"{target.root_rel.rstrip('/')}/{target.entry}"
+    return f"{target.root_rel.rstrip('/')}/{target.anchor or target.entry}"
+
+
+async def code_project_for_path(db: AsyncSession, *, entity_id: str, path: str):
+    """The code project a path belongs to: the one rooted at it or above it."""
+    from packages.core.models.code_project import CodeProject
+
+    parts = [part for part in (path or "").strip().strip("/").split("/") if part]
+    roots = ["/".join(parts[:index]) for index in range(len(parts), 0, -1)]
+    if not roots:
+        return None
+    rows = (await db.scalars(
+        select(CodeProject).where(
+            CodeProject.entity_id == entity_id,
+            CodeProject.root_path.in_(roots),
+            CodeProject.archived_at.is_(None),
+        )
+    )).all()
+    return max(rows, key=lambda project: len(project.root_path), default=None)
+
+
+async def resolve_site_publish_target(
+    db: AsyncSession,
+    *,
+    entity_id: str,
+    path: str,
+) -> tuple[PublishTarget | None, object | None]:
+    """What publishing ``path`` publishes, and the code project it belongs to.
+
+    A folder with an ``index.html`` and a lone ``.html`` file are sites by
+    their content, as before. A path in a code project that has no
+    ``index.html`` publishes that project, with a front page from Manor
+    (``resolve_project_publish_target``), so every project can be published.
+    """
+    project = await code_project_for_path(db, entity_id=entity_id, path=path)
+    if project is not None:
+        target = resolve_project_publish_target(
+            entity_id, project.root_path, entry=project.entry, title=project.name,
+        )
+        if target is not None and target.index:
+            return target, project
+    return resolve_publish_target(entity_id, path), project
 
 
 async def require_site_publish_access(

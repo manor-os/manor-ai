@@ -4,7 +4,13 @@
 .env.production
 .env.cloud
 .env.oss-test
+# Any other environment file (.env.prod, .env.staging, ...) is a secret too.
+.env.*
+!.env.example
+.cloud.*.env
 .secrets/
+# Local security audit reports hold exploit details.
+.gstack/
 
 
 # ── Python ──
@@ -24,6 +30,7 @@ build/
 node_modules/
 .tmp-npm-cache/
 apps/web/dist/
+apps/web/dist-shot/
 docs-site/.docusaurus/
 docs-site/build/
 .next/
@@ -78,3 +85,6 @@ test-results/
 apps/chrome-extension/.wxt/
 apps/chrome-extension/chrome-unpacked/
 apps/chrome-extension/store-package/
+
+# Image & Video Studio template tries (scripts/media_studio_templates.py)
+.media-studio-try/

@@ -22,7 +22,8 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { useQuery } from "@tanstack/react-query";
+import { QueryClientProvider, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useDocumentThumbnail } from "./ui/useDocumentThumbnail";
 import { useNavigate } from "react-router-dom";
 import { api, type IntegrationMCPServer } from "../lib/api";
 import { integrationCatalogQueryOptions } from "../lib/integrationCatalog";
@@ -58,6 +59,12 @@ import AnchoredPopover from "./ui/AnchoredPopover";
 import Select from "./ui/Select";
 import { t } from "../lib/i18n";
 import { prepareChatUploadFile } from "../lib/browserImage";
+import {
+  chatAttachmentLimitBytes,
+  chatUploadBytes,
+  fitChatAttachments,
+} from "../lib/chatAttachmentLimit";
+import { useConfigStore } from "../stores/config";
 import { usePreviewFeatureAccess } from "../lib/previewFeatureAccess";
 import { connectorAccessState, integrationSetupState } from "../lib/integration-usability.mjs";
 
@@ -193,6 +200,9 @@ function ComposerReferenceThumbnail({
 }) {
   const kind = inferComposerReferenceKind(item);
   const [thumbUrl, setThumbUrl] = useState("");
+  const thumbnail = useDocumentThumbnail(item.id, item.mimeType === "image/svg+xml" || /\.svg$/i.test(item.name) ? "preview.svg" : kind === "video" ? "preview.mp4" : "preview.jpg", {
+    enabled: !item.file && (kind === "image" || kind === "video"),
+  });
 
   useEffect(() => {
     let cancelled = false;
@@ -203,10 +213,7 @@ function ComposerReferenceThumbnail({
     }
     const load = (() => {
       if (item.file && kind === "image") return api.documents.localImageThumbnail(item.file);
-      if (!item.id) return null;
-      return kind === "image"
-        ? api.documents.imageThumbnail(item.id, { cache: true })
-        : api.documents.videoThumbnail(item.id, { cache: true });
+      return null;
     })();
     if (!load) return () => {};
     load
@@ -227,9 +234,10 @@ function ComposerReferenceThumbnail({
     <span
       className={`chat-composer-reference-thumb chat-composer-reference-thumb--${kind} ${className}`.trim()}
     >
-      {thumbUrl ? (
+      {thumbUrl || thumbnail.src ? (
         <img
-          src={thumbUrl}
+          src={thumbUrl || thumbnail.src}
+          onError={thumbUrl ? undefined : thumbnail.onError}
           alt={t("component.chat_input_footer.reference_thumbnail")}
         />
       ) : (
@@ -961,8 +969,8 @@ export default function ChatInputFooter({
   const sendLockedRef = useRef(false);
   const streamingRef = useRef(streaming);
   const syncingEditorRef = useRef(false);
-  const inlineThumbnailUrlsRef = useRef<string[]>([]);
   const inlineAvatarRootsRef = useRef<Root[]>([]);
+  const queryClient = useQueryClient();
   const [selectedManualSkills, setSelectedManualSkills] = useState<
     ManualSkillItem[]
   >([]);
@@ -971,6 +979,7 @@ export default function ChatInputFooter({
   const attachedFilesRef = useRef<AttachedItem[]>([]);
   const [attachedFiles, setAttachedFilesState] = useState<AttachedItem[]>([]);
   const [preparingFiles, setPreparingFiles] = useState(false);
+  const chatMaxAttachmentMb = useConfigStore((state) => state.chat_max_attachment_mb);
   const fileDragDepthRef = useRef(0);
   const [fileDragActive, setFileDragActive] = useState(false);
   const [attachMenuOpen, setAttachMenuOpen] = useState(false);
@@ -1056,8 +1065,6 @@ export default function ChatInputFooter({
   }, [streaming]);
   useEffect(() => {
     return () => {
-      inlineThumbnailUrlsRef.current.forEach(revokeObjectUrl);
-      inlineThumbnailUrlsRef.current = [];
       const avatarRoots = inlineAvatarRootsRef.current;
       inlineAvatarRootsRef.current = [];
       queueMicrotask(() =>
@@ -1888,11 +1895,25 @@ export default function ChatInputFooter({
 
   const attachLocalFiles = useCallback((files: File[]) => {
     if (files.length === 0) return;
-    const accepted = attachments === "room-files"
-      ? files.filter((file) => file.size <= ROOM_FILE_MAX_BYTES)
-      : files;
-    setAttachmentError(accepted.length !== files.length
-      ? t("component.chat_input_footer.knowledge_group_too_large") : "");
+    let accepted = files;
+    let error = "";
+    if (attachments === "room-files") {
+      accepted = files.filter((file) => file.size <= ROOM_FILE_MAX_BYTES);
+      if (accepted.length !== files.length) {
+        error = t("component.chat_input_footer.knowledge_group_too_large");
+      }
+    } else {
+      const fit = fitChatAttachments(
+        files,
+        chatUploadBytes(attachedFilesRef.current),
+        chatMaxAttachmentMb,
+      );
+      accepted = fit.accepted;
+      if (fit.rejected.length > 0) {
+        error = t("lib.api.chat_attachments_too_large", { max: chatMaxAttachmentMb ?? 0 });
+      }
+    }
+    setAttachmentError(error);
     if (accepted.length === 0) return;
     setAttachedFiles((prev) => [
       ...prev,
@@ -1904,7 +1925,7 @@ export default function ChatInputFooter({
         fileType: extensionFromMimeType(file.type),
       })),
     ]);
-  }, [attachments, setAttachedFiles]);
+  }, [attachments, chatMaxAttachmentMb, setAttachedFiles]);
 
   const handleFileSelect = useCallback(
     (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -2029,6 +2050,7 @@ export default function ChatInputFooter({
   );
 
   const removeAttachment = (idx: number) => {
+    setAttachmentError("");
     setAttachedFiles((prev) => prev.filter((_, i) => i !== idx));
   };
 
@@ -2081,6 +2103,17 @@ export default function ChatInputFooter({
         setPreparingFiles(false);
       }
     }
+    // Seeded retries and converted images reach here without passing the picker.
+    const uploadLimitBytes = chatAttachmentLimitBytes(chatMaxAttachmentMb);
+    if (
+      attachments === "documents" &&
+      uploadLimitBytes !== null &&
+      chatUploadBytes(snapshot) > uploadLimitBytes
+    ) {
+      setAttachmentError(t("lib.api.chat_attachments_too_large", { max: chatMaxAttachmentMb ?? 0 }));
+      sendLockedRef.current = false;
+      return;
+    }
     dismissHashAutocomplete(false, false);
     setAttachedFiles([]);
     setSelectedManualSkills([]);
@@ -2098,6 +2131,7 @@ export default function ChatInputFooter({
   }, [
     value,
     attachments,
+    chatMaxAttachmentMb,
     isSimple,
     humanChat,
     streaming,
@@ -2397,16 +2431,12 @@ export default function ChatInputFooter({
     const cursor = pendingCursorRef.current;
     if (focused && cursor == null && value === lastNativeValueRef.current)
       return;
-    inlineThumbnailUrlsRef.current.forEach(revokeObjectUrl);
-    inlineThumbnailUrlsRef.current = [];
     const avatarRoots = inlineAvatarRootsRef.current;
     inlineAvatarRootsRef.current = [];
     // These are independent React roots; dispose them after this layout commit.
     queueMicrotask(() =>
       avatarRoots.forEach((avatarRoot) => avatarRoot.unmount()),
     );
-    let cancelled = false;
-
     const makeTokenNode = (part: (typeof inlineCardParts)[number]) => {
       if (part.kind === "text") return document.createTextNode(part.text);
       const token = document.createElement("span");
@@ -2461,28 +2491,11 @@ export default function ChatInputFooter({
         badge.className = `chat-composer-inline-file-icon chat-composer-inline-file-icon--${refKind}`;
         badge.textContent = composerReferenceBadge(part.item, refKind).slice(0, 5);
         if (refKind === "image" || refKind === "video") {
-          const load = (() => {
-            if (part.item.file && refKind === "image") return api.documents.localImageThumbnail(part.item.file);
-            if (!part.item.id) return null;
-            return refKind === "image"
-              ? api.documents.imageThumbnail(part.item.id, { cache: true })
-              : api.documents.videoThumbnail(part.item.id, { cache: true });
-          })();
-          if (!load) return token;
-          load
-            .then((url) => {
-              if (cancelled || !badge.isConnected) {
-                revokeObjectUrl(url);
-                return;
-              }
-              inlineThumbnailUrlsRef.current.push(url);
-              badge.textContent = "";
-              const img = document.createElement("img");
-              img.src = url;
-              img.alt = "";
-              badge.appendChild(img);
-            })
-            .catch(() => {});
+          const thumbnailRoot = createRoot(badge);
+          thumbnailRoot.render(<QueryClientProvider client={queryClient}>
+            <ComposerReferenceThumbnail item={part.item} />
+          </QueryClientProvider>);
+          inlineAvatarRootsRef.current.push(thumbnailRoot);
         }
         strong.textContent = `#${part.item.name}`;
         small.textContent =
@@ -2514,10 +2527,7 @@ export default function ChatInputFooter({
     lastNativeValueRef.current = value;
     if (cursor != null) setPlainOffset(root, cursor);
     pendingCursorRef.current = null;
-    return () => {
-      cancelled = true;
-    };
-  }, [focused, inlineCardParts, value]);
+  }, [focused, inlineCardParts, value, queryClient]);
 
   const attachMenuPortal =
     attachMenuOpen && attachMenuCoords && typeof document !== "undefined"

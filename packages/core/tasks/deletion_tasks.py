@@ -50,6 +50,22 @@ async def _async_purge_workspaces():
     purged = 0
     failed = 0
     async with create_worker_session()() as db:
+        try:
+            from packages.core.services import workspace_database
+
+            if await workspace_database.get_any_runtime(db):
+                orphans = await workspace_database.sweep_orphans(db)
+                if orphans:
+                    logger.info("Removed %d Workspace databases whose Workspace never came to exist", len(orphans))
+                from packages.core.services import workspace_service_runner
+
+                await workspace_database.sweep_rehearsal_copies(db)
+                pruned = await workspace_service_runner.prune_logs(db)
+                await db.commit()
+                if pruned:
+                    logger.info("Removed %d Workspace service log lines past their keeping time", pruned)
+        except Exception:  # noqa: BLE001 - never blocks the purge that follows
+            logger.warning("Sweep of leftover Workspace databases failed", exc_info=True)
         candidates = [
             (workspace.id, workspace.entity_id, workspace.deleted_at)
             for workspace in await list_workspaces_due_for_purge(db)
@@ -111,7 +127,7 @@ async def _async_purge_users():
         ]
         for user_id, entity_id, deleted_at in candidates:
             try:
-                ok = await purge_user(db, user_id)
+                ok = await purge_user(db, user_id, expected_deleted_at=deleted_at)
                 if ok:
                     await db.commit()
                     purged += 1

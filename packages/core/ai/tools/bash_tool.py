@@ -104,7 +104,7 @@ BASH_SCHEMA = {
                 },
                 "timeout": {
                     "type": "integer",
-                    "description": "Timeout in seconds (default 30, max 120).",
+                    "description": "Seconds without activity before it is stopped (default 30, max 120).",
                 },
                 "approval_token": {
                     "type": "string",
@@ -576,8 +576,8 @@ async def _repair_projection_paths(
     ``conversation_id``/``task_id`` identify the producing run, so an
     ordinary Chat's new files are filed in its ``Chat sessions`` folder.
     """
+    from packages.core.services.knowledge_file_homes import mirror_produced_folder
     from packages.core.services.knowledge_sync import (
-        ensure_folder_path,
         sync_file_to_knowledge,
         trash_path,
     )
@@ -616,7 +616,9 @@ async def _repair_projection_paths(
             synced += 1
             continue
         if os.path.isdir(full_path):
-            await ensure_folder_path(entity_id, rel_path, owner_id=user_id)
+            # A folder bash made at the top of the disk is no new top-level
+            # Knowledge folder: its files below are filed in their home.
+            await mirror_produced_folder(entity_id=entity_id, user_id=user_id, rel_dir=rel_path)
             for dirpath, dirnames, filenames in os.walk(full_path):
                 dirnames[:] = [
                     name
@@ -3123,6 +3125,9 @@ class _SandboxVanished(Exception):
 
 # The record a parked command is collected from before its first status call.
 _PARKED_FIRST = SimpleNamespace(status="queued", terminal=False)
+# The same for a call that parked on its command while it was running: should
+# the sandbox be gone, the command was lost mid-run and is never run again.
+_PARKED_RUNNING = SimpleNamespace(status="running", terminal=False)
 
 
 async def _parked_bash_command(runtime_context: Any) -> dict[str, Any] | None:
@@ -3191,12 +3196,23 @@ async def _resume_parked_command(
         # area. If that sandbox is full too, the run parks again on the same
         # ticket, now naming the new execution -- it is collected and saved
         # back once, and nothing runs twice.
-        from packages.core.ai.runtime.bash_sandbox import runtime_consume_exec_slot_wait
+        from packages.core.ai.runtime.bash_sandbox import (
+            runtime_consume_exec_slot_wait,
+            runtime_parked_on_running_command,
+        )
         from packages.core.services.sandbox_cli.tokens import revoke_sandbox_cli_token_digest
 
         await revoke_sandbox_cli_token_digest(state.get("cli_token_digest"))
         await runtime_consume_exec_slot_wait(runtime_context)
         await _forget_bash_sandbox(entity_id, runtime_context, sandbox_id)
+        if runtime_parked_on_running_command(parked):
+            # The run had parked on the command while it was running: it was
+            # lost mid-run, and what it had already done is unknown. Never run again.
+            return json.dumps({
+                "error": "sandbox_lost",
+                "reason": "The sandbox was lost while the command ran; it was not retried.",
+                "command_executed": True,
+            })
         logger.info("[bash] sandbox %s lost while the command waited for a slot; running it anew", sandbox_id)
     return await _run_on_users_sandbox(
         entity_id=entity_id,
@@ -3297,9 +3313,12 @@ async def _run_in_sandbox(
     from packages.core.ai.runtime.bash_sandbox import (
         runtime_await_sandbox_execution as _await_execution,
         runtime_clear_sandbox_active_execution as _clear_runtime_active_execution,
+        runtime_command_wait_budget as _command_wait_budget,
         runtime_consume_exec_slot_wait as _consume_exec_slot_wait,
         runtime_exec_queue_wait_seconds as _exec_queue_wait_seconds,
         runtime_park_on_exec_slot as _park_on_exec_slot,
+        runtime_park_timing as _park_timing,
+        runtime_parked_on_running_command as _parked_on_running_command,
         runtime_sandbox_client_for as _get_client_for_sandbox,
         runtime_sandbox_execution_id as _runtime_sandbox_execution_id,
         runtime_sandbox_parks_on_slots as _sandbox_parks_on_slots,
@@ -3342,11 +3361,28 @@ async def _run_in_sandbox(
     epoch = str(state.get("epoch") or "")
     keep_active = False  # parked: the run stays on record as executing this command
     uncertain = False  # the command may or may not have run: keep the ticket to collect it again
+
+    def continuation() -> dict[str, Any]:
+        # What the resumed call needs to collect this same command and save its changes back.
+        return {"bash": {
+            "attempt": attempt,
+            "base_execution_id": base_execution_id,
+            "epoch": epoch,
+            "command": command,
+            "timeout": timeout,
+            "pre_authorized": pre_authorized,
+            "projection_command_ops": projection_command_ops,
+            "output_dirs": list(output_dirs),
+            "artifact_base_dir": artifact_base_dir,
+            "cli_exec_id": exec_id,
+            "cli_token_digest": token_hash,
+        }}
+
     files_outside_workspace = 0
     try:
         timed_out = False
         while True:
-            first: Any = _PARKED_FIRST
+            first: Any = _PARKED_RUNNING if _parked_on_running_command(parked) else _PARKED_FIRST
             if pending is None:
                 if entity_root:
                     try:
@@ -3409,34 +3445,50 @@ async def _run_in_sandbox(
                         sandbox_id=sandbox_id,
                         execution_id=pending,
                         wait_seconds=queue_wait,
-                        continuation={"bash": {
-                            "attempt": attempt,
-                            "base_execution_id": base_execution_id,
-                            "epoch": epoch,
-                            "command": command,
-                            "timeout": timeout,
-                            "pre_authorized": pre_authorized,
-                            "projection_command_ops": projection_command_ops,
-                            "output_dirs": list(output_dirs),
-                            "artifact_base_dir": artifact_base_dir,
-                            "cli_exec_id": exec_id,
-                            "cli_token_digest": token_hash,
-                        }},
+                        continuation=continuation(),
                     )
                     if suspension is not None:
                         keep_active = True
                         return suspension
+            # For as long as it runs, where the runner ends a command only
+            # once it has gone quiet (None). A durable run does not hold its
+            # worker that long: it parks on the command and resumes when it
+            # has ended.
+            budget = await _command_wait_budget(sandbox_id, queue_wait + timeout + 30)
+            parks_while_running = durable and budget is None
+            park_after, parked_recheck = _park_timing()
             try:
-                final, _last_status = await _await_execution(
-                    client,
-                    sandbox_id=sandbox_id,
-                    execution_id=pending,
-                    first=first,
-                    budget_seconds=queue_wait + timeout + 30,
-                    runtime_context=runtime_context,
-                )
+                try:
+                    final, _last_status = await _await_execution(
+                        client,
+                        sandbox_id=sandbox_id,
+                        execution_id=pending,
+                        first=first,
+                        budget_seconds=park_after if parks_while_running else budget,
+                        runtime_context=runtime_context,
+                    )
+                except asyncio.TimeoutError:
+                    if not parks_while_running:
+                        raise
+                    suspension = await _park_on_exec_slot(
+                        runtime_context,
+                        sandbox_id=sandbox_id,
+                        execution_id=pending,
+                        wait_seconds=parked_recheck,
+                        continuation=continuation(),
+                        until_ended=True,
+                    )
+                    if suspension is not None:
+                        keep_active = True
+                        return suspension
+                    # Could not park: wait here for as long as it runs.
+                    final, _last_status = await _await_execution(
+                        client, sandbox_id=sandbox_id, execution_id=pending, first=_PARKED_RUNNING,
+                        budget_seconds=None, runtime_context=runtime_context,
+                    )
             except asyncio.TimeoutError:
-                # The runner ends a command at its queue budget or its own
+                # Only on a runner that counts a command's timeout from its
+                # start: it ends the command at its queue budget or its own
                 # timeout first; this is the backstop. Stop it either way.
                 stopped = await _stop_execution(sandbox_id, pending)
                 uncertain = not stopped
@@ -3491,6 +3543,13 @@ async def _run_in_sandbox(
             if exit_code is None:
                 if "timed out" in error.lower():
                     timed_out, exit_code = True, -9
+                    if "without any activity" in error.lower():
+                        # Not stopped for taking long: it had stopped doing anything.
+                        detail = detail or (
+                            f"stopped: for {timeout}s it showed no sign of work (printed nothing, used no "
+                            "CPU, read or wrote nothing). A working command is never stopped for taking long."
+                        )
+                        outcome = outcome or "quiet_timeout"
                 elif str(getattr(final, "status", "")) == "cancelled":
                     return json.dumps({
                         "error": "bash_cancelled",

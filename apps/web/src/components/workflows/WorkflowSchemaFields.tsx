@@ -21,6 +21,7 @@ import {
   workflowSchemaChoices,
   workflowSchemaControl,
   workflowSchemaPictureChoices,
+  workflowSchemaWithCaseDescription,
   workflowSchemaSuggestions,
   workflowSchemaChosen,
   workflowSchemaDescribedBy,
@@ -59,6 +60,7 @@ export {
 } from "./workflowSchema";
 import SuggestionGallery from "./SuggestionGallery";
 import ConfiguredImage from "../ui/ConfiguredImage";
+import { PictureChoiceArt, PictureChoicePreview } from "./PictureChoicePreview";
 import {
   AddressField,
   ColorField,
@@ -352,7 +354,8 @@ function WorkflowSchemaFieldTree({
   };
   return (
     <div className="workflow-starter-input-schema-fields">
-      {workflowSchemaEntries(schema).map(([key, child]) => {
+      {workflowSchemaEntries(schema).map(([key, declared]) => {
+        const child = workflowSchemaWithCaseDescription(declared, level);
         if (child["x-ui"]?.hidden || !workflowSchemaFieldShown(child, level)) return null;
         const childPath = [...path, key];
         const schemaType = workflowSchemaType(child);
@@ -441,6 +444,7 @@ function WorkflowSchemaFieldTree({
                 clipSeconds={ui.clip_seconds || 30}
                 minSeconds={ui.min_seconds}
                 maxSeconds={ui.max_seconds}
+                fixedSeconds={ui.length_field ? workflowValueAtPath(value, [...path, ui.length_field]) : undefined}
                 disabled={disabled}
                 describedBy={describedBy}
                 onChange={(start, end) => onChange(childPath, { ...clip, auto: false, start_seconds: start, end_seconds: end })}
@@ -562,11 +566,14 @@ function WorkflowSchemaFieldTree({
               disabled={disabled}
               onClick={() => pick(choice.value)}
             >
-              <ConfiguredImage src={choice.image} alt="" loading="lazy" decoding="async" />
+              {choice.preview
+                ? <PictureChoiceArt image={choice.image} preview={choice.preview} />
+                : <ConfiguredImage src={choice.image} alt="" loading="lazy" decoding="async" />}
               <strong>{choice.label}</strong>
               {choice.detail && <span>{choice.detail}</span>}
             </button>
           );
+          const picked = pictureChoices.find((choice) => choice.value === chosen);
           return (
             <div key={key} className="workflow-starter-input-field workflow-starter-input-field--suggested">
               <span id={`${fieldIds.fieldId}-label`}>{label}{isRequired ? " *" : ""}</span>
@@ -594,6 +601,7 @@ function WorkflowSchemaFieldTree({
                   <div className="workflow-starter-input-suggestions" data-pictured>{others.map(pictureButton)}</div>
                 )}
               </div>
+              {picked?.preview && <PictureChoicePreview label={picked.label} image={picked.image} preview={picked.preview} />}
               {error && <small id={fieldIds.errorId} role="alert">{error}</small>}
             </div>
           );
@@ -655,6 +663,7 @@ function WorkflowSchemaFieldTree({
           const fieldProps = {
             id: fieldIds.fieldId,
             value: text,
+            placeholder: ui.placeholder,
             disabled,
             required: isRequired,
             "aria-labelledby": `${fieldIds.fieldId}-label`,

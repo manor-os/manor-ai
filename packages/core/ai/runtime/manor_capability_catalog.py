@@ -49,6 +49,7 @@ _WORKSPACE_ACTION_DESCRIPTIONS = {
     "add_assessed_metrics": "Track video views, comments, likes, followers or active users, assessed by an agent on a schedule.",
     "visualize_ledgers": "Chart this Workspace's ledgers (finance, content, recruiting, relationships).",
     "list_attention": "List what in this Workspace may need a person now: waiting approvals and inputs, undecided proposals, accounts to reconnect, setup, paused automations, budget, goals off pace, blocked or overdue work.",
+    "list_tracking": "List what this Workspace keeps an eye on and how often: its automations and their schedules, review cadence, how much it says on its own, Goal measurement, and what is always watched.",
 }
 
 
@@ -237,9 +238,15 @@ async def runtime_manor_search(
     import json
 
     from packages.core.ai.runtime.capability_ranker import query_is_english, rank_runtime_capabilities
-    from packages.core.ai.runtime.tool_discovery import runtime_prepare_search_tools_request
+    from packages.core.ai.runtime.tool_discovery import (
+        SEARCH_TOOLS_SEMANTIC_MIN_RESULTS,
+        runtime_prepare_search_tools_request,
+    )
 
-    request = runtime_prepare_search_tools_request(query=query, queries=queries, max_results=max_results)
+    request = runtime_prepare_search_tools_request(
+        query=query, queries=queries, max_results=max_results,
+        semantic_min_results=SEARCH_TOOLS_SEMANTIC_MIN_RESULTS,
+    )
     if not request.ok:
         return json.dumps({"error": request.error})
     if not all(query_is_english(text) for text in request.queries or (request.query,)):

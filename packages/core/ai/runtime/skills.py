@@ -33,7 +33,6 @@ from packages.core.ai.runtime.middleware import apply_runtime_middleware
 from packages.core.ai.runtime.profiles import RuntimeProfile
 from packages.core.ai.runtime.sources import RUNTIME_SKILL_GENERATOR_SOURCE
 from packages.core.ai.terminal_stops import LOCAL_CODING_DISPATCHED_STOP_REASON
-from packages.core.ai.runtime.skill_routing import filter_skills_for_runtime_turn
 from packages.core.ai.runtime.skill_routing import (
     is_local_coding_skill,
     skill_slug_and_name,
@@ -479,8 +478,13 @@ async def runtime_update_skill(
 ) -> Any:
     """Patch a skill through the Runtime lifecycle boundary."""
 
+    from packages.core.models.permission import Capability
     from packages.core.services.skill_generator import update_skill
 
+    if not await _runtime_user_may_change_skill(
+        db, entity_id=entity_id, skill_id=skill_id, user_id=user_id, capability=Capability.EDIT,
+    ):
+        raise ValueError(f"Skill not found: {skill_id}")
     return await update_skill(skill_id, change_description, entity_id, db, user_id=user_id)
 
 
@@ -489,12 +493,51 @@ async def runtime_delete_skill(
     *,
     entity_id: str,
     skill_id: str,
+    user_id: str | None = None,
 ) -> bool:
     """Delete a skill through the Runtime lifecycle boundary."""
 
+    from packages.core.models.permission import Capability
     from packages.core.services.skill_service import delete_skill
 
+    if not await _runtime_user_may_change_skill(
+        db, entity_id=entity_id, skill_id=skill_id, user_id=user_id, capability=Capability.DELETE,
+    ):
+        return False
     return await delete_skill(db, skill_id, entity_id)
+
+
+async def _runtime_user_may_change_skill(
+    db: AsyncSession,
+    *,
+    entity_id: str,
+    skill_id: str,
+    user_id: str | None,
+    capability: str,
+) -> bool:
+    """A person changes a skill only with the capability REST requires.
+
+    The skill id is model-chosen, so its own Workspace, owner and visibility
+    are judged through the resource gateway, as the Skills API does. A
+    missing skill is left to the service, which reports it as before.
+    """
+
+    if not user_id:
+        return True
+    from packages.core.models.permission import ResourceType
+    from packages.core.models.skill import Skill
+    from packages.core.services.resource_access import ResourceDescriptor, user_can_access_resource
+
+    skill = await db.get(Skill, skill_id)
+    if skill is None or skill.entity_id != entity_id:
+        return True
+    return await user_can_access_resource(
+        db,
+        descriptor=ResourceDescriptor.from_row(skill, ResourceType.SKILL),
+        entity_id=entity_id,
+        user_id=user_id,
+        capability=capability,
+    )
 
 
 async def runtime_invoke_skill_action(
@@ -565,6 +608,9 @@ async def runtime_invoke_skill_action(
         "workflow_effect_deadline_action_keys": list(
             getattr(runtime_context, "workflow_effect_deadline_action_keys", ())
             or ()
+        ),
+        "workflow_effect_deadline_project_guard": getattr(
+            runtime_context, "workflow_effect_deadline_project_guard", None
         ),
     })
     if getattr(runtime_context, "runtime_run_id", None):
@@ -1260,13 +1306,14 @@ async def runtime_delete_skill_action(
     *,
     entity_id: str,
     skill_id: str,
+    user_id: str | None = None,
 ) -> str:
     """Delete a custom skill from tool input through Runtime."""
 
     from packages.core.database import async_session
 
     async with async_session() as db:
-        deleted = await runtime_delete_skill(db, skill_id=skill_id, entity_id=entity_id)
+        deleted = await runtime_delete_skill(db, skill_id=skill_id, entity_id=entity_id, user_id=user_id)
 
     if deleted:
         return f"Deleted skill '{skill_id}'."
@@ -1676,30 +1723,6 @@ def skill_descriptors_to_trace_dict(
     descriptors: Iterable[SkillDescriptor],
 ) -> tuple[dict, ...]:
     return tuple(skill_descriptor_to_trace_dict(descriptor) for descriptor in descriptors)
-
-
-def _runtime_available_skills_section(message: str) -> str:
-    return f"## Available Skills\n{message}"
-
-
-def runtime_available_skills_omission_section(
-    *,
-    active_user_message: str | None,
-    manual_skill_selected: bool = False,
-    use_integration_intent_routing: bool = True,
-) -> str | None:
-    """Do not hide authorized Skills based on words in a Chat message."""
-    return None
-
-
-def _filter_skills_for_prompt(
-    skills: Iterable,
-    *,
-    active_user_message: str | None,
-    manual_skill_selected: bool = False,
-    use_integration_intent_routing: bool = True,
-) -> tuple[list, str | None]:
-    return list(skills or []), None
 
 
 def runtime_skill_descriptor_key_values(descriptor: Any) -> set[str]:
@@ -2555,8 +2578,12 @@ def render_runtime_available_skills_section(
     available_tool_names: Iterable[str] | None = None,
     include_ordinary: bool = True,
     use_integration_intent_routing: bool = True,
+    skill_routing: Mapping[str, str | None] | None = None,
 ) -> str | None:
     """Render bounded Skill descriptors without loading their instructions.
+
+    ``skill_routing`` is the Workspace's routing of built-in required
+    policies (see ``workspace_skill_routing``).
 
     Runtime prompt assembly passes ``include_ordinary=False`` because ordinary
     Skills are discovered through ``search_tools``. The default remains useful
@@ -2566,25 +2593,7 @@ def render_runtime_available_skills_section(
     for an MCP the agent has not connected. When ``None``, no MCP gating is
     applied (backward-compatible).
     """
-    items = list(skills or [])
-    routing_message = runtime_available_skills_omission_section(
-        active_user_message=active_user_message,
-        manual_skill_selected=manual_skill_selected,
-        use_integration_intent_routing=use_integration_intent_routing,
-    )
-    if routing_message:
-        filtered = retain_required_skill_invocation_policies(items, ())
-        if not filtered:
-            return routing_message
-    else:
-        filtered, routing_message = _filter_skills_for_prompt(
-            items,
-            active_user_message=active_user_message,
-            manual_skill_selected=manual_skill_selected,
-            use_integration_intent_routing=use_integration_intent_routing,
-        )
-        if routing_message and not filtered:
-            return routing_message
+    filtered = list(skills or [])
 
     if available_tool_names is not None and not manual_skill_selected:
         available_prefixes = _mcp_server_prefixes(available_tool_names)
@@ -2603,10 +2612,11 @@ def render_runtime_available_skills_section(
             if id(skill) in required_ids
             or str(getattr(skill, "source", "") or "")
             in {"agent_binding", "workspace_operation"}
+            or (getattr(skill, "metadata", None) or {}).get("workspace_bound") is True
         ]
 
     if not filtered:
-        return routing_message
+        return None
 
     loaded = {str(name) for name in (loaded_tool_names or ()) if str(name or "").strip()}
     lines = ["## Available Skills"]
@@ -2618,12 +2628,22 @@ def render_runtime_available_skills_section(
             "Call `search_tools` for `invoke_skill` first if needed, then run one of these skills:"
         )
     invocation_policy_lines = []
+    routed_ids: set[int] = set()
     if not manual_skill_selected:
         for skill in filtered:
             policy = trusted_skill_invocation_policy(skill)
             if policy is None:
                 continue
             skill_id = str(getattr(skill, "id", "") or "")
+            slug, _name = skill_slug_and_name(skill)
+            if skill_routing and slug in skill_routing:
+                # The Workspace hands this built-in's job to its own built-in
+                # Skill (or drops the policy); the generic Skill is not listed.
+                routed_ids.add(id(skill))
+                target = skill_routing[slug]
+                if target is None:
+                    continue
+                skill_id = target
             invocation_policy_lines.append(
                 render_skill_invocation_policy(
                     skill_id=skill_id,
@@ -2633,15 +2653,9 @@ def render_runtime_available_skills_section(
     if invocation_policy_lines:
         lines.append("### Required Skill Invocation Policies")
         lines.extend(invocation_policy_lines)
-    if routing_message:
-        _heading, _separator, routing_body = routing_message.partition("\n")
-        lines.append("### Runtime Routing Constraint")
-        lines.append(
-            "This constraint applies only to optional/domain Skills and does "
-            "not override any applicable Required Skill Invocation Policy above."
-        )
-        lines.append(routing_body or routing_message)
     for skill in filtered:
+        if id(skill) in routed_ids:
+            continue
         slug, _name = skill_slug_and_name(skill)
         desc = str(getattr(skill, "description", "") or "")
         short = desc.split(".")[0].strip()
@@ -4031,8 +4045,16 @@ def runtime_prompt_skill_registered_tool_executor(
     skill_slug: str | None = None,
     runtime_tool_context: Mapping[str, Any] | None = None,
     execution_contract: Mapping[str, Any] | None = None,
+    llm_model: str | None = None,
+    llm_metadata: dict[str, Any] | None = None,
 ) -> Callable[[str, Any], Awaitable[str]]:
-    """Build the registered-tool executor used inside prompt-skill runs."""
+    """Build the registered-tool executor used inside prompt-skill runs.
+
+    ``llm_model``/``llm_metadata`` are the model route the Skill's own loop
+    runs on. A nested ``invoke_skill`` receives them as the Runtime harness
+    hands them to top-level tools; without them the nested Skill re-resolves
+    its role's model and can leave the parent's (BYOK custom) model.
+    """
 
     completed_prerequisites: set[int] = set()
     verified_result_receipts: dict[str, tuple[str, int]] = {}
@@ -4202,6 +4224,8 @@ def runtime_prompt_skill_registered_tool_executor(
             manual_skill_selected=manual_skill_selected,
             tool_profile=tool_profile,
             allowed_tool_names=allowed_tool_names,
+            llm_metadata=llm_metadata,
+            llm_model=llm_model,
             runtime_envelope=runtime_envelope,
         )
 
@@ -4865,12 +4889,6 @@ async def resolve_skill_descriptors(
             raise
         return []
 
-    skills = filter_skills_for_runtime_turn(
-        skills,
-        active_user_message=active_user_message,
-        manual_skill_selected=manual_skill_selected,
-    )
-
     public_customer_surface = surface == ChatSurface.PUBLIC_CUSTOMER_CHAT
     try:
         agent_bound_skill_ids = await runtime_agent_bound_skill_ids(db, agent_id)
@@ -4882,6 +4900,24 @@ async def resolve_skill_descriptors(
         source_id for copy_id, source_id in legacy_builtin_copies.items()
         if copy_id in agent_bound_skill_ids
     }
+    # Skills this Workspace binds to the agent's service are its own as much as
+    # an agent binding; without this they never reached its Available Skills and
+    # a Task wrote its own process instead (local run 2026-11-28).
+    workspace_operation_skill_ids: set[str] = set()
+    if agent_id and workspace_id and not owner_chat_master_scope:
+        try:
+            from packages.core.services.skill_service import workspace_operation_skill_ids_for_agent
+
+            workspace_operation_skill_ids = await workspace_operation_skill_ids_for_agent(
+                db,
+                entity_id=entity_id,
+                agent_id=agent_id,
+                workspace_id=workspace_id,
+                agent_subscription_id=agent_subscription_id,
+            )
+        except Exception:
+            if raise_on_error:
+                raise
     if public_customer_surface:
         if not agent_id:
             return []
@@ -4915,18 +4951,25 @@ async def resolve_skill_descriptors(
                 skill,
                 agent_id=agent_id,
                 agent_bound_skill_ids=agent_bound_skill_ids,
+                workspace_operation_skill_ids=workspace_operation_skill_ids,
             ),
             surface=surface,
             profile=profile,
             visible_declared_tools=tuple(sorted(visible_declared_tools)),
             reason=f"visible on {surface.value}",
         )
+        if descriptor.id in workspace_operation_skill_ids:
+            # A catalog Skill keeps its built-in source (its trusted policy
+            # depends on it) and is still listed as this service's own.
+            descriptor = replace(descriptor, metadata={**descriptor.metadata, "workspace_bound": True})
         if (
             not manual_skill_selected
             and trusted_skill_invocation_policy(skill) is not None
         ):
             required_descriptors.append(descriptor)
-        elif not manual_skill_selected and descriptor.id in agent_bound_skill_ids:
+        elif not manual_skill_selected and (
+            descriptor.id in agent_bound_skill_ids or descriptor.id in workspace_operation_skill_ids
+        ):
             # An explicit agent binding is stronger routing intent than a
             # generally visible entity or built-in catalog entry. Keep bound
             # skills inside the prompt budget even when many built-ins share
@@ -4947,8 +4990,9 @@ async def resolve_skill_descriptors(
     # ``limit`` is a soft prompt-catalog budget, not permission to violate a
     # required-before-answer policy. Required descriptors are always retained;
     # ordinary descriptors fill whatever portion of the budget remains.
-    bound_slots = max(max_count - len(required_descriptors), 0)
-    selected_bound = bound_descriptors[:bound_slots]
+    # The agent's own Skills (bound to it or to its service) keep their own
+    # budget: six catalog policies once left room for two of a Workspace's five.
+    selected_bound = bound_descriptors[:max_count]
     workspace_slots = max(
         max_count - len(required_descriptors) - len(selected_bound),
         0,

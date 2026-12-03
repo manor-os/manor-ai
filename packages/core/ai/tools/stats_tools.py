@@ -18,7 +18,9 @@ from packages.core.services.workspace_access import (
     user_can_write_workspace_id,
 )
 from packages.core.stats.publication_reporting import compare_publication_stats, list_publication_observations
-from packages.core.stats.service import StatError, collect_stat, create_stat, normalize_public_post_config
+from packages.core.stats.service import (
+    StatError, collect_stat, create_stat, normalize_public_post_config, parse_value_limit, value_limit_state,
+)
 
 
 def _schema(name: str, description: str, properties: dict, required: list[str]) -> dict:
@@ -39,6 +41,11 @@ def _schema(name: str, description: str, properties: dict, required: list[str]) 
 
 # Values one call may record: a page of posts, three counters each.
 _MAX_OBSERVATIONS = 60
+
+_KEYS_PROPERTY = {
+    "type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20,
+    "description": "Exact Stat keys.",
+}
 
 _SCHEMAS = [
     _schema(
@@ -62,13 +69,21 @@ _SCHEMAS = [
             },
             "collection_cadence": {"type": "string"},
             "freshness_limit_seconds": {"type": ["integer", "null"], "minimum": 60},
+            "value_limit": {
+                "type": ["object", "null"],
+                "description": 'The value this Stat must stay within: {"at_least": n} or {"at_most": n}. '
+                "Readers say whether the current value keeps it. Setting it on an existing Stat updates the limit "
+                "only; null removes it.",
+            },
         },
         ["key", "name", "collector_type", "collector_config"],
     ),
     _schema(
         "collect_workspace_stats",
-        "Collect configured Workspace Stats using their native collectors.",
+        "Collect configured Workspace Stats using their native collectors. Select the Stats with exactly one of "
+        "keys, stat_ids, subject or key_prefix.",
         {
+            "keys": _KEYS_PROPERTY,
             "stat_ids": {"type": "array", "items": {"type": "string"}},
             "subject": {"type": "object"},
             "key_prefix": {"type": "string"},
@@ -112,8 +127,12 @@ _SCHEMAS = [
     ),
     _schema(
         "query_workspace_stat_observations",
-        "Compare configured stat observations for a reporting window.",
+        "Compare configured stat observations for a reporting window. Select the Stats with exactly one of keys "
+        "(the Stat keys a Skill or Workflow names, such as reach_week), stat_ids, subject or key_prefix; keys with "
+        "no Stat yet come back in missing_keys. Give window=previous_calendar_week (with timezone), or "
+        "window_start and window_end as ISO times.",
         {
+            "keys": _KEYS_PROPERTY,
             "stat_ids": {"type": "array", "items": {"type": "string"}},
             "window_start": {"type": "string"},
             "window_end": {"type": "string"},
@@ -155,6 +174,8 @@ def _configured_stat_response(
         "revision": stat.revision,
         "created": created,
         "freshness_limit_seconds": stat.freshness_limit_seconds,
+        "value_limit": stat.value_limit,
+        "value_limit_state": value_limit_state(stat),
     }
     if freshness_requested:
         response["requested_freshness_limit_seconds"] = requested_freshness_limit_seconds
@@ -173,27 +194,41 @@ def _configured_stat_response(
 async def _selected_stats(
     db, *, entity_id: str, workspace_id: str, params: dict[str, Any]
 ) -> tuple[list[WorkspaceStat], str | None]:
-    stat_ids, subject, prefix = (
+    stat_ids, keys, subject, prefix = (
         params.get("stat_ids"),
+        params.get("keys"),
         params.get("subject"),
         str(params.get("key_prefix") or "").strip(),
     )
-    selectors = int(bool(stat_ids)) + int(subject is not None) + int(bool(prefix))
-    if selectors != 1:
-        raise StatError("provide exactly one of stat_ids, subject, or key_prefix")
-    if stat_ids is not None and (not isinstance(stat_ids, list) or not stat_ids or len(stat_ids) > 20):
-        raise StatError("stat_ids must contain 1 to 20 IDs")
-    limit = len(stat_ids) if stat_ids else int(params.get("limit") or 20)
+    given = [
+        name for name, value in (
+            ("keys", keys), ("stat_ids", stat_ids), ("subject", subject), ("key_prefix", prefix),
+        ) if value not in (None, "", [])
+    ]
+    if len(given) != 1:
+        raise StatError(
+            "give exactly one selector: keys (Stat keys such as reach_week), stat_ids, subject, or key_prefix"
+            + (f"; got {', '.join(given)}" if given else "")
+        )
+    for name, values in (("stat_ids", stat_ids), ("keys", keys)):
+        if values is not None and (not isinstance(values, list) or not values or len(values) > 20):
+            raise StatError(f"{name} must contain 1 to 20 values")
+    if keys:
+        keys = [str(key).strip().lower() for key in keys]
+    exact = stat_ids or keys
+    limit = len(exact) if exact else int(params.get("limit") or 20)
     if not 1 <= limit <= 20:
         raise StatError("limit must be from 1 to 20")
     after_id = str(params.get("after_id") or "").strip()
-    if stat_ids and after_id:
+    if exact and after_id:
         raise StatError("after_id is only valid with subject or key_prefix")
     query = select(WorkspaceStat).where(
         WorkspaceStat.entity_id == entity_id, WorkspaceStat.workspace_id == workspace_id
     )
     if stat_ids:
         query = query.where(WorkspaceStat.id.in_(stat_ids))
+    if keys:
+        query = query.where(WorkspaceStat.key.in_(keys))
     if prefix:
         query = query.where(WorkspaceStat.key.startswith(prefix, autoescape=True))
     if subject is not None:
@@ -282,9 +317,16 @@ async def _configure(db, *, entity_id: str, workspace_id: str, params: dict[str,
             raise StatError("stat is inactive; use the native update API to change its status")
         if any(getattr(existing, field) != value for field, value in identity.items()):
             raise StatError("stat key already exists with a different definition; use the native update API")
+        # A limit says what the value should stay within, never what is measured: it changes in place.
+        if "value_limit" in params:
+            limit = parse_value_limit(params["value_limit"])
+            if limit != existing.value_limit:
+                existing.value_limit = limit
+                existing.revision += 1
+                await db.flush()
         return existing, False
     stat = await create_stat(db, entity_id=entity_id, workspace_id=workspace_id, key=key, install_schedule=False,
-                             **definition)
+                             value_limit=params.get("value_limit"), **definition)
     return stat, True
 
 
@@ -396,6 +438,11 @@ def _handler(name: str):
                     db, entity_id=entity_id, workspace_id=context.workspace_id, params=kwargs
                 )
                 pagination = {"has_more": next_cursor is not None, "next_cursor": next_cursor}
+                if kwargs.get("keys"):
+                    # A key with no Stat yet is reported, not an error: its value is simply unknown.
+                    pagination["missing_keys"] = sorted(
+                        {str(key).strip().lower() for key in kwargs["keys"]} - {stat.key for stat in stats}
+                    )
                 if name == "collect_workspace_stats":
                     observations = [await collect_stat(db, stat) for stat in stats]
                     await db.commit()

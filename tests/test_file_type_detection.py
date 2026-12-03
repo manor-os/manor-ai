@@ -47,6 +47,38 @@ def test_detect_file_type_preserves_declared_code_extensions(tmp_path):
         assert detected.mismatch is False
 
 
+@pytest.mark.parametrize(
+    ("filename", "content"),
+    [
+        ("fib.py", '#!/usr/bin/env python3\n"""Print Fibonacci numbers."""\n\n\ndef main():\n    print(0)\n'),
+        ("deploy.sh", "#!/bin/sh\n# Deploy the site\nset -eu\n"),
+        ("config.yaml", "# Settings\nname: demo\n"),
+        ("query.sql", "-- totals\nSELECT 1;\n# not a heading\n"),
+        ("server.log", "# started\nready\n"),
+        ("README.md", "# Title\n"),
+    ],
+)
+def test_a_hash_line_or_fence_does_not_rename_declared_code_or_text(tmp_path, filename, content):
+    """A shebang or "#" comment looks like a Markdown heading; the declared type stays."""
+    path = tmp_path / filename
+    path.write_text(content, encoding="utf-8")
+
+    detected = detect_file_type(str(path), declared_name=filename)
+
+    assert (detected.extension, detected.display_name, detected.mismatch) == (
+        filename.rsplit(".", 1)[1], filename, False,
+    )
+
+
+def test_plain_text_that_holds_markdown_is_still_shown_as_markdown(tmp_path):
+    path = tmp_path / "notes.txt"
+    path.write_text("# Weekly notes\n\n- one\n", encoding="utf-8")
+
+    detected = detect_file_type(str(path), declared_name=path.name)
+
+    assert (detected.extension, detected.display_name, detected.mismatch) == ("md", "notes.md", True)
+
+
 def test_detect_file_type_keeps_declared_text_when_first_line_has_a_comma(tmp_path):
     path = tmp_path / "reference-analysis.md"
     path.write_text("Original idea, no source creator. Basis: the brief.\n\n- Hook one\n", encoding="utf-8")
@@ -542,3 +574,15 @@ def test_detect_file_type_registers_wav_as_audio(tmp_path):
     assert detected.mime_type == "audio/wav"
     assert mime_for_extension("wav") == "audio/wav"
     assert mime_for_extension("mp3") == "audio/mpeg"
+
+
+def test_a_generated_clip_is_registered_as_a_video(tmp_path):
+    # A provider's MP4 (an ISO ``ftyp`` box) kept its name but was typed as an unknown binary,
+    # so pages listed it without a player.
+    path = tmp_path / "clip.mp4"
+    path.write_bytes(b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00isommp42" + b"\x00" * 64)
+
+    detected = detect_file_type(str(path), declared_name=path.name)
+
+    assert (detected.extension, detected.mime_type, detected.mismatch) == ("mp4", "video/mp4", False)
+    assert mime_for_extension("webm") == "video/webm" and mime_for_extension("mov") == "video/quicktime"

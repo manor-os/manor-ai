@@ -85,7 +85,9 @@ from .concurrency import (
 )
 from .credential_refs import validate_sandbox_credential_ref
 from .overrides import apply_overrides
+from .channels import ChannelError, SandboxChannels
 from .models import (
+    ChannelSpec,
     ContainerConfig,
     CreateSandboxResponse,
     ExecutionEvent,
@@ -209,7 +211,7 @@ class SkillRunner:
         # Each in-flight create: its future and the identity, beyond its key,
         # it was asked for (None for an ordinary sandbox).
         self._idempotency_inflight: dict[
-            str, tuple[asyncio.Future[CreateSandboxResponse], tuple[object, ...] | None]
+            str, tuple[asyncio.Future[CreateSandboxResponse], tuple[object, ...] | None, tuple[object, ...] | None]
         ] = {}
         self._idempotency_completed: dict[str, CreateSandboxResponse] = {}
         self._sandbox_idempotency_keys: dict[str, str] = {}
@@ -557,6 +559,7 @@ class SkillRunner:
         idempotency_key: str | None = None,
         skill_name_override: str | None = None,
         baked: BakedSkill | None = None,
+        channels: ChannelSpec | None = None,
     ) -> CreateSandboxResponse:
         """Create a sandbox for a skill, inject files, install deps.
 
@@ -585,10 +588,12 @@ class SkillRunner:
                 auto_install,
                 sandbox_id=self._sandbox_id_for_create(None),
                 baked=baked,
+                channels=channels,
             )
 
         completed, future, is_leader = await self._prepare_idempotent_create(
             key,
+            channels=channels,
         )
         if completed is not None:
             return completed
@@ -606,6 +611,7 @@ class SkillRunner:
                 auto_install,
                 sandbox_id=self._sandbox_id_for_create(key),
                 baked=baked,
+                channels=channels,
             )
         except BaseException as exc:
             finalize_task = asyncio.create_task(
@@ -630,6 +636,7 @@ class SkillRunner:
         *,
         sandbox_id: str,
         baked: BakedSkill | None = None,
+        channels: ChannelSpec | None = None,
     ) -> CreateSandboxResponse:
         """Perform one admitted create attempt without idempotency coordination."""
 
@@ -641,6 +648,7 @@ class SkillRunner:
             # runner's defaults, and runner-owned fields cannot be sent.
             cfg = self._resolve_config(config_overrides)
             reserved_bytes = 0
+            sandbox_channels = self._channels_for(sandbox_id, channels)
             warnings = self._fit_to_host(
                 cfg,
             )
@@ -655,6 +663,7 @@ class SkillRunner:
                 sandbox = DockerSandbox(
                     sandbox_id,
                     cfg,
+                    channels=sandbox_channels,
                 )
                 active_lease = await self._gate.acquire_active()
                 setup_task = asyncio.create_task(
@@ -699,6 +708,7 @@ class SkillRunner:
         config_overrides: ContainerConfig | None = None,
         auto_install: bool = True,
         idempotency_key: str | None = None,
+        channels: ChannelSpec | None = None,
     ) -> CreateSandboxResponse:
         """
         Create a sandbox from in-memory file contents (no host path required).
@@ -727,6 +737,7 @@ class SkillRunner:
                 auto_install=auto_install,
                 idempotency_key=idempotency_key,
                 skill_name_override=skill_name,
+                channels=channels,
             )
         finally:
             await asyncio.to_thread(shutil.rmtree, tmp_dir, ignore_errors=True)
@@ -1558,6 +1569,21 @@ class SkillRunner:
         ]:
             self._execution_responses.pop(response_key, None)
 
+    async def extend_execution(self, sandbox_id: str, execution_id: str, seconds: float) -> float:
+        """Renew a running started command's timeout; returns the seconds it now has.
+
+        The caller vouches that the command is still doing its work, so a
+        command is bounded by how long it may go without that, not by a total
+        (see ``DockerSandbox.extend_command``). ``ExecutionNotFound`` when no
+        started command with this id is running in the sandbox.
+        """
+        async with self._sandbox_scope(sandbox_id) as sandbox:
+            extend = getattr(sandbox, "extend_command", None)
+            left = extend(execution_id, seconds) if extend is not None else None
+            if left is None:
+                raise ExecutionNotFound(f"Execution not found: {execution_id} is not running")
+            return left
+
     async def cancel_execution(self, sandbox_id: str, execution_id: str) -> bool:
         """Cancel a running execution, background or synchronous, by its id.
 
@@ -2148,12 +2174,22 @@ class SkillRunner:
     async def _prepare_idempotent_create(
         self,
         key: str,
+        *,
+        channels: ChannelSpec | None = None,
     ) -> tuple[
         CreateSandboxResponse | None,
         asyncio.Future[CreateSandboxResponse] | None,
         bool,
     ]:
         wanted_exit = None
+        # The key names one sandbox; one with other channels is not it.
+        wanted_channels = _channel_identity(channels)
+
+        def channel_conflict() -> ExecutionConflict:
+            return ExecutionConflict(
+                "This idempotency key already belongs to a sandbox with different channels",
+                code="idempotency_conflict",
+            )
 
         async with self._idempotency_lock:
             if self._shutting_down:
@@ -2169,6 +2205,9 @@ class SkillRunner:
                             "The sandbox for this idempotency key lost its container "
                             "and is being reclaimed; retry shortly."
                         )
+                    existing = getattr(sandbox, "channels", None)
+                    if (existing.identity() if existing is not None else None) != wanted_channels:
+                        raise channel_conflict()
                     sandbox.ensure_available()
                     return completed, None, False
                 self._idempotency_completed.pop(key, None)
@@ -2176,11 +2215,13 @@ class SkillRunner:
 
             inflight = self._idempotency_inflight.get(key)
             if inflight is not None:
-                future, inflight_exit = inflight
+                future, inflight_exit, inflight_channels = inflight
+                if inflight_channels != wanted_channels:
+                    raise channel_conflict()
                 return None, future, False
 
             future = asyncio.get_running_loop().create_future()
-            self._idempotency_inflight[key] = (future, wanted_exit)
+            self._idempotency_inflight[key] = (future, wanted_exit, wanted_channels)
             return None, future, True
 
     async def _complete_idempotent_create(
@@ -2355,6 +2396,23 @@ class SkillRunner:
             task.result()
         except BaseException:
             pass
+
+    @staticmethod
+    def _channels_for(sandbox_id: str, spec: ChannelSpec | None) -> SandboxChannels | None:
+        """This runner's channels for a sandbox that asked for them (``sandbox/channels.py``)."""
+        if spec is None:
+            return None
+        try:
+            from .channels import parse_address
+
+            return SandboxChannels(
+                sandbox_id, database=spec.database, outbound=list(spec.outbound),
+                root=app_config.CHANNEL_ROOT, volume=app_config.CHANNEL_VOLUME,
+                database_address=parse_address(app_config.CHANNEL_DATABASE),
+                package_hosts=list(app_config.CHANNEL_PACKAGE_HOSTS),
+            )
+        except ChannelError as exc:
+            raise InvalidRequest(str(exc), code=exc.code) from None
 
     def _resolve_config(self, overrides: ContainerConfig | None = None) -> ContainerConfig:
         """Runner defaults plus the caller's allowlisted, bounded overrides."""
@@ -2752,3 +2810,10 @@ class SkillRunner:
                 "Failed to destroy sandbox %s after active lease loss; retaining capacity",
                 sandbox_id,
             )
+
+
+def _channel_identity(spec: ChannelSpec | None) -> tuple | None:
+    """The same identity ``SandboxChannels.identity`` gives, from a request."""
+    if spec is None:
+        return None
+    return ("channels", spec.database, tuple(sorted(spec.outbound)))

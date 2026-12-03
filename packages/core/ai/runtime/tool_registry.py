@@ -184,7 +184,33 @@ async def runtime_execute_tool_dependency(
     return await runtime_execute_tool(name, args, **kwargs)
 
 
+def _agent_change_origin(args: dict, kwargs: dict) -> dict[str, Any]:
+    agent_id = kwargs.get("agent_id")
+    return {
+        "source": "agent", "actor_kind": "agent",
+        "actor_id": str(agent_id) if agent_id else None, "actor_client": None,
+        "context": {
+            "on_behalf_of_user_id": kwargs.get("user_id"),
+            "task_id": kwargs.get("task_id"),
+            "conversation_id": kwargs.get("conversation_id"),
+            "workflow_run_id": args.get("_workflow_run_id_from_context"),
+        },
+    }
+
+
 async def runtime_execute_tool(
+    name: str,
+    args: dict,
+    **kwargs: Any,
+) -> Any:
+    """Execute a tool; configuration it changes is recorded as the agent's."""
+    from packages.core.change_origin import use_change_origin
+
+    with use_change_origin(**_agent_change_origin(args, kwargs)):
+        return await _runtime_execute_tool_unscoped(name, args, **kwargs)
+
+
+async def _runtime_execute_tool_unscoped(
     name: str,
     args: dict,
     **kwargs: Any,

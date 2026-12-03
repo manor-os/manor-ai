@@ -615,6 +615,155 @@ def test_every_app_entry_can_choose_each_runner_and_uses_its_input_contract(key,
         assert not action.get("agent_id") and not action.get("binding_id")
 
 
+def test_outputs_section_media_types_filter_only_the_workspace_own_outputs():
+    view = normalize_app_view_config({"sections": [
+        {"id": "animations", "block": "outputs", "mime_types": ["image/gif"], "limit": 12},
+        {"id": "posters", "block": "outputs", "mime_types": ["image/png", "image/jpeg"]},
+        {"id": "plain", "block": "outputs"},
+    ]})
+    assert [section.get("mime_types") for section in view["sections"]] == [["image/gif"], ["image/png", "image/jpeg"], None]
+    # A Workspace that makes web pages or reports names text types the same way.
+    pages = normalize_app_view_config({"sections": [{"block": "outputs", "mime_types": ["text/html", "text/markdown"]}]})
+    assert pages["sections"][0]["mime_types"] == ["text/html", "text/markdown"]
+    # Whoever composes a page reads what the block lists and this option from the catalog.
+    from packages.core.services.workspace_app_view import app_block_catalog
+
+    outputs = next(block for block in app_block_catalog() if block["block"] == "outputs")
+    assert "not listed unless mime_types is set" in outputs["lists"] and "text/html" in outputs["options"]["mime_types"]
+    assert "mime_types" not in normalize_app_view_config({"sections": [{"block": "outputs"}]})["sections"][0]
+    for section in (
+        {"block": "outputs", "source": "workflow:binding-1", "mime_types": ["image/gif"]},
+        {"block": "actions", "mime_types": ["image/gif"]},
+        {"block": "outputs", "mime_types": []},
+        {"block": "outputs", "mime_types": ["gif"]},
+        {"block": "outputs", "mime_types": ["image/gif", "image/gif"]},
+        {"block": "outputs", "mime_types": "image/gif"},
+    ):
+        with pytest.raises(ValueError, match="mime_types"):
+            normalize_app_view_config({"sections": [section]})
+
+
+@pytest.mark.asyncio
+def test_a_saved_page_or_write_up_is_named_by_its_own_title(tmp_path):
+    from packages.core.services.workspace_app_sections import _read_content_title
+
+    game = tmp_path / "game.html"
+    game.write_text("<!doctype html><html><head><meta charset='utf-8'>\n<title> Rift of Helion &amp; Three Lanes </title></head>")
+    notes = tmp_path / "README.md"
+    notes.write_text("\n# How to play\n\nRight-click to move.")
+    plain = tmp_path / "plain.html"
+    plain.write_text("<p>no title here</p>")
+    link = tmp_path / "link.html"
+    link.symlink_to(game)
+
+    assert _read_content_title(str(game), "text/html", "1") == "Rift of Helion & Three Lanes"
+    assert _read_content_title(str(notes), "text/markdown", "1") == "How to play"
+    assert _read_content_title(str(plain), "text/html", "1") is None
+    # Never read through a link.
+    assert _read_content_title(str(link), "text/html", "1") is None
+
+
+@pytest.mark.asyncio
+async def test_outputs_section_lists_every_kept_file_of_its_media_types_newest_first(db_session, monkeypatch):
+    # Catches: a revision made in a later turn dropping off the shelf, a trashed or other Workspace's file
+    # leaking in, or a section listing another media type. The poster section is the second scenario.
+    from datetime import UTC, datetime
+
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.document import Document
+    from packages.core.models.user import Entity, User
+    from packages.core.models.workspace import Workspace
+    from packages.core.services.workspace_app_sections import load_workspace_app_section
+    from packages.core.services.workspace_artifacts import workspace_artifact_storage_base
+
+    entity = Entity(name="Media shelf entity")
+    owner = User(entity_id="pending", email="media-shelf-owner@test.com", password_hash="x", role="owner")
+    db_session.add_all([entity, owner])
+    await db_session.flush()
+    owner.entity_id = entity.id
+    folder_id, other_folder_id = generate_ulid(), generate_ulid()
+    workspace = Workspace(entity_id=entity.id, name="Media shelf", artifact_folder_id=folder_id, operating_model={"app_view": {"sections": [
+        {"id": "animations", "block": "outputs", "mime_types": ["image/gif"], "view": "gallery", "limit": 12},
+        {"id": "posters", "block": "outputs", "mime_types": ["image/png", "image/jpeg"], "limit": 8},
+        {"id": "pages", "block": "outputs", "mime_types": ["text/html", "text/markdown"], "view": "list"},
+    ]}})
+    other = Workspace(entity_id=entity.id, name="Other shelf", artifact_folder_id=other_folder_id, operating_model={})
+    db_session.add_all([workspace, other])
+    await db_session.flush()
+
+    def kept(name, mime, minute, *, folder=folder_id, trashed=False):
+        return Document(entity_id=entity.id, name=name, mime_type=mime,
+                        file_type=name.rsplit(".", 1)[-1], fs_path=f"{workspace_artifact_storage_base(folder)}/{name}",
+                        source="ai_generated", visibility="workspace", owner_id=owner.id, is_trashed=trashed,
+                        created_at=datetime(2026, 11, 9, 12, minute, tzinfo=UTC))
+
+    first = kept("gifs/cat-v1.gif", "image/gif", 1)
+    revision = kept("gifs/cat-v2.gif", "image/gif", 2)
+    db_session.add_all([
+        first, revision,
+        kept("gifs/cat-v0.gif", "image/gif", 0, trashed=True),
+        kept("gifs/elsewhere.gif", "image/gif", 3, folder=other_folder_id),
+        kept("notes.md", "text/markdown", 4),
+        kept("poster.png", "image/png", 5),
+        kept("logo.jpg", "image/jpeg", 6),
+        kept("agent-1/game.html", "text/html", 7),
+    ])
+    await db_session.commit()
+
+    animations = await load_workspace_app_section(db_session, workspace, user=owner, section_id="animations")
+    assert [item["run_id"] for item in animations["items"]] == [revision.id, first.id]
+    assert {item["kind"] for item in animations["items"]} == {"file"}
+    assert animations["items"][0]["files"][0]["document_id"] == revision.id
+    posters = await load_workspace_app_section(db_session, workspace, user=owner, section_id="posters")
+    assert [item["files"][0]["name"] for item in posters["items"]] == ["logo.jpg", "poster.png"]
+    # Staging 11-24: games an agent made in chat were not listable, because text types were refused.
+    pages = await load_workspace_app_section(db_session, workspace, user=owner, section_id="pages")
+    assert [item["files"][0]["name"] for item in pages["items"]] == ["agent-1/game.html", "notes.md"]
+
+    # Staging 11-24: six rows all named game.html under "Run · 7h ago". A page names itself, a file
+    # says who made it, and versions of one thing are marked. A file with no sibling carries no mark.
+    from packages.core.models.task import Task
+    from packages.core.services import workspace_app_sections as sections
+
+    task = Task(entity_id=entity.id, title="Build the lane game", creator_id=owner.id)
+    db_session.add(task)
+    await db_session.flush()
+    older = kept("agent-2/game.html", "text/html", 8)
+    newer = kept("agent-3/game.html", "text/html", 9)
+    newer.metadata_ = {"origin": {"task_id": task.id}}
+    db_session.add_all([older, newer])
+    await db_session.commit()
+    titles = {newer.id: "Rift of Helion", older.id: "Rift of Helion"}
+
+    async def page_titles(entity_id, files):
+        return {doc_id: titles[doc_id] for doc_id in files if doc_id in titles}
+
+    monkeypatch.setattr(sections, "_content_titles", page_titles)
+    pages = await load_workspace_app_section(db_session, workspace, user=owner, section_id="pages")
+    assert [(item["result_title"], item["title"], item["version"]) for item in pages["items"]] == [
+        ("Rift of Helion", "Build the lane game", "latest"), ("Rift of Helion", "", "earlier"),
+        # Another game under the same file name is not a version of that one.
+        ("agent-1/game.html", "", None), ("notes.md", "", None),
+    ]
+
+    # Catches: a gallery tile loading every picture through the API (one database
+    # admission each) although the worker has written its signed thumbnail.
+    from packages.core.services.media_urls import MediaUrlSigner, content_version, media_url_scope, with_recorded_variants
+
+    revision.content_sha256 = "ab" * 32
+    revision.metadata_ = with_recorded_variants({}, version=content_version(revision), variants=["thumb"])
+    await db_session.commit()
+    signer = MediaUrlSigner(key_id="k1", secret=b"s" * 32, user_id=owner.id, expires=1_800_000_000)
+    with media_url_scope(signer):
+        signed = await load_workspace_app_section(db_session, workspace, user=owner, section_id="animations")
+    tiles = {item["run_id"]: item["files"][0] for item in signed["items"]}
+    assert tiles[revision.id]["thumbnail_url"].startswith(f"/media/v1/thumb/{entity.id}/{revision.id}/")
+    # No recorded variant, or no signing scope (API keys, MCP): the tile loads it through the API.
+    assert "thumbnail_url" not in tiles[first.id]
+    unsigned = await load_workspace_app_section(db_session, workspace, user=owner, section_id="animations")
+    assert all("thumbnail_url" not in item["files"][0] for item in unsigned["items"])
+
+
 def test_app_sections_default_page_and_removed_flows_are_unavailable():
     default = project_workspace_app_view(_workspace(), [_flow()])
     assert [(s["id"], s["block"], s["source"], s["implicit"]) for s in default["sections"]] == [
@@ -1036,6 +1185,10 @@ def test_data_view_display_normalizes_defaults_and_complete_groups():
     {"groups": [{"key": "overview", "title": "Overview", "blocks": ["metrics", "metrics"]}]},
     {"groups": [{"key": "overview", "title": "Overview", "blocks": ["unknown"]}]},
     {"groups": [{"key": "overview", "title": "Overview", "blocks": ["metrics"]}]},
+    {"empty_message": ""},
+    {"empty_message": "x" * 301},
+    {"hide_when_empty": "yes"},
+    {"empty_message": "Nothing yet.", "hide_when_empty": True},
 ])
 def test_data_view_display_rejects_invalid_or_incomplete_references(display):
     with pytest.raises(ValueError):
@@ -1054,6 +1207,26 @@ def test_data_view_display_rejects_invalid_or_incomplete_references(display):
                 "display": display,
             }],
         })
+
+
+def test_data_view_says_what_an_empty_view_means_in_the_viewer_language():
+    from packages.core.services.viewer_language import localized
+
+    source = {"type": "ledger_records", "ledger": "content_ledger", "fields": [["identity_key"]],
+              "key_field": ["identity_key"]}
+    component = {"type": "data_view", "key": "making", "title": "In the making", "context": {"kind": "workspace"},
+                 "blocks": [{"key": "ads", "type": "progress", "source": "ads"}]}
+    config = normalize_app_view_config({
+        "data_sources": {"ads": source},
+        "components": [{**component, "display": {"empty_message": "  Nothing is being made right now.  "}},
+                       {**component, "key": "quiet", "display": {"hide_when_empty": True}}],
+        "i18n": {"zh": {"components": [{"display": {"empty_message": "现在没有在做的广告。"}}, {}]}},
+    })
+    shown, hidden = config["components"]
+    assert shown["display"]["empty_message"] == "Nothing is being made right now."
+    assert "hide_when_empty" not in shown["display"]
+    assert hidden["display"]["hide_when_empty"] is True and "empty_message" not in hidden["display"]
+    assert localized(config, "zh")["components"][0]["display"]["empty_message"] == "现在没有在做的广告。"
 
 
 def test_app_view_update_persists_data_view_display_contract():
@@ -1207,6 +1380,71 @@ def test_calendar_items_can_join_from_a_second_block_and_hide_a_stage_once_they_
         _calendar_with_extra_blocks(["missing"])
 
 
+def _ledger_page(source=None, block=None, context=None):
+    """A brands board over the relationship Ledger, as an ad studio's page lists them."""
+    return {"data_sources": {"brands": {
+        "type": "ledger_records", "ledger": "relationship_ledger",
+        "filter": {"relationship_type": "brand", "stage": {"$ne": "archived"}},
+        "fields": [["identity_key"], ["display_name"], ["stage"], ["payload", "owner"], ["recorded_at"]],
+        "key_field": ["identity_key"], "label_fields": [["display_name"]], "stage_field": ["stage"],
+        "stages": ["planning", "live"], **(source or {}),
+    }}, "components": [{"type": "data_view", "key": "brands", "context": context or {"kind": "workspace"},
+                        "blocks": [block or {
+                            "key": "brands", "type": "progress", "source": "brands", "view": "board",
+                            "fields": [{"label": "Owner", "field": ["payload", "owner"]}],
+                            "group_by": [{"by": "stage", "label": "Stage"}], "select": True, "export": True,
+                            "item_action": {"action": "action:edit_plan", "label": "Continue the plan", "input": "brand"},
+                        }]}]}
+
+
+def test_a_workspace_view_lists_rows_of_an_installed_ledger():
+    from packages.core.blueprints.app_view import validate_portable_app_view
+
+    config = normalize_app_view_config(_ledger_page())
+    assert config["data_sources"]["brands"]["key_field"] == ["identity_key"]
+    assert normalize_app_view_config(config) == config  # a saved page reads back unchanged
+    records = normalize_app_view_config(_ledger_page(block={
+        "key": "brands", "type": "records", "source": "brands",
+        "fields": [{"label": "Owner", "field": ["payload", "owner"]}, {"label": "Since", "field": ["recorded_at"], "format": "date"}]}))
+    validate_app_view_data_contract(records["data_sources"], records["components"],
+                                    catalog={"ledgers": {"manor.relationship_ledger/v1"}})
+    with pytest.raises(ValueError, match="has not installed"):
+        validate_app_view_data_contract(config["data_sources"], config["components"], catalog={"ledgers": set()})
+    # A Blueprint's page reads the Ledgers that Blueprint installs.
+    installed = {"ledger_contracts": ["manor.relationship_ledger/v1"]}
+    validate_portable_app_view({"recipe": {"operating_model": {"app_view": _ledger_page(), "settings": installed}}})
+    with pytest.raises(ValueError, match="has not installed"):
+        validate_portable_app_view({"recipe": {"operating_model": {"app_view": _ledger_page(), "settings": {}}}})
+
+
+@pytest.mark.parametrize(("page", "message"), [
+    pytest.param(_ledger_page(source={"fields": [["identity_key"], ["source_workflow_run_id"]]}),
+                 "Ledger bookkeeping", id="internal-field"),
+    pytest.param(_ledger_page(source={"fields": [["identity_key"], ["display_name"], ["stage"], ["payload", "entity_id"]]}),
+                 "Ledger bookkeeping", id="internal-payload-field"),
+    pytest.param(_ledger_page(source={"fields": [["identity_key"], ["contact_points"]]}),
+                 "not a field an App page reads", id="unlisted-field"),
+    pytest.param(_ledger_page(source={"filter": {"stage": {"$in": "live"}}}), "filter is invalid", id="bad-filter"),
+    pytest.param(_ledger_page(source={"key_field": ["status"]}), "key_field status must be one of its fields",
+                 id="key-not-in-fields"),
+    pytest.param(_ledger_page(block={"key": "brands", "type": "progress", "source": "brands",
+                                     "filters": [{"by": "stage", "label": "Stage"}]}),
+                 "filters cannot read ledger_records", id="filters"),
+    pytest.param(_ledger_page(block={"key": "brands", "type": "progress", "source": "brands", "view": "table",
+                                     "fields": [{"label": "Owner", "field": ["payload", "owner"]}],
+                                     "totals": [{"field": ["payload", "owner"], "agg": "sum"}]}),
+                 "totals cannot read ledger_records", id="totals"),
+    pytest.param(_ledger_page(block={"key": "brands", "type": "chart", "source": "brands",
+                                     "chart": {"kind": "donut", "x": {"by": "stage"}, "value": {"agg": "count"}}}),
+                 "chart blocks cannot read ledger_records", id="chart"),
+    pytest.param(_ledger_page(context={"kind": "project", "source": "brands"}),
+                 "cannot be ledger_records", id="context-source"),
+])
+def test_a_ledger_list_refuses_internal_fields_and_project_only_options(page, message):
+    with pytest.raises(ValueError, match=message):
+        normalize_app_view_config(page)
+
+
 def test_workspace_progress_lists_projects_with_labeled_fields():
     """A Workspace-level list of projects reads like a selected project's fields."""
     sources = {
@@ -1223,10 +1461,22 @@ def test_workspace_progress_lists_projects_with_labeled_fields():
         {"label": "Profile", "field": ["profile_url"], "format": "link", "hide_when_empty": True},
         {"label": "Priority", "field": ["priority"], "format": "text", "hide_when_empty": True, "labels": {"high": "High"}},
     ]
-    with pytest.raises(ValueError, match="progress structured fields require a project source"):
+    with pytest.raises(ValueError, match="progress structured fields require a project or ledger_records source"):
         normalize_app_view_config({"data_sources": sources, "components": [{
             "type": "data_view", "key": "tracked", "context": {"kind": "workspace"},
             "blocks": [{"key": "jobs", "type": "progress", "source": "jobs", "fields": fields[:1]}]}]})
+
+
+def test_a_field_may_show_only_at_some_stages():
+    spice = {"label": "Spice", "field": ["spice"], "hide_when_empty": True}
+    block = _menu({"fields": [{**spice, "stages": ["on_menu", " on_menu", "tasting"]},
+                              {**spice, "label": "Price", "field": ["price"], "exclude_stages": ["retired"]}]})
+    fields = block["components"][0]["blocks"][0]["fields"]
+    assert fields[0]["stages"] == ["on_menu", "tasting"] and "exclude_stages" not in fields[0]
+    assert fields[1]["exclude_stages"] == ["retired"] and "stages" not in fields[1]
+    for bad in ({"stages": ["on_menu"], "exclude_stages": ["retired"]}, {"stages": []}, {"stages": "on_menu"}):
+        with pytest.raises(ValueError, match="stages"):
+            _menu({"fields": [{**spice, **bad}]})
 
 
 def _menu(block):
@@ -1606,6 +1856,27 @@ def test_a_list_groups_ticks_totals_exports_and_lays_out_in_time_place_or_a_tree
         _pipeline({"key": "deals", "type": "records", "source": "deals", "select": True})
 
 
+def test_a_list_item_folds_its_long_fields_behind_details():
+    region = {"field": ["region"], "label": "Region", "fold": True}
+    block = _pipeline({"key": "deals", "type": "progress", "source": "deals",
+                       "fields": [{"field": ["amount"], "label": "Amount", "format": "money", "currency": "USD"}, region]})["blocks"][0]
+    assert "fold" not in block["fields"][0] and block["fields"][1]["fold"] is True
+    with pytest.raises(ValueError, match="fold must be boolean"):
+        _pipeline({"key": "deals", "type": "progress", "source": "deals", "fields": [{**region, "fold": "yes"}]})
+    # Only a list's items fold; a summary has no item to open.
+    with pytest.raises(ValueError, match="only a progress block folds fields"):
+        _pipeline({"key": "about", "type": "summary", "source": "deals", "fields": [region]})
+
+
+def test_a_progress_line_can_wait_on_the_run_that_last_updated_its_record():
+    line = {"field": ["region"], "label": "Progress", "while_run": True}
+    assert _pipeline({"key": "deals", "type": "progress", "source": "deals", "fields": [line]})["blocks"][0]["fields"][0]["while_run"] is True
+    with pytest.raises(ValueError, match="while_run must be boolean"):
+        _pipeline({"key": "deals", "type": "progress", "source": "deals", "fields": [{**line, "while_run": ["run_id"]}]})
+    with pytest.raises(ValueError, match="only a progress block over a project source takes it"):
+        _pipeline({"key": "about", "type": "summary", "source": "deals", "fields": [line]})
+
+
 def test_a_chart_block_draws_its_records_or_stats_as_one_of_its_kinds():
     revenue = {"kind": "line", "x": {"field": ["closed_at"], "bucket": "month"}, "value": {"agg": "sum", "field": ["amount"]},
                "format": "money", "currency": "USD", "target": {"goal": "q4_revenue", "label": "Q4 goal"}}
@@ -1793,6 +2064,14 @@ def test_a_scheduled_item_offers_its_own_action():
     assert normalize_app_view_config(config(asked))["components"][0]["blocks"][0]["item_action"]["confirm"] == "Delete this slot?"
     with pytest.raises(ValueError, match="confirm"):
         normalize_app_view_config(config({**slots, "item_action": {**slots["item_action"], "confirm": "   "}}))
+    # The question can answer the Flow's own yes/no confirmation; it needs the question and another input.
+    answered = {**asked["item_action"], "confirm_input": "delete_permanently"}
+    block = normalize_app_view_config(config({**slots, "item_action": answered}))["components"][0]["blocks"][0]
+    assert block["item_action"]["confirm_input"] == "delete_permanently"
+    for bad in ({**slots["item_action"], "confirm_input": "delete_permanently"}, {**answered, "confirm_input": "plan_slot"},
+                {**answered, "confirm_input": "not a key"}):
+        with pytest.raises(ValueError, match="confirm_input"):
+            normalize_app_view_config(config({**slots, "item_action": bad}))
     with pytest.raises(ValueError, match="item_action needs a packs, progress, summary or gallery block"):
         normalize_app_view_config(config({**slots, "type": "records"}))
     # A scheduled item can act on its parent project instead of itself (a publish time's campaign).
@@ -1843,7 +2122,7 @@ def test_plain_record_list_fields_carry_labels_and_formats():
     assert config["components"][0]["blocks"][0]["stage_labels"] == {"top": "Top post"}
     # A versioned receipt keeps its own presentation.
     sources["posts"]["record_schema"] = "publication-receipt/v1"
-    with pytest.raises(ValueError, match="plain project_records or project source"):
+    with pytest.raises(ValueError, match="plain project_records, project or ledger_records source"):
         normalize_app_view_config({"data_sources": sources, "components": [{
             "type": "data_view", "schema_version": 1, "key": "board", "context": {"kind": "workspace"},
             "blocks": [{"key": "posts", "type": "records", "source": "posts", "fields": fields}]}]})
@@ -2715,3 +2994,51 @@ def test_an_invalid_component_names_what_is_wrong(component, named):
             "blocks": [{"key": "articles", "type": "records", "source": "articles"}]}
     with pytest.raises(ValueError, match=named):
         normalize_app_view_data_contract(sources, [{**base, **component}])
+
+
+def test_a_chat_form_can_ask_every_question_on_one_page():
+    # A second, unrelated form: a GIF brief with its style and two pictures to use.
+    gif = [{"key": "brief", "label": "What should move?", "type": "long_text", "required": True},
+           {"key": "character", "label": "Character picture", "type": "file"},
+           {"key": "look", "label": "Your own style picture", "type": "file"}]
+    page = {"entries": {"action:gif": {"title": "Make a GIF"}, "action:note": {"title": "Leave a note"}},
+            "forms": {"action:gif": gif, "action:note": [{"key": "text", "label": "Note", "type": "text"}]},
+            "targets": {"action:gif": "agent:default", "action:note": "agent:default"}}
+    config = normalize_app_view_config({**page, "one_page_forms": ["action:gif"]})
+    assert config["one_page_forms"] == ["action:gif"]
+    # A page that does not use it keeps its normalized form.
+    assert "one_page_forms" not in normalize_app_view_config(page)
+    for wrong in (["action:missing"], ["action:gif", "action:gif"], "action:gif"):
+        with pytest.raises(ValueError, match="one_page_forms"):
+            normalize_app_view_config({**page, "one_page_forms": wrong})
+
+
+def test_a_form_question_can_start_with_its_usual_answer():
+    page = {"entries": {"action:clip": {"title": "Make a clip"}}, "targets": {"action:clip": "agent:default"}}
+    form = [{"key": "length", "label": "Length", "type": "select", "options": ["10 seconds", "15 seconds"],
+             "default": "15 seconds"},
+            {"key": "music", "label": "Music", "type": "text", "default": " Calm piano "},
+            {"key": "brief", "label": "Brief", "type": "long_text"}]
+    fields = normalize_app_view_config({**page, "forms": {"action:clip": form}})["forms"]["action:clip"]
+    assert [field.get("default") for field in fields] == ["15 seconds", "Calm piano", None]
+    for wrong in ({"key": "length", "label": "Length", "type": "select", "options": ["10 seconds"], "default": "15 seconds"},
+                  {"key": "photo", "label": "Photo", "type": "file", "default": "x.png"}):
+        with pytest.raises(ValueError, match="default"):
+            normalize_app_view_config({**page, "forms": {"action:clip": [wrong]}})
+
+
+def test_the_app_view_update_sets_and_clears_one_page_forms():
+    from packages.core.services.workspace_operation_service import _op_app_view_update
+
+    form = [{"key": "brief", "label": "Brief", "type": "long_text"}, {"key": "look", "label": "Look", "type": "file"}]
+    state = {"operating_model": {"app_view": {"entries": {"action:gif": {"title": "Make a GIF"}},
+                                              "targets": {"action:gif": "agent:default"}, "forms": {"action:gif": form}}}}
+    page = lambda: state["operating_model"]["app_view"]
+    _op_app_view_update(state, {"app_view": {"one_page_forms": ["action:gif"]}}, {})
+    assert page()["one_page_forms"] == ["action:gif"]
+    # Removing the entry's form takes it off the list; null clears the list.
+    _op_app_view_update(state, {"app_view": {"forms": {"action:gif": None}}}, {})
+    assert "one_page_forms" not in page()
+    _op_app_view_update(state, {"app_view": {"forms": {"action:gif": form}, "one_page_forms": ["action:gif"]}}, {})
+    _op_app_view_update(state, {"app_view": {"one_page_forms": None}}, {})
+    assert "one_page_forms" not in page()

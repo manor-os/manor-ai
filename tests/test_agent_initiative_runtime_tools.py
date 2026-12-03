@@ -577,7 +577,7 @@ async def test_approved_create_forced_replay_uses_fresh_runtime_envelope(
     assert resolution.runtime_metadata is not None
     forced_call = resolution.runtime_metadata["forced_tool_calls"][0]
     assert forced_call["name"] == "create_agent_initiative"
-    assert forced_call["disable_followup_tools"] is True
+    assert forced_call["disable_followup_tools"] is False
     assert forced_call["arguments"]["approval_token"] == "approval-1"
     assert "_runtime_envelope_from_context" not in forced_call["arguments"]
     assert [kind for kind, _value in approval_calls] == [
@@ -903,6 +903,9 @@ def test_proactive_chat_requests_are_routed_away_from_generic_scheduled_jobs() -
 
     manor_description = MANOR_SCHEMA["function"]["description"]
     assert "create_agent_initiative is only for private" in manor_description
+    # Live run 2026-11-11: without this, "post it here" in a private chat went
+    # to create_scheduled_job with guessed parameters and nothing was created.
+    assert "never ScheduledJobs" in manor_description
     assert "Workspace recurrence uses create_scheduled_job" in manor_description
 
 

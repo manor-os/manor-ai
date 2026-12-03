@@ -26,6 +26,16 @@ def test_entries_are_edited_by_section_and_line():
     with pytest.raises(MemoryWriteRefused):
         apply_memory_edit(text, layer="workspace", action="remove", entry="nothing like this")
 
+    # A write carries its day; the same statement on a later day is still one entry.
+    def edit(base, action, day, **kw):
+        return apply_memory_edit(base, layer="workspace", action=action, today=day, **kw)
+
+    dated = edit(text, "add", "2026-11-13", content="Quote the cost first", section="Corrections")
+    assert "- [2026-11-13] Quote the cost first" in dated
+    assert edit(dated, "add", "2026-11-14", content="Quote the cost first") == dated
+    updated = edit(dated, "update", "2026-11-15", entry="Quote the cost", content="Quote cost and time first")
+    assert "- [2026-11-15] Quote cost and time first" in updated and "2026-11-13" not in updated
+
 
 SETUP_BLOCK = (
     "\n<!-- runtime-learning:01SETUP -->\n## Runtime Learning: About Ops\n"
@@ -153,6 +163,181 @@ async def test_writes_follow_layer_permissions_and_can_be_undone(client, remembe
         assert sorted(r.status for r in rows) == ["applied", "applied", "applied", "rolled_back"]
         assert {r.user_id for r in rows} == {OWNER, MEMBER, None}
 
+
+
+def test_tidy_merges_into_the_newest_source_and_keeps_other_lines():
+    from packages.core.memory.entries import file_entries
+    from packages.core.memory.manager import _validate
+    from packages.core.memory.tidy import tidied_text
+
+    base = (
+        "# Workspace memory\n\nHand-written note.\n\n- Structured note\n\n  - CANARY-NESTED\n"
+        "\n## Facts\n- VC has a 1000-cup threshold\n"
+        "- [2026-11-02] Audience is solo founders\n\n## Decisions\n- [2026-11-10] VC has no cup threshold\n"
+        "- Test brochure v1 is the draft\n" + LEARNED_BLOCK
+    )
+    chosen = file_entries(base)
+    # Lines of a learned block are not entries.
+    assert [e.text for e in chosen] == [
+        "VC has a 1000-cup threshold", "Audience is solo founders",
+        "VC has no cup threshold", "Test brochure v1 is the draft",
+    ]
+    payload = {"entries": [{"id": f"e{n}", "section": e.section, "date": e.date, "text": e.text}
+                           for n, e in enumerate(chosen)]}
+    decision = _validate("tidy", {
+        "merged": [{"body": "Audience is solo founders and makers", "sources": ["e1", "e3"]}],
+        "superseded": [{"id": "e0", "by": "e2"}],
+    }, payload)
+    after, dropped = tidied_text(base, chosen, decision)
+    # A merged entry keeps the place and date of its newest source; what the answer
+    # does not name stays as it was.
+    assert "## Facts\n- [2026-11-02] Audience is solo founders and makers" in after
+    assert "Test brochure" not in after and "1000-cup" not in after and dropped == ["VC has a 1000-cup threshold"]
+    assert "## Decisions\n- [2026-11-10] VC has no cup threshold" in after
+    assert "Hand-written note." in after and "CANARY-LEARNED" in after
+    assert "- Structured note\n\n  - CANARY-NESTED" in after
+    assert tidied_text(base, chosen, _validate("tidy", {}, payload))[0].strip() == base.strip()
+
+    for answer in (
+        {"merged": [{"body": "x", "sources": ["e0"]}]},  # one entry is never reworded
+        {"merged": [{"body": "x", "sources": ["e0", "e9"]}]},
+        {"merged": [{"body": "x", "sources": ["e0", "e1"]}], "superseded": [{"id": "e0", "by": "e2"}]},
+        {"superseded": [{"id": "e0", "by": "e2"}, {"id": "e2", "by": "e0"}]},  # nothing would be left
+    ):
+        with pytest.raises(ValueError):
+            _validate("tidy", answer, payload)
+
+
+async def test_tidy_does_not_spend_without_its_shared_cooldown(remember_fs, monkeypatch):
+    from unittest.mock import AsyncMock
+    from packages.core.cache import cache
+    from packages.core.memory import manager, tidy
+
+    path = org_memory_path(E)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    before = "# Organization\n" + "\n".join(f"- Entry {i} " + "x" * 80 for i in range(70))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(before)
+    monkeypatch.setattr(cache, "acquire_lease", AsyncMock(return_value=None))
+    worker = AsyncMock(return_value={"merged": [], "superseded": []})
+    monkeypatch.setattr(manager, "run_memory_skill", worker)
+
+    assert await tidy.tidy_memory_layer(E, "org") == {
+        "status": "skipped", "reason": "rate_limit_unavailable",
+    }
+    worker.assert_not_awaited()
+    assert _read(path) == before
+
+
+@pytest.mark.parametrize("deleted", ["workspace", "user", "entity", "workspace_during"])
+async def test_tidy_rechecks_its_owner_before_model_and_file_commit(client, remember_fs, monkeypatch, deleted):
+    from datetime import UTC, datetime
+    from sqlalchemy import select
+    import packages.core.database as database
+    from packages.core.memory import manager, tidy
+    from packages.core.models.runtime_learning import AgentLearningCandidate
+    from packages.core.models.user import Entity, User
+    from packages.core.models.workspace import Workspace
+
+    ws = "ws_tidy_lifecycle"
+    layer = "private" if deleted == "user" else "workspace"
+    kwargs = {"user_id": OWNER} if layer == "private" else {"workspace_id": ws}
+    path = personal_memory_path(E, OWNER, layer) if layer == "private" else workspace_memory_path(E, ws)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    before = "# Memory\n" + "\n".join(f"- Entry {i} " + "x" * 80 for i in range(70))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(before)
+    async with database.async_session() as db:
+        owners = {
+            "entity": Entity(id=E, name="Tidy lifecycle"),
+            "user": User(id=OWNER, entity_id=E, email="tidy@test.invalid", password_hash="test", role="owner"),
+            "workspace": Workspace(id=ws, entity_id=E, name="Tidy lifecycle", status="active"),
+        }
+        db.add_all(owners.values())
+        if deleted != "workspace_during":
+            owners[deleted].deleted_at = datetime.now(UTC)
+        await db.commit()
+
+    calls = []
+
+    async def merge(operation, payload, **scope):
+        calls.append(scope)
+        if deleted == "workspace_during":
+            async with database.async_session() as db:
+                workspace = await db.get(Workspace, ws)
+                workspace.deleted_at = datetime.now(UTC)
+                await db.commit()
+        ids = [item["id"] for item in payload["entries"]]
+        return manager._validate("tidy", {"merged": [{"body": "Merged", "sources": ids[:60]}]}, payload)
+
+    monkeypatch.setattr(manager, "run_memory_skill", merge)
+    assert await tidy.tidy_memory_layer(E, layer, **kwargs) == {
+        "status": "skipped", "reason": "scope_unavailable",
+    }
+    assert len(calls) == (1 if deleted == "workspace_during" else 0)
+    assert _read(path) == before
+    async with database.async_session() as db:
+        assert await db.scalar(select(AgentLearningCandidate.id).where(
+            AgentLearningCandidate.entity_id == E, AgentLearningCandidate.created_by == "tidy",
+        )) is None
+
+
+async def test_a_file_over_its_limit_is_tidied_with_an_audit_row(client, remember_fs, monkeypatch):
+    import packages.core.database as database
+    from sqlalchemy import select
+    from packages.core.memory import manager, tidy
+    from packages.core.memory.layers import SOFT_LIMITS
+    from packages.core.memory.remember import remember_memory
+    from packages.core.models.runtime_learning import AgentLearningCandidate
+    from packages.core.models.user import Entity
+    from packages.core.models.workspace import Workspace
+
+    ws = "ws_remember_tidy"
+    path = workspace_memory_path(E, ws)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write("# Workspace memory\n## Facts\n" + "\n".join(f"- OLD-{i} " + "x" * 80 for i in range(70)) + "\n")
+    asked = []
+    monkeypatch.setattr(tidy, "request_memory_tidy", lambda entity_id, layer, **kw: asked.append((layer, kw)))
+
+    async with database.async_session() as db:
+        db.add(Entity(id=E, name="Tidy Ops"))
+        db.add(Workspace(id=ws, entity_id=E, name="Tidy Ops", status="active"))
+        await db.commit()
+        saved = await remember_memory(db, MemoryTurnScope(False, False, None, ws), entity_id=E, target="workspace",
+                                      action="add", content="CANARY-NEWEST", section="Facts")
+    assert saved["status"] == "saved" and "merged in the background" in saved["note"]
+    assert asked == [("workspace", {"workspace_id": ws, "user_id": None})]
+
+    async def merge_old(operation, payload, **_scope):
+        assert operation == "tidy"
+        ids = [item["id"] for item in payload["entries"]]
+        return manager._validate("tidy", {"merged": [{"body": "MERGED-OLD", "sources": ids[:60]}]}, payload)
+
+    async def write_meanwhile(operation, payload, **scope):
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("- WRITTEN-MEANWHILE\n")
+        return await merge_old(operation, payload, **scope)
+
+    # A write that lands while the model works is never overwritten.
+    monkeypatch.setattr(manager, "run_memory_skill", write_meanwhile)
+    assert (await tidy.tidy_memory_layer(E, "workspace", workspace_id=ws))["status"] == "changed"
+    assert "OLD-0 " in _read(path) and "WRITTEN-MEANWHILE" in _read(path)
+
+    monkeypatch.setattr(manager, "run_memory_skill", merge_old)
+    result = await tidy.tidy_memory_layer(E, "workspace", workspace_id=ws)
+    assert result["status"] == "tidied" and (result["merged"], result["into"]) == (60, 1)
+    text = _read(path)
+    assert "- MERGED-OLD" in text and "OLD-0 " not in text and "OLD-69 " in text
+    assert "] CANARY-NEWEST" in text and "WRITTEN-MEANWHILE" in text and len(text) <= SOFT_LIMITS["workspace"]
+    assert (await tidy.tidy_memory_layer(E, "workspace", workspace_id=ws))["status"] == "fits"
+
+    async with database.async_session() as db:
+        row = await db.scalar(select(AgentLearningCandidate).where(
+            AgentLearningCandidate.entity_id == E, AgentLearningCandidate.created_by == "tidy",
+        ))
+    assert row.status == "applied" and row.workspace_id == ws and row.payload["dropped"] == []
+    assert "OLD-0 " in row.payload["before"] and row.payload["after"].strip() == text.strip()
 
 
 def test_extraction_may_only_choose_an_offered_layer():

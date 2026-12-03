@@ -42,52 +42,59 @@ import { MANOR_AGENT_NAME } from "../lib/constants";
 
 type IconFn = (props: { size?: number; style?: React.CSSProperties }) => JSX.Element;
 
-const CHANNEL_META: Record<string, { labelKey: string; Icon: IconFn; badgeColor: string }> = {
-  web:      { labelKey: "page.chat_history.channel_web",      Icon: IconGlobe,      badgeColor: "#5f928a" },
-  webchat:  { labelKey: "page.chat_history.channel_webchat",  Icon: IconChatBubble, badgeColor: "#4f7d75" },
-  email:    { labelKey: "page.chat_history.channel_email",    Icon: IconEmail,       badgeColor: "#5f84bd" },
-  wechat:   { labelKey: "page.chat_history.channel_wechat",   Icon: IconWeChat,      badgeColor: "#54a176" },
-  whatsapp: { labelKey: "page.chat_history.channel_whatsapp", Icon: IconWhatsApp,    badgeColor: "#54a176" },
-  telegram: { labelKey: "page.chat_history.channel_telegram", Icon: IconTelegram,    badgeColor: "#5f84bd" },
-  sms:      { labelKey: "page.chat_history.channel_sms",      Icon: IconSMS,         badgeColor: "#9079c2" },
-  inapp:    { labelKey: "page.chat_history.channel_inapp",    Icon: IconChatBubble,  badgeColor: "#9079c2" },
+const CHANNEL_META: Record<string, { labelKey: string; Icon: IconFn }> = {
+  web:      { labelKey: "page.chat_history.channel_web",      Icon: IconGlobe },
+  webchat:  { labelKey: "page.chat_history.channel_webchat",  Icon: IconChatBubble },
+  email:    { labelKey: "page.chat_history.channel_email",    Icon: IconEmail },
+  wechat:   { labelKey: "page.chat_history.channel_wechat",   Icon: IconWeChat },
+  whatsapp: { labelKey: "page.chat_history.channel_whatsapp", Icon: IconWhatsApp },
+  telegram: { labelKey: "page.chat_history.channel_telegram", Icon: IconTelegram },
+  sms:      { labelKey: "page.chat_history.channel_sms",      Icon: IconSMS },
+  inapp:    { labelKey: "page.chat_history.channel_inapp",    Icon: IconChatBubble },
 };
 
 function normalizedChannel(channel: string) {
   return channel?.toLowerCase().replace(/[_\s-]/g, "") || "web";
 }
 
-function getChannelMeta(channel: string) {
+/** The channel a person sees: raw sources that read the same (twilio and sms) are one channel. */
+function channelGroup(channel: string): string {
   const normalized = normalizedChannel(channel);
-  if (normalized === "webchat") return CHANNEL_META.webchat;
-  if (normalized === "gmail" || normalized.includes("email")) return CHANNEL_META.email;
-  if (normalized === "twilio" || normalized === "twiliosms" || normalized === "twiliovoice" || normalized.includes("sms")) return CHANNEL_META.sms;
-  if (normalized.startsWith("wechat")) return CHANNEL_META.wechat;
-  if (normalized.includes("whatsapp")) return CHANNEL_META.whatsapp;
-  if (normalized.includes("telegram")) return CHANNEL_META.telegram;
-  if (normalized === "webclient" || normalized === "webclientsource") return CHANNEL_META.web;
-  if (normalized === "webapp" || normalized === "portal" || normalized === "inapp") return CHANNEL_META.inapp;
-  return CHANNEL_META[normalized] || CHANNEL_META.web;
+  if (normalized === "webchat") return "webchat";
+  if (normalized === "gmail" || normalized.includes("email")) return "email";
+  if (normalized === "twilio" || normalized === "twiliosms" || normalized === "twiliovoice" || normalized.includes("sms")) return "sms";
+  if (normalized.startsWith("wechat")) return "wechat";
+  if (normalized.includes("whatsapp")) return "whatsapp";
+  if (normalized.includes("telegram")) return "telegram";
+  if (normalized === "webclient" || normalized === "webclientsource") return "web";
+  if (normalized === "webapp" || normalized === "portal" || normalized === "inapp") return "inapp";
+  return normalized;
 }
 
+function getChannelMeta(channel: string) {
+  const group = channelGroup(channel);
+  const meta = CHANNEL_META[group];
+  if (meta) return { label: t(meta.labelKey), Icon: meta.Icon };
+  // A channel without its own entry keeps its own name instead of reading as "Web".
+  return { label: group.charAt(0).toUpperCase() + group.slice(1), Icon: IconGlobe };
+}
+
+const CUSTOMER_CHANNELS = new Set([
+  "discord",
+  "email",
+  "facebook",
+  "slack",
+  "sms",
+  "telegram",
+  "webchat",
+  "wechat",
+  "whatsapp",
+]);
+
+/** Customers write in from these channels; the label and this check read the same channel. */
 function isExternalConversationChannel(channel: string) {
-  const normalized = normalizedChannel(channel);
-  return [
-    "discord",
-    "email",
-    "facebook",
-    "gmail",
-    "inapp",
-    "slack",
-    "sms",
-    "telegram",
-    "twiliosms",
-    "twiliovoice",
-    "webchat",
-    "wechat",
-    "wechatpersonal",
-    "whatsapp",
-  ].includes(normalized);
+  // In-app counts by its own name only: webapp and portal are your own chats.
+  return normalizedChannel(channel) === "inapp" || CUSTOMER_CHANNELS.has(channelGroup(channel));
 }
 
 function customerNameFromConversation(conversation: any) {
@@ -247,7 +254,7 @@ function MessagePanel({
           </span>
         </div>
         <p className="chat-history-detail-meta">
-          {[assistantName, t(meta.labelKey), relativeTime(conversation.updated_at || conversation.created_at)].join(" · ")}
+          {[assistantName, meta.label, relativeTime(conversation.updated_at || conversation.created_at)].join(" · ")}
         </p>
       </div>
 
@@ -416,12 +423,12 @@ export default function ChatHistory() {
       const meta = getChannelMeta(requestChannel);
       return [
         { key: "all", label: t("page.chat_history.all") },
-        { key: requestChannel, label: t(meta.labelKey), icon: <meta.Icon size={13} /> },
+        { key: requestChannel, label: meta.label, icon: <meta.Icon size={13} /> },
       ];
     }
     const counts: Record<string, number> = {};
     conversations.forEach((c) => {
-      const ch = c.channel || "web";
+      const ch = channelGroup(c.channel);
       counts[ch] = (counts[ch] || 0) + 1;
     });
     const tabs: { key: string; label: string; icon?: React.ReactNode; count?: number }[] = [
@@ -429,14 +436,14 @@ export default function ChatHistory() {
     ];
     Object.entries(counts).forEach(([ch, count]) => {
       const meta = getChannelMeta(ch);
-      tabs.push({ key: ch, label: t(meta.labelKey), icon: <meta.Icon size={13} />, count });
+      tabs.push({ key: ch, label: meta.label, icon: <meta.Icon size={13} />, count });
     });
     return tabs;
   }, [conversations, requestChannel]);
 
   const filtered = useMemo(() => {
     let list = [...conversations];
-    if (!requestChannel && channelFilter !== "all") list = list.filter((c) => c.channel === channelFilter);
+    if (!requestChannel && channelFilter !== "all") list = list.filter((c) => channelGroup(c.channel) === channelFilter);
     if (search.trim()) {
       const q = search.toLowerCase();
       list = list.filter(
@@ -467,7 +474,7 @@ export default function ChatHistory() {
           ? <AgentAvatar name={convAgent.name} avatarUrl={convAgent.avatar_url} seed={convAgent.id} size={28} />
           : <ManorAvatar size={28} />}
         label={conversationTitle(conv)}
-        note={[convAgent?.name || t("page.chat_history.manor_ai"), external ? t(meta.labelKey) : ""].filter(Boolean).join(" · ")}
+        note={[convAgent?.name || t("page.chat_history.manor_ai"), external ? meta.label : ""].filter(Boolean).join(" · ")}
         meta={relativeTime(conv.updated_at || conv.created_at)}
         chevron
         onClick={() => setSelectedConvId(conv.id)}
@@ -478,7 +485,7 @@ export default function ChatHistory() {
   const ownConversations = filtered.filter((c) => !isExternalConversationChannel(c.channel));
   // Customers and your own chats are already apart; channels matter once there are several.
   const showChannelTabs = channelFilter !== "all"
-    || new Set(conversations.filter((c) => isExternalConversationChannel(c.channel)).map((c) => c.channel)).size > 1;
+    || new Set(conversations.filter((c) => isExternalConversationChannel(c.channel)).map((c) => channelGroup(c.channel))).size > 1;
 
   return (
     <>

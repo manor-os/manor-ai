@@ -21,9 +21,10 @@ Authenticates via Microsoft OAuth. On an auth/scope error (token expired, consen
 Read / search:
 - `list_messages` — list mail (optionally by folder/query); returns IDs.
 - `get_message` — sender, recipients, subject, date, body as text and `attachments` by `message_id`. A long body arrives in pages: while `next_offset` is set, call again with `offset=<next_offset>` and read every page before summarizing or archiving the email.
-- `save_attachment_to_workspace` — save one file attachment to the Workspace and get its readable text and a document link. Use it whenever an attachment must be read or kept.
+- `read_attachment` — read one file attachment's text without saving anything. Use it whenever an attachment only needs to be read, including when the user does not want it kept.
+- `save_attachment_to_workspace` — keep one file attachment: save it to the Workspace and get its readable text and a document link. Only when the file should be kept.
 - `list_folders` — folder IDs (needed for `move_message`).
-- `list_attachments` / `download_attachment` — attachments by `message_id` (+ `attachment_id`).
+- `list_attachments` / `download_attachment` — attachments by `message_id` (+ `attachment_id`). `download_attachment` returns raw base64 for another tool; never use it to read a file.
 
 Write / send (high-impact — see Guardrails):
 - `send_message` — required: `to`, `subject`, `body`.

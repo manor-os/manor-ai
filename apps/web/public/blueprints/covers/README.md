@@ -1,10 +1,12 @@
 # Blueprint concept covers
 
-Fifteen AI-generated editorial illustrations. Ten were produced with the built-in
+Sixteen AI-generated editorial illustrations. Ten were produced with the built-in
 image_gen tool on 2026-09-11; JR AI Music First Release was added on 2026-09-22
 Video Studio on 2026-10-02 and Video Series Studio on 2026-10-25 (OpenRouter
 `google/gemini-3-pro-image`) in the same visual system. GIF Studio was added on
-2026-11-06 using GPT Image 2.6 Sunburst through Manor's image generation flow.
+2026-11-06 using GPT Image 2.6 Sunburst through Manor's image generation flow, and
+Image & Video Studio on 2026-11-26 (OpenRouter `google/gemini-3-pro-image-preview`,
+LANCZOS-fitted to 1672 × 941).
 They identify each Blueprint's purpose; they are
 not product screenshots, customer evidence or verified Workspace outputs.
 
@@ -34,7 +36,7 @@ filename matches its Blueprint slug; the corresponding manifest lives under
 `packages/core/blueprints/configs/creative`, `recording`, `solo_company` or
 `video_studio`.
 
-Verification: all fifteen images were decoded and visually inspected. Automated
+Verification: all sixteen images were decoded and visually inspected. Automated
 checks preserve the existing evidence galleries and confirm that cover URLs do
 not enter the installable runtime sections. JR AI Music First Release and
 Video Studio are cloud-only catalogue listings; the remaining covers do not change
@@ -49,3 +51,15 @@ references. The selected 1672 × 941 PNG was encoded at WebP quality 85 without
 resizing, cropping, compositing or added text. Its prompt, model, Document
 reference and source/final hashes are recorded in `docs/blueprint-cover-prompts.json`.
 The cover is a static concept illustration, not evidence of a generated GIF.
+
+## Ad Video Studio
+
+`ad-video-studio-v1.webp` is an AI-generated concept cover (GPT Image 2 through
+Manor's image generation, with the Podcast and Video Series covers as style-only
+references): a small food-commercial set with a plated brunch dish, a camera on
+a slider and three empty frames in the ad formats it delivers (9:16, 4:5, 1:1).
+The 1672 × 941 PNG was encoded at WebP quality 85 without resizing, cropping,
+compositing or added text. Its prompt, model and source/final hashes are
+recorded in `docs/blueprint-cover-prompts.json`. It is a static concept
+illustration, not a generated ad or evidence of an output; the Blueprint is a
+cloud-only catalogue listing.

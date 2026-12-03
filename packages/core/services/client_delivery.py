@@ -17,6 +17,7 @@ from packages.core.blueprints.exporter import ExportContext, export_workspace
 from packages.core.blueprints.freshness import (
     BLUEPRINT_ID_KEY,
     BLUEPRINT_SETTINGS_KEY,
+    BLUEPRINT_VERSION_KEY,
     FIRST_CONTENT_VERSION,
     blueprint_content_fingerprint,
     installed_blueprint_record,
@@ -34,6 +35,7 @@ from packages.core.models.people import Client
 from packages.core.models.user import Entity, User, UserMembership
 from packages.core.models.workspace import Workspace
 from packages.core.permissions import Permission, check_effective_permission
+from packages.core.services.delivery_auto_sync import SOURCE_VERSION_KEY
 from packages.core.services.external_collaboration_access import (
     PROVIDER_TRIAL_ROLE,
     TRIAL_PHASES,
@@ -147,7 +149,7 @@ async def require_delivery_management(db, user, row):
 
 
 async def create_delivery(
-    db, *, user, client_id, contact_id, workspace_id, phase="trial", knowledge_document_ids=(),
+    db, *, user, client_id, contact_id, workspace_id, phase="trial", knowledge_document_ids=(), auto_follow=True,
 ):
     if phase not in {"trial", "delivered"}:
         raise HTTPException(422, "Choose trial or direct delivery")
@@ -189,8 +191,12 @@ async def create_delivery(
         status="pending",
         phase=phase,
         acceptance={},
+        auto_sync={"requested": auto_follow, "enabled": False, "consented": False, "state": "idle"},
         email_delivery={"status": "pending"},
-        content_release={"knowledge_document_ids": sorted(set(knowledge_document_ids))},
+        # Which source release the client starts from, so a source that later
+        # goes below it never sends the client an older one (R11).
+        content_release={"knowledge_document_ids": sorted(set(knowledge_document_ids)),
+                         SOURCE_VERSION_KEY: installed_blueprint_record(ws.settings).get(BLUEPRINT_VERSION_KEY)},
     )
     db.add(row)
     await record_release(
@@ -271,6 +277,18 @@ async def publish_update(
     simply installs the newer release when accepted. ``dry_run`` reports the
     version and changes the customer would get without sending anything.
     """
+    identity = (await db.execute(select(
+        ClientWorkspaceDelivery.source_workspace_id, ClientWorkspaceDelivery.target_workspace_id,
+        ClientWorkspaceDelivery.target_entity_id,
+    ).where(
+        ClientWorkspaceDelivery.id == delivery_id, ClientWorkspaceDelivery.entity_id == user.entity_id,
+        ClientWorkspaceDelivery.client_id == client_id,
+    ))).one_or_none()
+    if identity:
+        await lock_workspace_access_boundary(db, workspace_id=identity.source_workspace_id, entity_id=user.entity_id)
+        if identity.target_workspace_id:
+            await lock_workspace_access_boundary(db, workspace_id=identity.target_workspace_id,
+                                                 entity_id=identity.target_entity_id)
     row = await db.scalar(
         select(ClientWorkspaceDelivery)
         .where(
@@ -301,9 +319,12 @@ async def publish_update(
         selected = release.get("knowledge_document_ids") or []
     else:
         selected = knowledge_document_ids
+    # A file the provider sends comes from no known source release.
+    source_version = None
     if payload is None:
         ws = await db.get(Workspace, row.source_workspace_id)
         payload = await export_source(db, ws, selected)
+        source_version = installed_blueprint_record(ws.settings).get(BLUEPRINT_VERSION_KEY)
     else:
         payload = _uploaded_release(row, payload)
     if release_notes:
@@ -336,18 +357,25 @@ async def publish_update(
         "knowledge_document_ids": sorted(set(selected)),
         "published_at": datetime.now(timezone.utc).isoformat(),
         "published_by": user.id,
+        # Publishing is how a provider takes a client back on purpose.
+        **({SOURCE_VERSION_KEY: source_version} if version != previous else {}),
     }
     offered = None
-    if row.target_workspace_id and version != previous:
+    if version != previous:
+        from packages.core.services.delivery_auto_sync import enqueue, follows
         from packages.core.services.workspace_update_offer import offer_update
 
-        # The customer sees the release in their Workspace chat, one click from applied.
-        await offer_update(
-            db, workspace=target, version=version, previous_version=previous,
-            release_notes=payload["manifest"].get("release_notes"),
-            publisher_name=await db.scalar(select(Entity.name).where(Entity.id == row.entity_id)),
-        )
-        offered = {"workspace_id": target.id, "version": version}
+        await enqueue(db, row, payload, trigger_id=f"release:{version}", delivery_version=version,
+                      source_version=source_version, schedule=bool(row.target_workspace_id and follows(row)))
+        if follows(row):
+            row.auto_sync = {**row.auto_sync, "state": "pending", "reason": None, "target_version": version}
+        elif row.target_workspace_id:
+            await offer_update(
+                db, workspace=target, version=version, previous_version=previous,
+                release_notes=payload["manifest"].get("release_notes"),
+                publisher_name=await db.scalar(select(Entity.name).where(Entity.id == row.entity_id)),
+            )
+            offered = {"workspace_id": target.id, "version": version}
     await db.flush()
     return {**receipt(row, can_manage=True), "published": version != previous, "offered": offered}
 
@@ -427,7 +455,7 @@ async def send_delivery_invitation(db, delivery_id, token):
     return {**receipt(row, can_manage=True), "invite_path": f"/client-delivery/{token}"}
 
 
-async def recipient_delivery(db, token, user, *, lock=False):
+async def recipient_delivery(db, token, user, *, lock=False, authorize_provider=False):
     q = select(ClientWorkspaceDelivery).where(ClientWorkspaceDelivery.token_hash == token_digest(token))
     if lock:
         q = q.with_for_update()
@@ -464,13 +492,13 @@ async def recipient_delivery(db, token, user, *, lock=False):
         return row
     if delivery_status(row) != "pending":
         raise HTTPException(410, "Invitation expired or revoked")
-    # Only acceptance (lock=True) of a trial goes on to grant the provider access.
-    await require_source(db, row, lock_author=lock and row.phase in TRIAL_PHASES)
+    # Acceptance can grant trial access or explicitly consented maintenance.
+    await require_source(db, row, lock_author=lock and (row.phase in TRIAL_PHASES or authorize_provider))
     return row
 
 
-async def accept_delivery(db, *, token, user, variable_values=None, channel_config_ids=None):
-    row = await recipient_delivery(db, token, user, lock=True)
+async def accept_delivery(db, *, token, user, variable_values=None, channel_config_ids=None, auto_follow=False):
+    row = await recipient_delivery(db, token, user, lock=True, authorize_provider=auto_follow)
     if row.target_workspace_id:
         if user.entity_id != row.target_entity_id:
             raise HTTPException(409, "Switch to the company where you accepted this Workspace")
@@ -496,30 +524,36 @@ async def accept_delivery(db, *, token, user, variable_values=None, channel_conf
     entity = await db.get(Entity, user.entity_id)
     if entity is None or entity.deleted_at is not None:
         raise HTTPException(404, "Company not found")
-    result = await install_blueprint(
-        db,
-        entity_id=user.entity_id,
-        payload=deepcopy(row.payload),
-        mode=InstallMode.LIVE,
-        user_id=user.id,
-        # The delivery is the update source: later releases the provider
-        # publishes reach this Workspace through the Blueprint upgrade.
-        blueprint_id=delivery_blueprint_id(row.id),
-        blueprint_version=content_version(row),
-        create_missing_agents=True,
-        variable_values=variable_values or {},
-        channel_config_ids=channel_config_ids or {},
-    )
-    ws = await db.get(Workspace, result.workspace_id)
-    ws.settings = {
-        **ws.settings,
-        BLUEPRINT_SETTINGS_KEY: {**installed_blueprint_record(ws.settings), "source": "client_delivery"},
-    }
-    # A delivered Workspace is configuration only until the customer starts it.
-    # Unlike an ordinary Strategist pause, delivery must disable every installed
-    # deployment so independent configured Flows and collectors cannot run.
-    # Paused before the enclosing transaction commits: no job can run on delivery.
-    await pause_workspace_automations(db, ws.id, user.entity_id)
+    from packages.core.blueprints.release_fence import write_release_fence
+    from packages.core.change_origin import install_origin
+
+    with install_origin():
+        result = await install_blueprint(
+            db,
+            entity_id=user.entity_id,
+            payload=deepcopy(row.payload),
+            mode=InstallMode.LIVE,
+            user_id=user.id,
+            # The delivery is the update source: later releases the provider
+            # publishes reach this Workspace through the Blueprint upgrade.
+            blueprint_id=delivery_blueprint_id(row.id),
+            blueprint_version=content_version(row),
+            create_missing_agents=True,
+            variable_values=variable_values or {},
+            channel_config_ids=channel_config_ids or {},
+        )
+        ws = await db.get(Workspace, result.workspace_id)
+        ws.settings = {
+            **ws.settings,
+            BLUEPRINT_SETTINGS_KEY: {**installed_blueprint_record(ws.settings), "source": "client_delivery"},
+        }
+        # A delivered Workspace is configuration only until the customer starts it.
+        # Unlike an ordinary Strategist pause, delivery must disable every installed
+        # deployment so independent configured Flows and collectors cannot run.
+        # Paused before the enclosing transaction commits: no job can run on delivery.
+        await pause_workspace_automations(db, ws.id, user.entity_id)
+        # The pause is part of what was delivered, so it is not drift either.
+        await write_release_fence(db, ws)
     # provider_access is the install marker only; live access is the grant.
     ws.status = "paused"
     ws.heartbeat_enabled = False
@@ -529,12 +563,31 @@ async def accept_delivery(db, *, token, user, variable_values=None, channel_conf
     row.accepted_by = user.id
     row.accepted_at = datetime.now(timezone.utc)
     row.status = "needs_setup" if any(t.blocking for t in result.todos) else "delivered"
+    row.auto_sync = {
+        **(row.auto_sync or {}), "enabled": auto_follow, "requested": auto_follow,
+        "consented": auto_follow, "consented_by": user.id if auto_follow else None,
+        "paused_by_customer": not auto_follow,
+        "state": "synced" if auto_follow else "paused", "applied_version": content_version(row),
+    }
     contact = await db.get(ClientContact, row.contact_id)
     if contact:
         contact.user_id = user.id
     await db.flush()
-    if row.phase in TRIAL_PHASES:
+    if row.phase in TRIAL_PHASES or auto_follow:
         await grant_provider_trial(db, row, ws, user)
+    if auto_follow:
+        from packages.core.models.client_delivery import DeliverySyncUpdate
+        from packages.core.services.delivery_auto_sync import enqueue, resumable
+
+        # An older release the source went back to stays held, and a newer
+        # one it went back from stays unsent (R11).
+        latest = await db.scalar(select(DeliverySyncUpdate).where(
+            DeliverySyncUpdate.delivery_id == row.id, resumable(),
+        ).order_by(DeliverySyncUpdate.created_at.desc(), DeliverySyncUpdate.id.desc()).limit(1))
+        if latest and latest.source_fingerprint != blueprint_content_fingerprint(row.payload):
+            await enqueue(db, row, latest.payload, trigger_id=f"accept:{row.id}",
+                          source_version=latest.source_version, delivery_version=latest.delivery_version)
+            row.auto_sync = {**row.auto_sync, "state": "pending"}
     return row
 
 
@@ -553,7 +606,7 @@ async def grant_provider_trial(db, row, ws, user):
         workspace_id=ws.id,
         delivery_id=row.id,
         email=provider_email.casefold(),
-        role=PROVIDER_TRIAL_ROLE,
+        role=PROVIDER_TRIAL_ROLE if row.phase in TRIAL_PHASES else "maintainer",
         status="active",
         authorized_by=user.id,
         user_id=row.created_by,
@@ -594,6 +647,7 @@ def receipt(row, *, can_manage=False, status=None, provider_access="none", title
         "provider_access": provider_access,
         "phase": row.phase,
         "content_version": content_version(row),
+        "auto_sync": row.auto_sync or {},
         "published_at": (row.content_release or {}).get("published_at"),
         "acceptance": row.acceptance or {},
         "email_delivery": row.email_delivery or {},
@@ -725,6 +779,9 @@ async def _delivery_rows(db, user, rows, clients, contacts, managed_sources, tit
     # The provider team's access, shown to everyone who manages the source
     # Workspace: each of them can open the customer trial from their company.
     team_roles = await team_access_many(db, [row for row in rows if row.source_workspace_id in managed_sources])
+    from packages.core.services.delivery_auto_sync import sync_views
+
+    sync = await sync_views(db, rows)
     result = []
     for row in rows:
         client = clients[row.client_id]
@@ -745,7 +802,7 @@ async def _delivery_rows(db, user, rows, clients, contacts, managed_sources, tit
                 status="revoked" if row.status == "pending" and changed else None,
                 provider_access=access_label(team) if team else "none",
                 title=titles[row.id] if titles else None,
-            ), "maintenance": maintenance.get(row.id), "can_open_trial": team is not None}
+            ), "auto_sync": sync[row.id], "maintenance": maintenance.get(row.id), "can_open_trial": team is not None}
         )
     return result
 

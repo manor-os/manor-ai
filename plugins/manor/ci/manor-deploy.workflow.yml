@@ -1,0 +1,39 @@
+# Deploy a Manor Workspace from this repository.
+#
+# Copy to .github/workflows/manor.yml and manor_deploy.py next to the
+# Workspace's Blueprint file (paths below assume manor/). Set, under Settings ->
+# Secrets and variables -> Actions:
+#   variables MANOR_URL and MANOR_WORKSPACE_ID,
+#   secret    MANOR_ACCESS_KEY: an access key limited to that one Workspace.
+# A pull request runs a check (nothing published or changed); a push to main deploys.
+name: Manor deploy
+
+on:
+  push:
+    branches: [main]
+    paths: ["manor/**"]
+  pull_request:
+    paths: ["manor/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: manor-deploy-${{ github.event_name == 'pull_request' && github.event.pull_request.number || 'main' }}
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check or deploy the Workspace
+        env:
+          MANOR_URL: ${{ vars.MANOR_URL }}
+          MANOR_WORKSPACE_ID: ${{ vars.MANOR_WORKSPACE_ID }}
+          MANOR_ACCESS_KEY: ${{ secrets.MANOR_ACCESS_KEY }}
+          MANOR_RELEASE_NOTES: ${{ github.event.head_commit.message }}
+          CHECK: ${{ github.event_name == 'pull_request' && '--check' || '' }}
+        # --adopt only matters the first time (a Workspace with no package yet); later it is ignored.
+        run: python3 manor/manor_deploy.py manor/blueprint.json --adopt $CHECK

@@ -14,28 +14,27 @@ Compose 技术栈是在单台主机上运行一个接近生产环境的 Manor AI
 
 | 服务 | 角色 |
 | --- | --- |
-| `web` | 由 Nginx 提供服务的 React 前端。监听 `18080`，并将 `/api` 代理到 API 容器。 |
-| `api` | FastAPI 应用。 |
-| `worker` | Celery 控制平面 worker，**内含 beat**：调度任务、派发租约、运行运维监控。消费默认的 `celery` 队列。 |
-| `worker-work` | Celery 工作队列 worker：在 `work` 队列上运行耗时较长的 Agent 计划步骤，使长步骤不会阻塞调度。 |
+| `manor-web` | Nginx 在端口 `18080` 提供 React 前端，并代理 API 请求。 |
+| `manor-api`、`manor-chat` | 应用 API 和聊天 API。 |
+| `manor-migration` | 初始化并迁移数据库；成功后以退出码 0 结束。 |
+| `manor-beat` | 将定时任务放入队列。 |
+| `manor-worker`、`manor-worker-room` | 分别处理交互与恢复任务、房间 Agent 任务。 |
+| `manor-worker-control`、`manor-worker-heavy` | 分别处理控制平面任务和耗时任务。 |
 | `postgres` | 带 pgvector 的 PostgreSQL 16（`pgvector/pgvector:pg16`）。 |
 | `redis` | 缓存、Celery broker、限流后端与 JuiceFS 元数据。 |
 | `minio` | 兼容 S3 的对象存储。 |
-| `juicefs-init` | 一次性任务：格式化并挂载实体文件系统存储，然后退出。 |
+| `juicefs-init` | 首次启动时初始化实体文件系统，挂载由运行时服务完成。 |
 | `ollama` + `ollama-init` | 本地 embedding 运行时。`ollama-init` 在首次启动时预加载 `mxbai-embed-large`，让文档 RAG 开箱即用；没有该模型时，embedding 调用会失败，搜索会退化为纯文本搜索。 |
-| `sandbox` | 隔离的代码执行服务，管理按运行分配的 Docker 容器。 |
+| `manor-sandbox` | 隔离的代码执行服务，管理按运行分配的 Docker 容器。 |
 | `sandbox-skill-image` | 构建沙箱子容器使用的基础镜像，因此 `docker compose up --build -d` 无需单独的预构建步骤。 |
 | `vault` | 用于开发风格部署的本地密钥加密助手（Vault transit）。 |
 
-### 双 worker 拆分 {#the-two-worker-split}
+### Worker 分工 {#the-two-worker-split}
 
-`worker` 和 `worker-work` 共享同一个镜像和配置；仅队列
-和并发数不同。控制平面 worker（`-Q celery`，并发数
-`WORKER_CONTROL_CONCURRENCY`，默认 2）运行 beat、租约派发和
-监控。工作队列 worker（`-Q work`，并发数 `WORKER_WORK_CONCURRENCY`，
-默认 4）运行面向用户的计划步骤，不含 beat，也没有 Docker socket
-访问权限。二者必须一起部署：beat 只负责*入队*工作；在
-`worker-work` 启动之前，没有任何进程消费 `work` 队列。
+各 worker 共享 API 镜像，但消费不同的队列。任务已触发却未开始时，用
+`docker compose ps --all` 检查对应的消费者：`manor-worker-control` 消费 `celery`，
+`manor-worker-heavy` 消费 `heavy` 和 `work`，`manor-worker-room` 消费 `room-agents`，
+`manor-worker` 消费 `interactive` 和 `recovery-v2`。`manor-beat` 负责调度，不执行任务。
 
 ### Redis 数据库分配 {#redis-database-allocation}
 
@@ -70,8 +69,8 @@ docker compose --profile nango up -d
 ```bash
 docker compose up --build -d
 docker compose ps
-docker compose logs api --tail=100
-docker compose logs worker --tail=100
+docker compose logs --tail=100 manor-api
+docker compose logs --tail=100 manor-worker
 docker compose down
 ```
 
@@ -92,23 +91,22 @@ CIDR 后缀。
 ## 重建单个服务 {#rebuilding-one-service}
 
 ```bash
-docker compose build api
-docker compose up -d api worker worker-work
+docker compose build manor-api
+docker compose up -d
 ```
 
-`api`、`worker` 和 `worker-work` 服务共享 `manor-api` 镜像——
-构建一次，重启三个服务。
+应用 API、迁移服务、聊天 API、各 worker 和调度器共享 `manor-api` 镜像。
+重建后要在整套服务上应用新镜像，而不只是重启 API。
 
 ## 健康检查 {#health-checks}
 
-先用 `docker compose ps` 查看；每个长期运行的服务都定义了
-健康检查，依赖服务会等待 `service_healthy`。如果某个服务
-不健康，请检查其日志及其依赖项：
+先用 `docker compose ps --all` 查看运行中和一次性服务。并非每个服务都定义了
+健康检查。服务不健康或初始化任务以非零码退出时，查看相关日志：
 
 ```bash
 docker compose logs postgres --tail=100
 docker compose logs redis --tail=100
-docker compose logs api --tail=200
+docker compose logs --tail=200 manor-migration manor-api
 ```
 
 API 还暴露了 `GET /health`、`GET /health/ready` 和

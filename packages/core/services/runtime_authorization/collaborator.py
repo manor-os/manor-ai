@@ -97,6 +97,7 @@ COLLABORATOR_RUNTIME_SUBJECTS: tuple[CollaboratorSubjectGroup, ...] = (
             ("workspace.task.create", "workspace.task"),
             ("workspace.task.update", "workspace.task"),
             ("workspace.knowledge.update", "workspace.knowledge"),
+            ("workspace.knowledge.configure", "workspace.knowledge"),
             ("workspace.service.delegate", "manor.composite"),
             ("workspace.hitl.resolve", "manor.composite"),
             ("workspace.goal.update", "manor.composite"),
@@ -191,6 +192,13 @@ COLLABORATOR_RUNTIME_SUBJECTS: tuple[CollaboratorSubjectGroup, ...] = (
             ("tool.read_relationship_ledger.read", None),
             ("tool.query_ledger.read", None),
             ("tool.visualize_workspace_ledgers.read", None),
+        ),
+    ),
+    CollaboratorSubjectGroup(
+        "A Workspace's own database: the reader is keyed on the trusted run Workspace and cannot change anything.",
+        subjects=_pairs(
+            ("tool.workspace_data_read.read", None),
+            ("tool.workspace_service_read.read", None),
         ),
     ),
     CollaboratorSubjectGroup(
@@ -621,7 +629,9 @@ _WORKFLOW_WRITE_TOOLS = frozenset({"ai_edit_workflow", "update_workflow", "delet
 
 
 # Workflow-run tools whose ``run_id`` must be a run in the run Workspace.
-_WORKFLOW_RUN_TOOLS = frozenset({"get_workflow_run", "cancel_workflow_run", "resume_workflow_run", "retry_workflow_run"})
+_WORKFLOW_RUN_TOOLS = frozenset({
+    "get_workflow_run", "cancel_workflow_run", "resume_workflow_run", "retry_workflow_run", "revise_workflow_result",
+})
 
 
 async def _workflow_outside(db, *, entity_id: str, workspace_id: str, tool_name: str, arguments) -> bool:

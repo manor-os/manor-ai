@@ -78,6 +78,10 @@ def test_before_tools_policy_preserves_semantic_selection_and_existing_answer_po
     )
     assert "before answering" in answer_rendered
     assert "as your first tool call" not in answer_rendered
+    # The Skill runs without the conversation's memory; the policy must not
+    # rank it above that memory, and must have the caller pass what it needs.
+    assert "answer from memory" not in answer_rendered
+    assert "into `input`" in answer_rendered and "organization memory" in answer_rendered
 
 
 def test_entity_skill_cannot_inject_a_before_tools_policy():

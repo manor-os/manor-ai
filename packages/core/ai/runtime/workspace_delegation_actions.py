@@ -1359,6 +1359,22 @@ MANOR_REVIEW_SUMMARY = (
     "Reviews finished work and reports what is wrong. It can only read: "
     "give it the brief and the files to check."
 )
+# Manor AI also takes over work no agent here has the role for (live
+# 2026-11-19: a records-only Agent owned a LinkedIn review, Manor AI could only
+# review, and the Task asked its operator to reassign it to nobody). It works
+# with its own tools under this Workspace's rules and approvals, like any agent.
+MANOR_TAKEOVER_SUFFIX = " (takes over)"
+MANOR_TAKEOVER_SUMMARY = (
+    "Does work that no agent here has the role for, with Manor AI's own tools, under "
+    "this Workspace's rules and approvals. Use it only when no other agent's role fits."
+)
+
+
+def runtime_is_manor_takeover_label(label: Any) -> bool:
+    """Whether a delegation target label names Manor AI taking over work."""
+    from packages.core.constants.agents import MANOR_AGENT_NAME
+
+    return _clean(label) == f"{MANOR_AGENT_NAME}{MANOR_TAKEOVER_SUFFIX}"
 # Manor -> agent -> one more agent. Deeper chains are refused: each level is a
 # blocking nested loop, and a cycle would never return.
 MAX_DELEGATION_DEPTH = 2
@@ -1477,6 +1493,14 @@ async def runtime_workspace_delegation_targets(
             "agent_id": MANOR_AGENT_ID,
             "service_key": None,
             "summary": MANOR_REVIEW_SUMMARY,
+        })
+        targets.append({
+            "label": f"{MANOR_AGENT_NAME}{MANOR_TAKEOVER_SUFFIX}",
+            "agent_subscription_id": "",
+            "agent_id": MANOR_AGENT_ID,
+            "service_key": None,
+            "summary": MANOR_TAKEOVER_SUMMARY,
+            "takes_over": True,
         })
     # By the label people see: same-named agents created together have no stable
     # creation order, and the tool schema must not change between turns.
@@ -1605,7 +1629,7 @@ _DELEGATION_ITEM_KEYS = frozenset({
     "tasks", "prompt", "instructions", "instruction", "task", "message", "request",
     "agent_subscription_id", "subscription_id", "service_key", "target_service_key",
     "service", "agent_id", "session_id", "continue_interrupted", "approval_token",
-    "delegation_idempotency_key", "answer_max_chars",
+    "delegation_idempotency_key", "answer_max_chars", "takes_over",
 })
 
 
@@ -1711,6 +1735,8 @@ async def _runtime_pin_delegation_items(
     return RuntimeDelegationBatch(items=items, shared=shared)
 
 
+
+
 async def runtime_delegation_batch(
     *,
     entity_id: str,
@@ -1774,6 +1800,8 @@ async def runtime_delegation_batch(
                 params["agent_subscription_id"] = target["agent_subscription_id"]
             else:
                 params["agent_id"] = target["agent_id"]
+            if target.get("takes_over") is True:
+                params["takes_over"] = True
             label = target["label"]
         else:
             params.update(explicit)
@@ -1786,9 +1814,18 @@ async def runtime_delegation_batch(
     )
 
 
-def _service_prompt_appendix(sub: Any, agent: Any, caller: str = "Manor AI") -> str:
+def _service_prompt_appendix(sub: Any, agent: Any, caller: str = "Manor AI", *, takes_over: bool = False) -> str:
     from packages.core.constants.agents import is_master_agent
 
+    if is_master_agent(getattr(sub, "agent_id", None)) and takes_over:
+        return (
+            f"You are taking over work at the request of {caller}: no agent in this "
+            "Workspace has a role that covers it, so it is yours to do. Do it with your "
+            "tools (load or acquire the ones it needs) within this Workspace's rules, its "
+            "approvals and the constraints in the request. Return the result itself for "
+            f"{caller} to deliver. If a credential, an approval or a person's decision "
+            "is missing, or a tool cannot be acquired, state exactly what is needed."
+        )
     if is_master_agent(getattr(sub, "agent_id", None)):
         return (
             f"You are reviewing work at the request of {caller}. Judge it against the "
@@ -2382,6 +2419,9 @@ async def runtime_delegated_child_setup(
     ]
     if caller_agent_id is None:
         caller_agent_id = _clean(raw_params.get("_agent_id_from_context")) or None
+    # Manor AI reviews read-only, unless it was asked to take over work no
+    # agent here has the role for: then it works like any delegated agent.
+    takes_over = is_master_agent(sub.agent_id) and raw_params.get("takes_over") is True
     ctx = await build_agent_context(
         db,
         entity_id=entity_id,
@@ -2395,7 +2435,7 @@ async def runtime_delegated_child_setup(
         model_role="primary",
         runtime_surface=ChatSurface.WORKSPACE_CHAT,
         extra_system_prompt=_service_prompt_appendix(
-            sub, agent, await _delegation_caller_label(db, caller_agent_id),
+            sub, agent, await _delegation_caller_label(db, caller_agent_id), takes_over=takes_over,
         ),
         runtime_metadata=runtime_metadata,
         load_history=False,
@@ -2418,7 +2458,7 @@ async def runtime_delegated_child_setup(
             raw_params.get("max_rounds"), default=chat_max_rounds, upper=chat_max_rounds,
         )
 
-    if is_master_agent(sub.agent_id):
+    if is_master_agent(sub.agent_id) and not takes_over:
         # Execution enforces the envelope, so narrowing the tool list alone
         # would leave every Manor AI tool callable.
         tools = runtime_tool_schemas_for_names(MANOR_REVIEW_TOOL_NAMES)
@@ -2887,16 +2927,10 @@ async def _runtime_workspace_delegate_service_action(
         from packages.core.ai.agentic_loop import LOOP_COMPACT_RATIO
         from packages.core.services.model_context_window import effective_context_window_tokens
         from packages.core.ai.runtime.context_window import runtime_context_window_usage, context_tool_manifest
-        from packages.core.ai.chat_logger import (
-            DELEGATION_TOOL_CALL_SOURCE,
-            safe_tool_args,
-            schedule_tool_call_log,
-        )
+        from packages.core.ai.chat_logger import DELEGATION_TOOL_CALL_SOURCE
         from packages.core.ai.runtime.harness import runtime_execute_chat_agent_loop
         from packages.core.ai.runtime.streams import (
             runtime_tool_arguments_for_chat,
-            runtime_tool_call_error,
-            runtime_tool_call_outcome,
             runtime_tool_status_for_chat,
             runtime_tool_stream_sink_var,
         )
@@ -3005,6 +3039,11 @@ async def _runtime_workspace_delegate_service_action(
                     except (DelegationSessionBusy, ValueError) as exc:
                         return _dumps({"error": "delegation_session_unavailable", "message": str(exc)})
                     session_id = session.id
+                    if raw_params.get("takes_over") is True:
+                        # Manor AI's session also holds its read-only reviews; a
+                        # take-over starts from the request, not from a review
+                        # that said it could not do the work.
+                        prior_messages = []
                 event_sink = runtime_tool_stream_sink_var.get(None)
                 event_base = {
                     "run_id": run_id,
@@ -3080,23 +3119,6 @@ async def _runtime_workspace_delegate_service_action(
             # Observe only this turn's receipts. Historical failed attempts in
             # the private session must not poison a later successful turn.
             current_tool_results.append(runtime_delegated_tool_outcome(name, result))
-            tool_error = runtime_tool_call_error(result)
-            schedule_tool_call_log(
-                entity_id=entity_id,
-                workspace_id=workspace_id,
-                agent_id=sub.agent_id,
-                user_id=user_id or None,
-                conversation_id=conversation_id or None,
-                tool_name=name,
-                round_num=None,
-                duration_ms=int(duration_ms),
-                result_chars=len(result or ""),
-                success=tool_error is None,
-                error=tool_error,
-                tool_args=safe_tool_args(args),
-                source=DELEGATION_TOOL_CALL_SOURCE,
-                outcome=runtime_tool_call_outcome(name, result),
-            )
             parsed_hitl = _child_callback_hitl(result)
             if parsed_hitl is not None and isinstance(args, dict):
                 nested_hitl.append((name, dict(args), parsed_hitl))
@@ -3213,6 +3235,7 @@ async def _runtime_workspace_delegate_service_action(
                     metadata=getattr(ctx, "llm_metadata", None),
                     on_tool_start=on_tool_start,
                     on_tool_end=on_tool_end,
+                    tool_call_source=DELEGATION_TOOL_CALL_SOURCE,
                     on_llm_call_before=on_llm_call_before if session_id else reserve_llm_call,
                     on_llm_usage_settled=settle_llm_call,
                     on_context_compacted=on_context_compacted if session_id else None,

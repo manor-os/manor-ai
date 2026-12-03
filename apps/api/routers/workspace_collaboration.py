@@ -28,6 +28,7 @@ class PhaseRequest(BaseModel):
     note: str = Field(default="", max_length=2000)
     # Required when accepting a delivery whose provider is still co-working in it.
     provider: Literal["keep", "remove"] | None = None
+    expected_revision: str | None = None
 
 
 @router.get("/workspaces/{workspace_id}/collaboration")
@@ -70,7 +71,31 @@ async def maintenance(
 async def phase(
     workspace_id: str, req: PhaseRequest, user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db)
 ):
-    return await service.phase(db, user, workspace_id, req.action, req.note, provider=req.provider)
+    return await service.phase(db, user, workspace_id, req.action, req.note, provider=req.provider,
+                               expected_revision=req.expected_revision)
+
+
+class AutoSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+    source_managed: bool | None = None
+
+
+@router.put("/workspaces/{workspace_id}/delivery-auto-sync")
+async def auto_sync_policy(
+    workspace_id: str, req: AutoSyncRequest,
+    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    from packages.core.services.delivery_auto_sync import set_policy
+
+    ws = await service.managed_workspace(db, user, workspace_id)
+    delivery = await service.target_delivery(db, ws, lock=True)
+    if delivery is None:
+        raise HTTPException(404, "Delivery not found")
+    result = await set_policy(db, delivery, enabled=req.enabled, user_id=user.id, customer=True,
+                              source_managed=req.source_managed)
+    service.audit(db, ws, user, "Automatic delivery updates changed", req.model_dump(exclude_none=True))
+    return result
 
 
 @router.get("/workspace-collaborations/{grant_id}")

@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from typing import Any, Optional
 from sqlalchemy import and_, or_, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from packages.core.constants.approvals import HitlType
 from packages.core.constants.attention import AttentionKind, AttentionState, AttentionUrgency
 from packages.core.database import async_session
 from packages.core.i18n import t
@@ -73,7 +75,30 @@ def _kinds() -> dict[str, KindDelivery]:
         AttentionKind.WORK_OVERDUE.value: KindDelivery(
             notification_type="task_overdue", max_first_age_hours=MAX_AGE_HOURS,
         ),
+        # Only an urgent finding is told by itself, and only when no woken
+        # review will consider it: otherwise that review tells it, or not.
+        AttentionKind.FINDING.value: KindDelivery(notification_type="workspace_report"),
     }
+
+
+#: Kinds whose own card is already in the chat when they open.
+_CARD_KINDS = frozenset({AttentionKind.NEEDS_INPUT.value, AttentionKind.DECISION_PENDING.value})
+
+
+def is_told(item: AttentionItem) -> bool:
+    """Whether people know about this item at its current stage.
+
+    Before its first reminder, a question or decision card in the chat is the
+    telling: it needs no second message saying the same.
+    """
+    if item.kind in _CARD_KINDS and item.stage < _kinds()[item.kind].first_stage:
+        return True
+    if item.told_stage is None or item.told_stage < item.stage:
+        return False
+    # A stage passed over because it was already old when first seen moves
+    # ``told_stage`` but leaves ``told_at``: nobody has heard of it, unless its
+    # own card has been in the chat all along.
+    return item.told_at is not None or item.kind in _CARD_KINDS
 
 
 async def delivery_enabled(db: AsyncSession, entity_id: str) -> bool:
@@ -224,10 +249,15 @@ async def _prepare(db, item: AttentionItem, stage: int, now: datetime) -> Option
             request = await _hitl_request(db, item)
             if request is None:
                 return None
+            # An ordinary reply can answer a question, never grant an approval.
+            params["answer"] = "approve" if request.hitl_type == HitlType.AUTHORIZE.value else "reply"
+            if request.hitl_type == HitlType.AUTHORIZE.value:
+                params["lapses_in"] = _days_until_lapse(item, now)
             return _Told(item, stage, await reminder_recipients(db, request), await card_link(db, request), params)
         if item.subject_type == "workflow_run":
             # A Workflow paused at an approval or input wait: the Workspace's approvers answer it.
             run_id = evidence.get("workflow_run_id")
+            params["lapses_in"] = _days_until_lapse(item, now)
             users = await resolve_workspace_hitl_recipients(
                 db, entity_id=item.entity_id, workspace_id=item.workspace_id,
             )
@@ -292,18 +322,49 @@ async def _prepare(db, item: AttentionItem, stage: int, now: datetime) -> Option
         return _Told(item, stage, await _task_people(db, item), f"/tasks/{item.subject_id}", {
             "label": evidence.get("label") or item.title, "reason": item.summary or "", "stage": stage,
         })
+    if item.kind == AttentionKind.FINDING.value:
+        users = await _workspace_people(db, item.workspace_id, now) or await resolve_workspace_hitl_recipients(
+            db, entity_id=item.entity_id, workspace_id=item.workspace_id,
+        )
+        return _Told(item, stage, users, chat, {
+            "label": evidence.get("label") or item.title,
+        })
     return None
 
 
+def _days_until_lapse(item: AttentionItem, now: datetime) -> int:
+    """Whole days left before an unanswered approval or Workflow wait ends (hitl_reminders, workflow_wait_expiry)."""
+    from packages.core.services.hitl_reminders import UNANSWERED_AUTHORIZATION_HOURS
+
+    left = _aware(item.opened_at) + timedelta(hours=UNANSWERED_AUTHORIZATION_HOURS) - now
+    return max(1, math.ceil(left.total_seconds() / 86400))
+
+
 # ── Copy ─────────────────────────────────────────────────────────────────
+
+def _clip(label: str, limit: int = 300) -> str:
+    """Keep a question whole when it fits; otherwise end on a word, visibly cut."""
+    if len(label) <= limit:
+        return label
+    cut = label[:limit]
+    word_end = cut.rfind(" ")
+    return (cut[:word_end] if word_end > limit // 2 else cut).rstrip(" ,;:，；：\"“‘(（") + "…"
+
 
 def _lines(told: _Told, locale: Optional[str]) -> tuple[str, str]:
     """(headline, what to do) for one item, in ``locale``."""
     kind, p = told.item.kind, told.params
     if kind == AttentionKind.NEEDS_INPUT.value:
         wait = t("attention.wait.final" if told.stage >= 2 else "attention.wait.first", locale=locale)
-        return (t("attention.needs_input.headline", locale=locale, label=p["label"][:120], wait=wait),
-                t("attention.needs_input.action", locale=locale, link=told.link))
+        action = {"reply": "action_reply", "approve": "action_approve"}.get(p.get("answer"), "action")
+        action_line = t(f"attention.needs_input.{action}", locale=locale, link=told.link)
+        # The last reminder says when it ends, so the end is no surprise.
+        if told.stage >= 2 and p.get("lapses_in"):
+            days = p["lapses_in"]
+            action_line += " " + (t("attention.needs_input.lapses_tomorrow", locale=locale) if days == 1
+                                  else t("attention.needs_input.lapses_in", locale=locale, days=days))
+        return (t("attention.needs_input.headline", locale=locale, label=_clip(p["label"]), wait=wait),
+                action_line)
     if kind == AttentionKind.ACCOUNT_BROKEN.value:
         return (t("attention.account_broken.headline", locale=locale, provider=p["provider"]),
                 t("attention.account_broken.action", locale=locale, link=told.link))
@@ -317,13 +378,20 @@ def _lines(told: _Told, locale: Optional[str]) -> tuple[str, str]:
         if reason:
             # The agent's own words; end the sentence before the link.
             action = f"{reason}{'' if reason[-1] in '.。!?！？' else '.'} {action}"
-        return t(f"attention.{kind}.headline", locale=locale, label=p["label"][:120], wait=wait), action
+        return t(f"attention.{kind}.headline", locale=locale, label=_clip(p["label"]), wait=wait), action
     if kind == AttentionKind.AUTOMATION_PAUSED.value:
-        return (t("attention.automation_paused.headline", locale=locale, label=p["label"][:120], count=p["count"]),
+        return (t("attention.automation_paused.headline", locale=locale, label=_clip(p["label"]), count=p["count"]),
                 t("attention.automation_paused.action", locale=locale, link=told.link))
     if kind == AttentionKind.WORK_OVERDUE.value:
-        return (t("attention.work_overdue.headline", locale=locale, label=p["label"][:120]),
-                t("attention.work_overdue.action", locale=locale, link=told.link))
+        if told.stage >= 1:
+            wait = t("attention.wait.final" if told.stage >= 2 else "attention.wait.first", locale=locale)
+            headline = t("attention.work_overdue.reminder", locale=locale, label=_clip(p["label"]), wait=wait)
+        else:
+            headline = t("attention.work_overdue.headline", locale=locale, label=_clip(p["label"]))
+        return headline, t("attention.work_overdue.action", locale=locale, link=told.link)
+    if kind == AttentionKind.FINDING.value:
+        return (t("attention.finding.headline", locale=locale, label=_clip(p["label"])),
+                t("attention.finding.action", locale=locale))
     return (t("attention.goal_off_pace.headline", locale=locale, goal=p["goal"][:120],
               current=p["current"], target=p["target"]),
             t("attention.goal_off_pace.action", locale=locale))
@@ -358,11 +426,36 @@ _CLAIM_SQL = text(
     " WHERE id = :id AND state = 'open' AND coalesce(told_stage, -1) < :stage"
     " RETURNING id"
 )
+# Moves the marker past a stage that was too old to send: delivery is done with
+# it, but nobody was told, so ``told_at`` stays as it was.
+_PASS_SQL = text(
+    "UPDATE attention_items SET told_stage = :stage"
+    " WHERE id = :id AND state = 'open' AND coalesce(told_stage, -1) < :stage"
+)
+
+
+async def _told_before(db, item: AttentionItem) -> bool:
+    """An earlier item about the same thing was told: a new one is a reminder of it."""
+    return (await db.execute(
+        select(AttentionItem.id).where(
+            AttentionItem.workspace_id == item.workspace_id,
+            AttentionItem.kind == item.kind,
+            AttentionItem.subject_type == item.subject_type,
+            AttentionItem.subject_id == item.subject_id,
+            AttentionItem.id != item.id,
+            AttentionItem.told_at.is_not(None),
+        ).limit(1)
+    )).first() is not None
 
 
 async def _claim(db, item_id: str, stage: int, now: datetime) -> bool:
     """Record the told stage only if no other pass told it first."""
     return (await db.execute(_CLAIM_SQL, {"id": item_id, "stage": stage, "now": now})).scalar_one_or_none() is not None
+
+
+async def _pass_over(db, item_id: str, stage: int) -> None:
+    """Never send this stage, and keep it counted as untold."""
+    await db.execute(_PASS_SQL, {"id": item_id, "stage": stage})
 
 
 async def deliver_attention(*, now: datetime | None = None, limit: int = 200) -> dict[str, int]:
@@ -381,8 +474,10 @@ async def deliver_attention(*, now: datetime | None = None, limit: int = 200) ->
 
 async def _tell_due(db, *, now: datetime, limit: int) -> tuple[int, list[tuple]]:
     from packages.core.ai.response_language import resolve_response_locale
+    from packages.core.attention.wake import review_will_consider
     from packages.core.models.workspace import Workspace
     from packages.core.services.hitl_reminders import log_reminder_on_task
+    from packages.core.services.workspace_autonomy import workspace_speaks_unprompted
 
     kinds = _kinds()
     due = and_(
@@ -403,6 +498,31 @@ async def _tell_due(db, *, now: datetime, limit: int) -> tuple[int, list[tuple]]
     ]
     if not entity_ids:
         return 0, []
+    workspaces: dict[str, Optional[Workspace]] = {}
+
+    async def workspace_of(workspace_id: str) -> Optional[Workspace]:
+        if workspace_id not in workspaces:
+            workspaces[workspace_id] = await db.get(Workspace, workspace_id)
+        return workspaces[workspace_id]
+
+    # A predicted review is not a delivery receipt. Leave these findings due,
+    # but keep them outside the batch limit so other notices can still drain.
+    deferred_workspaces = []
+    for workspace_id in (await db.execute(
+        select(AttentionItem.workspace_id).where(
+            due, AttentionItem.entity_id.in_(entity_ids),
+            AttentionItem.kind == AttentionKind.FINDING.value,
+            AttentionItem.workspace_id.is_not(None),
+        ).distinct()
+    )).scalars().all():
+        if await review_will_consider(db, await workspace_of(workspace_id), now):
+            deferred_workspaces.append(workspace_id)
+    if deferred_workspaces:
+        due = and_(due, or_(
+            AttentionItem.kind != AttentionKind.FINDING.value,
+            AttentionItem.workspace_id.is_(None),
+            AttentionItem.workspace_id.not_in(deferred_workspaces),
+        ))
     rows = (await db.execute(
         select(AttentionItem).where(due, AttentionItem.entity_id.in_(entity_ids))
         .order_by(AttentionItem.opened_at.asc()).limit(limit)
@@ -417,15 +537,36 @@ async def _tell_due(db, *, now: datetime, limit: int) -> tuple[int, list[tuple]]
         subject = (item.subject_type, item.subject_id)
         prior = None if subject in told_this_pass else await _prior_told(db, item)
         told = max(value for value in (item.told_stage, prior, -1) if value is not None)
+        # A stage only passed over is not a telling: its reminder would be the
+        # first anyone hears, so the age window still applies to it.
+        heard = item.told_at is not None or (prior is not None and prior >= 0)
         too_old = (
-            told < 0 and spec.max_first_age_hours is not None
+            not heard and spec.max_first_age_hours is not None
             and now - _aware(item.opened_at) > timedelta(hours=spec.max_first_age_hours)
         )
-        if told >= item.stage or too_old:
-            # Already told by the older sender, or past the window it would
-            # have told in: catch up the marker without telling.
+        if told >= item.stage:
+            # Already told by the older sender: catch up the marker.
             await _claim(db, item.id, item.stage, now)
             continue
+        if too_old:
+            # Past the window the older sender would have told in. Not sent
+            # now, so a backlog never floods anyone; it stays untold, for a
+            # review to judge whether it still matters.
+            await _pass_over(db, item.id, item.stage)
+            continue
+        if item.workspace_id:
+            workspace = await workspace_of(item.workspace_id)
+            if item.kind == AttentionKind.FINDING.value and await review_will_consider(db, workspace, now):
+                # Eligibility may have changed while the batch was selected.
+                continue
+            repeat = heard or item.kind in _CARD_KINDS
+            if not repeat and not workspace_speaks_unprompted(workspace, urgency=item.urgency, repeat=True):
+                repeat = await _told_before(db, item)
+            if not workspace_speaks_unprompted(workspace, urgency=item.urgency, repeat=repeat):
+                # People asked to hear less: the marker moves on without telling,
+                # and counts as told so a review does not raise it either.
+                await _claim(db, item.id, item.stage, now)
+                continue
         if not await _claim(db, item.id, item.stage, now):
             continue
         if subject not in told_this_pass and not await _mark_subject(db, item, stage=item.stage, prior=prior, now=now):

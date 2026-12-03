@@ -11,7 +11,7 @@ import mimetypes
 import os
 import shutil
 import subprocess
-from contextlib import AsyncExitStack
+from contextlib import AsyncExitStack, asynccontextmanager
 from urllib.parse import quote, unquote, urlsplit
 import time
 from datetime import datetime, timedelta, timezone
@@ -23,6 +23,7 @@ from packages.core.services.file_refs import parse_file_reference
 from packages.core.services.generated_file_refs import entity_fs_open_url
 from packages.core.services.workspace_layout import WorkspaceArtifactDir, project_production_root
 from packages.core.tasks import video_adapters
+from packages.core.services.platform_model_relays import active_model_relay, active_relay_http_options, relay_http_options
 from packages.core.constants.media import (
     MEDIA_JOB_TERMINAL_STATUSES,
     MediaJobStatus,
@@ -123,12 +124,19 @@ def parse_video_duration(value: Any) -> int | None:
 
 
 def normalize_video_duration(value: Any, model: str | None = None) -> int:
-    """Clamp duration to the provider-supported short-video range."""
+    """Clamp duration to the provider-supported short-video range.
+
+    The floor is the model's own declared minimum when its catalog entry has
+    one (Gemini Omni makes 3 s clips), else the conservative tool floor.
+    """
+    from packages.core.constants.models import video_model_min_duration
+
     duration = parse_video_duration(value)
     if duration is None:
         duration = VIDEO_DURATION_DEFAULT_SECONDS
     max_seconds = 30 if model == "bytedance/seedance-2.5" else VIDEO_DURATION_MAX_SECONDS
-    return min(max(duration, VIDEO_DURATION_MIN_SECONDS), max_seconds)
+    min_seconds = (video_model_min_duration(model) if model else None) or VIDEO_DURATION_MIN_SECONDS
+    return min(max(duration, min_seconds), max_seconds)
 
 
 def normalize_video_resolution(model: str | None, value: Any) -> str:
@@ -148,6 +156,16 @@ def normalize_video_resolution(model: str | None, value: Any) -> str:
     if "seedance-2.0-fast" in model_id or "seedance-2-0-fast" in model_id:
         if resolution not in SEEDANCE_FAST_RESOLUTION_CHOICES:
             return VIDEO_RESOLUTION_DEFAULT
+    if model:
+        from packages.core.constants.models import video_model_capabilities
+
+        declared = [str(r) for r in (video_model_capabilities(model).get("resolutions") or [])]
+        if declared and resolution not in declared:
+            # The closest declared resolution at or below the request, else the lowest one.
+            order = ["480p", "720p", "1080p"]
+            known = [r for r in order if r in declared]
+            below = [r for r in known if order.index(r) <= order.index(resolution)]
+            return (below[-1] if below else known[0]) if known else resolution
     return resolution
 
 
@@ -635,15 +653,33 @@ async def _download_and_save_with_progress(
     return await _download_and_save(video_url, prompt, model, job_id, *args, **kwargs)
 
 
+async def _workspace_deleted_for_job(db, job) -> bool:
+    from packages.core.models.workspace import Workspace
+    from sqlalchemy import select
+
+    workspace_id = _video_workspace_id(job)
+    if not workspace_id:
+        return False
+    deleted_at = (await db.execute(
+        select(Workspace.deleted_at).where(
+            Workspace.id == workspace_id,
+            Workspace.entity_id == job.entity_id,
+        )
+    )).scalar_one_or_none()
+    return deleted_at is not None
+
+
 async def _mark_video_job_processing(job_id: str) -> bool:
     """Claim a job for this worker unless it is terminal or another worker holds it.
 
     Duplicate deliveries of the same job (recovery sweeps re-enqueue jobs that
     are still polling) must not process it concurrently: the second writer
     finds the first one's finished file and fails a job that succeeded.
+    A job whose workspace was deleted is failed here, never sent to a provider.
     """
     from packages.core.database import async_session
     from packages.core.models.media_job import MediaJob
+    from packages.core.services.media_job_control import stop_open_media_jobs_for_workspace
     from sqlalchemy import select
 
     async with async_session() as db:
@@ -659,6 +695,14 @@ async def _mark_video_job_processing(job_id: str) -> bool:
         params = dict(job.params or {})
         if job.status == MediaJobStatus.PROCESSING.value and _video_worker_lease_live(params):
             logger.info("Video job %s is being processed by another worker; skipping", job_id)
+            return False
+        if await _workspace_deleted_for_job(db, job):
+            # Deleting the workspace already stopped its open jobs; this catches one queued after that.
+            await stop_open_media_jobs_for_workspace(
+                db, entity_id=job.entity_id, workspace_id=_video_workspace_id(job),
+            )
+            await db.commit()
+            logger.info("Video job %s belongs to a deleted workspace; not sending it to the provider", job_id)
             return False
 
         job.status = MediaJobStatus.PROCESSING.value
@@ -996,9 +1040,10 @@ async def _resume_video_job_from_provider(job) -> dict[str, Any]:
             entity_id=job.entity_id,
             model=model,
             stored_provider=stored_provider,
+            **({"platform_relay_binding": params["platform_model_relay"]} if "platform_model_relay" in params else {}),
         )
     api_key = credentials.api_key
-    if model.startswith("xai/") or stored_provider == "xai":
+    if stored_provider == "xai" or (model.startswith("xai/") and stored_provider != "vercel"):
         from packages.core.services.xai_video_transport import (
             XAI_BINDING_KEY, XaiTransportError, require_xai_job_binding, xai_poll_url,
         )
@@ -1007,6 +1052,7 @@ async def _resume_video_job_from_provider(job) -> dict[str, Any]:
             bound_base = require_xai_job_binding(
                 params.get(XAI_BINDING_KEY), entity_id=job.entity_id, model=model,
                 base_url=credentials.base_url_override, api_key=api_key, is_byok=credentials.is_byok,
+                is_platform_relay=credentials.is_platform_relay,
             )
             if stored_provider != "xai" or poll_url != xai_poll_url(bound_base, str(poll_state.get("generation_id") or "")):
                 raise XaiTransportError("Grok recovery target does not match the saved job. Create a new video job.")
@@ -1051,6 +1097,7 @@ async def _resume_video_job_from_provider(job) -> dict[str, Any]:
         provider=provider,
         generation_id=str(poll_state.get("generation_id") or ""),
         base_url=credentials.base_url_override if provider == "openrouter" else None,
+        **({"relay_base_url": credentials.base_url_override} if credentials.is_platform_relay else {}),
     )
     if poll_result.get("status") == "pending" or "error" in poll_result:
         return poll_result
@@ -1079,6 +1126,7 @@ async def _resume_video_job_from_provider(job) -> dict[str, Any]:
         room_agent_run_id=getattr(job, "room_agent_run_id", None),
         with_audio=_seedance_bool(params.get("generate_audio")),
         has_video_input=bool(params.get("reference_video_urls")),
+        **({"public_https_only": True} if credentials.is_platform_relay else {}),
         **media_job_output_kwargs(params),
     )
     return video_adapters.apply_provider_usage(downloaded, poll_result.get("provider_usage"))
@@ -1099,12 +1147,19 @@ def _provider_error_message(data: Any) -> str:
     return "Unknown error"
 
 
+@asynccontextmanager
+async def _video_http_client(**kwargs):
+    kwargs.update(await active_relay_http_options())
+    async with httpx.AsyncClient(**kwargs) as client:
+        yield client
+
+
 def _video_adapter_runtime(
     *, openrouter_base_url: str | None = None,
 ) -> video_adapters.VideoAdapterRuntime:
     resolved_openrouter_base = (openrouter_base_url or OPENROUTER_API_BASE_URL).rstrip("/")
     return video_adapters.VideoAdapterRuntime(
-        http_client_cls=httpx.AsyncClient,
+        http_client_cls=_video_http_client,
         media_api_timeout=MEDIA_API_TIMEOUT,
         ensure_public_url=_ensure_public_url,
         ensure_inline_data_url=_ensure_inline_data_url,
@@ -1132,6 +1187,7 @@ async def _check_provider_poll_once(
     provider: str,
     generation_id: str = "",
     base_url: str | None = None,
+    relay_base_url: str | None = None,
 ) -> dict[str, Any]:
     """Read one provider poll endpoint and normalize pending/success/failure."""
     request_url = _openrouter_api_url(poll_url, base_url) if provider == "openrouter" else poll_url
@@ -1141,7 +1197,8 @@ async def _check_provider_poll_once(
 
             resp = await xai_request("GET", request_url, headers=headers)
         else:
-            async with httpx.AsyncClient(timeout=30.0) as client:
+            http_options = await relay_http_options(relay_base_url) if relay_base_url else {}
+            async with httpx.AsyncClient(timeout=30.0, **http_options) as client:
                 if provider == "vercel":
                     try:
                         operation = json.loads(generation_id)
@@ -1228,36 +1285,48 @@ def _video_workspace_id(job) -> str | None:
     return str((getattr(job, "params", None) or {}).get("workspace_id") or "").strip() or None
 
 
-def _video_token_cost(job, completion_tokens: float | None) -> float | None:
-    """USD for a clip's output tokens at the model's token price; None when unpriced or uncounted."""
-    from packages.core.services.model_pricing_gateway import video_cost_from_tokens
+def _video_usage_scope(job, payer_entity_id: str | None):
+    """The job's own scope with its archived scope laid over it.
+
+    The job's entity, Workspace and payer are pinned, as for every hold: the
+    archive only refines the user, agent, conversation, run and Task, and one
+    that is malformed or names another entity is logged and never stops the
+    charge (see ``metering.overlay_archived_scope``).
+    """
+    from dataclasses import replace
+
+    from packages.core.services.metering import UsageScope, overlay_archived_scope
+
+    params = getattr(job, "params", None) or {}
+    base = UsageScope(
+        entity_id=job.entity_id, workspace_id=_video_workspace_id(job), user_id=getattr(job, "user_id", None),
+        agent_id=getattr(job, "agent_id", None), conversation_id=getattr(job, "conversation_id", None),
+        operation_id=_video_run_id(job), task_id=_video_task_id(job), workflow_run_id=_video_run_id(job),
+    )
+    return replace(overlay_archived_scope(base, params.get("usage_scope")), payer_entity_id=payer_entity_id)
+
+
+def _video_inputs(job, result: dict[str, Any] | None = None):
+    """What a video job's price depends on beyond its model and tokens."""
+    from packages.core.services.metering import VideoInputs
 
     params = job.params or {}
-    resolution = normalize_video_resolution(job.model, params.get("resolution", "720p"))
-    return video_cost_from_tokens(
-        job.model,
-        completion_tokens,
-        resolution,
+    result = result or {}
+    return VideoInputs(
+        resolution=normalize_video_resolution(job.model, params.get("resolution", "720p")),
         has_video_input=bool(params.get("reference_video_urls")),
+        list_cost_usd=result.get("cost_usd"),
+        list_pricing_source=result.get("pricing_source"),
+        failed="error" in result,
     )
 
 
 def _official_video_cost(job, result: dict[str, Any]) -> tuple[float | None, str]:
-    """A video job's USD cost, and how it was priced.
+    """A video job's USD cost, and how it was priced (see ``metering.price_video_job``)."""
+    from packages.core.services.metering import price_video_job
 
-    The provider's official output tokens at the model's token price come
-    first. A model with no token price, or a provider that reported no tokens,
-    falls back to the list price for the clip's duration. A failed request with
-    no tokens has no known cost. A gateway-reported cost is never billed; it
-    stays in ``provider_usage`` to reconcile against.
-    """
-    usage = result.get("provider_usage") or {}
-    cost = _video_token_cost(job, usage.get("completion_tokens"))
-    if cost is not None:
-        return cost, "official_tokens"
-    if "error" in result:
-        return None, "unknown"
-    return result.get("cost_usd"), str(result.get("pricing_source") or "estimated")
+    price = price_video_job(job.model, result.get("provider_usage"), _video_inputs(job, result))
+    return price.cost_usd, str(price.basis)
 
 
 def _job_reached_gateway(params: dict[str, Any], result: dict[str, Any]) -> bool:
@@ -1278,6 +1347,19 @@ async def _video_charge_exists(db, job_id: str) -> bool:
     )) is not None
 
 
+async def _video_charge_credits(db, job_id: str) -> int:
+    """The credits a job's charge rows already took: what its hold is consumed by."""
+    from sqlalchemy import func, select
+
+    from packages.core.models.billing import CreditUsageLog
+
+    return int(await db.scalar(
+        select(func.coalesce(func.sum(CreditUsageLog.total_credit), 0)).where(
+            CreditUsageLog.media_job_id == job_id,
+        )
+    ) or 0)
+
+
 async def _bill_usage(
     job,
     *,
@@ -1286,85 +1368,128 @@ async def _bill_usage(
     completion_tokens: int = 0,
     pricing_source: str | None,
     byok_estimate_usd: float | None = None,
-) -> bool:
-    """Record a video call's usage, tied to the run that owns the job.
+) -> bool | None:
+    """Record a video call's usage on the scope archived on its job.
 
     A platform job's cost is charged as credits. An own-key job's row carries
     its tokens and an optional estimate, never a charge: the provider bills the
-    user, and ``record_media_usage`` writes it as BYOK.
+    user, and ``meter_usage`` writes it as BYOK.
+
+    A platform charge settles the job's hold in the same transaction (the
+    writer consumes it by the credits charged); a job whose hold row is gone
+    is still charged to its pinned payer.
+
+    Returns True when the job is charged, False when nothing was billable, and
+    None when billing failed. A caller keeps the hold on None so the lapse
+    reconciler can retry the charge.
     """
     try:
         from packages.core.constants.plans import is_cloud
         from packages.core.database import async_session
-        from packages.core.services.usage_service import record_media_usage
-        workspace_id = _video_workspace_id(job)
+        from packages.core.services.metering import Price, ReservationRef, UsageEvent, meter_usage
+
+        if not job.byok and (cost_usd is None or cost_usd <= 0):
+            return False
         async with async_session() as db:
-            if is_cloud() and not job.byok and cost_usd is not None and cost_usd > 0:
+            if is_cloud() and not job.byok:
                 from sqlalchemy import select
 
                 from packages.core.models.media_job import MediaJob
 
-                # Finalization and recovery must check and charge under the same lock.
-                await db.execute(select(MediaJob.id).where(MediaJob.id == job.id).with_for_update())
+                # Finalization and recovery must check and charge under the same
+                # lock: for a job whose hold has ended it is the only fence.
+                locked = (await db.execute(
+                    select(MediaJob.id).where(MediaJob.id == job.id).with_for_update()
+                )).scalar_one_or_none()
+                if locked is None:
+                    logger.warning("Video job %s is gone; nothing to fence its charge on", job.id)
+                    return None
                 if await _video_charge_exists(db, job.id):
+                    # Charged by the old two-transaction path, whose consume may
+                    # never have landed: settle the hold here, under the same lock.
+                    await _consume_charged_video_hold(db, job)
+                    await db.commit()
                     return True
-            recorded = await record_media_usage(
+            result = await meter_usage(
                 db,
-                entity_id=job.entity_id,
-                kind="video",
-                model=job.model or "bytedance/seedance-2.0",
-                cost_usd=cost_usd,
-                units=job.duration_seconds or 0,
-                workspace_id=workspace_id,
-                user_id=getattr(job, "user_id", None),
-                agent_id=getattr(job, "agent_id", None),
-                conversation_id=getattr(job, "conversation_id", None),
-                source="tool:video",
-                byok=bool(job.byok),
-                operation_id=_video_run_id(job),
-                task_id=_video_task_id(job),
-                media_job_id=job.id,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                pricing_source=pricing_source,
-                byok_estimate_usd=byok_estimate_usd,
+                UsageEvent(
+                    kind="video", model=job.model or "bytedance/seedance-2.0", source="tool:video",
+                    byok=bool(job.byok), prompt_tokens=int(prompt_tokens or 0),
+                    completion_tokens=int(completion_tokens or 0),
+                    units=int(job.duration_seconds or 0), media_job_id=job.id,
+                ),
+                scope=_video_usage_scope(job, await _media_job_payer(db, job)),
+                price=(
+                    Price(None, pricing_source, estimate_usd=byok_estimate_usd)
+                    if job.byok else Price(float(cost_usd), pricing_source)
+                ),
+                # An own-key job holds no platform credits.
+                reservation=None if job.byok else ReservationRef("media_job", job.id, if_missing="charge"),
                 strict=True,
-                payer_entity_id=await _media_job_payer(db, job),
             )
             await db.commit()
-            return bool(recorded)
+            await _refresh_run_usage_summary(db, job)
+            # A hold already consumed means this job's charge already landed.
+            return bool(result.charged or result.deduplicated)
     except Exception:
         logger.warning("Video job %s billing failed", job.id, exc_info=True)
-        return False
+        return None
+
+
+async def _refresh_run_usage_summary(db, job) -> None:
+    """A clip can settle after its run ended: bring that run's usage summary up to date. Best effort."""
+    try:
+        from packages.core.services.workflow_run_usage import refresh_usage_summary_if_settled
+
+        await refresh_usage_summary_if_settled(db, _video_run_id(job))
+    except Exception:  # noqa: BLE001 - the trace computes it live; the session closes unused
+        logger.warning("usage summary refresh failed job=%s", job.id, exc_info=True)
+
+
+async def _consume_charged_video_hold(db, job) -> None:
+    """Consume the active hold of a job already charged, inside the caller's transaction.
+
+    Locks the payer Entity and then the hold, the order every settlement takes.
+    The hold is consumed by what the job's charge rows took, as the writer
+    consumes a hold by the credits it charged (``job.credits`` can still be the
+    creation estimate of a job that failed).
+    """
+    from packages.core.services.credit_reservations import (
+        _lock_entity,
+        consume_reservation_by_source,
+        reservation_payer_by_source,
+    )
+
+    payer = await reservation_payer_by_source(db, source_kind="media_job", source_id=job.id)
+    if payer is None:
+        return
+    await _lock_entity(db, payer)
+    await consume_reservation_by_source(
+        db, source_kind="media_job", source_id=job.id,
+        consumed_credits=await _video_charge_credits(db, job.id),
+    )
 
 
 async def _record_unknown_video_cost(job, *, pricing_source: str = "unknown") -> bool:
     """Log a platform video call with no known cost: a failed gateway request, or an unpriced model."""
     try:
         from packages.core.database import async_session
-        from packages.core.services.usage_service import record_media_call_unknown_cost
+        from packages.core.services.metering import Price, UsageEvent, meter_usage
 
-        workspace_id = _video_workspace_id(job)
         async with async_session() as db:
-            recorded = await record_media_call_unknown_cost(
+            result = await meter_usage(
                 db,
-                entity_id=job.entity_id,
-                kind="video",
-                model=job.model or "bytedance/seedance-2.0",
-                media_job_id=job.id,
-                operation_id=_video_run_id(job),
-                task_id=_video_task_id(job),
-                workspace_id=workspace_id,
-                user_id=getattr(job, "user_id", None),
-                agent_id=getattr(job, "agent_id", None),
-                conversation_id=getattr(job, "conversation_id", None),
-                units=job.duration_seconds or 0,
-                payer_entity_id=await _media_job_payer(db, job),
-                pricing_source=pricing_source,
+                UsageEvent(
+                    kind="video", model=job.model or "bytedance/seedance-2.0", source="tool:video",
+                    units=int(job.duration_seconds or 0), media_job_id=job.id,
+                ),
+                scope=_video_usage_scope(job, await _media_job_payer(db, job)),
+                price=Price(None, pricing_source),
                 strict=True,
             )
             await db.commit()
-            return bool(recorded)
+            await _refresh_run_usage_summary(db, job)
+            return bool(result.recorded)
     except Exception:
         logger.warning("Video job %s unknown-cost record failed", job.id, exc_info=True)
         return False
@@ -1373,40 +1498,28 @@ async def _record_unknown_video_cost(job, *, pricing_source: str = "unknown") ->
 async def _record_own_key_video(job, result: dict[str, Any], *, reached_gateway: bool) -> None:
     """Record an own-key video call as a BYOK token row: an estimated cost, never a charge.
 
-    The user's provider bills the call, so no credit is deducted. Only provider-reported
-    token counts go on the row; a catalog estimate is not a count the provider returned.
-    A provider count at a model's token price also gets an approximate cost
-    (``byok_estimate``); an unpriced model keeps no cost.
+    The user's provider bills the call, so no credit is deducted. The row keeps the
+    provider's token counts, or for a completed call without them the catalog's
+    estimated completion tokens (see ``metering.price_own_key_video``). A provider
+    count at a model's token price also gets an approximate cost (``byok_estimate``);
+    otherwise the row keeps no cost.
     """
     if job.status != MediaJobStatus.COMPLETED and not reached_gateway:
         return
-    usage = result.get("provider_usage") or {}
-    byok_estimate_usd = None
-    if usage.get("completion_tokens") is not None:
-        # The provider's own count, thinking tokens included.
-        prompt_tokens, completion_tokens = int(usage["prompt_tokens"]), int(usage["completion_tokens"])
-        pricing_source = "provider_usage"
-        byok_estimate_usd = _video_token_cost(job, completion_tokens)
-        if byok_estimate_usd is not None:
-            pricing_source = "byok_estimate"
-    elif job.status == MediaJobStatus.COMPLETED:
-        # No provider count: the table's token estimate, flagged as estimated.
-        prompt_tokens, completion_tokens = 0, int(result.get("completion_tokens") or 0)
-        # Keep the table's own verdict: unpriced or unknown tokens are not estimated.
-        pricing_source = {"unpriced": "unpriced", "unknown": "unknown"}.get(
-            str(result.get("pricing_source") or ""), "estimated",
-        )
-    else:
-        # A failed call with no count and no clip: nothing consumed is known.
-        prompt_tokens, completion_tokens = 0, 0
-        pricing_source = "unknown"
+    from packages.core.services.metering import price_own_key_video
+
+    price, prompt_tokens, completion_tokens = price_own_key_video(
+        job.model, result.get("provider_usage"), _video_inputs(job, result),
+        completed=job.status == MediaJobStatus.COMPLETED,
+        list_completion_tokens=int(result.get("completion_tokens") or 0),
+    )
     await _bill_usage(
         job,
         cost_usd=None,
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
-        pricing_source=pricing_source,
-        byok_estimate_usd=byok_estimate_usd,
+        pricing_source=price.basis,
+        byok_estimate_usd=price.estimate_usd,
     )
 
 
@@ -1427,8 +1540,10 @@ async def _settle_platform_video(job, result: dict[str, Any], *, reached_gateway
             completion_tokens=int(result.get("completion_tokens") or 0),
             pricing_source=pricing_source,
         )
-        if billed:
-            await _consume_video_reservation(job.id, int(job.credits or 0) or None)
+        if billed is None:
+            # Billing raised: keep the hold so the lapse reconciler retries the charge.
+            return
+        # A charge consumed its hold in the same transaction.
     elif job.status == MediaJobStatus.COMPLETED:
         await _release_video_reservation(job.id, "video completed without billable cost")
     elif reached_gateway:
@@ -1442,8 +1557,6 @@ async def _settle_failed_gateway_call(job, result: dict[str, Any]) -> None:
     logged with a NULL cost and charges nothing. The media job keeps its
     generation id for reconciliation.
     """
-    from packages.core.services.usage_service import media_cost_credits
-
     cost = job.cost_usd
     if cost is None:
         await _record_unknown_video_cost(job)
@@ -1460,9 +1573,12 @@ async def _settle_failed_gateway_call(job, result: dict[str, Any]) -> None:
         completion_tokens=int(usage.get("completion_tokens") or 0),
         pricing_source="official_tokens",
     )
-    if billed:
-        await _consume_video_reservation(job.id, media_cost_credits(cost))
-    else:
+    if billed is None:
+        # Billing raised: keep the hold so the lapse reconciler retries the charge.
+        logger.warning("Video job %s keeps its hold until its charge lands", job.id)
+        return
+    if not billed:
+        # A charge consumed its hold in the same transaction; nothing billable releases it.
         await _release_video_reservation(job.id, job.error or "video job failed")
 
 
@@ -1513,13 +1629,12 @@ async def reconcile_lapsed_media_reservation(job_id: str) -> str:
     from packages.core.database import async_session
     from packages.core.models.media_job import MediaJob
     from packages.core.services.credit_reservations import LAPSED_RESERVATION_GRACE_SECONDS
-    from packages.core.services.usage_service import media_cost_credits
 
     async with async_session() as db:
         job = await db.get(MediaJob, job_id)
         if job is not None:
             db.expunge(job)
-        recorded = job is not None and await _video_charge_exists(db, job_id)
+        charged_credits = await _video_charge_credits(db, job_id) if job is not None else 0
     finished_before = datetime.now(timezone.utc) - timedelta(seconds=LAPSED_RESERVATION_GRACE_SECONDS)
     if job is not None and (
         job.status not in (MediaJobStatus.COMPLETED.value, MediaJobStatus.FAILED.value)
@@ -1528,8 +1643,11 @@ async def reconcile_lapsed_media_reservation(job_id: str) -> str:
     ):
         return "pending"
     cost = float(job.cost_usd or 0) if job is not None and not job.byok else 0.0
-    if recorded:
-        await _consume_video_reservation(job_id, int(job.credits or 0) or None)
+    if charged_credits > 0:
+        # Already charged (the old two-transaction path): the hold is consumed
+        # by what the charge took, not by ``job.credits``, which can still be
+        # the creation estimate of a job that failed.
+        await _consume_video_reservation(job_id, charged_credits)
         return "settled"
     if cost <= 0:
         await _release_video_reservation(job_id, "lapsed with nothing billable")
@@ -1544,8 +1662,8 @@ async def reconcile_lapsed_media_reservation(job_id: str) -> str:
     )
     if not billed:
         return "retry"
+    # The charge consumed the hold in the same transaction.
     logger.warning("Charged video job %s whose billing never landed", job_id)
-    await _consume_video_reservation(job_id, media_cost_credits(cost))
     return "charged"
 
 
@@ -1624,17 +1742,19 @@ async def _call_video_api(job_id: str) -> dict:
             stored_adapter_name=stored_adapter_name,
             openrouter_adapter_name=video_adapters.OpenRouterVideoAdapter.adapter_name,
             vercel_adapter_name=video_adapters.VercelGatewayVideoAdapter.adapter_name,
+            **({"platform_relay_binding": params["platform_model_relay"]} if "platform_model_relay" in params else {}),
         )
     provider = credentials.provider
     api_key = credentials.api_key
     base_url_override = credentials.base_url_override
-    if model.startswith("xai/") or stored_adapter_name == "xai":
+    if stored_adapter_name == "xai" or (model.startswith("xai/") and stored_adapter_name != video_adapters.VercelGatewayVideoAdapter.adapter_name):
         from packages.core.services.xai_video_transport import XAI_BINDING_KEY, XaiTransportError, require_xai_job_binding
 
         try:
             require_xai_job_binding(
                 params.get(XAI_BINDING_KEY), entity_id=job.entity_id, model=model,
                 base_url=base_url_override, api_key=api_key, is_byok=credentials.is_byok,
+                is_platform_relay=credentials.is_platform_relay,
             )
             if stored_adapter_name != "xai":
                 raise XaiTransportError("Grok video requires the saved BYOK adapter. Create a new video job.")
@@ -1649,7 +1769,7 @@ async def _call_video_api(job_id: str) -> dict:
         or params.get("audio_reference_url")
         or _seedance_bool(params.get("generate_audio"))
     )
-    if api_key.startswith("sk-or-") and provider == "bytedance" and wants_native_seedance_reference_audio:
+    if api_key.startswith("sk-or-") and provider == "bytedance" and wants_native_seedance_reference_audio and not credentials.is_platform_relay:
         return {
             "error": (
                 "Seedance reference video/audio and native generated audio require Manor's "
@@ -1665,6 +1785,7 @@ async def _call_video_api(job_id: str) -> dict:
             model=model,
             provider=provider,
             api_key=api_key,
+            **({"is_platform_relay": True} if credentials.is_platform_relay else {}),
         )
     )
     if not adapter:
@@ -1681,23 +1802,30 @@ async def _call_video_api(job_id: str) -> dict:
         return {"error": "Stored OpenRouter video route requires an OpenRouter API key."}
     if (
         adapter.adapter_name != video_adapters.OpenRouterVideoAdapter.adapter_name
-        and api_key.startswith("sk-or-")
+        and api_key.startswith("sk-or-") and not credentials.is_platform_relay
     ):
         return {"error": f"Stored {adapter.adapter_name} video route requires a native provider API key."}
     runtime = _video_adapter_runtime(
         openrouter_base_url=base_url_override if provider == "openrouter" else None,
     )
-    for attempt in range(VIDEO_SUBMIT_ATTEMPTS):
-        try:
-            return await adapter.submit(job, api_key, base_url_override, runtime)
-        except video_adapters.ProviderSubmitUnavailable as exc:
-            # The provider turned the job away without accepting it; a short
-            # outage or rate limit should not end the job (or the run using it).
-            if attempt + 1 >= VIDEO_SUBMIT_ATTEMPTS:
-                return {"error": str(exc), "submit_refused": True}
-            delay = VIDEO_SUBMIT_RETRY_DELAY_SECONDS * (3 ** attempt)
-            logger.info("Video job %s submit refused (%s); retrying in %.0fs", job.id, exc, delay)
-            await asyncio.sleep(delay)
+    from packages.core.services.model_gateway import ModelGatewayRoute
+
+    relay_token = active_model_relay.set(
+        ModelGatewayRoute(api_key, base_url_override, provider, "official") if credentials.is_platform_relay else None
+    )
+    try:
+        for attempt in range(VIDEO_SUBMIT_ATTEMPTS):
+            try:
+                return await adapter.submit(job, api_key, base_url_override, runtime)
+            except video_adapters.ProviderSubmitUnavailable as exc:
+                # The provider refused work before accepting a paid job.
+                if attempt + 1 >= VIDEO_SUBMIT_ATTEMPTS:
+                    return {"error": str(exc), "submit_refused": True}
+                delay = VIDEO_SUBMIT_RETRY_DELAY_SECONDS * (3 ** attempt)
+                logger.info("Video job %s submit refused (%s); retrying in %.0fs", job.id, exc, delay)
+                await asyncio.sleep(delay)
+    finally:
+        active_model_relay.reset(relay_token)
     return {"error": "Video provider did not accept the job."}
 
 
@@ -1917,7 +2045,7 @@ async def _poll_volcengine_task(poll_url: str, headers: dict, *, timeout: float 
     """The completed task payload: its video URL and the usage it reports."""
     deadline = time.monotonic() + timeout
     interval = 5.0
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with _video_http_client(timeout=30.0) as client:
         while time.monotonic() < deadline:
             await asyncio.sleep(interval)
             interval = min(interval * 1.2, 15.0)
@@ -1940,7 +2068,7 @@ async def _poll_generic_video_task(poll_url: str, headers: dict, *, timeout: flo
     deadline = time.monotonic() + timeout
     interval = 5.0
     async with AsyncExitStack() as stack:
-        client = None if provider == "xai" else await stack.enter_async_context(httpx.AsyncClient(timeout=30.0))
+        client = None if provider == "xai" else await stack.enter_async_context(_video_http_client(timeout=30.0))
         while time.monotonic() < deadline:
             await asyncio.sleep(interval)
             interval = min(interval * 1.2, 15.0)
@@ -2002,6 +2130,7 @@ async def _download_and_save(
     with_audio: bool = False,
     has_video_input: bool = False,
     output_contract: object = _LEGACY_MEDIA_OUTPUT,
+    public_https_only: bool = False,
 ) -> dict:
     """Download video from URL, save to entity FS, register as KB document."""
     from packages.core.contracts.media_job_output import MediaJobOutputContract
@@ -2032,7 +2161,9 @@ async def _download_and_save(
             video_bytes = resp.content
             content_type = resp.headers.get("content-type", "")
         else:
-            async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
+            public_https_only = public_https_only or active_model_relay.get() is not None
+            http_options = await relay_http_options(video_url) if public_https_only else {"follow_redirects": True}
+            async with httpx.AsyncClient(timeout=120.0, **http_options) as client:
                 resp = await client.get(video_url, headers=dl_headers)
                 resp.raise_for_status()
                 video_bytes = resp.content

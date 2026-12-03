@@ -10,6 +10,9 @@ routes use, as the real person, on the page under test (``AppViewPreview``),
 inside a read-only savepoint that is always rolled back. What the first records
 of each view read back is checked as the page shows it: a card a person would
 see with an unfilled template, an id, an internal key or raw data fails.
+A project type the Workspace has no record of yet is read against sample
+records built from its Flows' schema, held in that savepoint and never saved,
+so a new Workspace's page is read the way its first real record will be.
 
 L1 proves that reads work, not that clicking works: nothing is clicked, started
 or approved here.
@@ -120,6 +123,14 @@ def _entry_rules(key: str, config: dict[str, Any], context: Any) -> list[str]:
     filled = [*(config["asks"].get(key) or []), *(config["presets"].get(key) or {})]
     if slug and filled:
         must.append(f"the inputs it fills ({', '.join(filled)}) exist on {slug}")
+    # A chat entry a card opens takes the card's values as answers to its form (``forms``).
+    if target.startswith("agent:") or (not slug and not target.startswith("automation:")):
+        carded = sorted({name for component in config["components"] for block in component["blocks"]
+                         for _, action in block_card_actions(block) if action["action"] == key
+                         for name in (action.get("inputs") or [action.get("input"), *(action.get("prefill") or {})])
+                         if name})
+        if carded:
+            must.append(f"the inputs its cards fill ({', '.join(carded)}) are questions of its form")
     waits = [name for name, project in (context.projects() if context else {}).items() if slug in project["waits_in"]]
     if waits:
         must.append(f"each {' and '.join(waits)} waiting on a person shows on the front page")
@@ -207,6 +218,158 @@ async def reads_only(db: Any) -> AsyncIterator[None]:
     finally:
         if savepoint.is_active:
             await savepoint.rollback()
+
+
+# ── Sample records ──────────────────────────────────────────────────────────
+# A page is read against what the Workspace holds, and a new Workspace holds
+# nothing, so every one of its reads would come back empty and prove nothing.
+# For those reads only, each project type without a record gets made-up ones.
+
+_SAMPLE_LIMIT = 12
+# Values a person never typed: a link to another record or file, which a sample cannot stand in for.
+_SAMPLE_SKIPPED_NAME = re.compile(r"(?:^|_)(?:id|ids|url|uri|path|root|key|token)$")
+_AGGREGATE_BLOCKS = frozenset({"summary", "project_rollup", "chart", "metrics"})
+
+
+def _sample_value(name: str, spec: Any, *, dated: bool) -> Any:
+    """What a person could have typed into ``name``, or None when a sample cannot stand in for it."""
+    spec = spec if isinstance(spec, dict) else {}
+    kind = spec.get("type")
+    kind = next((item for item in kind if item != "null"), None) if isinstance(kind, list) else kind
+    choices = [value for value in spec.get("enum") or [] if isinstance(value, (str, int, float))]
+    if choices:
+        # A stored choice: the page must read it through labels, which this value shows.
+        return choices[0]
+    if kind in {"number", "integer"}:
+        return 1
+    if kind == "boolean":
+        return True
+    if kind == "array":
+        items = spec.get("items") if isinstance(spec.get("items"), dict) else {}
+        return ["Sample"] if items.get("type") == "string" and not _SAMPLE_SKIPPED_NAME.search(name) else None
+    if kind != "string" or _SAMPLE_SKIPPED_NAME.search(name):
+        return None
+    if dated or spec.get("format") in {"date", "date-time"}:
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        return f"{today}T09:00:00+00:00" if spec.get("format") == "date-time" else today
+    return f"Sample {name.replace('_', ' ')}"
+
+
+def sample_projects(context: Any, config: dict[str, Any]) -> list[dict[str, Any]]:
+    """A made-up record for each stage the page reads of each project type its Flows keep.
+
+    Returns ``{project_type, stage, schema_version, state}`` rows built from
+    the state schema the Flows declare: plain words, a date where the Flow
+    plans one, the first of a field's stored choices. Never a document or a
+    link to another record.
+    """
+    if context is None:
+        return []
+    from packages.core.contracts.project_display import PROJECT_DISPLAY_KEY
+    from packages.core.services.workspace_app_designer import _workflow_projects
+
+    declared: dict[str, dict[str, Any]] = {}
+    stages: dict[str, list[str]] = {}
+    for workflow in context.workflows:
+        for step in workflow.get("steps") or []:
+            step_config = step.get("config") if isinstance(step, dict) and isinstance(step.get("config"), dict) else {}
+            schema = step_config.get("state_schema") if isinstance(step_config.get("state_schema"), dict) else {}
+            if step_config.get("project_type") and isinstance(schema.get("properties"), dict):
+                declared.setdefault(str(step_config["project_type"]), {}).update(schema["properties"])
+        for row in _workflow_projects(workflow):
+            stages.setdefault(row["project_type"], []).extend(
+                stage for stage in row["stages"] if stage not in stages.get(row["project_type"], []))
+    projects = context.projects()
+    samples: list[dict[str, Any]] = []
+    seen: set[tuple[str, str, int]] = set()
+    for source in (config.get("data_sources") or {}).values():
+        if not isinstance(source, dict) or source.get("type") != "workflow_projects":
+            continue
+        project_type = source.get("project_type")
+        if project_type not in projects:
+            continue
+        excluded = set(source.get("exclude_stages") or [])
+        wanted = list(source.get("stages") or []) or [
+            next((stage for stage in stages.get(project_type, []) if stage not in excluded), "draft")]
+        version = int((source.get("schema_versions") or [1])[0])
+        project = projects[project_type]
+        for stage in wanted:
+            if (project_type, stage, version) in seen or len(samples) >= _SAMPLE_LIMIT:
+                continue
+            seen.add((project_type, stage, version))
+            state = {name: value for name, spec in declared.get(project_type, {}).items()
+                     if name != PROJECT_DISPLAY_KEY and (value := _sample_value(
+                         name, spec, dated=name in project["date_fields"])) is not None}
+            if "title" in project["display_fields"]:
+                state[PROJECT_DISPLAY_KEY] = {"title": f"Sample {project_type.replace('_', ' ')}",
+                                              "summary": "A sample record, shown only while this page is checked."}
+            samples.append({"project_type": project_type, "stage": stage, "schema_version": version, "state": state})
+    return samples
+
+
+@asynccontextmanager
+async def sample_records(db: Any, workspace: Any, user: Any, samples: list[dict[str, Any]]) -> AsyncIterator[list[str]]:
+    """Hold ``samples`` for the reads inside, for each project type this Workspace has no record of.
+
+    Yields the project types sampled. The records live in a savepoint that is
+    always rolled back: nobody else sees them and none is kept. A Workspace
+    that already has records of a type is read as it is.
+    """
+    from sqlalchemy import select
+
+    from packages.core.models.workflow import WorkflowProject
+
+    savepoint = await db.begin_nested()
+    sampled: list[str] = []
+    try:
+        try:
+            types = sorted({sample["project_type"] for sample in samples})
+            held = set((await db.execute(select(WorkflowProject.project_type).where(
+                WorkflowProject.entity_id == workspace.entity_id, WorkflowProject.workspace_id == workspace.id,
+                WorkflowProject.project_type.in_(types)).distinct())).scalars()) if types else set()
+            for index, sample in enumerate(samples, start=1):
+                if sample["project_type"] in held:
+                    continue
+                db.add(WorkflowProject(
+                    entity_id=workspace.entity_id, workspace_id=workspace.id, project_type=sample["project_type"],
+                    schema_version=sample["schema_version"], project_key=f"Sample {index}",
+                    current_stage=sample["stage"], state=sample["state"], created_by=user.id))
+                if sample["project_type"] not in sampled:
+                    sampled.append(sample["project_type"])
+            await db.flush()
+        except Exception as exc:  # noqa: BLE001 - without samples the reads still run on what is there
+            logger.warning("App self-check could not hold sample records: %s", exc)
+            await savepoint.rollback()
+            savepoint = await db.begin_nested()
+            sampled = []
+        yield sampled
+    finally:
+        if savepoint.is_active:
+            await savepoint.rollback()
+
+
+async def _unlisted_saved_files(db: Any, shown: Any, *, user: Any, section: dict[str, Any], rows: int) -> str | None:
+    """Why a section someone added for the Workspace's results shows none while the Workspace has files.
+
+    Staging 11-24: asked to show the generated games in the App, the designer
+    added "Saved files" as an outputs section on the Workspace. That lists
+    work started from the page only, so it stayed empty beside six saved
+    games made in chat, and the check said every read passed.
+    """
+    from packages.core.services.workspace_app_sections import workspace_saved_file_types
+    from packages.core.services.workspace_app_view import _MAX_MIME_TYPES, _MIME_TYPE
+
+    if (rows or section.get("implicit") or section["block"] != "outputs" or section.get("mime_types")
+            or (section.get("source") or "workspace") != "workspace"):
+        return None
+    types = {kind: count for kind, count in (await workspace_saved_file_types(db, shown, user=user)).items()
+             if _MIME_TYPE.fullmatch(kind)}
+    if not types:
+        return None
+    named = ", ".join(f"{count} {kind}" for kind, count in list(types.items())[:_MAX_MIME_TYPES])
+    return (f"lists only work started from this page's entries and Flows, and none has run, while this Workspace "
+            f"already holds saved files made elsewhere ({named}): to list them, set this section's mime_types to "
+            f"those file types")
 
 
 def _technical(exc: Exception) -> bool:
@@ -349,13 +512,22 @@ def _value_finding(where: str, block_type: str, items: list[dict[str, Any]]) -> 
 
 
 async def _read_page(db: Any, shown: Any, *, user: Any, plan: list[dict[str, Any]], portable: dict[str, Any],
-                     runtime: dict[str, Any]) -> dict[str, dict[str, Any]]:
+                     runtime: dict[str, Any], sampled: list[str] | None = None) -> dict[str, dict[str, Any]]:
     """Read every view of ``shown`` as ``user``; returns each plan row's result by its id.
 
     ``portable`` names the page as the plan does and ``runtime`` as the reads do.
+    ``sampled``: the project types whose records are samples held for these reads.
     """
+    from sqlalchemy import func, select
+
     from packages.core.i18n import get_locale
-    from packages.core.services.workspace_app_data import component_contexts, component_data, load_workspace_app_data_catalog
+    from packages.core.models.workflow import WorkflowProject
+    from packages.core.services.workspace_app_data import (
+        _project_filters,
+        component_contexts,
+        component_data,
+        load_workspace_app_data_catalog,
+    )
     from packages.core.services.workspace_app_sections import load_workspace_app_section
     from packages.core.services.workspace_app_view import (
         load_workspace_app_view,
@@ -382,7 +554,7 @@ async def _read_page(db: Any, shown: Any, *, user: Any, plan: list[dict[str, Any
         db, shown, user=user, include_catalog=False, locale=locale))
     if view is None:
         return reads
-    reads["page"] = {"status": _PASSED}
+    reads["page"] = {"status": _PASSED, **({"sampled": list(sampled)} if sampled else {})}
 
     runtime_key = dict(zip(_named_entries(portable), _named_entries(runtime)))
     offered = {action["key"]: action for action in view["available_actions"]}
@@ -411,6 +583,10 @@ async def _read_page(db: Any, shown: Any, *, user: Any, plan: list[dict[str, Any
                 db, shown, user=user, section_id=section_id, locale=locale))
             if result is not None:
                 reads[item_id] = {"status": _PASSED, "rows": len(result.get("items") or [])}
+                unlisted = await attempt(item_id, where, lambda shown_section=section, rows=reads[item_id]["rows"]: (
+                    _unlisted_saved_files(db, shown, user=user, section=shown_section, rows=rows)))
+                if unlisted:
+                    reads[item_id] = {"status": _FAILED, "message": f"{where} {unlisted}"}
 
     stored = normalize_app_view_config((shown.operating_model or {}).get("app_view"))
     catalog = await attempt("page", "the page", lambda: load_workspace_app_data_catalog(db, shown))
@@ -456,7 +632,8 @@ async def _read_page(db: Any, shown: Any, *, user: Any, plan: list[dict[str, Any
             item_id = f"block:{where}"
             outcome: dict[str, Any] | None = None
             items: list[dict[str, Any]] = []
-            hidden = 0
+            hidden = unpictured = 0
+            listed = True
             for kind, context_id in ((kind, context_id) for kind, ids in picked.items() for context_id in ids):
                 result = await attempt(item_id, where, lambda component_key=key, block_key=block["key"], kind=kind,
                                        context_id=context_id: component_data(
@@ -474,9 +651,36 @@ async def _read_page(db: Any, shown: Any, *, user: Any, plan: list[dict[str, Any
                     outcome = _data_failure(where, error.get("code"), error.get("message"))
                     break
                 items += read.get("items") or []
+                unpictured += read.get("unpictured") or 0
+                listed = listed and "tree_level" not in read
             if outcome is None and hidden and not items:
                 outcome = {"status": _NO_DATA, "message": f"{where} stays hidden until it has data"}
-            if outcome is None and on_page and block["key"] not in off_page:
+            shows = on_page and block["key"] not in off_page
+            source = stored["data_sources"].get(block.get("source")) or {}
+            if outcome is None and shows and not items and block["type"] == "gallery":
+                if source.get("project_type") in (sampled or ()):
+                    # A sample holds no file, so it says nothing about a gallery.
+                    outcome = {"status": _NO_DATA, "message": f"{where} has no picture to read yet"}
+                elif unpictured:
+                    # Not a failure: the pictures may not be made yet. Never a pass: people see an empty block.
+                    outcome = {"status": _NO_DATA, "warning": True, "message": (
+                        f"{where} reads {unpictured} record{'s' if unpictured != 1 else ''} and shows none: a "
+                        "gallery makes one tile per picture, and these show no picture. When they never carry "
+                        "one, list them with a progress or records block; otherwise give the gallery the image "
+                        "field they fill")}
+            if (outcome is None and shows and not items and listed and block["type"] not in _AGGREGATE_BLOCKS
+                    and component["context"]["kind"] == "workspace" and source.get("type") == "workflow_projects"
+                    and not block.get("metrics_source") and not component.get("visibility")):
+                # Counted apart from the read: whatever a block does with its records, it must not lose them all.
+                held = await attempt(item_id, where, lambda source=source: db.scalar(
+                    select(func.count()).select_from(WorkflowProject).where(
+                        *_project_filters(shown.entity_id, shown.id, source))))
+                if held:
+                    outcome = {"status": _NO_DATA, "warning": True, "message": (
+                        f"{where} shows none of the {held} record{'s' if held != 1 else ''} its source holds: "
+                        f"use a block that lists every record of {block['source']}, or say in the block what "
+                        "it leaves out")}
+            if outcome is None and shows:
                 outcome = _value_finding(where, block["type"], items)
             reads[item_id] = outcome or {"status": _PASSED, "rows": len(items)}
     return reads
@@ -514,11 +718,20 @@ def app_self_check_report(plan: list[dict[str, Any]], *, errors: list[str], warn
             by_id[_static_home(plan, message)].setdefault(f"static_{name}", []).append(message)
     leaves = [row for row in items if row["kind"] not in {"data_view", "source"}]
     read_failures = [row["message"] for row in leaves if row["status"] == _FAILED]
+    # What a read found that the designer should hear about without the page being wrong.
+    warnings = [*warnings, *(row["message"] for row in leaves if row.pop("warning", False))]
     counts = {status: sum(row["status"] == status for row in leaves) for status in _WORST_FIRST}
+    sampled = by_id.get("page", {}).pop("sampled", None) or []
+    limits = READS_ONLY if reads is not None else "Reads did not run, so this says nothing about them."
+    if sampled:
+        limits += (f" This Workspace has no {', '.join(sampled)} yet, so those views were read against sample "
+                   "records that were never saved: this shows how a record reads on the page, not that a run "
+                   "makes one.")
     return {
         "status": _FAILED if errors or read_failures else _PASSED,
         "summary": _summary(counts, errors=errors, reads_ran=reads is not None, static_ran=static_ran),
-        "limits": READS_ONLY if reads is not None else "Reads did not run, so this says nothing about them.",
+        "limits": limits,
+        "sampled": sampled,
         "counts": counts,
         "errors": errors,
         "warnings": warnings,
@@ -609,7 +822,8 @@ async def self_check_app_page(db: Any, shown: Any, *, user: Any) -> dict[str, An
             pre_existing = [message for message in errors if message in before]
             errors = [message for message in errors if message not in before]
         plan = app_test_plan(portable, context)
-        reads = await _read_page(db, shown, user=user, plan=plan, portable=portable, runtime=runtime)
+    async with sample_records(db, shown, user, sample_projects(context, portable)) as sampled, reads_only(db):
+        reads = await _read_page(db, shown, user=user, plan=plan, portable=portable, runtime=runtime, sampled=sampled)
     return app_self_check_report(plan, errors=errors, warnings=warnings, reads=reads, static_ran=context is not None,
                                  pre_existing=pre_existing)
 
@@ -645,10 +859,14 @@ async def _saved_page_errors(db: Any, shown: Any, context: Any) -> list[str]:
 
 
 def candidate_read_probe(*, workspace_id: str, entity_id: str, user_id: str | None
-                         ) -> Callable[[dict[str, Any], list[dict[str, Any]]], Awaitable[dict[str, dict[str, Any]] | None]]:
-    """The reads for a designer's candidates on a live Workspace, as the person who asked."""
+                         ) -> Callable[..., Awaitable[dict[str, dict[str, Any]] | None]]:
+    """The reads for a designer's candidates on a live Workspace, as the person who asked.
 
-    async def probe(config: dict[str, Any], plan: list[dict[str, Any]]) -> dict[str, dict[str, Any]] | None:
+    ``samples`` (see ``sample_projects``) stand in where the Workspace has no record yet.
+    """
+
+    async def probe(config: dict[str, Any], plan: list[dict[str, Any]],
+                    samples: list[dict[str, Any]] | None = None) -> dict[str, dict[str, Any]] | None:
         from packages.core.blueprints.app_view import remap_workspace_app_view
         from packages.core.database import async_session
         from packages.core.models.workspace import Workspace
@@ -662,10 +880,10 @@ def candidate_read_probe(*, workspace_id: str, entity_id: str, user_id: str | No
             user = await self_check_user(db, workspace, user_id)
             if user is None:
                 return None
-            async with reads_only(db):
+            async with sample_records(db, workspace, user, samples or []) as sampled, reads_only(db):
                 runtime = await remap_workspace_app_view(db, workspace, config, to_runtime=True)
                 return await _read_page(db, AppViewPreview(workspace, runtime), user=user, plan=plan,
-                                        portable=config, runtime=runtime)
+                                        portable=config, runtime=runtime, sampled=sampled)
 
     return probe
 
@@ -676,7 +894,7 @@ async def self_check_candidate(context: Any, config: dict[str, Any], warnings: l
     reads = None
     if context.read_probe is not None:
         try:
-            reads = await context.read_probe(config, plan)
+            reads = await context.read_probe(config, plan, sample_projects(context, config))
         except Exception as exc:  # noqa: BLE001 - a platform fault must not stop a design
             logger.warning("App self-check could not read the candidate: %s", exc, exc_info=True)
     return app_self_check_report(plan, errors=[], warnings=warnings, reads=reads)
@@ -692,7 +910,8 @@ def _page_digest(state: Any) -> str:
 def compact_self_check(report: dict[str, Any]) -> dict[str, Any]:
     """What a draft and a design note keep: the findings, without the plan's rows."""
     return {key: report[key] for key in ("status", "summary", "limits", "counts", "errors", "warnings",
-                                         "pre_existing_issues", "read_failures")}
+                                         "pre_existing_issues", "read_failures")} | (
+        {"sampled": report["sampled"]} if report.get("sampled") else {})
 
 
 def _self_check_warnings(kept: dict[str, Any]) -> list[dict[str, Any]]:

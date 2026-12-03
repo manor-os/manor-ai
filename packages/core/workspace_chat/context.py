@@ -191,12 +191,29 @@ def _operating_rules_block(rules: list[Any]) -> str:
     work; a count alone left those instructions invisible unless the model
     happened to search for rules.
     """
+    from packages.core.services.workspace_setup_service import ENFORCING_RULE_TYPES
+
+    def enforced(rule: dict) -> bool:
+        return str(rule.get("rule_type") or "").strip().lower() in ENFORCING_RULE_TYPES
+
     lines = [f"Operating rules ({len(rules)}) -- follow these in this Workspace:"]
-    used = len(lines[0])
+    if any(isinstance(rule, dict) and not enforced(rule) for rule in rules):
+        # Live 2026-11-20: a records-archive notice ("internal records archive
+        # only ...") was read as a boundary, and a read-only review the person
+        # asked for was refused. Only enforced rules limit what may be done.
+        lines.append(
+            "Rules marked (guidance) say how to work here: follow them in how you do the "
+            "work, but never refuse or stop work a person asked for because of one. What "
+            "is blocked or needs approval is enforced by the runtime guardrails before "
+            "tools run."
+        )
+    used = sum(len(line) for line in lines)
     for rule in rules:
         if not isinstance(rule, dict):
             continue
         name = " ".join(str(rule.get("name") or rule.get("rule_key") or "Rule").split())
+        if not enforced(rule):
+            name += " (guidance)"
         description = str(rule.get("description") or "").strip()
         if len(description) > _RULE_PROMPT_MAX_CHARS:
             description = description[:_RULE_PROMPT_MAX_CHARS].rstrip() + " ..."
@@ -613,7 +630,9 @@ async def _search_goals(db: AsyncSession, ws_id: str, entity_id: str, q: str, li
         pct = min(100, int((current / target) * 100)) if target > 0 else 0
         lines.append(
             f"- goal_id={g.id} goal_key={g.goal_key} **{g.title}**: "
-            f"{current:,.0f} / {target:,.0f} ({pct}%) — {g.pace_status or 'unknown'}"
+            f"{current:,.0f} / {target:,.0f}"
+            + (f" this {g.period}" if g.period else "")
+            + f" ({pct}%) — {g.pace_status or 'unknown'}"
             + (f"\n  {g.description}" if g.description else "")
             + (f"\n  Cadence: {g.measurement_cadence}" if g.measurement_cadence else "")
             + (f" | Deadline: {g.deadline}" if g.deadline else "")

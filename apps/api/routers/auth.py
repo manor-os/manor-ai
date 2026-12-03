@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from fastapi.security import HTTPAuthorizationCredentials
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import func, select
+from sqlalchemy.exc import MultipleResultsFound
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
@@ -45,12 +46,17 @@ from packages.core.services.auth_service import (
     validate_password_strength,
 )
 from packages.core.services.totp_service import (
+    TwoFactorUnavailableError,
+    consume_mfa_challenge,
+    create_mfa_challenge,
     disable_2fa,
+    load_mfa_challenge,
+    record_mfa_challenge_failure,
     setup_2fa,
-    verify_2fa_login,
     verify_and_enable_2fa,
+    verify_user_second_factor,
 )
-from apps.api.deps import get_current_user, require_plan, security
+from apps.api.deps import get_current_user, request_from_mcp_client, require_plan, security
 from packages.core.services import browser_session
 from packages.core.i18n import SUPPORTED_LOCALES, get_locale
 from packages.core.permissions import (
@@ -512,6 +518,13 @@ async def verify_email_endpoint(
     if not user:
         raise HTTPException(400, "User not found")
 
+    if user.totp_enabled:
+        # The email code proved the address; the session still needs the second factor.
+        await db.commit()
+        return await _mfa_challenge_response(
+            user, remember=req.remember_me, source="auth.verify_email",
+        )
+
     mark_user_login(user, source="auth.verify_email")
     await browser_session.issue_session(db, request, response, user, remember=req.remember_me)
     # Activation must be durable and visible before issuing a token or sending welcome.
@@ -704,7 +717,7 @@ async def login(req: LoginRequest, request: Request, response: Response, db: Asy
     if user.totp_enabled:
         if not req.totp_code:
             return {"requires_2fa": True, "user_id": user.id}
-        if not await verify_2fa_login(db, user.id, req.totp_code):
+        if not await _second_factor_ok(db, user, req.totp_code):
             await record_login_failure(login_id, resolved_client_ip)
             raise HTTPException(401, "Invalid 2FA code")
 
@@ -871,14 +884,19 @@ async def renew_session(
 @router.post("/mfa/step-up", response_model=TokenResponse)
 async def mfa_step_up(
     req: MfaStepUpRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Verify TOTP for the current session and mint an MFA-bound token."""
     if not user.totp_enabled:
         raise HTTPException(403, "TOTP is not enabled for this account")
-    if not await verify_2fa_login(db, user.id, req.totp_code):
+    resolved_client_ip = client_ip(request)
+    await _require_second_factor_budget(user, resolved_client_ip)
+    if not await _second_factor_ok(db, user, req.totp_code):
+        await record_login_failure(user.email, resolved_client_ip)
         raise HTTPException(401, "Invalid 2FA code")
+    await db.commit()
     token = create_access_token(
         user.id,
         user.entity_id,
@@ -924,6 +942,7 @@ async def me(
 @router.post("/entities/switch", response_model=TokenResponse)
 async def switch_entity(
     req: SwitchEntityRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -936,11 +955,14 @@ async def switch_entity(
     if membership.role == COLLABORATOR_ROLE:
         raise HTTPException(403, COLLABORATOR_NOT_SWITCHABLE)
     await activate_user_membership(db, user=user, membership=membership)
+    # A verified second factor survives a company switch, as it does /renew.
+    claims = getattr(request.state, "auth_claims", {}) or {}
     token = create_access_token(
         user.id,
         membership.entity_id,
         membership.role,
         token_version=user.token_version,
+        mfa_authenticated="mfa" in {str(method).strip().lower() for method in claims.get("amr", [])},
     )
     return TokenResponse(
         access_token=token,
@@ -1142,7 +1164,7 @@ async def get_my_models(
     from packages.core.constants.models import DEFAULTS
     from packages.core.services.model_resolver import resolve_model_for_user
 
-    entity = await _load_current_entity(db, user)
+    entity = await _save_role_keys_moved(db, user, await _load_current_entity(db, user))
     entity_settings = entity.settings if entity else {}
 
     resolved = {}
@@ -1208,7 +1230,8 @@ async def update_my_models(
             )
         updates[role_key] = model_id
 
-    settings = dict(entity.settings or {})
+    entity = await _lock_entity(db, entity.id)
+    settings = _with_role_keys_moved(await _effective_entity_settings(db, entity))
     existing_models = dict(settings.get("models") or {})
     changed = {
         role: {"old": existing_models.get(role), "new": model_id}
@@ -1216,6 +1239,11 @@ async def update_my_models(
         if existing_models.get(role) != model_id
     }
     settings["models"] = {**existing_models, **updates}
+    from packages.core.services.byok_provider_keys import with_role_key
+
+    # Picking a Manor catalog model drops the saved key the role picked.
+    for role in updates:
+        settings = with_role_key(settings, role, None)
     entity.settings = settings
 
     if changed:
@@ -1241,6 +1269,11 @@ async def update_my_models(
 
 async def _can_manage_entity_byok(db: AsyncSession, user: User) -> bool:
     from packages.core.permissions import effective_user_role_name
+    from packages.core.services.actor_authorization import AuthenticatedUserCredential
+
+    # Support reads must not trigger the owner's credential migration either.
+    if AuthenticatedUserCredential.from_user(user).impersonation_session_id:
+        return False
 
     return await effective_user_role_name(db, user) == "owner"
 
@@ -1282,8 +1315,13 @@ async def _legacy_owner_preferences(db: AsyncSession, entity_id: str) -> dict:
 
 
 async def _effective_entity_settings(db: AsyncSession, entity: Entity) -> dict:
+    from packages.core.services.byok_provider_keys import entity_key_store_is_authoritative
+
     settings = dict(entity.settings or {})
-    if settings.get("llm_api_key") or settings.get("llm_api_keys"):
+    if (
+        entity_key_store_is_authoritative(settings)
+        or settings.get("llm_api_key") or settings.get("llm_api_keys") or settings.get("llm_provider_keys")
+    ):
         return settings
     owner_prefs = await _legacy_owner_preferences(db, entity.id)
     if owner_prefs.get("llm_api_key") or owner_prefs.get("llm_api_keys"):
@@ -1307,8 +1345,9 @@ async def get_llm_config(
     db: AsyncSession = Depends(get_db),
 ):
     """Get the current entity's LLM API key config (key is masked)."""
-    entity = await _load_current_entity(db, user)
-    prefs = await _effective_entity_settings(db, entity)
+    entity = await _save_role_keys_moved(db, user, await _load_current_entity(db, user))
+    # A member's view shows the keys where the owner's next visit moves them.
+    prefs = _with_role_keys_moved(await _effective_entity_settings(db, entity))
     from packages.core.services.model_resolver import byok_allowed_for_plan, sanitize_llm_api_key
     def _visible_native_key(value: str | None) -> str:
         key = sanitize_llm_api_key(str(value or ""), "stored_user_api_key")
@@ -1341,8 +1380,32 @@ async def get_llm_config(
         for role, model in role_api_key_models.items()
         if (limits := model_limits_from_settings(prefs, role, str(model).strip()))
     }
+    from packages.core.services.byok_provider_keys import custom_endpoints, role_key_bindings
+
+    for role, entry in (prefs.get("llm_model_limits") or {}).items():
+        if role not in role_model_limits and isinstance(entry, dict):
+            limits = model_limits_from_settings(prefs, role, str(entry.get("model") or "").strip())
+            if limits:
+                role_model_limits[role] = limits
     byok_allowed = byok_allowed_for_plan(getattr(entity, "plan_id", None))
+    provider_keys = _provider_key_listing(prefs)
+    endpoints = [
+        {
+            "id": endpoint_id,
+            "name": entry["name"],
+            "base_url": entry["base_url"],
+            "masked": _mask_key(entry["api_key"]),
+            "updated_at": entry["updated_at"] or None,
+        }
+        for endpoint_id, entry in custom_endpoints(prefs).items()
+    ]
+    role_provider_keys = await _role_provider_keys(db, user, prefs)
     return {
+        "provider_keys": provider_keys,
+        "provider_key_options": _provider_key_options(),
+        "custom_endpoints": endpoints,
+        "role_keys": role_key_bindings(prefs),
+        "role_provider_keys": role_provider_keys,
         "has_api_key": has_key,
         "llm_api_key": masked if has_key else "",
         "llm_base_url": prefs.get("llm_base_url", "") if has_key else "",
@@ -1351,52 +1414,23 @@ async def get_llm_config(
         "role_api_key_models": role_api_key_models,
         "role_model_limits": role_model_limits,
         "byok_allowed": byok_allowed,
-        "byok_effective": byok_allowed and (has_key or bool(masked_role_keys)),
+        "byok_effective": byok_allowed
+        and (has_key or bool(masked_role_keys) or bool(provider_keys) or bool(endpoints)),
         "can_manage_byok": await _can_manage_entity_byok(db, user),
         "scope": "entity",
     }
 
 
-class LlmApiKeyRequest(BaseModel):
-    llm_api_key: str
-    role: str | None = None
+class RoleKeyModelRequest(BaseModel):
+    """A chat role's custom model run on one saved key."""
 
-
-class LlmBaseUrlRequest(BaseModel):
-    llm_base_url: str
-    role: str | None = None
-
-
-class CatalogModelSettingsRequest(BaseModel):
     role: str
     model: str
-    api_key: str | None = None
-    use_saved_api_key: bool = False
-    clear_api_key: bool = False
-    base_url: str = ""
+    # "provider:<provider>" or "endpoint:<endpoint id>".
+    key: str
     test_token: str | None = None
-
-
-class CustomModelRequest(BaseModel):
-    role: str
-    model: str
-    api_key: str | None = None
-    use_saved_api_key: bool = False
-    base_url: str | None = None
-    test_token: str | None = None
-    # Limits of a model the catalog does not size (chat roles only). Unset
-    # keeps the defaults: a 128K window and a 16K per-call output ceiling.
     context_window_tokens: int | None = None
     max_output_tokens: int | None = None
-
-
-def _validate_model_role(role: str | None) -> str | None:
-    if not role:
-        return None
-    from packages.core.constants.models import DEFAULTS
-    if role not in DEFAULTS:
-        raise HTTPException(status_code=400, detail=f"Unknown model role: {role}")
-    return role
 
 
 async def _resolve_role_model_for_user(db: AsyncSession, user: User, role: str) -> str:
@@ -1416,37 +1450,12 @@ def _is_catalog_model(role: str, model: str) -> bool:
     return any(str(item.get("id") or "") == model for item in CATALOG.get(role, []))
 
 
-def _stored_role_api_key(settings: dict | None, role: str) -> str:
-    settings = settings or {}
-    role_keys = settings.get("llm_api_keys") or {}
-    raw = role_keys.get(role) or (settings.get("llm_api_key", "") if role == "primary" else "")
-    from packages.core.services.model_resolver import sanitize_llm_api_key
-    return sanitize_llm_api_key(str(raw or ""), f"stored.{role}.api_key")
+# Chat roles whose catalog keys are saved per provider.
+_PROVIDER_KEY_ROLES = frozenset({"primary", "worker"})
 
 
 # Grok keys are saved with their relay for these roles, and reused only with both unchanged.
 _XAI_KEY_ROLES = frozenset({"video", "image"})
-
-
-def _validate_xai_saved_key_reuse(
-    req: CustomModelRequest | CatalogModelSettingsRequest, settings: dict | None, role: str,
-) -> None:
-    if role not in _XAI_KEY_ROLES:
-        return
-    settings = settings or {}
-    saved_model = str((settings.get("llm_api_key_models") or {}).get(role) or "")
-    model = str(req.model or "").strip()
-    if not (model.startswith("xai/") or saved_model.startswith("xai/")):
-        return
-    from packages.core.services.xai_video_transport import XaiTransportError, normalize_xai_url
-
-    try:
-        if model != saved_model or normalize_xai_url(req.base_url) != normalize_xai_url(
-            (settings.get("llm_base_urls") or {}).get(role),
-        ):
-            raise XaiTransportError("binding changed")
-    except XaiTransportError:
-        raise HTTPException(status_code=400, detail="The saved Grok key belongs to a different model or relay. Provide and test an explicit key for the new configuration.") from None
 
 
 async def _probe_xai_relay(base_url: str | None, api_key: str, model: str = "") -> None:
@@ -1482,33 +1491,6 @@ async def _probe_xai_relay(base_url: str | None, api_key: str, model: str = "") 
                 status_code=400,
                 detail=f"The relay does not list model {native} at /models. Check the model ID and base URL.",
             )
-
-
-def _resolve_custom_model_key(req: CustomModelRequest, settings: dict | None, role: str) -> str:
-    from packages.core.services.model_resolver import (
-        detect_llm_provider_from_key,
-        sanitize_llm_api_key,
-    )
-
-    key = sanitize_llm_api_key(str(req.api_key or ""), f"{role}.api_key")
-    if not key and req.use_saved_api_key:
-        _validate_xai_saved_key_reuse(req, settings, role)
-        key = _stored_role_api_key(settings, role)
-    if not key:
-        raise HTTPException(status_code=400, detail="A native provider API key is required to test this custom model.")
-    if detect_llm_provider_from_key(key) == "openrouter":
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "User-provided model keys must be native provider keys. "
-                + (
-                    "Clear or reset this key to use Manor's official routing with credits."
-                    if _CLOUD_FEATURES_ENABLED
-                    else "OpenRouter-style gateway keys are not supported in self-hosted mode."
-                )
-            ),
-        )
-    return key
 
 
 _MODEL_TEST_TOKEN_TTL_SECONDS = 10 * 60
@@ -1883,6 +1865,64 @@ async def _probe_media_role_key(
     return None
 
 
+async def _probe_provider_relay(provider: str, model: str, api_key: str, base_url: str) -> tuple[int, str]:
+    """One minimal chat call through a third-party relay of ``provider``.
+
+    Same protocol, headers and pinned public connection as runtime calls
+    (``llm_client._byok_relay_route``). Error bodies are never echoed: a relay
+    may repeat the key in them.
+    """
+    from packages.core.ai.llm_client import normalize_model_for_provider
+    from packages.core.services.dashboard_http import DashboardHttpPolicyError, DashboardHttpUnavailable
+    from packages.core.services.platform_model_relays import relay_http_options
+
+    base = base_url.rstrip("/")
+    if provider == "anthropic":
+        if not base.endswith("/v1"):
+            base = f"{base}/v1"
+        url = f"{base}/messages"
+        headers = {
+            "x-api-key": api_key, "authorization": f"Bearer {api_key}",
+            "anthropic-version": "2023-06-01", "content-type": "application/json",
+        }
+        body = {
+            "model": normalize_model_for_provider(model, base).replace(".", "-"),
+            "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}],
+        }
+    else:
+        url = f"{base}/chat/completions"
+        headers = {"authorization": f"Bearer {api_key}", "content-type": "application/json"}
+        body = {
+            "model": normalize_model_for_provider(model, base),
+            "max_tokens": 1, "messages": [{"role": "user", "content": "ping"}],
+        }
+    started = time.perf_counter()
+    try:
+        options = await relay_http_options(base)
+        async with httpx.AsyncClient(timeout=30, **options) as client:
+            response = await client.post(url, headers=headers, json=body)
+    except (DashboardHttpPolicyError, DashboardHttpUnavailable):
+        raise HTTPException(status_code=400, detail="The relay must resolve to a public address.") from None
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=400, detail=f"The relay did not answer ({type(exc).__name__}).") from None
+    latency_ms = int((time.perf_counter() - started) * 1000)
+    if response.is_redirect:
+        raise HTTPException(status_code=400, detail="The relay redirected; enter the final base URL.")
+    if response.status_code >= 400:
+        hint = " Check the key." if response.status_code in (401, 403) else ""
+        raise HTTPException(status_code=400, detail=f"The relay rejected the test call (HTTP {response.status_code}).{hint}")
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    shaped = isinstance(data, dict) and (
+        isinstance(data.get("content"), list) if provider == "anthropic" else isinstance(data.get("choices"), list)
+    )
+    if not shaped:
+        raise HTTPException(status_code=400, detail="The relay answered, but not in the provider's API format.")
+    return latency_ms, f"Relay test passed ({model})"
+
+
 async def _probe_custom_model(
     role: str, model: str, api_key: str, base_url: str | None,
 ) -> tuple[str | None, int | None, str | None]:
@@ -1965,7 +2005,16 @@ async def _probe_custom_model(
                 base_url=resolved_base,
                 purpose="probe",
             )
-        async with httpx.AsyncClient(timeout=20) as client:
+        options = {}
+        if _CLOUD_FEATURES_ENABLED:
+            from packages.core.services.dashboard_http import DashboardHttpPolicyError, DashboardHttpUnavailable
+            from packages.core.services.platform_model_relays import relay_http_options
+
+            try:
+                options = await relay_http_options(resolved_base)
+            except (DashboardHttpPolicyError, DashboardHttpUnavailable):
+                raise HTTPException(status_code=400, detail="The endpoint must resolve to a public address.") from None
+        async with httpx.AsyncClient(timeout=20, **options) as client:
             resp = await client.post(url, json=payload, headers=headers)
             if resp.status_code >= 400:
                 detail = resp.text[:500]
@@ -2100,33 +2149,7 @@ def _normalize_custom_media_model(role: str, model: str, base_url: str | None = 
     return f"{provider}/{model}"
 
 
-def _validate_custom_model_request(
-    req: CustomModelRequest,
-    settings: dict | None = None,
-) -> tuple[str, str, str, str]:
-    role = _validate_model_role(req.role)
-    if not role:
-        raise HTTPException(status_code=400, detail="Model role is required.")
-    if role not in {"primary", "worker", "embedding", "image", "video", "voice", "audio", "sfx", "stt"}:
-        raise HTTPException(
-            status_code=400,
-            detail="BYOK model testing is supported for chat, embedding, image, video, voice, music, sound-effects, and speech-to-text models.",
-        )
-    model = _normalize_custom_media_model(role, str(req.model or "").strip(), req.base_url)
-    if not model:
-        raise HTTPException(status_code=400, detail="Model id is required.")
-    req.model = model
-    key = _resolve_custom_model_key(req, settings, role)
-    is_catalog_model = _is_catalog_model(role, model)
-    if is_catalog_model:
-        _validate_role_api_key_for_model(role, key, model)
-    base_url = str(req.base_url or "").strip().rstrip("/")
-    if is_catalog_model and base_url:
-        _validate_role_base_url_for_model(role, base_url, model)
-    return role, model, key, base_url
-
-
-def _custom_model_limits(req: CustomModelRequest, role: str) -> dict:
+def _custom_model_limits(req: RoleKeyModelRequest, role: str) -> dict:
     from packages.core.constants.models import CONTEXT_WINDOW_ROLES
     from packages.core.services.model_context_window import normalize_model_limits
 
@@ -2140,16 +2163,6 @@ def _custom_model_limits(req: CustomModelRequest, role: str) -> dict:
             detail="Context window and output limits apply to chat models only.",
         )
     return limits
-
-
-def _drop_role_model_limits(settings: dict, role: str) -> None:
-    role_limits = dict(settings.get("llm_model_limits") or {})
-    if role_limits.pop(role, None) is None:
-        return
-    if role_limits:
-        settings["llm_model_limits"] = role_limits
-    else:
-        settings.pop("llm_model_limits", None)
 
 
 def _mask_key(raw: str) -> str:
@@ -2284,472 +2297,784 @@ def _validate_role_api_key_for_model(role: str, api_key: str, model: str) -> Non
         )
 
 
-def _validate_role_base_url_for_model(role: str, base_url: str, model: str) -> None:
-    """Reject known provider endpoints that do not match the selected catalog model."""
-    url = str(base_url or "").strip()
-    if not url:
-        return
-    from packages.core.services.model_resolver import llm_provider_from_base_url
-
-    base_provider = llm_provider_from_base_url(url)
-    if role in _XAI_KEY_ROLES and _catalog_model_provider(model) == "xai" and base_provider != "openrouter":
-        from packages.core.services.xai_video_transport import XaiTransportError, normalize_xai_url
-
-        try:
-            normalize_xai_url(url)
-        except XaiTransportError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from None
-        return
-    if not base_provider:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"The selected catalog model {model} must use its official provider "
-                "endpoint. Add proxy-hosted models through Custom Model instead."
-            ),
-        )
-    model_provider = _catalog_model_provider(model)
-    from packages.core.services.model_provider_handlers import openrouter_byok_media_model
-
-    if base_provider == "openrouter" and openrouter_byok_media_model(role, model):
-        return
-    if base_provider == "openrouter":
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Leave the base URL empty to use Manor's official routing."
-                if _CLOUD_FEATURES_ENABLED
-                else "OpenRouter base URLs are not supported in self-hosted mode; use the native provider endpoint."
-            ),
-        )
-    if model_provider and base_provider != model_provider:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"The saved base URL routes to {base_provider}, but the selected "
-                f"{role} model {model} is from {model_provider}. Use a matching "
-                "native provider endpoint."
-            ),
-        )
+# ── Provider keys: one saved chat key per provider ──
 
 
-@router.put("/me/models/catalog")
-async def save_catalog_model_settings(
-    req: CatalogModelSettingsRequest,
-    request: Request,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Atomically save a catalog model with its matching BYOK route."""
-    from packages.core.services.audit_service import log_action
-    from packages.core.services.model_resolver import sanitize_llm_api_key
-    from packages.core.services.model_settings import (
-        effective_catalog,
-        get_model_settings_cached,
+async def _lock_entity(db: AsyncSession, entity_id: str) -> Entity:
+    """Re-read the entity under a row lock right before its settings are written."""
+    entity = (await db.execute(
+        select(Entity)
+        .where(Entity.id == entity_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+    if entity is None:
+        raise HTTPException(status_code=404, detail="Organization not found.")
+    return entity
+
+
+def _provider_key_options() -> list[dict]:
+    """Providers a key can be saved for; ``chat`` ones serve their models in every chat role."""
+    from packages.core.services.byok_provider_keys import provider_key_providers, saved_key_providers
+    from packages.core.services.model_provider_handlers import handler_for_provider
+
+    chat = set(provider_key_providers())
+    options = []
+    for provider in saved_key_providers():
+        handler = handler_for_provider(provider)
+        options.append({
+            "provider": provider,
+            "display_name": handler.display_name,
+            "endpoints": [handler.base_url, *handler.base_url_aliases],
+            "chat": provider in chat,
+        })
+    return options
+
+
+def _provider_key_listing(settings: dict | None) -> list[dict]:
+    from packages.core.services.byok_provider_keys import (
+        legacy_provider_roles,
+        provider_display_name,
+        provider_key_sources,
+        provider_routes_from_settings,
+        saved_key_providers,
+        stored_key_routes,
     )
 
-    role = _validate_model_role(req.role)
-    model = str(req.model or "").strip()
-    if not role or not model:
-        raise HTTPException(status_code=400, detail="Role and model are required.")
-    # Saved with the user's own key: BYOK may use a model the platform cannot bill.
-    catalog = effective_catalog(await get_model_settings_cached(db), billable_only=False)
-    catalog_entries = {
-        str(item.get("id")): item
-        for item in catalog.get(role, [])
-        if item.get("id")
-    }
-    catalog_ids = set(catalog_entries)
-    if model not in catalog_ids:
+    routes = {**stored_key_routes(settings), **provider_routes_from_settings(settings)}
+    sources = provider_key_sources(settings)
+    stored = (settings or {}).get("llm_provider_keys")
+    stored = stored if isinstance(stored, dict) else {}
+    legacy_roles: dict[str, list[str]] = {}
+    for role, entry in legacy_provider_roles(settings).items():
+        legacy_roles.setdefault(entry["provider"], []).append(role)
+    listing = []
+    for provider in saved_key_providers():
+        route = routes.get(provider)
+        if not route:
+            continue
+        entry = stored.get(provider) if sources.get(provider, "provider") == "provider" else None
+        listing.append({
+            "provider": provider,
+            "display_name": provider_display_name(provider),
+            "masked": _mask_key(route["api_key"]),
+            "base_url": route.get("base_url") or "",
+            "relay": bool(route.get("relay")),
+            "source": sources.get(provider, "provider"),
+            "updated_at": (entry or {}).get("updated_at") if isinstance(entry, dict) else None,
+            "legacy_roles": sorted(legacy_roles.get(provider, [])),
+        })
+    return listing
+
+
+async def _role_provider_keys(db: AsyncSession, user: User, settings: dict | None) -> dict:
+    """``{role: {"provider", "masked"}}`` for chat roles served by a provider key."""
+    from packages.core.services.byok_provider_keys import (
+        chat_provider_for_model,
+        provider_routes_from_settings,
+    )
+    from packages.core.services.model_resolver import resolve_llm_metadata_from_settings
+
+    routes = provider_routes_from_settings(settings)
+    if not routes:
+        return {}
+    covered: dict = {}
+    for role in sorted(_PROVIDER_KEY_ROLES):
+        model = await _resolve_role_model_for_user(db, user, role)
+        provider = chat_provider_for_model(model)
+        route = routes.get(provider or "")
+        if not route:
+            continue
+        meta = resolve_llm_metadata_from_settings(settings, role, source="entity", selected_model=model) or {}
+        if meta.get("llm_api_key") == route["api_key"] and not meta.get("_byok_model"):
+            covered[role] = {"provider": provider, "masked": _mask_key(route["api_key"])}
+    return covered
+
+
+class ProviderKeyTestRequest(BaseModel):
+    provider: str
+    api_key: str
+    base_url: str | None = None
+    # Chat model to test with; defaults to the team's selected model of this
+    # provider, else the provider's first catalog chat model.
+    model: str | None = None
+
+
+class ProviderKeySaveRequest(BaseModel):
+    api_key: str
+    base_url: str | None = None
+    test_token: str | None = None
+
+
+def _validate_provider_key(provider: str, api_key: str | None, base_url: str | None) -> tuple[str, str, str]:
+    """``(provider, key, base_url)``; ``base_url`` is "" (default), an official alias or a relay."""
+    from packages.core.services.byok_provider_keys import (
+        key_fits_provider,
+        provider_display_name,
+        provider_endpoint,
+        route_endpoint,
+        saved_key_providers,
+    )
+    from packages.core.services.model_resolver import (
+        detect_llm_provider_from_key,
+        sanitize_llm_api_key,
+    )
+
+    provider = str(provider or "").strip().lower()
+    if provider not in saved_key_providers():
+        raise HTTPException(status_code=400, detail=f"Saving a key is not supported for provider: {provider or '(empty)'}")
+    key = sanitize_llm_api_key(str(api_key or ""), f"provider.{provider}.api_key")
+    if not key:
+        raise HTTPException(status_code=400, detail="API key is empty or malformed.")
+    if provider == "openrouter":
+        # Only OpenRouter's speech and music models use this key; never chat.
+        if detect_llm_provider_from_key(key) != "openrouter":
+            raise HTTPException(status_code=400, detail="This is not an OpenRouter key (sk-or-…).")
+        if provider_endpoint(provider, base_url) is None:
+            raise HTTPException(status_code=400, detail="An OpenRouter key uses OpenRouter's own endpoint.")
+        return provider, key, ""
+    if detect_llm_provider_from_key(key) == "openrouter":
         raise HTTPException(
             status_code=400,
-            detail=f"Model {model} is not available for role: {role}",
+            detail=(
+                "User-provided model keys must be native provider keys. "
+                + (
+                    "Leave the key empty to use Manor's official routing with credits."
+                    if _CLOUD_FEATURES_ENABLED
+                    else "OpenRouter-style gateway keys are not supported in self-hosted mode."
+                )
+            ),
         )
-    selected_entry = catalog_entries[model]
-    if selected_entry.get("deployment") == "local":
+    label = provider_display_name(provider)
+    endpoint = route_endpoint(provider, base_url)
+    if endpoint is None:
         raise HTTPException(
             status_code=400,
-            detail=f"Model {model} runs locally and does not accept a provider API key.",
+            detail=(
+                f"Use {label}'s official endpoint or a relay's public HTTPS base URL "
+                "(port 443, no query, no private address)."
+            ),
         )
+    url, relay = endpoint
+    # A relay issues its own keys; an official endpoint needs the provider's.
+    if not relay and not key_fits_provider(key, provider):
+        raise HTTPException(
+            status_code=400,
+            detail=f"This is not a {label} key. A key from a relay needs the relay's endpoint.",
+        )
+    return provider, key, url
+
+
+async def _provider_probe_model(db: AsyncSession, user: User, provider: str, requested: str | None) -> str:
+    from packages.core.constants.models import CATALOG
+    from packages.core.services.byok_provider_keys import chat_provider_for_model
+
+    requested = str(requested or "").strip()
+    if requested:
+        if chat_provider_for_model(requested) != provider:
+            raise HTTPException(status_code=400, detail=f"Model {requested} is not a {provider} model.")
+        return requested
+    for role in ("primary", "worker"):
+        model = await _resolve_role_model_for_user(db, user, role)
+        if chat_provider_for_model(model) == provider:
+            return model
+    for role in ("primary", "worker"):
+        for item in CATALOG.get(role, []):
+            model = str(item.get("id") or "")
+            if chat_provider_for_model(model) == provider:
+                return model
+    raise HTTPException(status_code=400, detail=f"No chat model is available to test a {provider} key.")
+
+
+async def _media_probe_model(db: AsyncSession, user: User, provider: str) -> tuple[str, str]:
+    """``(role, model)`` to test a media provider's key: a role's selected model, else the catalog's."""
+    from packages.core.constants.models import CATALOG
+    from packages.core.services.byok_provider_keys import MEDIA_KEY_ROLES, media_key_fits_model
     from packages.core.services.model_provider_handlers import catalog_provider_capability
 
-    if catalog_provider_capability(role, model) is None:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Model {model} has no supported official-provider Test/Save/runtime "
-                f"contract for role: {role}."
-            ),
-        )
-    if req.clear_api_key and (str(req.api_key or "").strip() or req.use_saved_api_key):
-        raise HTTPException(
-            status_code=400,
-            detail="clear_api_key cannot be combined with an API key.",
-        )
-
-    entity = await _require_entity_byok_manager(db, user)
-    if not req.clear_api_key:
-        _require_entity_byok_plan(entity)
-    settings = dict(entity.settings or {})
-    effective_settings = (
-        await _effective_entity_settings(db, entity)
-        if req.use_saved_api_key
-        else settings
-    )
-    role_keys = dict(settings.get("llm_api_keys") or {})
-    role_urls = dict(settings.get("llm_base_urls") or {})
-    role_key_models = dict(settings.get("llm_api_key_models") or {})
-    key = sanitize_llm_api_key(str(req.api_key or ""), f"{role}.api_key")
-    if not req.clear_api_key:
-        if not key and req.use_saved_api_key:
-            _validate_xai_saved_key_reuse(req, effective_settings, role)
-            key = _stored_role_api_key(effective_settings, role)
-        if not key:
-            raise HTTPException(
-                status_code=400,
-                detail="A matching native provider API key is required.",
-            )
-        _validate_role_api_key_for_model(role, key, model)
-
-    base_url = str(req.base_url or "").strip().rstrip("/")
-    if base_url and not req.clear_api_key:
-        _validate_role_base_url_for_model(role, base_url, model)
-    if not req.clear_api_key and not _model_test_token_matches(
-        req.test_token,
-        user=user,
-        role=role,
-        model=model,
-        api_key=key,
-        base_url=base_url,
-    ):
-        raise HTTPException(
-            status_code=400,
-            detail="Test this exact model configuration successfully before saving it.",
-        )
-
-    existing_models = dict(settings.get("models") or {})
-    changed: dict = {}
-    if existing_models.get(role) != model:
-        changed["model"] = {"old": existing_models.get(role), "new": model}
-    existing_models[role] = model
-    settings["models"] = existing_models
-
-    if req.clear_api_key:
-        if role in role_keys:
-            changed["api_key"] = "cleared"
-        role_keys.pop(role, None)
-        role_urls.pop(role, None)
-        role_key_models.pop(role, None)
-    else:
-        if role_keys.get(role) != key:
-            changed["api_key"] = "updated"
-        role_keys[role] = key
-        role_key_models[role] = model
-        old_base_url = str(role_urls.get(role) or "")
-        if base_url:
-            role_urls[role] = base_url
-        else:
-            role_urls.pop(role, None)
-        if old_base_url != str(role_urls.get(role) or ""):
-            changed["base_url"] = {
-                "old": old_base_url,
-                "new": role_urls.get(role, ""),
-            }
-    settings["llm_api_keys"] = role_keys
-    settings["llm_base_urls"] = role_urls
-    settings["llm_api_key_models"] = role_key_models
-    _drop_role_model_limits(settings, role)
-    if role == "primary":
-        if req.clear_api_key:
-            settings.pop("llm_api_key", None)
-            settings.pop("llm_base_url", None)
-        else:
-            settings["llm_api_key"] = key
-            if base_url:
-                settings["llm_base_url"] = base_url
-            else:
-                settings.pop("llm_base_url", None)
-
-    entity.settings = settings
-    if changed:
-        await log_action(
-            db,
-            entity_id=user.entity_id,
-            user_id=user.id,
-            action="entity.models.catalog_update",
-            resource_type="entity",
-            resource_id=entity.id,
-            details={
-                "role": role,
-                "changes": changed,
-                "user_agent": request.headers.get("user-agent", "")[:300],
-            },
-            ip_address=request.client.host if request.client else None,
-        )
-    await db.flush()
-    return {
-        "detail": "Catalog model settings saved",
-        "models": settings["models"],
-        "masked": _mask_key(key),
-    }
+    for role in MEDIA_KEY_ROLES:
+        model = await _resolve_role_model_for_user(db, user, role)
+        if model and media_key_fits_model(provider, role, model) and catalog_provider_capability(role, model):
+            return role, model
+    for role in MEDIA_KEY_ROLES:
+        for item in CATALOG.get(role, []):
+            model = str(item.get("id") or "")
+            capability = catalog_provider_capability(role, model)
+            if media_key_fits_model(provider, role, model) and capability and capability.test_strategy != "managed_only":
+                return role, model
+    raise HTTPException(status_code=400, detail=f"No model is available to test a {provider} key.")
 
 
-@router.post("/me/models/test")
-async def test_custom_model(
-    req: CustomModelRequest,
+def _provider_key_test_role(provider: str) -> str:
+    return f"provider:{provider}"
+
+
+@router.post("/me/provider-keys/test")
+async def test_provider_key(
+    req: ProviderKeyTestRequest,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Test a draft BYOK model configuration without saving it."""
+    """Live-test a provider key without saving it: a chat and tool-call request,
+    or for a media-only provider the same check its media models get."""
     entity = await _require_entity_byok_manager(db, user)
     _require_entity_byok_plan(entity)
-    effective_settings = await _effective_entity_settings(db, entity)
-    role, model, key, base_url = _validate_custom_model_request(req, effective_settings)
-    _custom_model_limits(req, role)
-    provider, latency_ms, note = await _probe_custom_model(role, model, key, base_url)
+    provider, key, base_url = _validate_provider_key(req.provider, req.api_key, req.base_url)
+    from packages.core.services.byok_provider_keys import provider_endpoint, provider_key_providers
+
+    if provider not in provider_key_providers():
+        role, model = await _media_probe_model(db, user, provider)
+        _provider, latency_ms, note = await _probe_custom_model(role, model, key, base_url or None)
+    elif base_url and provider_endpoint(provider, base_url) is None:
+        model = await _provider_probe_model(db, user, provider, req.model)
+        latency_ms, note = await _probe_provider_relay(provider, model, key, base_url)
+    else:
+        model = await _provider_probe_model(db, user, provider, req.model)
+        _provider, latency_ms, note = await _probe_custom_model("primary", model, key, base_url or None)
     return {
         "ok": True,
-        "detail": note or "Model test passed",
+        "detail": note or "Key test passed",
         "provider": provider,
+        "model": model,
         "latency_ms": latency_ms,
         "test_token": _create_model_test_token(
             user=user,
-            role=role,
-            model=model,
+            role=_provider_key_test_role(provider),
+            model="",
             api_key=key,
             base_url=base_url,
         ),
     }
 
 
-@router.put("/me/models/custom")
-async def save_custom_model(
-    req: CustomModelRequest,
+@router.put("/me/provider-keys/{provider}")
+async def save_provider_key(
+    provider: str,
+    req: ProviderKeySaveRequest,
     request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Save a custom BYOK model, key, and base URL atomically."""
+    """Save (or replace) the team's key for one provider after a passed live test."""
+    from packages.core.services.audit_service import log_action
+    from packages.core.services.byok_provider_keys import (
+        provider_routes_from_settings,
+        stored_key_routes,
+        with_provider_key,
+    )
+
     entity = await _require_entity_byok_manager(db, user)
     _require_entity_byok_plan(entity)
-    settings = dict(entity.settings or {})
-    role, model, key, base_url = _validate_custom_model_request(req, settings)
+    provider, key, base_url = _validate_provider_key(provider, req.api_key, req.base_url)
+    if not _model_test_token_matches(
+        req.test_token,
+        user=user,
+        role=_provider_key_test_role(provider),
+        model="",
+        api_key=key,
+        base_url=base_url,
+    ):
+        raise HTTPException(status_code=400, detail="Test this exact key successfully before saving it.")
+    entity = await _lock_entity(db, entity.id)
+    # Owner-preference keys from before entity scoping are kept alongside.
+    settings = _with_role_keys_moved(await _effective_entity_settings(db, entity))
+    replaced = provider in provider_routes_from_settings(settings) or provider in stored_key_routes(settings)
+    entity.settings = with_provider_key(
+        settings,
+        provider,
+        key,
+        base_url=base_url,
+        updated_at=datetime.now(timezone.utc).isoformat(),
+    )
+    await log_action(
+        db,
+        entity_id=user.entity_id,
+        user_id=user.id,
+        action="entity.provider_key.save",
+        resource_type="entity",
+        resource_id=entity.id,
+        details={
+            "provider": provider,
+            "replaced": replaced,
+            "user_agent": request.headers.get("user-agent", "")[:300],
+        },
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.flush()
+    return {"detail": "Provider key saved", "provider": provider, "masked": _mask_key(key)}
+
+
+@router.delete("/me/provider-keys/{provider}")
+async def delete_provider_key(
+    provider: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete the team's key for one provider, including older per-role copies of it."""
+    from packages.core.services.audit_service import log_action
+    from packages.core.services.byok_provider_keys import (
+        saved_key_providers,
+        without_provider_key,
+    )
+    from packages.core.services.model_resolver import load_entity_owner
+
+    entity = await _require_entity_byok_manager(db, user)
+    provider = str(provider or "").strip().lower()
+    if provider not in saved_key_providers():
+        raise HTTPException(status_code=400, detail=f"Unknown provider: {provider or '(empty)'}")
+    entity = await _lock_entity(db, entity.id)
+    settings, removed = without_provider_key(
+        _with_role_keys_moved(await _effective_entity_settings(db, entity)), provider
+    )
+    # Keys saved in the owner's preferences before entity scoping still serve
+    # this team as a fallback; remove that copy too so the key stops working.
+    owner = await load_entity_owner(db, entity.id)
+    if owner is not None:
+        owner_prefs, owner_removed = without_provider_key(owner.preferences, provider)
+        if owner_removed:
+            owner.preferences = owner_prefs
+            removed = True
+    if not removed:
+        raise HTTPException(status_code=404, detail="No saved key for this provider.")
+    entity.settings = settings
+    await log_action(
+        db,
+        entity_id=user.entity_id,
+        user_id=user.id,
+        action="entity.provider_key.delete",
+        resource_type="entity",
+        resource_id=entity.id,
+        details={
+            "provider": provider,
+            "user_agent": request.headers.get("user-agent", "")[:300],
+        },
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.flush()
+    return {"detail": "Provider key deleted", "provider": provider}
+
+
+def _with_role_keys_moved(settings: dict | None) -> dict:
+    """``settings`` with chat-role keys moved to provider keys or custom endpoints."""
+    from packages.core.services.byok_provider_keys import migrate_role_credentials
+
+    return migrate_role_credentials(settings, updated_at=datetime.now(timezone.utc).isoformat())[0]
+
+
+async def _save_role_keys_moved(db: AsyncSession, user: User, entity: Entity) -> Entity:
+    """Save the move of chat-role keys when the owner opens the model settings.
+
+    The settings views then show the models and keys the runtime uses; the
+    move is idempotent, so a concurrent request re-reads and finds it done.
+    """
+    from packages.core.services.byok_provider_keys import migrate_role_credentials
+
+    now = datetime.now(timezone.utc).isoformat()
+    if not await _can_manage_entity_byok(db, user):
+        return entity
+    if not migrate_role_credentials(await _effective_entity_settings(db, entity), updated_at=now)[1]:
+        return entity
+    entity = await _lock_entity(db, entity.id)
+    moved, changed = migrate_role_credentials(await _effective_entity_settings(db, entity), updated_at=now)
+    if changed:
+        entity.settings = moved
+        await db.flush()
+    return entity
+
+
+# ── Custom endpoints: OpenAI-compatible base URL + key a chat role can pick ──
+
+
+class CustomEndpointRequest(BaseModel):
+    name: str
+    base_url: str
+    api_key: str
+    test_token: str | None = None
+
+
+def _validate_custom_endpoint(req: CustomEndpointRequest) -> tuple[str, str, str]:
+    """``(name, base_url, key)``; in the cloud the endpoint must be public HTTPS."""
+    from urllib.parse import urlsplit
+
+    from packages.core.services.byok_provider_keys import clean_provider_key, relay_endpoint
+
+    name = " ".join(str(req.name or "").split())[:60]
+    if not name:
+        raise HTTPException(status_code=400, detail="Name the endpoint.")
+    key = clean_provider_key(req.api_key)
+    if not key:
+        raise HTTPException(status_code=400, detail="API key is empty or malformed.")
+    url = str(req.base_url or "").strip().rstrip("/")
+    if _CLOUD_FEATURES_ENABLED:
+        normalized = relay_endpoint(url)
+        if not normalized:
+            raise HTTPException(
+                status_code=400,
+                detail="Use a public HTTPS base URL (port 443, no query, no private address).",
+            )
+        return name, normalized, key
+    parsed = urlsplit(url)
+    if (
+        parsed.scheme not in ("http", "https") or not parsed.hostname
+        or parsed.username is not None or parsed.password is not None
+        or parsed.query or parsed.fragment
+    ):
+        raise HTTPException(status_code=400, detail="Enter the endpoint's http(s) base URL, such as https://host/v1.")
+    return name, url, key
+
+
+async def _probe_custom_endpoint(base_url: str, api_key: str) -> str:
+    """List the endpoint's models with the key; error bodies are never echoed."""
+    from packages.core.services.dashboard_http import DashboardHttpPolicyError, DashboardHttpUnavailable
+    from packages.core.services.platform_model_relays import relay_http_options
+
+    try:
+        options = await relay_http_options(base_url) if _CLOUD_FEATURES_ENABLED else {"follow_redirects": False}
+        async with httpx.AsyncClient(timeout=20, **options) as client:
+            response = await client.get(f"{base_url}/models", headers={"authorization": f"Bearer {api_key}"})
+    except (DashboardHttpPolicyError, DashboardHttpUnavailable):
+        raise HTTPException(status_code=400, detail="The endpoint must resolve to a public address.") from None
+    except httpx.HTTPError as exc:
+        raise HTTPException(status_code=400, detail=f"The endpoint did not answer ({type(exc).__name__}).") from None
+    if response.is_redirect:
+        raise HTTPException(status_code=400, detail="The endpoint redirected; enter the final base URL.")
+    if response.status_code in (401, 403):
+        raise HTTPException(status_code=400, detail=f"The endpoint rejected the key (HTTP {response.status_code}).")
+    if response.status_code in (404, 405):
+        # Some servers do not list models; a role's model test checks the key.
+        return "Endpoint answered"
+    if response.status_code >= 400:
+        raise HTTPException(status_code=400, detail=f"The endpoint answered HTTP {response.status_code}.")
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+        raise HTTPException(status_code=400, detail="The endpoint answered, but not with the OpenAI API format.")
+    return f"Endpoint test passed ({len(data['data'])} models)"
+
+
+_CUSTOM_ENDPOINT_TEST_ROLE = "custom-endpoint"
+
+
+@router.post("/me/model-endpoints/test")
+async def test_custom_endpoint(
+    req: CustomEndpointRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Check a custom endpoint's base URL and key, without saving them."""
+    entity = await _require_entity_byok_manager(db, user)
+    _require_entity_byok_plan(entity)
+    _name, base_url, key = _validate_custom_endpoint(req)
+    note = await _probe_custom_endpoint(base_url, key)
+    return {
+        "ok": True,
+        "detail": note,
+        "test_token": _create_model_test_token(
+            user=user, role=_CUSTOM_ENDPOINT_TEST_ROLE, model="", api_key=key, base_url=base_url,
+        ),
+    }
+
+
+@router.put("/me/model-endpoints/{endpoint_id}")
+async def save_custom_endpoint(
+    endpoint_id: str,
+    req: CustomEndpointRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Save a tested custom endpoint; ``new`` creates one."""
+    from packages.core.services.audit_service import log_action
+    from packages.core.services.byok_provider_keys import (
+        custom_endpoints,
+        new_endpoint_id,
+        with_custom_endpoint,
+    )
+
+    entity = await _require_entity_byok_manager(db, user)
+    _require_entity_byok_plan(entity)
+    name, base_url, key = _validate_custom_endpoint(req)
+    if not _model_test_token_matches(
+        req.test_token, user=user, role=_CUSTOM_ENDPOINT_TEST_ROLE, model="", api_key=key, base_url=base_url,
+    ):
+        raise HTTPException(status_code=400, detail="Test this exact endpoint successfully before saving it.")
+    entity = await _lock_entity(db, entity.id)
+    settings = _with_role_keys_moved(await _effective_entity_settings(db, entity))
+    if endpoint_id == "new":
+        endpoint_id = new_endpoint_id(settings)
+    elif endpoint_id not in custom_endpoints(settings):
+        raise HTTPException(status_code=404, detail="No saved endpoint with this id.")
+    entity.settings = with_custom_endpoint(
+        settings,
+        endpoint_id,
+        name=name,
+        base_url=base_url,
+        api_key=key,
+        updated_at=datetime.now(timezone.utc).isoformat(),
+    )
+    await log_action(
+        db,
+        entity_id=user.entity_id,
+        user_id=user.id,
+        action="entity.model_endpoint.save",
+        resource_type="entity",
+        resource_id=entity.id,
+        details={"endpoint": endpoint_id, "user_agent": request.headers.get("user-agent", "")[:300]},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.flush()
+    return {"detail": "Endpoint saved", "id": endpoint_id, "masked": _mask_key(key)}
+
+
+@router.delete("/me/model-endpoints/{endpoint_id}")
+async def delete_custom_endpoint(
+    endpoint_id: str,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete a custom endpoint; roles that used it go back to Manor's routing."""
+    from packages.core.services.audit_service import log_action
+    from packages.core.services.byok_provider_keys import without_custom_endpoint
+
+    entity = await _require_entity_byok_manager(db, user)
+    entity = await _lock_entity(db, entity.id)
+    settings, removed = without_custom_endpoint(
+        _with_role_keys_moved(await _effective_entity_settings(db, entity)), endpoint_id
+    )
+    if not removed:
+        raise HTTPException(status_code=404, detail="No saved endpoint with this id.")
+    entity.settings = settings
+    await log_action(
+        db,
+        entity_id=user.entity_id,
+        user_id=user.id,
+        action="entity.model_endpoint.delete",
+        resource_type="entity",
+        resource_id=entity.id,
+        details={"endpoint": endpoint_id, "user_agent": request.headers.get("user-agent", "")[:300]},
+        ip_address=request.client.host if request.client else None,
+    )
+    await db.flush()
+    return {"detail": "Endpoint deleted", "id": endpoint_id}
+
+
+# ── A chat role's custom model on a saved key ──
+
+
+def _role_key_route(settings: dict, req: RoleKeyModelRequest) -> tuple[str, str, str, dict]:
+    """``(role, model, kind, route)``; ``route`` holds ``api_key``, ``base_url`` and,
+    for a provider key, ``provider`` and ``relay``."""
+    from packages.core.services.byok_provider_keys import (
+        ENDPOINT_ROLES,
+        MEDIA_KEY_ROLES,
+        chat_provider_for_model,
+        custom_endpoints,
+        media_key_fits_model,
+        provider_display_name,
+        provider_routes_from_settings,
+        stored_key_routes,
+    )
+
+    role = str(req.role or "").strip()
+    if role not in ENDPOINT_ROLES and role not in MEDIA_KEY_ROLES:
+        raise HTTPException(status_code=400, detail=f"The {role or '(empty)'} role does not take a saved key.")
+    model = str(req.model or "").strip()
+    if not model:
+        raise HTTPException(status_code=400, detail="Model id is required.")
+    kind, _, ref = str(req.key or "").partition(":")
+    if kind == "provider":
+        if role in ENDPOINT_ROLES:
+            route = provider_routes_from_settings(settings).get(ref)
+            fits = chat_provider_for_model(model) == ref
+        else:
+            # A bare media id names its provider the way a saved role key did.
+            model = _normalize_custom_media_model(role, model)
+            route = stored_key_routes(settings).get(ref)
+            fits = media_key_fits_model(ref, role, model)
+        if route is None:
+            raise HTTPException(status_code=400, detail=f"No saved {provider_display_name(ref)} key.")
+        if not fits:
+            raise HTTPException(
+                status_code=400,
+                detail=f"The saved {provider_display_name(ref)} key does not run {model}.",
+            )
+        return role, model, kind, {**route, "provider": ref}
+    if kind == "endpoint":
+        if role in MEDIA_KEY_ROLES:
+            model = _normalize_custom_media_model(role, model, (custom_endpoints(settings).get(ref) or {}).get("base_url"))
+        endpoint = custom_endpoints(settings).get(ref)
+        if endpoint is None:
+            raise HTTPException(status_code=400, detail="That endpoint is no longer saved.")
+        return role, model, kind, endpoint
+    raise HTTPException(status_code=400, detail="Pick a saved key.")
+
+
+def _role_key_test_role(role: str) -> str:
+    return f"role-key:{role}"
+
+
+async def _require_runtime_uses_tested_key(
+    entity: Entity,
+    user: User,
+    settings: dict,
+    *,
+    role: str,
+    model: str,
+    picked: str | None,
+    api_key: str,
+) -> None:
+    """A chat model test passes only when Manor's own runtime sends this model to this key.
+
+    The probe calls the endpoint directly. The runtime decides again at call time (the
+    catalog id, the key checks) and fell back to the platform, on credits, after a test had
+    passed: a relay key saved for claude-opus-5-5 never served a Claude call. Here the runtime
+    resolves the settings as they will be saved, routes the model and makes one call on them.
+    """
+    if role not in _PROVIDER_KEY_ROLES:
+        return
+    from packages.core.ai import llm_client
+    from packages.core.services.byok_provider_keys import with_role_key, without_role_credential
+    from packages.core.services.model_resolver import resolve_llm_metadata_from_settings
+
+    draft = without_role_credential(settings, role)
+    draft["models"] = {**dict(draft.get("models") or {}), role: model}
+    draft = with_role_key(draft, role, picked, model)
+    metadata = resolve_llm_metadata_from_settings(draft, role=role, source="entity", selected_model=model) or {}
+    called = llm_client._resolve_llm_model(model)
+    metadata = {**metadata, "_resolved_model": called}
+    # An account-level test of the team's own key: the team pays for it, never a trial payer.
+    async with llm_client.llm_billing_context(
+        entity.id, user_id=user.id, source="model_test", byok=True, payer_entity_id=entity.id,
+    ):
+        routing = await llm_client.resolve_llm_routing_for_model(called, metadata)
+        if not routing.is_byok or routing.api_key != api_key:
+            # Checked before any call, so a failed test never spends credits.
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"The endpoint answered, but Manor would not run {called} on this key, so calls "
+                    "would use Manor credits instead. Check that the model id matches the key's provider."
+                ),
+            )
+        error = await _probe_runtime_call(model, metadata)
+    if error:
+        raise HTTPException(
+            status_code=400,
+            detail=f"The endpoint answered, but a call the way Manor makes it failed: {error}.",
+        )
+
+
+async def _probe_runtime_call(model: str, metadata: dict) -> str:
+    """One short call through Manor's LLM client; returns its error, or "" when it replied."""
+    from packages.core.ai import llm_client
+
+    text, usage = await llm_client.chat_completion(
+        [{"role": "user", "content": "Reply with the word ok."}],
+        model=model,
+        max_tokens=16,
+        metadata=metadata,
+    )
+    if usage.get("error"):
+        return str(usage["error"])
+    return "" if str(text or "").strip() else "no reply"
+
+
+@router.post("/me/models/role-key/test")
+async def test_role_key_model(
+    req: RoleKeyModelRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Live-test a role's model on one saved key, without saving it."""
+    entity = await _require_entity_byok_manager(db, user)
+    _require_entity_byok_plan(entity)
+    settings = _with_role_keys_moved(await _effective_entity_settings(db, entity))
+    role, model, kind, route = _role_key_route(settings, req)
+    _custom_model_limits(req, role)
+    base_url = route.get("base_url") or ""
+    if kind == "provider" and route.get("relay") and role in _PROVIDER_KEY_ROLES:
+        latency_ms, note = await _probe_provider_relay(route["provider"], model, route["api_key"], base_url)
+    else:
+        _provider, latency_ms, note = await _probe_custom_model(role, model, route["api_key"], base_url or None)
+    await _require_runtime_uses_tested_key(
+        entity, user, settings, role=role, model=model, api_key=route["api_key"],
+        picked=req.key if kind == "endpoint" or role not in _PROVIDER_KEY_ROLES else None,
+    )
+    return {
+        "ok": True,
+        "detail": note or "Model test passed",
+        "latency_ms": latency_ms,
+        "test_token": _create_model_test_token(
+            user=user, role=_role_key_test_role(role), model=model, api_key=route["api_key"], base_url=base_url,
+        ),
+    }
+
+
+@router.put("/me/models/role-key")
+async def save_role_key_model(
+    req: RoleKeyModelRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Save a role's tested model and the saved key it runs on.
+
+    A chat role stores only an endpoint pick: its provider's key already serves
+    the model. A media role stores either pick.
+    """
+    from packages.core.services.audit_service import log_action
+    from packages.core.services.byok_provider_keys import with_role_key, without_role_credential
+
+    entity = await _require_entity_byok_manager(db, user)
+    _require_entity_byok_plan(entity)
+    entity = await _lock_entity(db, entity.id)
+    settings = _with_role_keys_moved(await _effective_entity_settings(db, entity))
+    role, model, kind, route = _role_key_route(settings, req)
     limits = _custom_model_limits(req, role)
     if not _model_test_token_matches(
         req.test_token,
         user=user,
-        role=role,
+        role=_role_key_test_role(role),
         model=model,
-        api_key=key,
-        base_url=base_url,
+        api_key=route["api_key"],
+        base_url=route.get("base_url") or "",
     ):
-        raise HTTPException(
-            status_code=400,
-            detail="Test this exact model configuration successfully before saving it.",
-        )
-    existing_models = dict(settings.get("models") or {})
-    role_keys = dict(settings.get("llm_api_keys") or {})
-    role_urls = dict(settings.get("llm_base_urls") or {})
-    role_key_models = dict(settings.get("llm_api_key_models") or {})
-
-    changed = {}
-    if existing_models.get(role) != model:
-        changed["model"] = {"old": existing_models.get(role), "new": model}
-    existing_models[role] = model
-    settings["models"] = existing_models
-
-    if req.api_key and req.api_key.strip():
-        role_keys[role] = key
-        changed["api_key"] = "updated"
-    elif req.use_saved_api_key and not role_keys.get(role) and role == "primary" and settings.get("llm_api_key"):
-        role_keys[role] = key
-    settings["llm_api_keys"] = role_keys
-    role_key_models[role] = model
-    settings["llm_api_key_models"] = role_key_models
-
-    old_base_url = role_urls.get(role, "")
-    if base_url:
-        role_urls[role] = base_url
-    else:
-        role_urls.pop(role, None)
-    if old_base_url != (role_urls.get(role, "") or ""):
-        changed["base_url"] = {"old": old_base_url, "new": role_urls.get(role, "")}
-    settings["llm_base_urls"] = role_urls
-
+        raise HTTPException(status_code=400, detail="Test this exact model configuration successfully before saving it.")
+    settings = without_role_credential(settings, role)
+    settings["models"] = {**dict(settings.get("models") or {}), role: model}
+    picked = req.key if kind == "endpoint" or role not in _PROVIDER_KEY_ROLES else None
+    settings = with_role_key(settings, role, picked, model)
     role_limits = dict(settings.get("llm_model_limits") or {})
-    old_limits = role_limits.get(role)
     if limits:
         role_limits[role] = {"model": model, **limits}
     else:
         role_limits.pop(role, None)
-    if old_limits != role_limits.get(role):
-        changed["model_limits"] = {"old": old_limits, "new": role_limits.get(role)}
     if role_limits:
         settings["llm_model_limits"] = role_limits
     else:
         settings.pop("llm_model_limits", None)
-
-    if role == "primary":
-        settings["llm_api_key"] = role_keys.get(role, key)
-        if base_url:
-            settings["llm_base_url"] = base_url
-        else:
-            settings.pop("llm_base_url", None)
-
     entity.settings = settings
-
-    from packages.core.services.audit_service import log_action
-    if changed:
-        await log_action(
-            db,
-            entity_id=user.entity_id,
-            user_id=user.id,
-            action="entity.models.custom_update",
-            resource_type="entity",
-            resource_id=entity.id,
-            details={
-                "role": role,
-                "changes": changed,
-                "user_agent": request.headers.get("user-agent", "")[:300],
-            },
-            ip_address=request.client.host if request.client else None,
-        )
-
+    await log_action(
+        db,
+        entity_id=user.entity_id,
+        user_id=user.id,
+        action="entity.models.role_key_update",
+        resource_type="entity",
+        resource_id=entity.id,
+        details={
+            "role": role,
+            "model": model,
+            "key": req.key,
+            "user_agent": request.headers.get("user-agent", "")[:300],
+        },
+        ip_address=request.client.host if request.client else None,
+    )
     await db.flush()
-    return {
-        "detail": "Custom model settings saved",
-        "models": settings["models"],
-        "masked": _mask_key(key),
-        "model_limits": role_limits.get(role),
-    }
-
-
-@router.put("/me/llm-api-key")
-async def update_llm_api_key(
-    req: LlmApiKeyRequest,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Save the current entity's LLM API key."""
-    entity = await _require_entity_byok_manager(db, user)
-    if req.llm_api_key.strip():
-        _require_entity_byok_plan(entity)
-    settings = dict(entity.settings or {})
-    role = _validate_model_role(req.role)
-    role_key_models = dict(settings.get("llm_api_key_models") or {})
-    if role:
-        if req.llm_api_key.strip():
-            model = await _resolve_role_model_for_user(db, user, role)
-            if role in _XAI_KEY_ROLES and model.startswith("xai/"):
-                raise HTTPException(status_code=400, detail="Test and save Grok credentials together with their relay through the catalog model settings.")
-            _validate_role_api_key_for_model(role, req.llm_api_key, model)
-            role_key_models[role] = model
-        role_keys = dict(settings.get("llm_api_keys") or {})
-        if req.llm_api_key.strip():
-            role_keys[role] = req.llm_api_key
-            if role == "primary":
-                settings["llm_api_key"] = req.llm_api_key
-        else:
-            role_keys.pop(role, None)
-            role_key_models.pop(role, None)
-            _drop_role_model_limits(settings, role)
-            if role == "primary":
-                settings.pop("llm_api_key", None)
-                settings.pop("llm_base_url", None)
-            role_urls = dict(settings.get("llm_base_urls") or {})
-            role_urls.pop(role, None)
-            settings["llm_base_urls"] = role_urls
-        settings["llm_api_keys"] = role_keys
-    else:
-        if req.llm_api_key.strip():
-            model = await _resolve_role_model_for_user(db, user, "primary")
-            _validate_role_api_key_for_model("primary", req.llm_api_key, model)
-            role_key_models["primary"] = model
-            role_keys = dict(settings.get("llm_api_keys") or {})
-            role_keys["primary"] = req.llm_api_key
-            settings["llm_api_keys"] = role_keys
-            settings["llm_api_key"] = req.llm_api_key
-        else:
-            settings.pop("llm_api_key", None)
-            settings.pop("llm_base_url", None)
-            role_keys = dict(settings.get("llm_api_keys") or {})
-            role_keys.pop("primary", None)
-            role_key_models.pop("primary", None)
-            _drop_role_model_limits(settings, "primary")
-            settings["llm_api_keys"] = role_keys
-            role_urls = dict(settings.get("llm_base_urls") or {})
-            role_urls.pop("primary", None)
-            settings["llm_base_urls"] = role_urls
-    if role_key_models:
-        settings["llm_api_key_models"] = role_key_models
-    else:
-        settings.pop("llm_api_key_models", None)
-    entity.settings = settings
-    await db.flush()
-    raw = req.llm_api_key.strip()
-    masked = raw[:4] + "****" + raw[-4:] if len(raw) > 8 else ("****" if raw else "")
-    return {
-        "detail": (
-            "API key saved"
-            if raw
-            else (
-                "API key reset to Manor official routing"
-                if _CLOUD_FEATURES_ENABLED
-                else "API key cleared; self-hosted model calls require your own provider key"
-            )
-        ),
-        "masked": masked,
-    }
-
-
-@router.put("/me/llm-base-url")
-async def update_llm_base_url(
-    req: LlmBaseUrlRequest,
-    user: User = Depends(get_current_user),
-    db: AsyncSession = Depends(get_db),
-):
-    """Save the current entity's LLM base URL."""
-    entity = await _require_entity_byok_manager(db, user)
-    if req.llm_base_url.strip():
-        _require_entity_byok_plan(entity)
-    settings = dict(entity.settings or {})
-    role = _validate_model_role(req.role)
-    if role in _XAI_KEY_ROLES:
-        effective = await _effective_entity_settings(db, entity)
-        bound_model = str((effective.get("llm_api_key_models") or {}).get(role) or "")
-        if bound_model.startswith("xai/") and _stored_role_api_key(effective, role):
-            _validate_xai_saved_key_reuse(
-                CustomModelRequest(role=role, model=bound_model, base_url=req.llm_base_url), effective, role,
-            )
-    if role:
-        if req.llm_base_url.strip():
-            model = await _resolve_role_model_for_user(db, user, role)
-            _validate_role_base_url_for_model(role, req.llm_base_url, model)
-        role_urls = dict(settings.get("llm_base_urls") or {})
-        if req.llm_base_url.strip():
-            role_urls[role] = req.llm_base_url
-            if role == "primary":
-                settings["llm_base_url"] = req.llm_base_url
-        else:
-            role_urls.pop(role, None)
-            if role == "primary":
-                settings.pop("llm_base_url", None)
-        settings["llm_base_urls"] = role_urls
-    else:
-        if req.llm_base_url.strip():
-            model = await _resolve_role_model_for_user(db, user, "primary")
-            _validate_role_base_url_for_model("primary", req.llm_base_url, model)
-        role_urls = dict(settings.get("llm_base_urls") or {})
-        if req.llm_base_url.strip():
-            role_urls["primary"] = req.llm_base_url
-            settings["llm_base_url"] = req.llm_base_url
-        else:
-            role_urls.pop("primary", None)
-            settings.pop("llm_base_url", None)
-        settings["llm_base_urls"] = role_urls
-    entity.settings = settings
-    await db.flush()
-    return {"detail": "Base URL saved"}
+    return {"detail": "Model settings saved", "models": settings["models"], "model_limits": role_limits.get(role)}
 
 
 # -- 2FA Schemas --
@@ -2758,7 +3083,140 @@ class TwoFactorCodeRequest(BaseModel):
     code: str
 
 
+class TwoFactorLoginRequest(BaseModel):
+    """Completes a sign-in that answered ``requires_2fa`` with an ``mfa_token``."""
+
+    mfa_token: str = Field(min_length=1, max_length=256)
+    code: str = Field(min_length=1, max_length=64)
+
+
+# -- 2FA helpers --
+#
+# Password sign-in answers ``{"requires_2fa": true, "user_id"}`` and is
+# completed by resubmitting the password with ``totp_code``. Sign-in methods
+# whose first factor cannot be resubmitted (Google, Apple, SAML, email
+# verification) answer the same shape plus ``mfa_token`` and are completed by
+# ``POST /2fa/login``. Either way the token carries ``amr=["mfa"]`` only after
+# a valid second factor.
+
+_TWO_FACTOR_UNAVAILABLE = "Two-factor verification is temporarily unavailable. Please try again."
+_TWO_FACTOR_EXPIRED = "Two-factor sign-in expired. Please sign in again."
+
+
+def _two_factor_unavailable() -> HTTPException:
+    return HTTPException(503, _TWO_FACTOR_UNAVAILABLE, headers={"Retry-After": "5"})
+
+
+async def _second_factor_ok(db: AsyncSession, user: User, code: str) -> bool:
+    try:
+        return await verify_user_second_factor(db, user, code)
+    except TwoFactorUnavailableError:
+        raise _two_factor_unavailable() from None
+
+
+async def _require_second_factor_budget(user: User, resolved_client_ip: str | None) -> None:
+    """Second-factor guesses spend the account's sign-in failure budget."""
+    decision = await check_login_allowed(user.email, resolved_client_ip)
+    if not decision.allowed:
+        raise HTTPException(
+            429,
+            "Too many login attempts. Try again later.",
+            headers={"Retry-After": str(decision.retry_after)},
+        )
+
+
+async def _mfa_challenge_response(
+    user: User,
+    *,
+    remember: bool,
+    source: str,
+    entity_id: str | None = None,
+    role: str | None = None,
+    google_continuation: str | None = None,
+) -> dict:
+    """The ``requires_2fa`` answer for a sign-in whose first factor is spent."""
+    try:
+        token = await create_mfa_challenge(
+            user, remember=remember, source=source, entity_id=entity_id, role=role,
+            google_continuation=google_continuation,
+        )
+    except TwoFactorUnavailableError:
+        raise _two_factor_unavailable() from None
+    return {"requires_2fa": True, "user_id": user.id, "mfa_token": token}
+
+
 # -- 2FA Endpoints --
+
+@router.post("/2fa/login", response_model=TokenResponse)
+async def complete_two_factor_login(
+    req: TwoFactorLoginRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Exchange an ``mfa_token`` and a TOTP or backup code for a session."""
+    try:
+        challenge = await load_mfa_challenge(req.mfa_token)
+    except TwoFactorUnavailableError:
+        raise _two_factor_unavailable() from None
+    if challenge is None:
+        raise HTTPException(401, _TWO_FACTOR_EXPIRED)
+
+    user = await db.scalar(select(User).where(User.id == challenge.user_id).with_for_update())
+    if (
+        user is None
+        or user.deleted_at is not None
+        or user.status != "active"
+        or not user.totp_enabled
+        or int(user.token_version or 0) != challenge.token_version
+    ):
+        try:
+            await consume_mfa_challenge(challenge)
+        except TwoFactorUnavailableError:
+            pass
+        raise HTTPException(401, _TWO_FACTOR_EXPIRED)
+
+    resolved_client_ip = client_ip(request)
+    await _require_second_factor_budget(user, resolved_client_ip)
+    if not await _second_factor_ok(db, user, req.code):
+        await record_mfa_challenge_failure(challenge)
+        await record_login_failure(user.email, resolved_client_ip)
+        raise HTTPException(401, "Invalid 2FA code")
+    try:
+        consumed = await consume_mfa_challenge(challenge)
+    except TwoFactorUnavailableError:
+        raise _two_factor_unavailable() from None
+    if not consumed:
+        raise HTTPException(401, _TWO_FACTOR_EXPIRED)
+
+    if challenge.google_continuation:
+        await _complete_google_binding(db, user, challenge.google_continuation)
+
+    entity_id, role = user.entity_id, user.role
+    if challenge.entity_id != user.entity_id:
+        # SAML signs in to the company whose IdP asserted the identity.
+        membership = await get_user_membership(db, user=user, entity_id=challenge.entity_id)
+        if membership is None:
+            raise HTTPException(401, _TWO_FACTOR_EXPIRED)
+        entity_id, role = membership.entity_id, membership.role
+
+    await clear_login_failures(user.email)
+    mark_user_login(user, source=challenge.source)
+    if entity_id == user.entity_id:
+        await browser_session.issue_session(
+            db, request, response, user, remember=challenge.remember, mfa_authenticated=True,
+        )
+    await db.commit()
+    token = create_access_token(
+        user.id,
+        entity_id,
+        role,
+        remember=challenge.remember,
+        token_version=user.token_version,
+        mfa_authenticated=True,
+    )
+    return TokenResponse(access_token=token, user_id=user.id, entity_id=entity_id, role=role)
+
 
 @router.post("/2fa/setup")
 async def setup_2fa_endpoint(
@@ -2766,7 +3224,10 @@ async def setup_2fa_endpoint(
     db: AsyncSession = Depends(get_db),
 ):
     """Begin 2FA setup: generate secret and return QR URI."""
-    result = await setup_2fa(db, user.id)
+    try:
+        result = await setup_2fa(db, user.id)
+    except TwoFactorUnavailableError:
+        raise _two_factor_unavailable() from None
     if "error" in result:
         raise HTTPException(400, result["error"])
     return result
@@ -2779,7 +3240,10 @@ async def verify_2fa_endpoint(
     db: AsyncSession = Depends(get_db),
 ):
     """Verify TOTP, enable 2FA, and upgrade the current session to MFA."""
-    result = await verify_and_enable_2fa(db, user.id, req.code)
+    try:
+        result = await verify_and_enable_2fa(db, user.id, req.code)
+    except TwoFactorUnavailableError:
+        raise _two_factor_unavailable() from None
     if "error" in result:
         raise HTTPException(400, result["error"])
     token = create_access_token(
@@ -2802,12 +3266,21 @@ async def verify_2fa_endpoint(
 @router.post("/2fa/disable")
 async def disable_2fa_endpoint(
     req: TwoFactorCodeRequest,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     """Disable 2FA after verifying current code."""
-    ok = await disable_2fa(db, user.id, req.code)
+    resolved_client_ip = client_ip(request)
+    if user.totp_enabled:
+        await _require_second_factor_budget(user, resolved_client_ip)
+    try:
+        ok = await disable_2fa(db, user.id, req.code)
+    except TwoFactorUnavailableError:
+        raise _two_factor_unavailable() from None
     if not ok:
+        if user.totp_enabled:
+            await record_login_failure(user.email, resolved_client_ip)
         raise HTTPException(400, "Invalid code or 2FA not enabled")
     return {"disabled": True}
 
@@ -2856,7 +3329,10 @@ async def get_locales():
 
 class OAuthGoogleRequest(BaseModel):
     code: str | None = None        # Google auth code (first call)
-    redirect_uri: str
+    # Required with ``code``: an allowlisted redirect URI and the ``state``
+    # issued by /oauth/google/start to this browser.
+    redirect_uri: str | None = None
+    state: str | None = None
     invitation_code: str | None = None
     team_invite_token: str | None = None
     chat_invite_token: str | None = None
@@ -2883,6 +3359,194 @@ async def oauth_google_config(db: AsyncSession = Depends(get_db)):
     return OAuthGoogleConfigResponse(enabled=True, client_id=cfg.client_id)
 
 
+# Google sign-in CSRF and redirect protection.
+#
+# /oauth/google/start validates the redirect URI against the deployment's
+# allowlist and returns a random ``state``. The browser also receives an
+# HttpOnly cookie holding an HMAC over (issued-at, state, redirect URI), so the
+# code exchange accepts only the state issued to that browser, for that
+# redirect URI, within ten minutes. The web client additionally keeps the state
+# in sessionStorage and refuses a callback whose state is missing or different.
+
+GOOGLE_OAUTH_STATE_COOKIE = "manor_google_oauth_state"
+GOOGLE_OAUTH_STATE_COOKIE_PATH = "/api/v1/auth/oauth/google"
+GOOGLE_OAUTH_STATE_TTL_SECONDS = 600
+GOOGLE_SIGN_IN_SCOPES = "openid email profile"
+# The native app signs in with an id_token; this placeholder is never forwarded to Google.
+GOOGLE_NATIVE_REDIRECT_URIS = frozenset({"manor://oauth"})
+
+
+def google_web_redirect_uris() -> frozenset[str]:
+    """Redirect URIs this deployment forwards to Google: {APP_URL}/oauth/callback plus configured extras."""
+    settings = get_settings()
+    base = (settings.APP_URL or settings.PUBLIC_BASE_URL or "").strip().rstrip("/")
+    uris = {f"{base}/oauth/callback"} if base else set()
+    uris.update(
+        uri.strip() for uri in (settings.GOOGLE_OAUTH_REDIRECT_URIS or "").split(",") if uri.strip()
+    )
+    return frozenset(uris)
+
+
+def _require_google_redirect_uri(redirect_uri: str | None, *, native: bool = False) -> str:
+    allowed = google_web_redirect_uris() | (GOOGLE_NATIVE_REDIRECT_URIS if native else frozenset())
+    if not redirect_uri or redirect_uri not in allowed:
+        raise HTTPException(400, "Invalid redirect_uri")
+    return redirect_uri
+
+
+def _google_state_mac(issued_at: int, state: str, redirect_uri: str) -> str:
+    message = f"google-oauth-state:v1:{issued_at}:{state}:{redirect_uri}"
+    return hmac.new(
+        get_settings().JWT_SECRET_KEY.encode(), message.encode(), hashlib.sha256,
+    ).hexdigest()
+
+
+def _google_state_cookie_secure(request: Request) -> bool:
+    # Same transport rule as the persistent-login cookie.
+    from urllib.parse import urlsplit
+
+    origin = urlsplit(request.headers.get("origin") or str(request.base_url))
+    cloud_tls_required = (
+        get_settings().DEPLOYMENT_MODE.strip().lower() == "cloud"
+    )
+    return cloud_tls_required or origin.scheme == "https"
+
+
+def _clear_google_state_cookie(response: Response) -> None:
+    response.delete_cookie(
+        GOOGLE_OAUTH_STATE_COOKIE, path=GOOGLE_OAUTH_STATE_COOKIE_PATH, httponly=True, samesite="lax",
+    )
+
+
+def _google_state_rejection() -> HTTPException:
+    cleared = Response()
+    _clear_google_state_cookie(cleared)
+    return HTTPException(
+        400, "Invalid or expired OAuth state. Please sign in with Google again.",
+        headers={"set-cookie": cleared.headers["set-cookie"]},
+    )
+
+
+def _verify_google_state(request: Request, state: str | None, redirect_uri: str) -> None:
+    """Accept only the state this browser was issued for this redirect URI."""
+    cookie = request.cookies.get(GOOGLE_OAUTH_STATE_COOKIE, "")
+    issued_raw, separator, mac = cookie.partition(".")
+    if not state or not separator or not issued_raw.isdigit() or len(state) > 256:
+        raise _google_state_rejection()
+    issued_at = int(issued_raw)
+    age = time.time() - issued_at
+    if age < -60 or age > GOOGLE_OAUTH_STATE_TTL_SECONDS:
+        raise _google_state_rejection()
+    if not hmac.compare_digest(mac, _google_state_mac(issued_at, state, redirect_uri)):
+        raise _google_state_rejection()
+
+
+class OAuthGoogleStartRequest(BaseModel):
+    redirect_uri: str = Field(min_length=1, max_length=2048)
+
+
+class OAuthGoogleStartResponse(BaseModel):
+    state: str
+    client_id: str
+    redirect_uri: str
+    authorization_url: str
+
+
+@router.post("/oauth/google/start", response_model=OAuthGoogleStartResponse)
+async def oauth_google_start(
+    req: OAuthGoogleStartRequest,
+    request: Request,
+    response: Response,
+    db: AsyncSession = Depends(get_db),
+):
+    """Begin Google sign-in: validate the redirect URI and bind a fresh state to this browser."""
+    import secrets
+    from urllib.parse import urlencode
+
+    from packages.core.services.oauth_provider_config import resolve_oauth_config
+
+    redirect_uri = _require_google_redirect_uri(req.redirect_uri)
+    cfg = await resolve_oauth_config(db, "gmail")
+    if not cfg or not (cfg.client_id or "").strip():
+        raise HTTPException(503, "Google sign-in is not configured")
+
+    state = secrets.token_urlsafe(32)
+    issued_at = int(time.time())
+    response.set_cookie(
+        GOOGLE_OAUTH_STATE_COOKIE,
+        f"{issued_at}.{_google_state_mac(issued_at, state, redirect_uri)}",
+        max_age=GOOGLE_OAUTH_STATE_TTL_SECONDS,
+        path=GOOGLE_OAUTH_STATE_COOKIE_PATH,
+        httponly=True,
+        secure=_google_state_cookie_secure(request),
+        # The exchange is a same-origin POST from the callback page; Lax never
+        # sends this cookie on a cross-site POST.
+        samesite="lax",
+    )
+    response.headers["Cache-Control"] = "no-store"
+    authorize_url = (cfg.authorize_url or "https://accounts.google.com/o/oauth2/v2/auth").strip()
+    query = urlencode({
+        "client_id": cfg.client_id.strip(),
+        "redirect_uri": redirect_uri,
+        "response_type": "code",
+        "scope": GOOGLE_SIGN_IN_SCOPES,
+        "claims": '{"id_token":{"amr":{"essential":true}}}',
+        "access_type": "offline",
+        "prompt": "consent",
+        "state": state,
+    })
+    return OAuthGoogleStartResponse(
+        state=state,
+        client_id=cfg.client_id.strip(),
+        redirect_uri=redirect_uri,
+        authorization_url=f"{authorize_url}?{query}",
+    )
+
+
+def _google_link(subject: str):
+    return select(OAuthAccount).where(
+        OAuthAccount.provider == "google", OAuthAccount.provider_user_id == subject,
+    )
+
+
+async def _google_binding_candidate(db: AsyncSession, email: str) -> User | None:
+    matches = await db.execute(
+        select(User).where(func.lower(User.email) == email.lower()).limit(2).with_for_update()
+    )
+    try:
+        return matches.scalar_one_or_none()
+    except MultipleResultsFound:
+        raise HTTPException(409, "Cannot link this Google account automatically. Contact support.") from None
+
+
+async def _complete_google_binding(db: AsyncSession, user: User, sealed: str) -> None:
+    from packages.core.credentials import get_credential_service
+    from packages.core.services.team_invite_service import accept_team_invite_with_oauth
+
+    data = get_credential_service().open_google_continuation(user.id, sealed)
+    args = data["account"]
+    link = await db.scalar(_google_link(args["provider_user_id"]).with_for_update())
+    if (
+        (link.id if link else None) != data["link_id"]
+        or (link is not None and link.user_id != user.id)
+        or (link is None and await _google_binding_candidate(db, args["email"]) is not user)
+    ):
+        raise HTTPException(401, _TWO_FACTOR_EXPIRED)
+    if data["team_invite"]:
+        result = await accept_team_invite_with_oauth(db, token=data["team_invite"], **args)
+        resolved = result.user
+        mark_email_verified(resolved, args["email"])
+    else:
+        if link is None:
+            # Provisioning matches the stored email spelling exactly.
+            args["email"] = user.email
+        resolved, _ = await get_or_create_oauth_user(db, email_verified=data["email_verified"], **args)
+    if resolved.id != user.id:
+        raise HTTPException(401, _TWO_FACTOR_EXPIRED)
+    link = await db.scalar(_google_link(args["provider_user_id"]))
+    link.mfa_confirmed_subject = args["provider_user_id"]
+
+
 @router.post("/oauth/google")
 async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Response, db: AsyncSession = Depends(get_db)):
     """Exchange Google auth code for JWT. Creates or links user account.
@@ -2893,6 +3557,11 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
       2. Retry with `oauth_session` + `invitation_code` → creates user.
 
     Google already verifies the email, so OAuth users skip email verification.
+
+    The `code` step requires an allowlisted `redirect_uri` and the `state`
+    /oauth/google/start bound to this browser (400 otherwise). An account
+    with 2FA requires a Manor challenge on first binding and whenever Google
+    does not attest MFA for a previously confirmed subject.
     """
     import json
     import hashlib
@@ -2904,6 +3573,17 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
     cfg = await resolve_oauth_config(db, "gmail")
     if not cfg:
         raise HTTPException(500, "Google OAuth not configured")
+
+    native_id_token = getattr(req, "id_token", None)  # Cloud-only field
+    if req.oauth_session or native_id_token:
+        # Nothing is forwarded to Google on these paths; still refuse a foreign URI.
+        if req.redirect_uri is not None:
+            _require_google_redirect_uri(req.redirect_uri, native=bool(native_id_token))
+    else:
+        redirect_uri = _require_google_redirect_uri(req.redirect_uri)
+        _verify_google_state(request, req.state, redirect_uri)
+        # The state is spent with this exchange.
+        _clear_google_state_cookie(response)
 
     jwt_secret = get_settings().JWT_SECRET_KEY
 
@@ -2947,7 +3627,7 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
                     "code": req.code,
                     "client_id": cfg.client_id,
                     "client_secret": cfg.client_secret,
-                    "redirect_uri": req.redirect_uri,
+                    "redirect_uri": redirect_uri,
                     "grant_type": "authorization_code",
                 },
             )
@@ -2969,6 +3649,50 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
         raise HTTPException(400, "Google email is not verified")
 
     team_invite_token = (req.team_invite_token or "").strip()
+    from packages.core.credentials import get_credential_service
+    from packages.core.services.google_signin_mfa import has_google_mfa
+
+    # Lock user before link, like the challenge completion path.
+    owner_id = await db.scalar(_google_link(info["sub"]).with_only_columns(OAuthAccount.user_id))
+    if owner_id:
+        target = await db.scalar(select(User).where(User.id == owner_id).with_for_update())
+    else:
+        target = await _google_binding_candidate(db, info["email"])
+    link = await db.scalar(_google_link(info["sub"]).with_for_update())
+    if (link.user_id if link else None) != owner_id:
+        raise HTTPException(409, "Account changed. Please sign in again.")
+    verified_mfa = False
+    if target is not None and target.totp_enabled:
+        verified_email = provider_verified_claim(info.get("email_verified"))
+        if (not link or team_invite_token) and not verified_email:
+            raise HTTPException(400, "provider_email_verification_required")
+        if target.deleted_at is not None or target.status != "active":
+            raise HTTPException(401, "Account unavailable")
+        if team_invite_token and target.email.lower() != info["email"].lower():
+            raise HTTPException(403, "Invite email does not match account")
+        if link and link.mfa_confirmed_subject == info["sub"] and not req.oauth_session:
+            audiences = [cfg.client_id]
+            verified_mfa = await has_google_mfa(native_id_token or tokens.get("id_token"), audiences, info["sub"])
+        if not verified_mfa:
+            sealed = get_credential_service().seal_google_continuation(target.id, {
+                "link_id": link.id if link else None, "team_invite": team_invite_token,
+                "email_verified": verified_email,
+                "account": {
+                    "provider": "google", "provider_user_id": info["sub"], "email": info["email"],
+                    "display_name": info.get("name"), "first_name": info.get("given_name"),
+                    "last_name": info.get("family_name"), "avatar_url": info.get("picture"),
+                    "access_token": tokens.get("access_token"), "refresh_token": tokens.get("refresh_token"),
+                    "locale": get_locale(),
+                },
+            })
+            challenge = await _mfa_challenge_response(
+                target, remember=req.remember_me,
+                source="auth.oauth.google.team_invite" if team_invite_token else "auth.oauth.google",
+                google_continuation=sealed,
+            )
+            if not link or link.mfa_confirmed_subject != info["sub"]:
+                challenge["purpose"] = "confirm_google_link"
+            return challenge
     if team_invite_token:
         if not provider_verified_claim(info.get("email_verified")):
             raise HTTPException(400, "provider_email_verification_required")
@@ -2994,14 +3718,17 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
         )
         if provider_verified_claim(info.get("email_verified")):
             mark_email_verified(accepted.user, info["email"])
+        if accepted.user.totp_enabled and not (verified_mfa and accepted.user.id == target.id):
+            raise HTTPException(409, "Account changed. Please sign in again.")
         mark_user_login(accepted.user, source="auth.oauth.google.team_invite")
-        await browser_session.issue_session(db, request, response, accepted.user, remember=req.remember_me)
+        await browser_session.issue_session(db, request, response, accepted.user, remember=req.remember_me, mfa_authenticated=verified_mfa)
         token = create_access_token(
             accepted.user.id,
             accepted.user.entity_id,
             accepted.user.role,
             remember=req.remember_me,
             token_version=accepted.user.token_version,
+            mfa_authenticated=verified_mfa,
         )
         return TokenResponse(
             access_token=token,
@@ -3012,27 +3739,13 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
         )
 
     # ── Invitation code gate (only for NEW users) ──────────────────
-    from packages.core.models.user import OAuthAccount
-    existing = (await db.execute(
-        select(OAuthAccount).where(
-            OAuthAccount.provider == "google",
-            OAuthAccount.provider_user_id == info["sub"],
-        )
-    )).scalar_one_or_none()
-    if not existing:
-        existing_user = (await db.execute(
-            select(User).where(User.email == info.get("email", ""))
-        )).scalar_one_or_none()
-    else:
-        existing_user = True
-
-    if not existing and not provider_verified_claim(info.get("email_verified")):
+    if not link and not provider_verified_claim(info.get("email_verified")):
         raise HTTPException(400, "provider_email_verification_required")
 
     invite_row = None
     allow_public_customer_signup = False
     allow_chat_signup = False
-    if not existing and not existing_user:
+    if not link and target is None:
         from packages.core.services.invitation_codes import (
             InvitationCodeError,
             is_required as invite_required,
@@ -3079,7 +3792,7 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
         db,
         provider="google",
         provider_user_id=info["sub"],
-        email=info.get("email", ""),
+        email=target.email if target and not link else info["email"],
         email_verified=provider_verified_claim(info.get("email_verified")),
         display_name=info.get("name"),
         first_name=info.get("given_name"),
@@ -3103,8 +3816,11 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
         # so the user sees it and can retry. Silent failures = lost credits.
 
 
+    if user.totp_enabled and not (verified_mfa and target.id == user.id):
+        raise HTTPException(409, "Account changed. Please sign in again.")
+
     mark_user_login(user, source="auth.oauth.google")
-    await browser_session.issue_session(db, request, response, user, remember=req.remember_me)
+    await browser_session.issue_session(db, request, response, user, remember=req.remember_me, mfa_authenticated=verified_mfa)
     # Persist signup/login before waiting on the external welcome email.
     await db.commit()
 
@@ -3122,6 +3838,7 @@ async def oauth_google(req: OAuthGoogleRequest, request: Request, response: Resp
         user.role,
         remember=req.remember_me,
         token_version=user.token_version,
+        mfa_authenticated=verified_mfa,
     )
     return TokenResponse(
         access_token=token,
@@ -3379,11 +4096,57 @@ class DeleteAccountResponse(BaseModel):
     grace_days: int
 
 
-@router.delete("/me", response_model=DeleteAccountResponse)
-async def delete_my_account(
-    user: User = Depends(get_current_user),
+async def _account_holder(request: Request, user: User = Depends(get_current_user)) -> User:
+    if request.state.auth_client or request.state.impersonation or request_from_mcp_client(request):
+        raise HTTPException(403, "Sign in directly to manage your account")
+    return user
+
+
+class TransferMyKnowledgeRequest(BaseModel):
+    entity_id: str
+
+
+@router.post("/me/transfer-knowledge")
+async def transfer_my_knowledge(
+    req: TransferMyKnowledgeRequest,
+    user: User = Depends(_account_holder),
     db: AsyncSession = Depends(get_db),
 ):
+    """Account-holder action, not an agent or staff offboarding tool."""
+    if req.entity_id != user.entity_id:
+        raise HTTPException(403, "Switch to the intended company before transferring Knowledge")
+    active_id = await db.scalar(select(User.id).where(
+        User.id == user.id, User.deleted_at.is_(None), User.status == "active",
+    ).with_for_update())
+    membership = await db.scalar(select(UserMembership).where(
+        UserMembership.user_id == user.id, UserMembership.entity_id == req.entity_id,
+        UserMembership.deleted_at.is_(None), UserMembership.status == "active",
+    ).with_for_update())
+    if not active_id or not membership or membership.role not in {"owner", "admin", "member"}:
+        raise HTTPException(403, "Active company membership required")
+    from packages.core.services.knowledge_ownership import transfer_user_knowledge_to_entity
+    result = await transfer_user_knowledge_to_entity(
+        db, entity_id=req.entity_id, departing_user_id=user.id, actor_user_id=user.id,
+    )
+    return {"documents_transferred": result.document_count, "folders_transferred": result.folder_count}
+
+
+@router.delete("/me", response_model=DeleteAccountResponse)
+async def delete_my_account(
+    user: User = Depends(_account_holder),
+    db: AsyncSession = Depends(get_db),
+):
+    return await _delete_account(db, user, delete_owned_knowledge=False)
+
+
+@router.delete("/me/including-owned-knowledge", response_model=DeleteAccountResponse)
+async def delete_my_account_and_knowledge(
+    user: User = Depends(_account_holder), db: AsyncSession = Depends(get_db),
+):
+    return await _delete_account(db, user, delete_owned_knowledge=True)
+
+
+async def _delete_account(db: AsyncSession, user: User, *, delete_owned_knowledge: bool):
     """Soft-delete the authenticated user's account. Restorable for
     ``USER_PURGE_GRACE_DAYS`` days via the login flow.
 
@@ -3396,7 +4159,7 @@ async def delete_my_account(
     from packages.core.services.user_lifecycle import (
         USER_PURGE_GRACE_DAYS, soft_delete_user,
     )
-    summary = await soft_delete_user(db, user.id)
+    summary = await soft_delete_user(db, user.id, delete_owned_knowledge=delete_owned_knowledge)
     return DeleteAccountResponse(
         user_id=summary["user_id"],
         entity_cascaded=summary["entity_cascaded"],
@@ -3408,16 +4171,22 @@ async def delete_my_account(
 class RestoreAccountRequest(BaseModel):
     email: str
     password: str
+    totp_code: str | None = None
 
 
 @router.post("/me/restore")
 async def restore_my_account(
     req: RestoreAccountRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """Restore a soft-deleted account via email + password (no JWT —
     the user has logged out by this point). Behaves like a login: on
     success, the account is un-deleted and a new JWT is returned.
+
+    With 2FA enabled it answers ``{"requires_2fa": true, "user_id"}`` until
+    the request also carries a valid ``totp_code`` (the password-login
+    contract); nothing is restored before that.
 
     Returns 404 if the email isn't soft-deleted (or never existed).
     Password mismatch returns 401 to avoid leaking which emails are
@@ -3427,20 +4196,39 @@ async def restore_my_account(
         mark_user_login,
     )
     from packages.core.services.user_lifecycle import restore_user
+
+    login_id = (req.email or "").strip()
+    resolved_client_ip = client_ip(request)
+    rate_decision = await check_login_allowed(login_id, resolved_client_ip)
+    if not rate_decision.allowed:
+        raise HTTPException(
+            429,
+            "Too many login attempts. Try again later.",
+            headers={"Retry-After": str(rate_decision.retry_after)},
+        )
     user = await get_user_by_email_including_deleted(db, req.email)
     if not user or user.deleted_at is None:
         raise HTTPException(404, "No deleted account matches that email")
     if not verify_password(req.password, user.password_hash):
+        await record_login_failure(login_id, resolved_client_ip)
         raise HTTPException(401, "Invalid credentials")
+    if user.totp_enabled:
+        if not req.totp_code:
+            return {"requires_2fa": True, "user_id": user.id}
+        if not await _second_factor_ok(db, user, req.totp_code):
+            await record_login_failure(login_id, resolved_client_ip)
+            raise HTTPException(401, "Invalid 2FA code")
     restored = await restore_user(db, user.id)
     if not restored:
         raise HTTPException(410, "Account already purged — no longer recoverable")
+    await clear_login_failures(login_id)
     mark_user_login(restored, source="auth.restore")
     token = create_access_token(
         restored.id,
         restored.entity_id,
         restored.role,
         token_version=restored.token_version,
+        mfa_authenticated=bool(restored.totp_enabled),
     )
     return {"access_token": token, "user_id": restored.id}
 

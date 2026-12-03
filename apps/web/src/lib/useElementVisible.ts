@@ -12,3 +12,24 @@ export function useElementVisible<T extends Element>() {
   }, [element]);
   return { ref, visible };
 }
+
+/**
+ * True once the element has come near the screen, and from then on: a picture
+ * in a long history is fetched only when someone may look at it, and is kept
+ * after it scrolls away.
+ */
+export function useSeenNearViewport<T extends Element>(rootMargin = "160px") {
+  const [element, ref] = useState<T | null>(null);
+  const [seen, setSeen] = useState(typeof IntersectionObserver === "undefined");
+  useEffect(() => {
+    if (seen || !element || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver((entries) => {
+      if (!entries.some((entry) => entry.isIntersecting)) return;
+      observer.disconnect();
+      setSeen(true);
+    }, { rootMargin });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [element, seen, rootMargin]);
+  return { ref, seen };
+}

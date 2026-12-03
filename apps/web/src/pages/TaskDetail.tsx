@@ -46,6 +46,7 @@ import ChatInputFooter, { type AttachedItem, type MentionOption } from "../compo
 import { t } from "../lib/i18n";
 import { inferRuntimeRuleFromText, runtimeRuleSelectorLabels } from "../lib/runtimeRules";
 import { formatTaskDescriptionForDisplay, formatTaskOutputSummary, formatUserFacingLabel, formatUserFacingStructuredText, formatUserFacingText, friendlyPersonName } from "../lib/taskDisplay";
+import { parseMcpToolName } from "../lib/agentDisplay";
 import {
   dedupeGeneratedFileRecords,
   generatedFileDocumentId as canonicalOutputFileDocumentId,
@@ -107,6 +108,26 @@ type TaskCommentPayload = {
   text?: string;
   attachments?: AttachedItem[];
 };
+
+// A step whose result never came back, named the way a person reads it
+// ("Chrome: Click Element"), never by its internal tool id.
+function unconfirmedStepLabel(
+  item: { tool: string; operation?: string },
+  translate: (key: string) => string,
+): string {
+  if (item.tool === "earlier tool call" || item.tool === "unknown") {
+    return translate("page.task_detail.unconfirmed_effect_earlier_step");
+  }
+  const readable = (name: string) => {
+    const parsed = parseMcpToolName(name);
+    return parsed
+      ? `${formatUserFacingLabel(parsed.serverKey)}: ${formatUserFacingLabel(parsed.actionKey)}`
+      : formatUserFacingLabel(name.replace(/\./g, " "));
+  };
+  const tool = readable(item.tool);
+  const operation = item.operation ? readable(item.operation) : "";
+  return operation && operation !== tool ? `${tool} · ${operation}` : tool;
+}
 
 function hasLiveTaskStatus(task: unknown): boolean {
   return LIVE_TASK_STATUSES.has(String((task as any)?.status || ""));
@@ -2086,12 +2107,15 @@ export default function TaskDetail() {
                 {taskOutputUnconfirmedEffects.length > 0 && (
                   <div role="note" style={{ border: "1px solid rgba(180,83,9,0.28)", background: "rgba(254,243,199,0.5)", borderRadius: 12, padding: "10px 14px" }}>
                     <div style={{ fontSize: 12, fontWeight: 800, color: "#92400e", marginBottom: 6 }}>
-                      {t("page.task_detail.unconfirmed_effects_title", { count: taskOutputUnconfirmedEffects.length })}
+                      {t("page.task_detail.unconfirmed_effects_title")}
+                    </div>
+                    <div style={{ fontSize: 13, color: "var(--text-muted)", lineHeight: 1.6, marginBottom: 6 }}>
+                      {t("page.task_detail.unconfirmed_effects_hint")}
                     </div>
                     <ul style={{ margin: 0, paddingLeft: 18, fontSize: 13, color: "var(--text-default)", lineHeight: 1.6 }}>
                       {taskOutputUnconfirmedEffects.map((item, index) => (
                         <li key={index}>
-                          <span style={{ fontWeight: 650 }}>{item.operation ? `${item.tool}/${item.operation}` : item.tool}</span>
+                          <span style={{ fontWeight: 650 }}>{unconfirmedStepLabel(item, t)}</span>
                           <span style={{ color: "var(--text-muted)" }}>
                             {" — "}
                             {Array.isArray(item.targets) && item.targets.length > 0

@@ -84,6 +84,17 @@ export function codeProjectDirectory(path: string | null | undefined): string | 
   return separator >= 0 ? normalized.slice(0, separator) || "." : ".";
 }
 
+/**
+ * The folder whose files are listed beside a code file: the project the file
+ * was opened from when it is inside that project, else the file's own folder.
+ */
+export function codeProjectRoot(path: string | null | undefined, openedFrom: unknown): string | null {
+  const directory = codeProjectDirectory(path);
+  const root = typeof openedFrom === "string" ? openedFrom.replace(/^\/+|\/+$/g, "") : "";
+  const file = (path || "").replace(/^\/+/, "");
+  return directory && root && file.startsWith(`${root}/`) ? root : directory;
+}
+
 export function codeProjectName(path: string | null | undefined): string {
   if (!path || path === ".") return "Project";
   const normalized = path.replace(/\/+$/g, "");

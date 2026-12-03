@@ -66,10 +66,26 @@ def hash_password(password: str) -> str:
     return bcrypt.hashpw(password.encode(), bcrypt.gensalt()).decode()
 
 
+UNSET_PASSWORD_PREFIX = "!unset:"
+
+
+def unusable_password_hash() -> str:
+    """A password hash that no password matches.
+
+    Accounts created or reset by someone else get this instead of a generated
+    password: the owner sets their own through a one-time link. The random
+    suffix changes on every call, so issuing a new link invalidates older ones
+    (they are bound to the previous hash).
+    """
+    return UNSET_PASSWORD_PREFIX + secrets.token_urlsafe(24)
+
+
 def verify_password(plain: str, hashed: str) -> bool:
     # Some accounts (e.g. OAuth-only) may have non-bcrypt placeholders.
     # Treat malformed hashes as auth failure instead of raising 500s.
     if not hashed or not isinstance(hashed, str):
+        return False
+    if hashed.startswith(UNSET_PASSWORD_PREFIX):
         return False
     try:
         return bcrypt.checkpw(plain.encode(), hashed.encode())
@@ -99,6 +115,7 @@ def create_access_token(
     actor: str | None = None,
     authorized_party: str | None = None,
     scope: str | None = None,
+    workspace_id: str | None = None,
 ) -> str:
     """Create a server-revocable API access token, valid for at most 24 hours.
 
@@ -111,7 +128,8 @@ def create_access_token(
     token fails ``decode_token`` and therefore every REST route. ``scope`` (space
     separated) is what that resource may let the token do. ``authorized_party``
     (the ``azp`` claim) names the OAuth client or access token acting for the
-    user; first-party web tokens carry none.
+    user; first-party web tokens carry none. ``workspace_id`` (``ws``) limits
+    the token to that one Workspace's routes (an access token made for one Workspace).
 
     ``remember`` is retained for client compatibility, but no longer creates a
     seven-day bearer token. Persistent browser login uses a separate rotating refresh
@@ -141,6 +159,8 @@ def create_access_token(
         payload["azp"] = str(authorized_party)
     if scope is not None:
         payload["scope"] = scope
+    if workspace_id:
+        payload["ws"] = str(workspace_id)
     return jwt.encode(payload, settings.JWT_SECRET_KEY, algorithm=settings.JWT_ALGORITHM)
 
 
@@ -680,10 +700,12 @@ async def change_password(db: AsyncSession, user_id: str, old_password: str, new
 async def invite_user(
     db: AsyncSession, entity_id: str, email: str, role: str = "member",
 ) -> User:
-    """Invite a new user to an existing entity."""
-    import secrets
+    """Invite a new user to an existing entity.
+
+    The account has no usable password: the invitee sets one when accepting
+    a team invite (or through a password-reset link).
+    """
     require_assignable_role(role)
-    temp_password = secrets.token_urlsafe(16)
 
     # Check if email already exists
     existing = await db.execute(select(User).where(User.email == email))
@@ -695,7 +717,7 @@ async def invite_user(
         entity_id=entity_id,
         email=email,
         display_name=email.split("@")[0],
-        password_hash=hash_password(temp_password),
+        password_hash=unusable_password_hash(),
         role=role,
         status="invited",
     )

@@ -36,6 +36,8 @@ class RuntimeResponseLanguage:
     locale: str | None = None
     external_audience: bool = False
     reply_in_message_language: bool = False
+    #: The language its owner chose for the Workspace this run works in, if any.
+    workspace_language: str | None = None
 
 
 _response_language: ContextVar[RuntimeResponseLanguage | None] = ContextVar(
@@ -52,8 +54,20 @@ async def resolve_runtime_response_language(
     source: str | None = None,
     db: Any = None,
     user: Any = None,
+    workspace_id: str | None = None,
+    conversation_turn: bool = False,
+    request_locale: str | None = None,
 ) -> RuntimeResponseLanguage:
-    """Freeze the actor's current preference for a turn and its nested calls."""
+    """Freeze the actor's current preference for a turn and its nested calls.
+
+    ``request_locale``: the language the person wrote the request in, for a Task
+    started from what they said; it stands in for their saved setting.
+
+    A run inside a Workspace whose owner chose a language for it also carries
+    that language, for the work it produces there. ``conversation_turn``: an
+    agent turn answering a person, whose replies follow the language they
+    write in on the surfaces where a person speaks.
+    """
     parent = _response_language.get()
     same_scope = bool(
         parent is not None
@@ -65,7 +79,9 @@ async def resolve_runtime_response_language(
     # surface still wins for verified staff talking through a channel.
     if profile is None and surface is None and source in {"channel", "channel_hold"}:
         external = True
-    message_language = not external and replies_in_message_language(surface=surface)
+    message_language = not external and replies_in_message_language(
+        surface=surface, conversation_turn=conversation_turn,
+    )
     if same_scope and parent is not None:
         if external and not parent.external_audience:
             return RuntimeResponseLanguage(entity_id, user_id or parent.user_id, external_audience=True)
@@ -74,19 +90,25 @@ async def resolve_runtime_response_language(
         return parent
     if external:
         return RuntimeResponseLanguage(entity_id, user_id, external_audience=True)
-    if not user_id and entity_id:
-        from packages.core.ai.runtime.billing import runtime_current_billing_context
+    from packages.core.ai.runtime.billing import runtime_current_billing_context
 
-        billing = runtime_current_billing_context()
-        if billing is not None and billing.entity_id == entity_id:
-            user_id = billing.user_id
+    billing = runtime_current_billing_context()
+    if billing is not None and billing.entity_id != entity_id:
+        billing = None
+    if not user_id and entity_id and billing is not None:
+        user_id = billing.user_id
+    workspace_id = workspace_id or getattr(billing, "workspace_id", None)
     # A loaded actor snapshot is fresher than the optional cross-request cache.
     # Read __dict__ to avoid lazy SQL on expired ORM attributes. Never use a
     # different actor's preference or put an AsyncSession into a ContextVar.
     loaded = getattr(user, "__dict__", {})
-    if user_id and loaded.get("id") == user_id and "locale" in loaded:
-        from packages.core.ai.response_language import normalize_response_locale
+    from packages.core.ai.response_language import normalize_response_locale
 
+    if normalize_response_locale(request_locale):
+        # Staging 2026-11-28: a Task started from a Chinese chat message on an
+        # English account told the owner in English that it was done.
+        locale = normalize_response_locale(request_locale)
+    elif user_id and loaded.get("id") == user_id and "locale" in loaded:
         locale = normalize_response_locale(loaded["locale"])
     else:
         locale = (
@@ -95,7 +117,22 @@ async def resolve_runtime_response_language(
         )
     return RuntimeResponseLanguage(
         entity_id, user_id, locale=locale, reply_in_message_language=message_language,
+        workspace_language=await _workspace_language(workspace_id, db=db),
     )
+
+
+async def _workspace_language(workspace_id: str | None, *, db: Any) -> str | None:
+    if not workspace_id:
+        return None
+    try:
+        from packages.core.services.workspace_language import workspace_language
+
+        return await workspace_language(workspace_id, db=db)
+    except Exception:  # noqa: BLE001 - a run never fails over which language it writes in
+        import logging
+
+        logging.getLogger(__name__).warning("Could not resolve the Workspace's language", exc_info=True)
+        return None
 
 
 def current_response_locale() -> str | None:
@@ -128,6 +165,7 @@ def _without_response_language_guidance(prompt: str) -> str:
 def response_language_prompt(prompt: str, language: RuntimeResponseLanguage) -> str:
     guidance = None if language.external_audience else response_language_guidance(
         language.locale, reply_in_message_language=language.reply_in_message_language,
+        workspace_language=language.workspace_language,
     )
     if not guidance and not language.external_audience:
         return prompt

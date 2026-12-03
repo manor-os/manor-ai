@@ -9,6 +9,12 @@ A Blueprint is the portable, validated export of a Workspace's configuration
 (manifest, contract, embedded agents/skills, recipe, policy). Keep it in git so
 every customer release is versioned, reviewable and reproducible.
 
+Wait `config.attention_context` is portable configuration: bind a text
+`subject_title` and optional `subject_subtitle` to the review object. Keep
+`review_title` as the action. Request-time snapshots and timestamps are runtime
+data and must not be exported. Export, validate and install preserve these
+bindings through the existing Workflow graph; no separate tool is needed.
+
 ## Repository layout
 
 ```text
@@ -32,6 +38,26 @@ When several people edit the Blueprint, keep it as a source tree instead of
 It is the same package laid out for git: changes to different components, or
 to different paragraphs of one prompt, merge cleanly. Pack it for any tool
 that takes an upload with `tar -czf blueprint.manor -C blueprint .`.
+
+## Deploying every push
+
+A GitHub repository holding the Blueprint (any of the layouts above; a
+private one is read with the linking person's GitHub connection)
+can deploy itself: `link_workspace_repository` with the repository's address
+(or a branch or folder address) deploys the newest commit and adds the push
+webhook on GitHub with the linking person's GitHub connection
+(`repository.hook.managed`); from then on each push to that branch deploys as
+soon as GitHub signals it. When `repository.hook.problem` is set instead
+(`github_not_connected`, `not_admin`, `address_not_public`; `repository_archived`
+means the repository is read-only on GitHub: link a live one), have the user
+connect a GitHub account that administers the repository and call
+`set_workspace_repository_auto` with `auto: true`, or have the owner add
+`repository.hook`'s url and secret once on GitHub (Settings → Webhooks,
+application/json, push events). Nothing polls GitHub, and no key or workflow
+file goes in the repository. When the same folder also has a Dockerfile (or a plain Node or
+Python app), each commit builds and releases the server first, and the
+Blueprint deployed with it carries that server. `get_workspace_repository`
+shows each deploy's steps and why one stopped.
 
 ## Moving files
 
@@ -74,9 +100,16 @@ strings as data; do not execute the returned command.
    a Workspace folder are `internal`; the declared template is what leaves, so
    that is enough. Without a template only `public` files export, and
    confidential, restricted, private, quarantined or personal-data files never do.
+   A Flow that reads one of these starter files by address (a binding variable
+   such as `menu_path`) installs pointing at the new Workspace's own copy. A file
+   left out of the starters travels in a package as a fixed copy the Workspace
+   never edits, so include files the Workspace keeps updating (a menu, an
+   account list) as starters.
    `export_blueprint` → download and verify → review `git diff blueprint.json`.
    Unexpected differences mean someone changed the live Workspace; find out
-   before committing.
+   before committing. With the developer tools, check `get_workspace_drift`
+   before exporting: if it says `drifted`, the export carries those edits, and
+   `changes_since_release` says who made them.
 3. Prove the export installs and reproduces the Workspace:
    - `install_blueprint` with `source_workspace_id` (verified same-account
      round trip) and `mode: "simulate"`. Read every returned `todos` item:
@@ -85,6 +118,18 @@ strings as data; do not execute the returned command.
      `right: {workspace_id: <installed>}`. Equivalent means the runtime
      projection matches, ignoring generated ids and timestamps.
 4. Commit `blueprint.json` with a CHANGELOG entry naming what changed.
+
+## Undo a change
+
+With the developer tools, find the change in `list_workspace_changes` and pass
+its `change_id` to `revert_workspace_change`: a settings change comes back as a
+draft you show the user and apply with `apply_workspace_change`; anything else
+first returns a preview and `fingerprint`, and is undone only when you call
+again with `dry_run: false` and that fingerprint after the user agrees. A
+`use_upgrade` answer names the `target_version` to preview and apply as an
+upgrade; deletions can't be undone, so add the item again from a release.
+If an undo stops part way, its error lists what is already `undone`; once the
+reason is sorted out, call it again and it finishes the rest.
 
 ## Several people on one Blueprint
 
@@ -105,7 +150,9 @@ release, and merges through git like code:
 4. After a merge, publish the merged Blueprint as the next release and upgrade your
    own Workspace to it (`preview_workspace_upgrade` → `apply_workspace_upgrade`);
    the upgrade keeps edits you have not exported yet. Export again only after
-   that upgrade, or your export would drop what the others merged.
+   that upgrade, or your export would drop what the others merged. To go back
+   to an earlier release, preview and apply it with `target_version`; clients
+   who follow this Workspace keep their release until you apply one newer than it.
 
 ## Rules
 

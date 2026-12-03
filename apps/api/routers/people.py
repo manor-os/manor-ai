@@ -1,9 +1,9 @@
 """People endpoints — clients and staff members CRUD."""
 from __future__ import annotations
 
-import secrets
+from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import exists, func, select
 from sqlalchemy.exc import IntegrityError
@@ -31,13 +31,17 @@ from packages.core.services.auth_service import (
     create_access_token,
     ensure_user_membership,
     get_user_membership,
-    hash_password,
     list_user_memberships,
     require_assignable_role,
+    unusable_password_hash,
 )
 from packages.core.services.team_invite_service import (
-    accept_team_invite_for_user,
-    decline_team_invite_for_user,
+    accept_staff_invite_for_user,
+    clear_invite_token,
+    decline_staff_invite_for_user,
+    invite_expires_at,
+    invite_is_live,
+    issue_invite_token,
 )
 from packages.core.services.team_authority import (
     require_can_grant_role,
@@ -49,9 +53,9 @@ from packages.core.services.people_service import (
     list_staff, get_staff_member, create_staff_member, update_staff_member, delete_staff_member,
 )
 from packages.core.services.knowledge_ownership import (
-    transfer_departed_user_knowledge_to_entity,
+    transfer_user_knowledge_to_entity,
 )
-from apps.api.deps import get_current_user
+from apps.api.deps import get_current_user, request_mfa_authenticated
 
 router = APIRouter(prefix="/api/v1", tags=["people"])
 
@@ -135,7 +139,6 @@ class GatewayMembershipResponse(BaseModel):
 
 class GatewayInviteResponse(BaseModel):
     invite_id: str
-    invite_token: str | None = None
     entity_id: str
     entity_name: str | None = None
     email: str
@@ -143,6 +146,10 @@ class GatewayInviteResponse(BaseModel):
     role_id: str | None = None
     role_name: str | None = None
     status: str
+    # Invite links stop working 48 hours after they are (re)sent. An expired
+    # invite can be declined but not accepted until the admin re-sends it.
+    expires_at: datetime | None = None
+    expired: bool = False
     can_accept: bool = False
     can_decline: bool = False
 
@@ -611,13 +618,10 @@ def _invite_response(
     entity: Entity | None,
     role: StaffRole | None,
 ) -> GatewayInviteResponse:
-    token = None
-    if staff.status == "invited":
-        token = (staff.meta or {}).get("invite_token")
-    can_act = staff.status == "invited" and bool(token)
+    pending = staff.status == "invited"
+    live = pending and invite_is_live(staff)
     return GatewayInviteResponse(
         invite_id=staff.id,
-        invite_token=token,
         entity_id=staff.entity_id,
         entity_name=entity.name if entity else None,
         email=staff.email or "",
@@ -625,8 +629,10 @@ def _invite_response(
         role_id=staff.role_id,
         role_name=role.name if role else None,
         status=staff.status,
-        can_accept=can_act,
-        can_decline=can_act,
+        expires_at=invite_expires_at(staff) if pending else None,
+        expired=pending and not live,
+        can_accept=live,
+        can_decline=pending,
     )
 
 
@@ -780,9 +786,6 @@ async def _current_user_invite(
     ).scalar_one_or_none()
     if not staff:
         raise HTTPException(404, "Pending invite not found")
-    token = (staff.meta or {}).get("invite_token")
-    if not token:
-        raise HTTPException(400, "Invite has no active token")
     return staff
 
 
@@ -845,17 +848,20 @@ async def people_directory(
 @router.post("/people/invites/{invite_id}/accept", response_model=PeopleContextActionResponse)
 async def accept_people_invite(
     invite_id: str,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     staff = await _current_user_invite(db, user=user, invite_id=invite_id)
-    token = (staff.meta or {}).get("invite_token")
-    await accept_team_invite_for_user(db, token=token, user=user)
+    # 410 once the invite has expired; the admin re-sends it.
+    await accept_staff_invite_for_user(db, staff=staff, user=user)
     access_token = create_access_token(
         user.id,
         user.entity_id,
         user.role,
         token_version=user.token_version,
+        # Same session, new company: keep a verified second factor.
+        mfa_authenticated=request_mfa_authenticated(request),
     )
     return PeopleContextActionResponse(
         access_token=access_token,
@@ -870,8 +876,7 @@ async def decline_people_invite(
     db: AsyncSession = Depends(get_db),
 ):
     staff = await _current_user_invite(db, user=user, invite_id=invite_id)
-    token = (staff.meta or {}).get("invite_token")
-    await decline_team_invite_for_user(db, token=token, user=user)
+    await decline_staff_invite_for_user(db, staff=staff, user=user)
     return PeopleContextActionResponse(
         access_token=None,
         context=await _people_context(db, user),
@@ -881,6 +886,7 @@ async def decline_people_invite(
 @router.post("/people/memberships/{entity_id}/switch", response_model=PeopleContextActionResponse)
 async def switch_people_membership(
     entity_id: str,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -895,6 +901,8 @@ async def switch_people_membership(
         membership.entity_id,
         membership.role,
         token_version=user.token_version,
+        # Same session, new company: keep a verified second factor.
+        mfa_authenticated=request_mfa_authenticated(request),
     )
     return PeopleContextActionResponse(
         access_token=access_token,
@@ -905,6 +913,7 @@ async def switch_people_membership(
 @router.post("/people/memberships/{entity_id}/leave", response_model=PeopleContextActionResponse)
 async def leave_people_membership(
     entity_id: str,
+    request: Request,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
@@ -971,6 +980,7 @@ async def leave_people_membership(
             next_membership.entity_id,
             next_membership.role,
             token_version=user.token_version,
+            mfa_authenticated=request_mfa_authenticated(request),
         )
     await db.flush()
     return PeopleContextActionResponse(
@@ -1138,9 +1148,7 @@ async def update_one_staff(
         and _normalized_email(fields["email"]) != _normalized_email(target.email)
     ):
         # The emailed link belongs to the old address; it must be re-sent.
-        meta = dict(target.meta or {})
-        meta.pop("invite_token", None)
-        target.meta = meta
+        target.meta = clear_invite_token(dict(target.meta or {}))
     s = await update_staff_member(db, staff_id, user.entity_id, **fields)
     if not s:
         raise HTTPException(404, "Staff member not found")
@@ -1191,10 +1199,66 @@ async def delete_one_staff(
 # ── Staff account creation ──
 
 class StaffAccountResponse(BaseModel):
+    """A login account created or reset by an admin.
+
+    No password is generated. The account holder chooses their own through
+    ``set_password_url``: a single-use link that expires at ``expires_at``
+    (48 hours). It is shown to the admin once and emailed when email delivery
+    is configured (``email_sent``).
+    """
+
     staff_id: str
     user_id: str
     email: str
-    password: str
+    set_password_url: str
+    expires_at: datetime
+    email_sent: bool = False
+
+
+async def _issue_account_set_password_link(
+    db: AsyncSession,
+    *,
+    actor: User,
+    account: User,
+):
+    """Store a set-password link for ``account`` and email it when delivery is configured.
+
+    ``account`` must already carry an unusable password hash. 503 when the
+    shared link store is unavailable; the caller's transaction then rolls back.
+    """
+    from packages.core.services.email_service import (
+        is_email_delivery_enabled,
+        send_account_setup_email,
+    )
+    from packages.core.services.password_reset_service import (
+        SET_PASSWORD_LINK_TTL,
+        PasswordResetUnavailableError,
+        issue_set_password_link,
+    )
+
+    try:
+        link = await issue_set_password_link(account)
+    except PasswordResetUnavailableError:
+        raise HTTPException(
+            503, "Account setup links are temporarily unavailable. Please try again.",
+        ) from None
+    email_sent = False
+    if is_email_delivery_enabled():
+        entity = await db.get(Entity, actor.entity_id)
+        try:
+            email_sent = bool(await send_account_setup_email(
+                account.email,
+                entity_name=entity.name if entity and entity.name else "your team",
+                inviter_name=actor.display_name or actor.email or "Your admin",
+                setup_url=link.url,
+                expires_hours=SET_PASSWORD_LINK_TTL // 3600,
+            ))
+        except Exception:
+            import logging
+
+            logging.getLogger(__name__).warning("account setup email failed", exc_info=True)
+            email_sent = False
+    return link, email_sent
 
 
 class KnowledgeOwnershipTransferResponse(BaseModel):
@@ -1246,7 +1310,7 @@ async def transfer_departed_staff_knowledge(
     ):
         raise HTTPException(409, "Knowledge can only be transferred after the staff member leaves")
 
-    result = await transfer_departed_user_knowledge_to_entity(
+    result = await transfer_user_knowledge_to_entity(
         db,
         entity_id=user.entity_id,
         departing_user_id=staff.user_id,
@@ -1261,8 +1325,11 @@ async def transfer_departed_staff_knowledge(
 
 class StaffInviteDeliveryResponse(BaseModel):
     staff_id: str
+    # Shown once: only its SHA-256 digest is stored.
     invite_token: str
     invite_url: str
+    # Every resend issues a fresh token valid for 48 hours.
+    expires_at: datetime
     email: str
     role_id: str | None = None
     status: str
@@ -1364,12 +1431,9 @@ async def resend_staff_invite(
         _send_staff_invite_email_best_effort,
     )
 
-    meta = dict(member.meta or {})
-    token = meta.get("invite_token")
-    if not token:
-        token = secrets.token_urlsafe(32)
-        meta["invite_token"] = token
-    member.meta = meta
+    # The stored digest cannot be turned back into a link: always issue a
+    # fresh token, which also restarts the 48-hour clock.
+    token, expires_at = issue_invite_token(member)
     member.status = "invited"
     await db.flush()
 
@@ -1388,7 +1452,6 @@ async def resend_staff_invite(
         entity_id=user.entity_id,
         user_id=user.id,
         invitee_email=member.email,
-        invite_url=invite_url,
         email_sent=email_sent,
     )
     invitee_user = await _find_user_by_email(db, member.email)
@@ -1400,15 +1463,15 @@ async def resend_staff_invite(
             entity_name=entity_name,
             inviter_name=inviter_name,
             inviter_user_id=user.id,
-            invite_token=token,
+            invite_id=member.id,
             invitee_email=member.email,
-            invite_url=invite_url,
         )
 
     return StaffInviteDeliveryResponse(
         staff_id=member.id,
         invite_token=token,
         invite_url=invite_url,
+        expires_at=expires_at,
         email=member.email,
         role_id=member.role_id,
         status=member.status,
@@ -1424,15 +1487,19 @@ async def create_staff_account(
 ):
     """Create a login account for an existing staff member.
 
-    Generates a random password and creates a User row in the same entity,
-    then links it back via staff.user_id. The plain-text password is returned
-    once — the caller must display and hand it to the staff member immediately.
+    Creates a User row in the same entity and links it back via
+    staff.user_id. No password is generated: the account starts with an
+    unusable password hash and the response carries a single-use, 48-hour
+    set-password link (also emailed when email delivery is configured).
+    Nobody can sign in with a password until the staff member sets their own
+    through that link, under the normal password policy.
     """
     await _require_admin(db, user)
     member = await get_staff_member(db, staff_id, user.entity_id)
     if not member:
         raise HTTPException(404, "Staff member not found")
-    # The caller learns the password: an admin must not mint an owner/admin login.
+    # The caller learns the set-password link: an admin must not mint an
+    # owner/admin login.
     await require_can_manage_member(db, user, staff=member)
     if not member.email:
         raise HTTPException(400, "Staff member must have an email address before creating an account")
@@ -1444,8 +1511,6 @@ async def create_staff_account(
         raise HTTPException(409, "A user with that email already exists")
 
     from packages.core.models.base import generate_ulid
-
-    plain_password = secrets.token_urlsafe(12)
 
     meta = member.meta or {}
     legacy_default = legacy_role_from_role_name(meta.get("role"), default="member")
@@ -1461,7 +1526,7 @@ async def create_staff_account(
         entity_id=user.entity_id,
         email=member.email,
         display_name=member.name,
-        password_hash=hash_password(plain_password),
+        password_hash=unusable_password_hash(),
         avatar_url=member.avatar_url or None,
         role=role,
         status="active",
@@ -1490,11 +1555,14 @@ async def create_staff_account(
     )
     await db.flush()
 
+    link, email_sent = await _issue_account_set_password_link(db, actor=user, account=new_user)
     return StaffAccountResponse(
         staff_id=member.id,
         user_id=new_user.id,
         email=member.email,
-        password=plain_password,
+        set_password_url=link.url,
+        expires_at=link.expires_at,
+        email_sent=email_sent,
     )
 
 
@@ -1521,16 +1589,21 @@ async def reset_staff_account_password(
     if not linked:
         raise HTTPException(404, "Linked user account not found")
 
-    plain_password = secrets.token_urlsafe(12)
-    linked.password_hash = hash_password(plain_password)
+    # The old password stops working now and no new one is generated: the
+    # account holder sets their own through a single-use, 48-hour link. Any
+    # earlier set-password link is bound to the replaced hash and dies too.
+    linked.password_hash = unusable_password_hash()
     if linked.id != user.id:
         # Whoever held the old password must not keep a live session.
         linked.token_version = int(linked.token_version or 0) + 1
     await db.flush()
 
+    link, email_sent = await _issue_account_set_password_link(db, actor=user, account=linked)
     return StaffAccountResponse(
         staff_id=member.id,
         user_id=linked.id,
         email=linked.email,
-        password=plain_password,
+        set_password_url=link.url,
+        expires_at=link.expires_at,
+        email_sent=email_sent,
     )

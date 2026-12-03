@@ -183,12 +183,30 @@ class ScheduledAgentLineageDeletionBlockedError(ValueError):
 
     code = "scheduled_agent_lineage_deletion_blocked"
 
-    def __init__(self, *, job_id: str, task_ids: list[str]):
+    def __init__(
+        self,
+        *,
+        job_id: str,
+        task_ids: list[str],
+        task_titles: list[str] | None = None,
+    ):
         self.job_id = job_id
         self.task_ids = tuple(task_ids)
+        self.task_titles = tuple(title for title in (task_titles or []) if title)
+        # Shown to the person who pressed Delete, so it names the Task and
+        # what they can do about it.
+        named = ", ".join(f'"{title}"' for title in self.task_titles[:3])
+        if len(self.task_titles) > 3:
+            named = f"{named} and {len(self.task_titles) - 3} more"
+        if len(self.task_ids) == 1:
+            subject = f"Task {named} is" if named else "A scheduled Task is"
+            pronoun = "it"
+        else:
+            subject = f"Tasks {named} are" if named else "Scheduled Tasks are"
+            pronoun = "them"
         super().__init__(
-            "Scheduled job cannot be deleted while an Agent task is executing "
-            "or its lifecycle lineage is inconsistent"
+            f"{subject} still running. Wait for {pronoun} to finish, or stop "
+            f"{pronoun}, then delete again."
         )
 
 
@@ -204,10 +222,22 @@ class ScheduledResultProjection:
     recovery_chain_id: str | None = None
 
     @classmethod
-    def workspace_chat(cls, *, task_id: str) -> "ScheduledResultProjection":
+    def pending(
+        cls,
+        *,
+        kind: ScheduledResultProjectionKind,
+        task_id: str,
+    ) -> "ScheduledResultProjection":
         return cls(
-            kind=ScheduledResultProjectionKind.WORKSPACE_CHAT,
+            kind=kind,
             state=ScheduledResultProjectionState.PENDING,
+            task_id=task_id,
+        )
+
+    @classmethod
+    def workspace_chat(cls, *, task_id: str) -> "ScheduledResultProjection":
+        return cls.pending(
+            kind=ScheduledResultProjectionKind.WORKSPACE_CHAT,
             task_id=task_id,
         )
 
@@ -816,6 +846,40 @@ async def cancel_scheduled_child_if_pristine(
     return False
 
 
+async def _in_progress_task_may_be_executing(db, task) -> bool:
+    """Whether a worker may be running this in-progress Task right now.
+
+    The caller holds the Task row lock, which every run claim takes first, so
+    no claim can start underneath this read.  A Task with no live claim on its
+    run or on a delegated child run has nothing in flight: its Workspace is
+    paused, its wake was never picked up, or its worker died.  A Task with no
+    run row is one this check cannot see into, so it counts as executing.
+    """
+
+    from sqlalchemy import select
+
+    from packages.core.models.task_agent_child import TaskAgentChildRun
+    from packages.core.models.task_coordinator import TaskCoordinatorRun
+    from packages.core.services.durable_run import claim_is_live
+
+    run = (await db.execute(
+        select(TaskCoordinatorRun)
+        .where(TaskCoordinatorRun.task_id == task.id)
+        .execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+    if run is None or claim_is_live(run):
+        return True
+    claimed_children = (await db.execute(
+        select(TaskAgentChildRun)
+        .where(
+            TaskAgentChildRun.task_id == task.id,
+            TaskAgentChildRun.claim_token.is_not(None),
+        )
+        .execution_options(populate_existing=True)
+    )).scalars().all()
+    return any(claim_is_live(child) for child in claimed_children)
+
+
 async def cancel_scheduled_runtime_hitl_tasks_for_job_deletion(
     db,
     *,
@@ -827,8 +891,11 @@ async def cancel_scheduled_runtime_hitl_tasks_for_job_deletion(
     """Close suspended Agent Tasks before their scheduler lineage is deleted.
 
     Job deletion removes the occurrence rows that both an active execution and
-    a signed approval resume must settle against.  Pristine or human-suspended
-    children can be cancelled with the Job.  An executing child blocks deletion.
+    a signed approval resume must settle against.  A child nobody is executing
+    is cancelled with the Job: one that has not started, one that waits on a
+    person (waiting, blocked, on hold), and one left in progress with no worker
+    holding it, which is how a paused Workspace parks its automatic Tasks.  An
+    executing child blocks deletion.
     The Job caller already owns the parent scheduler lock; this helper then
     follows the shared child order: Task advisory boundary -> HitlRequest(s) ->
     Task.
@@ -852,7 +919,17 @@ async def cancel_scheduled_runtime_hitl_tasks_for_job_deletion(
         lock_task_runtime_approval_boundary,
     )
     from packages.core.services.task_service import update_task
-    from packages.core.services.task_state_machine import TERMINAL_STATUSES
+    from packages.core.services.task_state_machine import (
+        TERMINAL_STATUSES,
+        TaskStatusTransitionError,
+        allowed_next_statuses,
+    )
+
+    def _can_be_cancelled(status: str) -> bool:
+        try:
+            return TaskStatus.CANCELLED.value in allowed_next_statuses(status)
+        except TaskStatusTransitionError:
+            return False
 
     lineage_filters = [Task.details["scheduled_job_id"].astext == job_id]
     if legacy_task_id:
@@ -868,7 +945,7 @@ async def cancel_scheduled_runtime_hitl_tasks_for_job_deletion(
     )).scalars())
 
     cancellable_tasks: list[Task] = []
-    blocked_task_ids: list[str] = []
+    blocked_tasks: list[Task] = []
     for task_id in candidate_ids:
         await lock_task_runtime_approval_boundary(db, task_id=task_id)
         live_requests = list((await db.execute(
@@ -909,34 +986,33 @@ async def cancel_scheduled_runtime_hitl_tasks_for_job_deletion(
             # A malformed cross-conversation request is not this lifecycle's
             # authority to revoke.  Fail closed instead of terminalizing its
             # Task while leaving an actionable card behind.
-            blocked_task_ids.append(task.id)
+            blocked_tasks.append(task)
+            continue
+        if any(
+            isinstance(request.context, dict)
+            and isinstance(request.context.get("provider_action_claim"), dict)
+            for request in exact_live_requests
+        ):
+            blocked_tasks.append(task)
             continue
         if (
             task.status == TaskStatus.IN_PROGRESS
-            or any(
-                isinstance(request.context, dict)
-                and isinstance(request.context.get("provider_action_claim"), dict)
-                for request in exact_live_requests
-            )
+            and await _in_progress_task_may_be_executing(db, task)
         ):
-            blocked_task_ids.append(task.id)
+            blocked_tasks.append(task)
             continue
-        if task.status in {
-            "created",
-            "pending",
-            "scheduled",
-            "waiting_on_customer",
-        }:
+        if _can_be_cancelled(task.status):
             cancellable_tasks.append(task)
         else:
-            # Unknown/non-pristine lifecycle states keep their scheduler
-            # lineage until a dedicated owner settles them.
-            blocked_task_ids.append(task.id)
+            # A status the Task lifecycle cannot cancel from keeps its
+            # scheduler lineage until its own owner settles it.
+            blocked_tasks.append(task)
 
-    if blocked_task_ids:
+    if blocked_tasks:
         raise ScheduledAgentLineageDeletionBlockedError(
             job_id=job_id,
-            task_ids=blocked_task_ids,
+            task_ids=[task.id for task in blocked_tasks],
+            task_titles=[str(task.title or "") for task in blocked_tasks],
         )
 
     cancelled = 0

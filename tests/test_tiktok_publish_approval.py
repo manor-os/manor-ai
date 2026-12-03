@@ -180,6 +180,7 @@ async def test_chat_transports_review_without_coercing_submitted_values(monkeypa
     monkeypatch.setattr(
         "packages.core.services.task_comment_approval_origin.lock_task_comment_turn_boundary", AsyncMock()
     )
+    monkeypatch.setattr("packages.core.services.hitl_requests.close_cards_of_settled_request", AsyncMock(return_value=0))
     await resolve_chat_approval_turn(
         None,
         conversation_id="conversation-1",
@@ -541,6 +542,19 @@ async def test_invalid_or_bare_confirmation_keeps_original_request_pending(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["yes", "proceed with youtube short", "always approve"])
+async def test_typed_reply_does_not_answer_the_tiktok_review(db_session, persisted_review, reply):
+    # Only the review form can approve a TikTok post. A typed "yes" about other
+    # work was read as approving it, rejected, and the user's request was lost.
+    request, scope, _submitted = persisted_review
+    resolution = await approvals.resolve_pending_runtime_approval_turn_from_reply(
+        db_session, message=reply, **scope,
+    )
+    assert resolution is None
+    assert request.status == "pending"
+
+
+@pytest.mark.asyncio
 async def test_edited_review_preserves_types_and_is_granted_and_consumed_once(db_session, persisted_review):
     request, scope, submitted = persisted_review
     approved = await approvals.resolve_runtime_approval_turn(
@@ -555,7 +569,7 @@ async def test_edited_review_preserves_types_and_is_granted_and_consumed_once(db
     assert request.context["tiktok_publish_consent"]["schema_version"] == 1
     assert request.context["tiktok_publish_consent"]["submitted_review"] == submitted
     forced = approved.runtime_metadata["forced_tool_calls"]
-    assert len(forced) == 1 and forced[0]["disable_followup_tools"] is True
+    assert len(forced) == 1 and forced[0]["disable_followup_tools"] is False
     final = forced[0]["arguments"]
     assert final["title"] == "Operator edited caption"
     assert final["disable_comment"] is True and final["disable_duet"] is False

@@ -873,7 +873,11 @@ async def test_delete_hard_deletes_after_writing_audit_row(db_session):
     audits = list((await db_session.execute(
         select(AutomationRevision).where(AutomationRevision.target_id == job.id)
     )).scalars().all())
-    assert audits[0].patch == {"deleted": True}
+    deleted = [audit for audit in audits if audit.operation == "delete"]
+    assert len(deleted) == 1
+    # Like the service delete paths: the row keeps what was deleted.
+    assert deleted[0].before["payload_message"] == job.payload_message
+    assert deleted[0].after is None and deleted[0].source == "agent"
 
 
 # ── CAS race ──────────────────────────────────────────────────────────
@@ -890,9 +894,10 @@ async def test_cas_race_marks_item_failed_and_leaves_row_untouched(db_session):
     assert item.status == "proposed"
 
     # … then someone else edits the row while the item waits for approval.
+    before = {"payload_message": job.payload_message}
     job.payload_message = "edited by the operator"
     from packages.core.revisions import bump_revision
-    await bump_revision(db_session, job, patch={"payload_message": "edited"})
+    await bump_revision(db_session, job, patch={"payload_message": "edited"}, before=before)
     await db_session.commit()
 
     result = await apply_change_item(db_session, item)
@@ -1120,6 +1125,12 @@ async def test_v2_review_needs_human_then_cohort_approval_applies_change(db_sess
     assert job.revision == 2
     await db_session.refresh(request)
     assert request.status == "consumed"
+    # The planning agent made the change; the change row names who approved it.
+    change = (await db_session.execute(
+        select(AutomationRevision).where(AutomationRevision.target_id == job.id)
+    )).scalars().one()
+    assert (change.changed_by_kind, change.causation_id) == ("agent", item.id)
+    assert change.context["on_behalf_of_user_id"] == actor
 
 
 async def test_v2_review_policy_deny_blocks_change(db_session, monkeypatch):

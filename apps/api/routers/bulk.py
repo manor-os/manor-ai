@@ -123,6 +123,22 @@ async def bulk_delete_docs_endpoint(
     """Bulk delete documents."""
     if not req.document_ids:
         raise HTTPException(400, "document_ids must not be empty")
+    # Each document passes the same check as deleting it on its own; one the
+    # caller may not delete refuses the whole request.
+    from apps.api.routers.documents import _require_document_capability
+    from packages.core.models.permission import Capability
+    from packages.core.services.document_access import get_visible_document
+
+    for document_id in dict.fromkeys(req.document_ids):
+        doc = await get_visible_document(
+            db, document_id, str(user.entity_id), user_id=user.id, role=user.role,
+        )
+        if not doc:
+            raise HTTPException(404, "Document not found")
+        await _require_document_capability(
+            db, user, doc, {Capability.DELETE},
+            "Only the document owner or a user with global management or delete access can delete this document",
+        )
     count = await bulk_delete_documents(db, user.entity_id, req.document_ids)
     return {"count": count}
 

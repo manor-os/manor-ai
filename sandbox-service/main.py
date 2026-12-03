@@ -42,6 +42,11 @@ async def lifespan(app: FastAPI):
     await runner.startup()
     logger.info("Sandbox Service started on %s:%s", config.HOST, config.PORT)
     yield
+    from api.builds import close_builder
+    from api.servers import close_servers
+
+    await close_builder()
+    await close_servers()
     await runner.shutdown()
     logger.info("Sandbox Service stopped")
 
@@ -87,6 +92,11 @@ async def require_sandbox_api_token(request: Request, call_next):
 
 install_error_handlers(app)
 app.include_router(router)
+from api.builds import router as builds_router  # noqa: E402
+from api.servers import router as servers_router  # noqa: E402
+
+app.include_router(builds_router)
+app.include_router(servers_router)
 
 # Seconds a draining service asks a refused create to wait before retrying.
 _DRAINING_RETRY_AFTER_SECONDS = 15
@@ -142,6 +152,28 @@ async def health():
         "files_tail": True,
         "long_exec_timeout": True,
         "work_areas": True,
+        # No-network sandboxes with runner-served channels (sandbox/channels.py):
+        # `channels` = understood here; `channel_database` = a Workspace data
+        # database is configured for database channels.
+        "channels": True,
+        "channel_database": bool(config.CHANNEL_DATABASE.strip()),
+        # A server's model channel to Manor's model gateway is configured here.
+        "channel_models": bool(config.CHANNEL_MODELS.strip()),
+        # Whether this machine takes builds (sandbox/builder.py); `builds_push`
+        # = it pushes what it builds to the registry it is logged in to.
+        # Independent code servers from images (sandbox/servers.py).
+        "servers": True,
+        # Running time per server, collected by the platform to bill it.
+        "server_usage": True,
+        "builder": config.BUILDER_ENABLED,
+        "builds_push": config.BUILDER_ENABLED and config.BUILD_PUSH,
+        # POST /executions/{id}/extend: a started command's timeout is renewed
+        # while its caller vouches for it, so it has no total time limit.
+        "exec_extend": True,
+        # A started command's timeout counts from its last sign of work (its
+        # output, or its processes using CPU or reading and writing), not from
+        # its start: a command that is working is never ended for taking long.
+        "exec_quiet_timeout": True,
         **runner.runtime_status(),
     }
 

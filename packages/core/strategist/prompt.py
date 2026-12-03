@@ -23,6 +23,7 @@ from packages.core.ai.runtime import (
 from packages.core.ai.runtime.tool_error_contract import tool_error_payload
 from packages.core.services.sensitive_data import sanitize_approval_credentials, sanitize_sensitive_payload
 from packages.core.strategist.context import StrategistContext
+from packages.core.strategist.planning_policy import STRATEGIST_PROMPT_SKILL_SLUG
 from packages.core.strategist.proposal import Proposal
 
 logger = logging.getLogger(__name__)
@@ -30,11 +31,10 @@ logger = logging.getLogger(__name__)
 
 PLANNER_VERSION = "v0.1-demo-a"
 
-STRATEGIST_PROMPT_SKILL_SLUG = "strategist_system_prompt"
-"""If a Skill row with this slug exists for the workspace's entity, its
-``system_prompt`` body replaces the hardcoded preamble. The dynamic
-parts (services list, JSON schema) are still appended in code so an
-edited skill body can't break the contract."""
+# STRATEGIST_PROMPT_SKILL_SLUG: if the Workspace keeps a Skill with this slug,
+# its ``system_prompt`` body replaces the hardcoded preamble for that
+# Workspace only. The dynamic parts (services list, JSON schema) are still
+# appended in code so an edited skill body can't break the contract.
 
 
 class StrategistProposalGenerationError(RuntimeError):
@@ -71,7 +71,7 @@ async def generate_proposal(
     if isinstance(override, str) and override.strip():
         preamble = override
     else:
-        preamble = await _load_skill_preamble(db, ctx.workspace.entity_id)
+        preamble = await _load_skill_preamble(db, ctx.workspace)
 
     if db is not None and db.in_transaction():
         await db.commit()
@@ -258,18 +258,24 @@ def _strip_code_fence(text: str) -> str:
 
 
 async def _load_skill_preamble(
-    db: Optional[AsyncSession], entity_id: Optional[str],
+    db: Optional[AsyncSession], workspace: Any,
 ) -> Optional[str]:
-    """Look up a per-entity Skill that overrides the system prompt.
+    """Look up the Workspace's own Skill that overrides the system prompt.
 
-    Returns the skill body (with ``{workspace_name}`` available as a
-    format token) or None if no row exists / db isn't supplied.
+    Only a Skill whose home is this Workspace counts, so one Workspace's
+    business never shapes another's reviews. Returns the skill body (with
+    ``{workspace_name}`` available as a format token) or None if no row
+    exists / db isn't supplied.
     """
-    if db is None or not entity_id:
+    entity_id = getattr(workspace, "entity_id", None)
+    workspace_id = getattr(workspace, "id", None)
+    if db is None or not entity_id or not workspace_id:
         return None
     try:
         from packages.core.services.skill_service import get_skill_by_slug
-        skill = await get_skill_by_slug(db, STRATEGIST_PROMPT_SKILL_SLUG, entity_id)
+        skill = await get_skill_by_slug(
+            db, STRATEGIST_PROMPT_SKILL_SLUG, entity_id, workspace_id=workspace_id,
+        )
     except Exception:
         logger.debug("Strategist skill lookup failed", exc_info=True)
         return None

@@ -48,3 +48,16 @@ def test_run_now_accepts_a_short_named_response_and_refuses_bad_ones():
         RunNowRequest(responses={f"decision_{index}": "publish_late" for index in range(6)})
     with pytest.raises(ValidationError):
         RunNowRequest(responses={"late_publication_decision": ""})
+
+
+def test_a_caller_cannot_supply_the_preapproval_the_scheduler_attaches():
+    """A webhook body or run variables naming ``__preapproved`` would approve the run itself."""
+    from packages.core.services.workflow_service import without_platform_run_names
+
+    supplied = {
+        "customer": "Acme",
+        "__preapproved": {"responses": {"review_response": "approve"}, "user_id": "anyone"},
+    }
+
+    assert without_platform_run_names(supplied) == {"customer": "Acme"}
+    assert without_platform_run_names(None) == {}

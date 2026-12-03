@@ -906,6 +906,24 @@ async def test_document_query_combines_plural_and_range_filters_before_paginatio
     assert total == 2
     assert [row.name for row in rows] == ["Quarterly report.pdf"]
 
+    # Several search terms match a document that contains any one of them.
+    rows, total = await list_documents(
+        db_session,
+        entity_id,
+        name_search=["EXPORT", "oversized", ""],
+        workspace_ids=[workspace_a, workspace_b],
+    )
+    assert total == 2
+    assert {row.name for row in rows} == {"Quarterly export.csv", "Quarterly oversized.pdf"}
+
+    # ``name_only`` leaves out what only the paths, types or metadata contain.
+    rows, total = await list_documents(db_session, entity_id, name_search=[workspace_b])
+    assert {row.name for row in rows} == {"Quarterly export.csv"}
+    rows, total = await list_documents(db_session, entity_id, name_search=[workspace_b, "agent"], name_only=True)
+    assert (rows, total) == ([], 0)
+    rows, _ = await list_documents(db_session, entity_id, name_search=["EXPORT"], name_only=True)
+    assert [row.name for row in rows] == ["Quarterly export.csv"]
+
     with pytest.raises(ValueError, match="file_size_min"):
         await list_documents(
             db_session,
@@ -1091,10 +1109,7 @@ async def test_workflow_queries_apply_plural_and_range_filters_before_pagination
     ])
     await db_session.flush()
 
-    counted = _CountingSession(db_session)
-    runs, run_total = await query_runs(
-        counted,
-        entity_id,
+    filters = dict(
         workflow_ids=[definition_a.id, definition_b.id],
         workspace_ids=[workspace_a, workspace_b],
         binding_ids=[binding_a, binding_b],
@@ -1108,10 +1123,16 @@ async def test_workflow_queries_apply_plural_and_range_filters_before_pagination
         limit=1,
         offset=1,
     )
+    counted = _CountingSession(db_session)
+    runs, run_total = await query_runs(counted, entity_id, **filters)
 
     assert counted.execute_count == 2
     assert run_total == 2
     assert [row.workflow_id for row in runs] == [definition_a.id]
+    # Summaries page the same rows; their columns are read only for that page.
+    summaries, summary_total = await query_runs(db_session, entity_id, summary=True, **filters)
+    assert summary_total == run_total
+    assert [row.id for row in summaries] == [row.id for row in runs]
 
     with pytest.raises(ValueError, match="attempt_number_min"):
         await query_runs(

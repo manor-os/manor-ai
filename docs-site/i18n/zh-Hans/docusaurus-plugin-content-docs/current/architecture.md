@@ -48,17 +48,9 @@ TypeScript 构建的 React 18 单页应用。在 Docker 中它通过 web 代理�
 
 ## Worker 运行时 {#worker-runtime}
 
-后台执行拆分为两个共享同一镜像的 Celery worker：
-
-- **控制平面**（`worker`）：运行 Celery beat，触发
-  [定时任务](concepts/automations.md)，派发工作租约，并
-  监控部署。队列为 `celery`。
-- **工作队列**（`worker-work`）：执行耗时较长的 Agent 计划步骤和工作流
-  运行。队列为 `work`。
-
-这种拆分可以防止少数长时间运行的 Agent 步骤阻塞
-调度。两个 worker 都挂载实体文件系统，并共享 API 的
-代码库和配置模型。
+`manor-beat` 将[定时任务](concepts/automations.md)放入队列。控制平面任务、
+交互任务、房间 Agent 任务和耗时任务由不同的 Celery worker 执行，以免长任务
+阻塞调度。服务名和队列名见 [Worker 分工](docker-compose.md#the-two-worker-split)。
 
 ## 隔离边界 {#isolation-boundaries}
 

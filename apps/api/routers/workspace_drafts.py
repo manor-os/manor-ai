@@ -8,7 +8,6 @@ path the in-place setup wizard uses.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 from datetime import datetime
@@ -35,8 +34,14 @@ from packages.core.services.marketplace_resource_links import (
 )
 from packages.core.services.plan_gate import WorkspacePlanLimitError
 from packages.core.services.sse_events import format_sse
+from packages.core.services.workspace_draft_activity import (
+    ACTIVITY_RUN_KEY,
+    activity_run_id,
+    read_activity,
+    tool_event_summary,
+)
 from packages.core.services.workspace_draft_sources import strip_source_text
-from apps.api.deps import enforce_plan_resource, get_current_user, require_plan
+from apps.api.deps import enforce_plan_resource, get_current_user, request_from_mcp_client, require_plan
 from apps.api.streaming_concurrency import LeasedStreamingResponse, acquire_chat_stream_lease
 
 logger = logging.getLogger(__name__)
@@ -146,6 +151,26 @@ class BlueprintSuggestionResponse(BaseModel):
     install_count: int = 0
 
 
+class DraftPlanResponse(BaseModel):
+    """Where a planned draft stands: ``plan`` (``ready`` when the person can
+    confirm it; ``missing`` says what the plan still needs), ``building``
+    (confirmed; the system keeps building until it is built, and ``delayed``
+    says it ran out of attempts and the operators were told), ``built``
+    (``trying`` while its Workflows are tried with sample values before the
+    Workspace is created) or ``created``. ``page`` is the App page shown
+    beside the plan (``version``; ``changes`` from the version before, with
+    what the person ``asked`` or ``from_build`` when the build had to change
+    it); read it with ``GET /{draft_id}/page-preview``. ``missing`` names
+    ``page`` while it is still being designed."""
+    phase: str
+    confirmed: bool = False
+    ready: bool = False
+    missing: list[str] = []
+    delayed: bool = False
+    trying: bool = False
+    page: Optional[dict[str, Any]] = None
+
+
 class DraftResponse(BaseModel):
     id: str
     entity_id: str
@@ -169,6 +194,13 @@ class DraftResponse(BaseModel):
     # Each part of a team build (agents, knowledge, workflows, automations,
     # app): pending, candidate, accepted, skipped or lead. Empty without one.
     build_progress: dict[str, str] = {}
+    # Set for a draft whose plan the person confirms before it is built.
+    plan: Optional[DraftPlanResponse] = None
+    # While a turn runs: its steps so far, for a page that is not streaming
+    # it (the build after Create, a reloaded page). One row per lead tool
+    # call (step, name, ok once returned, summary) and one per part designer
+    # (part, name of what it does now, ok once it ends).
+    activity: list[dict[str, Any]] = []
 
 
 class DraftTurnResponse(BaseModel):
@@ -233,12 +265,6 @@ def _draft_busy(exc: Exception) -> HTTPException:
         detail={"code": "draft_busy", "message": str(exc), "retry_after_seconds": retry},
         headers={"Retry-After": str(retry)},
     )
-
-
-def _is_mcp_client(request: Request) -> bool:
-    """The caller is an agent on Manor's MCP tools (its token's ``act`` claim)."""
-    claims = getattr(request.state, "auth_claims", None) or {}
-    return str((claims.get("act") or {}).get("sub") or "").startswith("mcp:")
 
 
 async def _hydrate_response(
@@ -312,7 +338,17 @@ async def _hydrate_response(
         created_at=draft.created_at,
         updated_at=getattr(draft, "updated_at", None),
         build_progress=_build_progress(draft.fields or {}),
+        plan=draft_service.plan_state(draft),
+        activity=await _turn_activity(draft),
     )
+
+
+async def _turn_activity(draft: WorkspaceDraft) -> list[dict[str, Any]]:
+    request = (draft.fields or {}).get(draft_service.TURN_REQUEST_FIELD)
+    run = request.get(ACTIVITY_RUN_KEY) if isinstance(request, dict) else None
+    if not run or not draft_service.turn_working(draft):
+        return []
+    return await read_activity(activity_run_id(draft.id, str(run)))
 
 
 def _build_progress(fields: dict[str, Any]) -> dict[str, str]:
@@ -384,7 +420,7 @@ async def create_draft(
             user_message=opening_message,
             dedupe_opening=True,
             claim_wait_seconds=0,
-            mcp_client=_is_mcp_client(request),
+            mcp_client=request_from_mcp_client(request),
         )
     except draft_service.WorkspaceDraftBusyError as exc:
         raise _draft_busy(exc) from exc
@@ -478,18 +514,7 @@ async def _stream_turn(
 
     def on_tool_end(name: str, result: str) -> None:
         # Surface a tiny summary; the full result stays server-side.
-        ok = True
-        summary: dict[str, object] = {}
-        try:
-            parsed = json.loads(result)
-            ok = bool(parsed.get("ok", True))
-            for k in ("service_key", "goal_key", "rule_key", "automation_key", "agent_id", "agent_name", "role", "channel_type", "p0", "p1", "ready"):
-                if k in parsed:
-                    summary[k] = parsed[k]
-            if not ok:
-                summary["error"] = parsed.get("error", "tool error")
-        except Exception:  # noqa: BLE001
-            pass
+        ok, summary = tool_event_summary(result)
         queue.put_nowait((
             "tool_end",
             {"step": tool_step["i"], "name": name, "ok": ok, "summary": summary},
@@ -832,6 +857,29 @@ async def get_one_draft(
     return await _hydrate_response(db, draft)
 
 
+@router.get("/{draft_id}/page-preview")
+async def get_draft_page_preview(
+    draft_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """The App page this draft gives its person, read with sample records: what the App page itself
+    loads (``view``, ``sections``, ``contexts``, ``data``), so it is drawn by the same renderer. Nothing
+    is kept. 409 while the draft has no page yet."""
+    from packages.core.i18n import get_locale
+    from packages.core.services.workspace_page_preview import PagePreviewUnavailable, read_draft_page
+
+    draft = await draft_service.get_draft(db, draft_id, user.entity_id, user.id)
+    if draft is None:
+        raise HTTPException(404, "Draft not found")
+    try:
+        return await read_draft_page(db, draft=draft, user=user, locale=get_locale())
+    except PagePreviewUnavailable as exc:
+        raise HTTPException(409, str(exc)) from exc
+    finally:
+        await db.rollback()
+
+
 @router.post("/{draft_id}/messages", response_model=DraftTurnResponse)
 async def post_draft_message(
     draft_id: str,
@@ -854,7 +902,7 @@ async def post_draft_message(
             # A synchronous caller is told the draft is busy instead of
             # waiting out another turn before running its own.
             claim_wait_seconds=0,
-            mcp_client=_is_mcp_client(request),
+            mcp_client=request_from_mcp_client(request),
         )
     except draft_service.WorkspaceDraftBusyError as exc:
         raise _draft_busy(exc) from exc
@@ -963,6 +1011,48 @@ async def update_draft_fields(
     response = await _hydrate_response(db, draft)
     await db.commit()
     return response
+
+
+@router.post("/{draft_id}/build", response_model=DraftResponse, status_code=202)
+async def build(
+    draft_id: str,
+    request: Request,
+    _gate=Depends(require_plan("workspaces")),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Confirm the draft's plan and build it in the background.
+
+    This is the person's go-ahead ("Create Workspace" on a plan). The answer
+    comes back at once with ``plan.phase`` building; the Architect then builds
+    what the plan describes and the Workspace is created when it is done, with
+    no further request. Read the draft until ``finalized_workspace_id`` is set
+    (``working`` and ``build_progress`` show it going). A build turn that ends
+    before the plan is built is followed by the next one without another
+    request. ``plan.phase`` goes back to plan only when a promise had to
+    change, which the person confirms again; ``plan.delayed`` means the build
+    ran out of attempts and the operators were told.
+    """
+    try:
+        draft = await draft_service.request_build(
+            db, draft_id=draft_id, entity_id=user.entity_id, user_id=user.id,
+            mcp_client=request_from_mcp_client(request),
+        )
+    except draft_service.WorkspaceDraftBusyError as exc:
+        raise _draft_busy(exc) from exc
+    except draft_service.WorkspaceDraftPlanNotReadyError as exc:
+        # Keep what the fresh check found missing, so the draft read next says the same.
+        await db.commit()
+        raise HTTPException(409, detail={"code": "plan_not_ready", "message": str(exc)}) from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    await db.commit()
+    if draft.status != "finalized":
+        from packages.core.tasks.workspace_draft_tasks import enqueue_draft_turn_recovery
+
+        # The stored request is the durable record: when the broker is down the sweep picks it up.
+        enqueue_draft_turn_recovery(draft.id)
+    return await _hydrate_response(db, draft)
 
 
 @router.post("/{draft_id}/finalize", response_model=FinalizeDraftResponse)

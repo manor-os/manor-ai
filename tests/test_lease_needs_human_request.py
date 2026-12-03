@@ -709,7 +709,8 @@ async def _reload_request(db_session, request_id: str) -> HitlRequest:
 
 
 @pytest.mark.asyncio
-async def test_lease_card_rejects_mismatched_request_origin(client, db_session):
+@pytest.mark.parametrize("origin_field", ["origin_step_id", "origin_plan_id"])
+async def test_lease_card_rejects_mismatched_request_origin(client, db_session, origin_field):
     headers, workspace_id, message_id, request_id = await _seed_lease_card(
         client,
         db_session,
@@ -719,7 +720,7 @@ async def test_lease_card_rejects_mismatched_request_origin(client, db_session):
     request = await db_session.get(HitlRequest, request_id)
     assert request is not None and request.origin_step_id is not None
     original_step_id = request.origin_step_id
-    request.origin_step_id = generate_ulid()
+    setattr(request, origin_field, generate_ulid())
     await db_session.commit()
 
     response = await client.post(

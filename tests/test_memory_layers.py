@@ -106,10 +106,12 @@ def test_memory_layers_follow_surface_and_speaker(layered_fs, case):
         assert (f"CANARY-{name}" in turn) == (name in in_turn), (case, name, "turn context")
     assert ("workspace_charter" in keys) == charter
     assert ("memory_layers" in keys) == (in_stable is not None)
-    # Repeated after tool results: only preferences this turn already sees.
+    # The reminder repeats the visible preferences and defers to the current request.
     reminder = speaker_preferences_reminder(ctx) or ""
     assert ("CANARY-PREFERENCES" in reminder) == ("PREFERENCES" in (in_stable or set()) | in_turn)
     assert "CANARY-PROFILE" not in reminder
+    if reminder:
+        assert "Follow the speaker's current instruction if it conflicts." in reminder
 
 
 @pytest.mark.parametrize("agent_id, charter", [("agent_sales", False), (None, True)])
@@ -151,11 +153,36 @@ async def test_refresh_keeps_a_new_speaker_profile_out_of_the_shared_prompt(clie
     assert "CANARY-PROFILE" not in refreshed[0]["content"]
 
 
-def test_oversized_layer_is_cut_with_a_read_pointer(layered_fs):
+def test_oversized_layer_keeps_its_newest_entries_with_a_read_pointer(layered_fs):
+    # New entries land at the end of a section, so the oldest are the ones left out:
+    # undated before dated, evenly across sections.
+    old = "\n".join(f"- OLD-{i} " + "x" * 80 for i in range(40))
+    _put(org_memory_path(E), (
+        f"# Organization\n## Facts\n{old}\n- [2026-11-01] CANARY-DATED\n"
+        f"## Decisions\n- OLD-DECISION {'y' * 80}\n- [2026-11-12] CANARY-TAIL"
+    ))
+    stable, _, _ = _turn(ChatSurface.GLOBAL_OWNER_CHAT, speaker=OWNER)
+    assert "CANARY-TAIL" in stable and "CANARY-DATED" in stable and "OLD-39 " in stable
+    assert "OLD-0 " not in stable and "OLD-DECISION" not in stable
+    assert "## Facts" in stable and "## Decisions" in stable
+    assert f"Shortened at {SOFT_LIMITS['org']} characters" in stable and "layer=org" in stable
+
+    # Facts and decisions outlast guidance for one job, however old they are.
+    guidance = "\n".join(f"- [2026-11-{10 + i % 15:02d}] GUIDE-{i} " + "z" * 80 for i in range(40))
+    _put(org_memory_path(E), (
+        "# Organization\n## Facts\n- CANARY-WHO-WE-ARE: the company sells reusable AI workspaces\n"
+        "## Decisions\n- CANARY-PRICE: setup fee plus a monthly fee\n"
+        f"## Guidance\n{guidance}"
+    ))
+    stable, _, _ = _turn(ChatSurface.GLOBAL_OWNER_CHAT, speaker=OWNER)
+    assert "CANARY-WHO-WE-ARE" in stable and "CANARY-PRICE" in stable
+    assert "GUIDE-39 " in stable and "GUIDE-0 " not in stable
+    assert "oldest entries are left out (Guidance " in stable
+
+    # A file with no entries keeps its end.
     _put(org_memory_path(E), "# Organization\n" + "x" * 5000 + "\nCANARY-TAIL")
     stable, _, _ = _turn(ChatSurface.GLOBAL_OWNER_CHAT, speaker=OWNER)
-    assert "CANARY-TAIL" not in stable
-    assert f"Shortened at {SOFT_LIMITS['org']} characters" in stable and "layer=org" in stable
+    assert "CANARY-TAIL" in stable and "the beginning is left out" in stable
 
 
 async def test_indexes_and_reads_follow_workspace_membership(client, layered_fs):

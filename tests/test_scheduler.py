@@ -559,6 +559,59 @@ async def test_legacy_scheduled_workflow_input_cannot_replace_scheduler_prompt(d
     assert workflow_run.variables["payload_message"] == "Use the durable scheduler instruction."
 
 
+async def test_a_scheduled_workflow_is_held_while_its_services_wait_for_a_connection(db_session, monkeypatch):
+    """The App says the work waits for the connection; the schedule does not start a run to find that out again."""
+    from sqlalchemy import select
+
+    from packages.core.models.scheduler import ScheduledJob, ScheduledJobRun
+    from packages.core.models.workflow import WorkflowDefinition, WorkflowRun
+    from packages.core.models.workspace import Workspace
+    from packages.core.services import workspace_connection_status
+    from packages.core.tasks import scheduler_tasks
+
+    entity_id = generate_ulid()
+    workspace = Workspace(id=generate_ulid(), entity_id=entity_id, name="Customer success", status="active")
+    workflow = WorkflowDefinition(
+        id=generate_ulid(), entity_id=entity_id, workspace_id=workspace.id, name="Daily digest", is_active=True,
+        status="active", steps=[
+            {"id": "start", "type": "trigger", "config": {}, "next": ["done"]},
+            {"id": "done", "type": "end", "config": {}, "next": []},
+        ],
+    )
+
+    def job():
+        return ScheduledJob(
+            id=generate_ulid(), job_id=f"digest:{generate_ulid()}", entity_id=entity_id, workspace_id=workspace.id,
+            name="Daily digest", execution_type="workflow", execution_target={"workflow_id": workflow.id},
+            payload_message="Send the digest.", schedule_kind="cron", cron_expr="0 9 * * *", enabled=True,
+        )
+
+    held, started = job(), job()
+    db_session.add_all([workspace, workflow, held, started])
+    await db_session.commit()
+    waiting = ["Gmail"]
+
+    async def waits_for(_db, *, workspace, workflow_id):
+        assert workflow_id == workflow.id
+        return list(waiting)
+
+    async def allow_credits(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(workspace_connection_status, "scheduled_workflow_waits_for", waits_for)
+    monkeypatch.setattr(scheduler_tasks, "_preflight_scheduled_job_credits", allow_credits)
+
+    assert await scheduler_tasks._dispatch_job(db_session, held, datetime.now(timezone.utc)) is None
+    run = (await db_session.execute(select(ScheduledJobRun).where(ScheduledJobRun.job_id == held.job_id))).scalar_one()
+    assert (run.status, run.result["reason"]) == ("skipped", "waiting_for_connection")
+    assert (await db_session.execute(select(WorkflowRun).where(WorkflowRun.workflow_id == workflow.id))).first() is None
+
+    # Connected: the next fire runs.
+    waiting.clear()
+    prepared, _run_id = await scheduler_tasks._dispatch_job(db_session, started, datetime.now(timezone.utc))
+    assert await db_session.get(WorkflowRun, prepared["args"][0]) is not None
+
+
 @pytest.mark.asyncio
 async def test_create_scheduled_job(client: AsyncClient):
     headers = await _auth(client)
@@ -582,6 +635,8 @@ async def test_create_scheduled_job(client: AsyncClient):
     assert data["enabled"] is True
     assert data["timezone"] == "America/New_York"
     assert data["agent_id"] == "agent-abc"
+    # Without its kind a Job has no clock and would never run.
+    assert data["schedule_kind"] == "cron"
 
 
 @pytest.mark.asyncio
@@ -664,6 +719,9 @@ async def test_create_scheduled_job_uses_lifecycle_before_workspace_lock(
     async def persist(_db, _job):
         calls.append("persist")
 
+    async def log_created(_db, _job, **_kwargs):
+        calls.append("change-log")
+
     async def ignore_push(*_args, **_kwargs):
         return None
 
@@ -683,6 +741,7 @@ async def test_create_scheduled_job_uses_lifecycle_before_workspace_lock(
         lock_resources,
     )
     monkeypatch.setattr(scheduler_service, "persist_scheduled_job", persist)
+    monkeypatch.setattr(scheduler_service, "record_created", log_created)
     monkeypatch.setattr(realtime, "push_job_update", ignore_push)
     monkeypatch.setattr(realtime, "broadcast_job_update", ignore_push)
 
@@ -695,7 +754,7 @@ async def test_create_scheduled_job_uses_lifecycle_before_workspace_lock(
         agent_id=generate_ulid(),
     )
 
-    assert calls == ["lifecycle", "workspace", "resources", "persist"]
+    assert calls == ["lifecycle", "workspace", "resources", "persist", "change-log"]
 
 
 @pytest.mark.asyncio
@@ -743,6 +802,10 @@ async def test_runtime_schedule_resolves_exact_deployment_inside_creation_locks(
             "resolved-subscription"
         )
 
+    async def log_created(_db, _job, **_kwargs):
+        return None
+
+    monkeypatch.setattr(scheduler_service, "record_created", log_created)
     monkeypatch.setattr(
         scheduler_service,
         "lock_reusable_resource_lifecycle",
@@ -1637,7 +1700,7 @@ async def test_legacy_runless_auto_pause_uses_job_mutation_factory(
     await _finalize_scheduled_run(
         run_id=None,
         job_id_str=job.job_id,
-        error="legacy dispatcher failure",
+        error="PERMISSION_DENIED",
     )
 
     await db_session.refresh(job)
@@ -1781,7 +1844,7 @@ async def test_overlapping_scheduler_failures_auto_pause_independent_of_finish_o
         await _finalize_scheduled_run(
             run_id=run.id,
             job_id_str=job.job_id,
-            error="provider unavailable",
+            error="PERMISSION_DENIED",
         )
 
     await db_session.refresh(job)
@@ -1924,6 +1987,7 @@ async def test_scheduled_job_mutation_locks_lifecycle_before_job_and_resources(
     job = SimpleNamespace(
         id="job-pk",
         job_id="job-id",
+        name="Job",
         entity_id="entity-1",
         execution_target={},
         agent_id=None,
@@ -1991,6 +2055,7 @@ async def test_scheduled_job_content_mutation_skips_resource_topology_locks(
     job = SimpleNamespace(
         id="job-pk",
         job_id="job-id",
+        name="Job",
         entity_id="entity-1",
         execution_target={"skill_id": "01H00000000000000000000000"},
         agent_id=None,
@@ -3998,8 +4063,8 @@ async def test_failed_scheduled_agent_run_auto_pauses_and_finalizes_once(
 
     result = {
         "status": "failed",
-        "error_type": "ProviderTimeout",
-        "error": "provider timed out",
+        "error_type": "PermissionDenied",
+        "error": "PERMISSION_DENIED from the connected app",
     }
     await _update_job_run_status_async(session_context, task.id, result)
     await _update_job_run_status_async(session_context, task.id, result)
@@ -4017,7 +4082,7 @@ async def test_failed_scheduled_agent_run_auto_pauses_and_finalizes_once(
     )
 
     assert run.status == "error"
-    assert run.error == "provider timed out"
+    assert run.error == "PERMISSION_DENIED from the connected app"
     assert job.last_status == "error"
     assert job.consecutive_errors == 3
     assert job.enabled is False
@@ -5010,7 +5075,8 @@ async def test_job_api_mutations_audit_the_authenticated_user(
         .where(AutomationRevision.target_id == job_id)
         .order_by(AutomationRevision.revision.asc())
     )).scalars())
-    assert [audit.patch for audit in audits] == [
+    assert [audit.operation for audit in audits] == ["create", "update", "update"]
+    assert [audit.patch for audit in audits[1:]] == [
         {"payload_message": "Audited update"},
         {"enabled": False},
     ]
@@ -5159,7 +5225,10 @@ async def test_delete_scheduled_job_rejects_in_progress_agent_child(
     )
 
     assert response.status_code == 409
-    assert "cannot be deleted" in response.json()["detail"]
+    assert response.json()["detail"] == (
+        'Task "In-flight scheduled Agent" is still running. Wait for it to '
+        "finish, or stop it, then delete again."
+    )
     db_session.expire_all()
     assert await db_session.get(ScheduledJob, scheduled_job_id) is not None
     assert await db_session.get(ScheduledJobRun, scheduled_run_id) is not None
@@ -5253,6 +5322,7 @@ async def test_delete_api_hides_driver_that_becomes_managed_after_precheck(
         agent_initiative_id=None,
         execution_type="agent",
         workspace_id=None,
+        user_id="user-1",
     )
 
     async def stale_precheck(*_args, **_kwargs):
@@ -5279,7 +5349,7 @@ async def test_delete_api_hides_driver_that_becomes_managed_after_precheck(
     with pytest.raises(HTTPException) as exc_info:
         await scheduler_router.delete_job(
             "job-1",
-            user=SimpleNamespace(entity_id="entity-1"),
+            user=SimpleNamespace(id="user-1", entity_id="entity-1"),
             db=object(),
         )
 

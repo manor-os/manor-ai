@@ -797,6 +797,23 @@ async def test_handler_provider_search_reports_shown_vs_total_tool_count(
     entry = servers["manor_mcp_calendar"]
     assert entry["total_tools"] == real_total
     assert entry["matched_tools"] < entry["total_tools"]
+    # The slice is never the whole answer: every action in scope is named,
+    # the result says it was cut, and any name loads through exact mode.
+    assert entry["available_tools"] == len(entry["tool_names"]) == real_total
+    shown = {match["name"].split("__", 2)[2] for match in result["matches"]}
+    assert shown < set(entry["tool_names"])
+    assert result["discovery"]["catalog_complete"] is False
+    assert "mcp__manor_mcp_calendar__" in entry["load_more"]
+    unseen = f"mcp__manor_mcp_calendar__{sorted(set(entry['tool_names']) - shown)[0]}"
+    loaded = json.loads(await runtime_execute_search_tools_handler(
+        arguments={"mode": "exact", "exact_names": [unseen]},
+        user_id=user_id,
+        entity_id=entity_id,
+        tool_schemas=pool.registered_tool_schemas(),
+        available_tool_names=pool._tools.keys(),
+        total_tool_count=len(pool._tools),
+    ))
+    assert [match["name"] for match in loaded["matches"]] == [unseen]
 
 
 @pytest.mark.asyncio

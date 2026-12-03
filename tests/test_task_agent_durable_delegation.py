@@ -671,7 +671,7 @@ async def test_a_partial_failure_returns_every_childs_status(harness):
     def finish(messages, _tools):
         seen["result"] = json.loads(_tool_result(messages, "deleg"))
         return ("", [_call("done", "complete_task", {
-            **COMPLETE_ARGS, "outcome": "blocked", "blocked_reason": "The analyst failed.",
+            **COMPLETE_ARGS, "outcome": "blocked", "blocked_reason": "The analyst failed.", "blocked_on": "system",
         })])
 
     h.scripts["root"] = [
@@ -1072,7 +1072,7 @@ async def test_a_root_woken_on_a_broken_batch_gets_an_honest_unavailable_result(
     def finish(messages, _tools):
         seen["result"] = json.loads(_tool_result(messages, "deleg"))
         return ("", [_call("done", "complete_task", {
-            **COMPLETE_ARGS, "outcome": "blocked", "blocked_reason": "Lost the delegated results.",
+            **COMPLETE_ARGS, "outcome": "blocked", "blocked_reason": "Lost the delegated results.", "blocked_on": "system",
         })])
 
     h.scripts["root"] = [
@@ -1497,7 +1497,7 @@ async def test_a_root_that_ends_stops_its_children_and_a_retry_keeps_their_work(
     )
     root = await h.root()
     outcome = await worker._block(
-        h.host.session_factory, claim, code="agent_loop_test_stop", message="Stopped.",
+        h.host.session_factory, claim, code="agent_loop_test_stop", blocked_by="person", message="Stopped.",
         checkpoint=dict(root.checkpoint),
     )
     assert outcome["status"] == "blocked"
@@ -1655,6 +1655,32 @@ async def test_completion_waits_for_open_delegated_runs(harness):
     assert problems and "Writer" in problems[0]
 
 
+@pytest.mark.asyncio
+async def test_a_chats_leftover_session_does_not_hold_a_task_whose_teammates_are_runs_of_their_own(db_session):
+    """Local run 11-30: a reply cut off mid hand-off left its session running for two hours."""
+    from datetime import datetime, timedelta, timezone
+
+    from packages.core.models.agent_delegation_session import AgentDelegationSession
+    from packages.core.workers.task_agent_loop_completion import running_work_problems
+
+    entity, conversation = generate_ulid(), generate_ulid()
+    db_session.add(AgentDelegationSession(
+        entity_id=entity, workspace_id=generate_ulid(), conversation_id=conversation, user_id=generate_ulid(),
+        agent_subscription_id=generate_ulid(), agent_id=generate_ulid(), service_key="reviewer", status="running",
+        active_until=datetime.now(timezone.utc) + timedelta(hours=2),
+    ))
+    await db_session.flush()
+
+    async def problems(**kwargs):
+        return await running_work_problems(
+            db_session, entity_id=entity, task_id=generate_ulid(), conversation_id=conversation, **kwargs,
+        )
+
+    # A Task that delegates nested in its own loop owns such a session; one whose teammates are runs does not.
+    assert "reviewer" in (await problems())[0]
+    assert await problems(nested_delegation=False) == []
+
+
 def test_execution_evidence_reports_a_loop_waiting_on_its_agents():
     from packages.core.services.workspace_execution_evidence import (
         ExecutionObservationState,
@@ -1794,7 +1820,7 @@ async def _random_step(h, rng, step: str) -> None:
         )
         if claim is not None:
             await worker._block(
-                h.host.session_factory, claim, code="agent_loop_test_stop", message="Stopped.",
+                h.host.session_factory, claim, code="agent_loop_test_stop", blocked_by="person", message="Stopped.",
                 checkpoint=dict((await h.root()).checkpoint or {}),
             )
 

@@ -12,7 +12,10 @@ file in the exporting entity (``/api/v1/fs/<entity>/...``, ``/viewer/<id>``,
 ``/documents/<id>``) the exporter can read. Text that merely mentions an
 address is left alone, as are the platform's own pictures (``/blueprints/...``,
 the same on every deployment) and ``https://`` links. Knowledge files and run
-data never travel: they belong to the Workspace, not its Blueprint.
+data never travel: they belong to the Workspace, not its Blueprint. A Flow
+address of a Knowledge starter the export includes is not a file here either:
+the exporter turns it into a reference to that starter, which installs as the
+new Workspace's own copy (``WorkflowDocumentDependencyFactory``).
 
 Layout (a gzip tar, deterministic so the same content packs to the same bytes;
 ``pack_source`` lays the same content out as a ``source_tree`` for git)::
@@ -53,10 +56,91 @@ _SHA256 = re.compile(r"[0-9a-f]{64}")
 _EXTENSION = re.compile(r"\.[a-z0-9]{1,8}")
 _INSTALLED_PATH = re.compile(rf"{re.escape(ASSET_DIR)}/[0-9a-f]{{64}}(\.[a-z0-9]{{1,8}})?")
 _PLACEHOLDER = re.compile(rf"{re.escape(ASSET_PREFIX)}([0-9a-f]{{64}})(\.[a-z0-9]{{1,8}})?")
+#: Placeholder for a file from the exporting Workspace's own folder that a Flow
+#: reads by address, with its path inside that folder. It installs as the
+#: installing Workspace's own file at that path, not as a shared fixed copy.
+WORKSPACE_FILE_PREFIX = "/manor-package-workspace-files/"
+_WORKSPACE_FILE_PLACEHOLDER = re.compile(
+    rf"{re.escape(WORKSPACE_FILE_PREFIX)}([0-9a-f]{{64}})(\.[a-z0-9]{{1,8}})?/(.+)"
+)
 
 
 class PackageError(ValueError):
     """The package is malformed, too large or does not match its manifest."""
+
+
+class PackageAssetRejected(PackageError):
+    """A carried file failed the upload security gate; the package is refused.
+
+    ``status_code`` is 400 for a refused file and 503 when the virus check
+    could not finish (the same package can simply be sent again).
+    """
+
+    def __init__(self, message: str, *, status_code: int = 400):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def _asset_label(asset: "Asset") -> str:
+    name = posixpath.basename(str(asset.name or "").replace("\\", "/"))[:120]
+    return f"{name!r} ({asset.sha256[:12]})" if name and name != asset.sha256 else asset.sha256[:12]
+
+
+def _rejected(asset: "Asset", exc: Exception) -> PackageAssetRejected:
+    status_code = int(getattr(exc, "status_code", 400) or 400)
+    return PackageAssetRejected(
+        f"the package's file {_asset_label(asset)} was refused: {exc}", status_code=status_code,
+    )
+
+
+def check_asset(asset: "Asset") -> None:
+    """Refuse a carried file that is not an expected, content-matching type.
+
+    The same allowlist, executable and signature checks as user uploads
+    (``upload_security``) under ``BLUEPRINT_ASSET_EXTENSIONS``. Needs no
+    scanner, so unpacking checks every file before anything is installed.
+    """
+    from packages.core.services.upload_security import (
+        BLUEPRINT_ASSET_EXTENSIONS,
+        UploadSecurityError,
+        validate_upload_header,
+    )
+
+    try:
+        validate_upload_header(
+            filename=f"asset{asset.extension}",
+            header=asset.data[:8192],
+            declared_content_type=asset.mime_type,
+            allowed_extensions=BLUEPRINT_ASSET_EXTENSIONS,
+            strict_signatures=True,
+        )
+    except UploadSecurityError as exc:
+        raise _rejected(asset, exc) from exc
+
+
+async def scan_assets(assets: list["Asset"]) -> None:
+    """``check_asset`` plus the malware scan, for every file, before any is written.
+
+    The scan follows the upload rule: mandatory in cloud mode, where a missing
+    or failing scanner refuses the package.
+    """
+    from packages.core.services.upload_security import (
+        BLUEPRINT_ASSET_EXTENSIONS,
+        UploadSecurityError,
+        inspect_upload_content,
+    )
+
+    for asset in assets:
+        try:
+            await inspect_upload_content(
+                asset.data,
+                filename=f"asset{asset.extension}",
+                declared_content_type=asset.mime_type,
+                allowed_extensions=BLUEPRINT_ASSET_EXTENSIONS,
+                strict_signatures=True,
+            )
+        except UploadSecurityError as exc:
+            raise _rejected(asset, exc) from exc
 
 
 @dataclass(frozen=True)
@@ -78,6 +162,20 @@ class Asset:
 
 def is_package_asset_path(value: str) -> bool:
     return bool(_PLACEHOLDER.fullmatch(value or ""))
+
+
+def workspace_file_placeholder(asset: "Asset", workspace_path: str) -> str:
+    from urllib.parse import quote
+
+    return f"{WORKSPACE_FILE_PREFIX}{asset.sha256}{asset.extension}/{quote(workspace_path, safe='/')}"
+
+
+def parse_workspace_file_placeholder(value: str) -> tuple[str, str, str] | None:
+    """(sha256, extension, path inside the Workspace folder) of a placeholder."""
+    from urllib.parse import unquote
+
+    match = _WORKSPACE_FILE_PLACEHOLDER.fullmatch(value or "")
+    return (match[1], match[2] or "", unquote(match[3])) if match else None
 
 
 def is_installed_asset_url(value: str) -> bool:
@@ -114,11 +212,14 @@ def string_values(value: Any) -> list[str]:
     return found
 
 
-def embed_assets(payload: dict[str, Any], resolve: Callable[[str], Asset | None]) -> tuple[dict[str, Any], list[Asset]]:
+def embed_assets(
+    payload: dict[str, Any], resolve: Callable[[str], "Asset | tuple[Asset, str | None] | None"],
+) -> tuple[dict[str, Any], list[Asset]]:
     """Swap each value ``resolve`` turns into a file for its placeholder.
 
     ``resolve`` is called once per distinct string and returns None for
-    anything that is not a readable file of the exporting entity.
+    anything that is not a readable file of the exporting entity, or
+    ``(asset, workspace_path)`` for a file that installs into the Workspace.
     """
     resolved: dict[str, Asset | None] = {}
     assets: dict[str, Asset] = {}
@@ -126,7 +227,8 @@ def embed_assets(payload: dict[str, Any], resolve: Callable[[str], Asset | None]
     def replace(text: str) -> str | None:
         if text not in resolved:
             resolved[text] = resolve(text)
-        asset = resolved[text]
+        found = resolved[text]
+        asset, workspace_path = found if isinstance(found, tuple) else (found, None)
         if asset is None:
             return None
         if len(asset.data) > MAX_ASSET_BYTES:
@@ -134,7 +236,7 @@ def embed_assets(payload: dict[str, Any], resolve: Callable[[str], Asset | None]
         assets[asset.sha256] = asset
         if len(assets) > MAX_ASSETS:
             raise PackageError(f"a package carries at most {MAX_ASSETS} files")
-        return asset.placeholder
+        return workspace_file_placeholder(asset, workspace_path) if workspace_path else asset.placeholder
 
     return _walk(payload, replace), sorted(assets.values(), key=lambda asset: asset.sha256)
 
@@ -212,8 +314,9 @@ def unpack(data: bytes) -> tuple[dict[str, Any], list[Asset]]:
 
     Reads the ``package/`` layout or a source tree (``pack_source``, or a
     directory of one packed by hand, at the root or in one folder). Refuses
-    links and paths outside the archive, oversize content, and any file whose
-    bytes do not match its recorded digest.
+    links and paths outside the archive, oversize content, any file whose
+    bytes do not match its recorded digest, and any file ``check_asset``
+    refuses (``PackageAssetRejected``, naming the file).
     """
     if len(data) > MAX_PACKAGE_BYTES:
         raise PackageError("the package is too large")
@@ -254,9 +357,14 @@ def unpack(data: bytes) -> tuple[dict[str, Any], list[Asset]]:
             raise PackageError(f"asset {sha[:12]} is missing or does not match its digest")
         mime_type = str(entry.get("mime_type") or "application/octet-stream")
         name = str(entry.get("name") or sha)
-        assets.append(Asset(sha, content, mime_type, _extension(str(entry.get("path") or ""), mime_type), name))
+        asset = Asset(sha, content, mime_type, _extension(str(entry.get("path") or ""), mime_type), name)
+        check_asset(asset)
+        assets.append(asset)
     known = {asset.sha256 for asset in assets}
-    referenced = {match[1] for text in string_values(payload) if (match := _PLACEHOLDER.fullmatch(text))}
+    referenced = {
+        match[1] for text in string_values(payload)
+        if (match := _PLACEHOLDER.fullmatch(text) or _WORKSPACE_FILE_PLACEHOLDER.fullmatch(text))
+    }
     if referenced - known:
         raise PackageError("the payload names files the package does not carry")
     return payload, assets
@@ -345,10 +453,25 @@ class FileEmbedder:
 
     def __init__(self, db: Any, *, entity_id: str, user: Any, workspace_id: str | None = None):
         self._db, self._entity_id, self._user, self._workspace_id = db, entity_id, user, workspace_id
-        self._seen: dict[str, Asset | None] = {}
+        self._seen: dict[str, tuple[Asset, str | None] | None] = {}
+        self._workspace_base: str | None = None
         self.assets: dict[str, Asset] = {}
 
-    async def _resolve(self, text: str) -> Asset | None:
+    async def _workspace_path(self, fs_path: str) -> str | None:
+        """The file's path inside the exporting Workspace's own folder, if it is there."""
+        from packages.core.models.workspace import Workspace
+        from packages.core.services.workspace_artifacts import workspace_artifact_storage_base
+
+        if not self._workspace_id:
+            return None
+        if self._workspace_base is None:
+            workspace = await self._db.get(Workspace, self._workspace_id)
+            folder_id = getattr(workspace, "artifact_folder_id", None) if workspace is not None else None
+            self._workspace_base = workspace_artifact_storage_base(folder_id).rstrip("/") + "/" if folder_id else ""
+        base = self._workspace_base
+        return fs_path[len(base):] if base and fs_path.startswith(base) and len(fs_path) > len(base) else None
+
+    async def _resolve(self, text: str) -> tuple[Asset, str | None] | None:
         import asyncio
 
         from sqlalchemy import select
@@ -388,24 +511,46 @@ class FileEmbedder:
         if not data:
             return None
         name = document.name if document is not None else posixpath.basename(fs_path)
-        return asset_from_bytes(data, name=name, mime_type=document.mime_type if document is not None else None)
+        asset = asset_from_bytes(data, name=name, mime_type=document.mime_type if document is not None else None)
+        try:
+            # A file an install would refuse stays an address, like one the
+            # exporter cannot read, so the package itself still installs.
+            check_asset(asset)
+        except PackageAssetRejected:
+            return None
+        return asset, await self._workspace_path(fs_path)
 
-    async def __call__(self, value: Any) -> Any:
+    async def __call__(self, value: Any, *, workspace_files: bool = False) -> Any:
+        """``workspace_files``: a file from the Workspace's own folder installs
+        into the installing Workspace (Flows); otherwise every file is a shared
+        fixed copy (App pictures, Skill files)."""
         for text in set(string_values(value)):
             if text not in self._seen:
                 self._seen[text] = await self._resolve(text)
-        embedded, assets = embed_assets(value, self._seen.get)
+
+        def resolve(text: str) -> tuple[Asset, str | None] | None:
+            found = self._seen.get(text)
+            if found is None:
+                return None
+            return found if workspace_files else (found[0], None)
+
+        embedded, assets = embed_assets(value, resolve)
         self.assets.update({asset.sha256: asset for asset in assets})
         return embedded
 
 
 async def store_assets(entity_id: str, assets: list[Asset]) -> dict[str, str]:
-    """Write each asset into the entity's file area; its address by digest."""
+    """Write each asset into the entity's file area; its address by digest.
+
+    Every asset is checked and malware-scanned first (``scan_assets``), so a
+    refused file writes nothing and raises ``PackageAssetRejected``.
+    """
     import asyncio
 
     from packages.core.services.entity_fs import write_entity_file_atomic
     from packages.core.services.generated_file_refs import entity_fs_open_url
 
+    await scan_assets(assets)
     addresses = {}
     for asset in assets:
         path = installed_asset_path(asset)

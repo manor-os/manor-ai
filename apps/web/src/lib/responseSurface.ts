@@ -1772,18 +1772,20 @@ function interactiveDocument(
       const submitter = closest.call(event.target, 'button, input[type="submit"], input[type="image"]');
       const isSubmitControl = submitter instanceof Button && submitter.type === "submit"
         || submitter instanceof Input && (submitter.type === "submit" || submitter.type === "image");
-      if (!submitter || !isSubmitControl || !nodeContains.call(form, submitter)) return;
-      event.preventDefault();
-      if (!checkFormValidity.call(form)) {
-        reportFormValidity.call(form);
+      if (submitter && isSubmitControl && nodeContains.call(form, submitter)) {
+        event.preventDefault();
+        if (!checkFormValidity.call(form)) {
+          reportFormValidity.call(form);
+          return;
+        }
+        const action = submitter.getAttribute("data-manor-action") || form.getAttribute("data-manor-action") || "";
+        if (allowedActions.has(action)) send("manor:response-surface:submit", { action, payload: fields() });
         return;
       }
-      const action = submitter.getAttribute("data-manor-action") || form.getAttribute("data-manor-action") || "";
-      if (allowedActions.has(action)) send("manor:response-surface:submit", { action, payload: fields() });
-      return;
     }
+    /* A bound plain button acts on click inside a form too; the form's own binding is only its submit. */
     const target = closest.call(event.target, "[data-manor-action]");
-    if (!target) return;
+    if (!target || target === form) return;
     const action = target.getAttribute("data-manor-action") || "";
     if (allowedActions.has(action)) send("manor:response-surface:submit", { action, payload: fields() });
   });

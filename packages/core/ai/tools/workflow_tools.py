@@ -71,7 +71,8 @@ LIST_WORKFLOWS_SCHEMA = _schema(
 )
 LIST_WORKSPACE_FLOWS_SCHEMA = _schema(
     "list_workspace_flows",
-    "List user-facing Flows installed in Workspaces the current user can access.",
+    "List user-facing Flows: this Workspace's inside one of its Tasks, otherwise every Workspace the "
+    "current user can access.",
     {
         "query": {
             "type": "string",
@@ -170,7 +171,7 @@ CREATE_WORKFLOW_SCHEMA = _schema(
     {
         "name": {"type": "string", "description": "Workflow name. Optional when prompt is provided."},
         "prompt": {"type": "string", "description": "Natural-language workflow design request. Uses the same AI engine as canvas AI Edit."},
-        "steps": {"type": "array", "items": {"type": "object"}, "description": "Exact canonical node graph; use instead of prompt for deterministic authoring."},
+        "steps": {"type": "array", "items": {"type": "object"}, "description": "Exact canonical node graph; use instead of prompt for deterministic authoring. Wait config.attention_context accepts subject_title and optional subject_subtitle text/templates to identify the reviewed object; review_title names the action. The host supplies request time."},
         "description": {"type": "string"},
         "icon": {"type": "string", "default": "flow"},
         "variables": {"type": "object"},
@@ -367,7 +368,9 @@ CANCEL_RUN_SCHEMA = _schema(
 )
 RESUME_RUN_SCHEMA = _schema(
     "resume_workflow_run",
-    "Resume a paused workflow and optionally supply approval/event variables.",
+    "Resume a paused workflow and optionally supply approval/event variables. A change asked at a review "
+    "of a run whose Workflow has changed since it started is made by the run's next version on the current "
+    "Workflow; the returned run is that version.",
     {
         "run_id": {"type": "string"},
         "inputs": {"type": "object"},
@@ -378,6 +381,8 @@ RESUME_RUN_SCHEMA = _schema(
 RETRY_RUN_SCHEMA = _schema(
     "retry_workflow_run",
     "Start a new attempt of a failed or cancelled workflow run from its checkpoint. "
+    "Results of earlier steps are reused, except a step edited since its result was made: it runs "
+    "again, with everything after it. "
     "When its deliverable was already made elsewhere (for example a video made in this chat and "
     "saved as a Document), pass supplied_output to accept that work as the producing step's result: "
     "the step does not run again and every step after it, its QA and reviews included, runs as usual.",
@@ -398,6 +403,25 @@ RETRY_RUN_SCHEMA = _schema(
         },
     },
     ["run_id"],
+)
+REVISE_RESULT_SCHEMA = _schema(
+    "revise_workflow_result",
+    "Request changes to a finished result (a video, song or document a Workflow made): makes its next "
+    "version, as the App's Request changes box does. The Workflow must declare how its result is revised "
+    "(production.revise), and only the latest finished version can be changed. The new version is made "
+    "again from the step that declaration names, with the notes; the earlier version is kept. Making it "
+    "can spend credits.",
+    {
+        "run_id": {"type": "string", "description": "Id of the latest finished version whose result should change."},
+        "notes": {"type": "string", "maxLength": 2000, "description": "What should change, in the person's words."},
+        "unit_versions": {
+            "type": "object",
+            "additionalProperties": {"type": "string"},
+            "description": "Optional: the version (media job id) to use for each unit, by unit id, when the "
+                           "Workflow takes picked unit versions.",
+        },
+    },
+    ["run_id", "notes"],
 )
 IMPORT_WORKFLOW_SCHEMA = _schema(
     "import_workflow",
@@ -495,10 +519,59 @@ def _run_dict(run, *, detailed: bool = True) -> dict:
         "completed_at": run.completed_at,
     }
     if detailed:
+        # The result first: local run 2026-11-29, a plan gate's three-line
+        # rejection sat after 40 KB of inputs and file reads, so the agent saw
+        # "completed" without the reasons and called for a diagnosis.
+        variables = run.variables if isinstance(run.variables, dict) else {}
+        if "__result" in variables:
+            payload["result"] = variables["__result"]
+        if waiting := _run_waiting(run):
+            payload["waiting"] = waiting
         payload["variables"] = dict(run.variables or {})
-        payload["step_results"] = dict(run.step_results or {})
+        from packages.core.services.viewer_language import card_text_i18n_key
+
+        # A card's translations are for people reading it; an agent reads the card as made.
+        translations_key = card_text_i18n_key("output")
+        payload["step_results"] = {
+            step_id: {key: value for key, value in result.items() if key != translations_key}
+            if isinstance(result, dict) else result
+            for step_id, result in (run.step_results or {}).items()
+        }
         payload["trigger_data"] = dict(run.trigger_data or {})
     return payload
+
+
+_WAITING_MESSAGE_CHARS = 2000
+_PERSON_WAIT_TYPES = frozenset({"approval", "input", "human_input"})
+
+
+def _run_waiting(run) -> dict | None:
+    """What a paused run waits for, read before its inputs.
+
+    Local run 2026-11-30: a plan gate paused at the owner's approval card; the
+    run came back as 400 KB with only "paused" in front, and the agent polled
+    it six times and asked another Skill what was wrong.
+    """
+    if str(run.status or "") != "paused" or not run.current_step_id:
+        return None
+    step = (run.step_results or {}).get(run.current_step_id) if isinstance(run.step_results, dict) else None
+    if not isinstance(step, dict) or not step.get("wait_type"):
+        return None
+    message = step.get("output")
+    waiting = {
+        "step_id": run.current_step_id,
+        "wait_type": step["wait_type"],
+        "message": message[:_WAITING_MESSAGE_CHARS] if isinstance(message, str) else None,
+        "requested_at": step.get("attention_requested_at"),
+    }
+    if step["wait_type"] in _PERSON_WAIT_TYPES:
+        waiting["answered_by"] = (
+            "a person in Manor; the run continues on its own once they answer, so there is nothing to retry "
+            "or poll and an agent cannot answer it for them"
+        )
+    else:
+        waiting["answered_by"] = "the platform; the run continues on its own when that wait ends"
+    return waiting
 
 
 def _binding_dict(binding) -> dict:
@@ -515,7 +588,63 @@ def _binding_dict(binding) -> dict:
     }
 
 
-async def _resolve_workflow(db, entity_id: str, target: object, *, workspace_id: str | None = None):
+async def _resolve_workflow(
+    db,
+    entity_id: str,
+    target: object,
+    *,
+    workspace_id: str | None = None,
+    caller: dict[str, Any] | None = None,
+    user_id: str | None = None,
+    access: str = "read",
+):
+    """The Workflow a call names, or None when it is missing or out of reach.
+
+    ``caller`` is the tool call's kwargs. When given, the Workflow's own
+    Workspace is checked against the caller, because the gate only judged the
+    call's Workspace and a Workflow id may name another one.
+    """
+    wf = await _find_workflow(db, entity_id, target, workspace_id=workspace_id)
+    if wf is None or caller is None:
+        return wf
+    return wf if await _caller_may_access_workflow(
+        db, entity_id, wf, caller=caller, user_id=user_id, access=access,
+    ) else None
+
+
+async def _caller_may_access_workflow(
+    db, entity_id: str, wf: Any, *, caller: dict[str, Any], user_id: str | None, access: str,
+) -> bool:
+    own_workspace_id = str(getattr(wf, "workspace_id", None) or "")
+    if not own_workspace_id:
+        return True  # a company Workflow: the gate's entity check applies
+    return await _caller_may_access_workspace(
+        db, entity_id, own_workspace_id, caller=caller, user_id=user_id, access=access,
+    )
+
+
+async def _caller_may_access_workspace(
+    db, entity_id: str, own_workspace_id: str, *, caller: dict[str, Any], user_id: str | None, access: str,
+) -> bool:
+    """Whether the caller may read or write a Workspace the gate did not judge."""
+    from packages.core.ai.runtime.tool_context import (
+        runtime_tool_call_context_from_kwargs,
+        runtime_trusted_workspace_id_from_context,
+    )
+
+    context = runtime_tool_call_context_from_kwargs(caller, entity_id=entity_id, user_id=user_id or None)
+    if not context.user_id:
+        return own_workspace_id == str(runtime_trusted_workspace_id_from_context(context) or "")
+    from packages.core.services.workspace_access import (
+        user_can_read_workspace_id,
+        user_can_write_workspace_id,
+    )
+
+    check = user_can_write_workspace_id if access == "write" else user_can_read_workspace_id
+    return await check(db, workspace_id=own_workspace_id, entity_id=entity_id, user_id=context.user_id)
+
+
+async def _find_workflow(db, entity_id: str, target: object, *, workspace_id: str | None = None):
     from packages.core.services import workflow_service as svc
 
     value = str(target or "").strip()
@@ -659,6 +788,12 @@ def _run_workspace_id(kwargs: dict[str, Any]) -> str | None:
     return runtime_trusted_workspace_id_from_context(runtime_tool_call_context_from_kwargs(kwargs))
 
 
+def _run_task_id(kwargs: dict[str, Any]) -> str | None:
+    from packages.core.ai.runtime.tool_context import runtime_tool_call_context_from_kwargs
+
+    return runtime_tool_call_context_from_kwargs(kwargs).task_id or None
+
+
 async def _workspace_flow_rows(
     db,
     *,
@@ -666,6 +801,7 @@ async def _workspace_flow_rows(
     user_id: str,
     require_control: bool = False,
     run_workspace_id: str | None = None,
+    run_task_id: str | None = None,
 ) -> list[tuple[Any, Any, Any, Any]]:
     """The Workspace flows a user may see (or, ``require_control``, start).
 
@@ -693,7 +829,7 @@ async def _workspace_flow_rows(
         collaborator_scope = collaborator_scope & {str(run_workspace_id or "")}
     elif user.entity_id != entity_id:
         return []
-    rows = (await db.execute(
+    query = (
         select(WorkflowBinding, WorkflowDefinition, Workspace)
         .join(WorkflowDefinition, WorkflowDefinition.id == WorkflowBinding.workflow_id)
         .join(Workspace, Workspace.id == WorkflowBinding.workspace_id)
@@ -705,7 +841,13 @@ async def _workspace_flow_rows(
             WorkflowDefinition.status == "active",
             Workspace.deleted_at.is_(None),
         )
-        .order_by(Workspace.name.asc(), WorkflowBinding.name.asc(), WorkflowBinding.id.asc())
+    )
+    if run_workspace_id and run_task_id:
+        # A Task works for its own Workspace and starts only that Workspace's Flows;
+        # chat keeps listing every Workspace the user can reach.
+        query = query.where(WorkflowBinding.workspace_id == run_workspace_id)
+    rows = (await db.execute(
+        query.order_by(Workspace.name.asc(), WorkflowBinding.name.asc(), WorkflowBinding.id.asc())
     )).all()
     visible: list[tuple[Any, Any, Any, Any]] = []
     for binding, workflow, workspace in rows:
@@ -755,6 +897,7 @@ async def _list_workspace_flows(
             entity_id=entity_id,
             user_id=user_id,
             run_workspace_id=_run_workspace_id(kwargs),
+            run_task_id=_run_task_id(kwargs),
         )
         descriptors = [
             _workspace_flow_descriptor(*row)
@@ -826,6 +969,51 @@ def _explicit_workspace_matches(
     ]
 
 
+async def _task_flow_origin_message(
+    db,
+    *,
+    conversation_id: str,
+    task_id: str,
+    tool_call_id: str | None,
+    user_id: str,
+    flow_title: str,
+    binding_id: str,
+) -> str:
+    """The message a Task's Flow start is anchored to, made once per start.
+
+    A Flow launch hangs off one conversation message (its chat row and its
+    idempotency key), the way a Proposal's run does. A Task's start is keyed by
+    its tool call, so a resumed call reuses its run and a second start is new.
+    """
+    from sqlalchemy import select
+
+    from packages.core.models.task import Message
+    from packages.core.services.conversation_messages import add_message
+
+    launch_ref = f"{task_id}:{tool_call_id or binding_id}"
+    existing = await db.scalar(
+        select(Message.id)
+        .where(
+            Message.conversation_id == conversation_id,
+            Message.meta["task_flow_launch"].astext == launch_ref,
+        )
+        .limit(1)
+    )
+    if existing:
+        return str(existing)
+    message = await add_message(
+        db,
+        conversation_id,
+        role="system",
+        # A short start line; chat folds it into the run's row.
+        content=flow_title[:200],
+        message_kind="system",
+        meta={"author_user_id": user_id, "task_flow_launch": launch_ref, "task_id": task_id},
+        refs=[{"type": "task", "id": task_id}],
+    )
+    return str(message.id)
+
+
 async def _start_workspace_flow(
     entity_id: str = "",
     user_id: str = "",
@@ -834,7 +1022,7 @@ async def _start_workspace_flow(
     if not _global_flow_mode_allowed(kwargs):
         return _error("flows_mode_required")
 
-    from sqlalchemy import select
+    from sqlalchemy import and_, or_, select
 
     from packages.core.models.task import Conversation, Message
     from packages.core.services.workspace_flow_launcher import launch_workspace_flow
@@ -861,6 +1049,7 @@ async def _start_workspace_flow(
             user_id=user_id,
             require_control=True,
             run_workspace_id=_run_workspace_id(kwargs),
+            run_task_id=_run_task_id(kwargs),
         )
         described = [(*row, _workspace_flow_descriptor(*row)) for row in rows]
         matches = []
@@ -915,17 +1104,37 @@ async def _start_workspace_flow(
             select(Conversation).where(
                 Conversation.id == conversation_id,
                 Conversation.entity_id == entity_id,
-                Conversation.user_id == user_id,
+                or_(
+                    Conversation.user_id == user_id,
+                    # A Workspace chat is shared by its members and has no owner. The caller already
+                    # controls the Flow's Workspace (rows above), and the chat must be that Workspace's.
+                    and_(Conversation.user_id.is_(None), Conversation.workspace_id == matches[0][3].id),
+                ),
             )
         )).scalar_one_or_none()
         if conversation is None:
             return _error("conversation_not_found")
+        from packages.core.ai.runtime.tool_context import runtime_tool_call_context_from_kwargs
+
+        call_context = runtime_tool_call_context_from_kwargs(kwargs, entity_id=entity_id)
         context = kwargs.get("_runtime_envelope_from_context")
         metadata = getattr(context, "metadata", None)
         origin_message_id = str(
             ((metadata or {}).get("origin_user_message_id") or "")
             if isinstance(metadata, dict) else ""
         ).strip()
+        if call_context.task_id:
+            # Inside a Task the start is the Task's own step, not a chat message: a
+            # Strategist Task's thread has none, and each start is its own launch.
+            origin_message_id = await _task_flow_origin_message(
+                db,
+                conversation_id=conversation_id,
+                task_id=call_context.task_id,
+                tool_call_id=call_context.runtime_tool_call_id,
+                user_id=user_id,
+                flow_title=str(matches[0][4].get("title") or matches[0][1].name or "Flow"),
+                binding_id=matches[0][1].id,
+            )
         if not origin_message_id:
             origin_message_id = str((await db.execute(
                 select(Message.id)
@@ -943,6 +1152,13 @@ async def _start_workspace_flow(
         user_requested = await _workflow_tool_user_requested(
             db, entity_id=entity_id, workspace_id=workspace.id, kwargs=kwargs,
         )
+
+        # In a person's chat turn the inputs are shown for review before the run
+        # starts. Inside a Task nobody is watching that form: local run
+        # 2026-11-28, a setup Task's findings and weekly plan Flows sat paused at
+        # Start with complete inputs. There the run starts unless an input is
+        # missing or invalid, as a Strategist proposal's run does.
+        in_task = bool(call_context.task_id)
         launched = await launch_workspace_flow(
             db,
             source="global_chat" if user_requested and _global_flow_context(kwargs) else "mcp",
@@ -958,7 +1174,7 @@ async def _start_workspace_flow(
                 dict(kwargs["inputs"])
                 if isinstance(kwargs.get("inputs"), dict) else None
             ),
-            starter_policy="always_review",
+            starter_policy="only_missing" if in_task else "always_review",
             user_requested=user_requested,
         )
         return _dump({
@@ -967,6 +1183,25 @@ async def _start_workspace_flow(
             "flow": descriptor,
             "run": _run_dict(launched.run),
         })
+
+
+async def _caller_readable_workspace_ids(db, entity_id: str, caller: dict[str, Any]) -> set[str] | None:
+    """Workspaces a listing may show: a person's readable ones, a run's own.
+
+    ``None`` means no Workspace restriction applies to this caller.
+    """
+    from packages.core.ai.runtime.tool_context import (
+        runtime_tool_call_context_from_kwargs,
+        runtime_trusted_workspace_id_from_context,
+    )
+
+    context = runtime_tool_call_context_from_kwargs(caller, entity_id=entity_id)
+    if context.user_id:
+        from packages.core.services.workspace_access import user_readable_workspace_ids
+
+        return await user_readable_workspace_ids(db, entity_id=entity_id, user_id=context.user_id)
+    trusted = runtime_trusted_workspace_id_from_context(context)
+    return {str(trusted)} if trusted else set()
 
 
 async def _list_workflow_definitions(entity_id: str = "", **kwargs: Any) -> str:
@@ -1002,6 +1237,7 @@ async def _list_workflow_definitions(entity_id: str = "", **kwargs: Any) -> str:
                 db,
                 entity_id,
                 **filters,
+                readable_workspace_ids=await _caller_readable_workspace_ids(db, entity_id, kwargs),
                 limit=limit,
                 offset=offset,
             )
@@ -1024,7 +1260,7 @@ async def _get_workflow(entity_id: str = "", **kwargs: Any) -> str:
     from packages.core.services import workflow_service as svc
 
     async with async_session() as db:
-        wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"))
+        wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"), caller=kwargs)
         if wf is None:
             return _error("Workflow not found")
         payload = _workflow_dict(wf)
@@ -1133,7 +1369,9 @@ async def _ai_edit_workflow(entity_id: str = "", **kwargs: Any) -> str:
     if not prompt:
         return _error("AI Edit requires a prompt")
     async with async_session() as db:
-        wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"))
+        wf = await _resolve_workflow(
+            db, entity_id, kwargs.get("workflow"), caller=kwargs, access="write",
+        )
         if wf is None:
             return _error("Workflow not found")
         expected = kwargs.get("expected_version")
@@ -1181,7 +1419,9 @@ async def _update_workflow(entity_id: str = "", **kwargs: Any) -> str:
     from packages.core.services import workflow_service as svc
 
     async with async_session() as db:
-        wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"))
+        wf = await _resolve_workflow(
+            db, entity_id, kwargs.get("workflow"), caller=kwargs, access="write",
+        )
         if wf is None:
             return _error("Workflow not found")
         expected = kwargs.get("expected_version")
@@ -1221,7 +1461,7 @@ async def _validate_workflow(entity_id: str = "", **kwargs: Any) -> str:
     workflow = None
     if not isinstance(steps, list):
         async with async_session() as db:
-            workflow = await _resolve_workflow(db, entity_id, kwargs.get("workflow"))
+            workflow = await _resolve_workflow(db, entity_id, kwargs.get("workflow"), caller=kwargs)
             if workflow is None:
                 return _error("Provide 'workflow' or an unsaved 'steps' graph")
             steps = workflow.steps
@@ -1244,7 +1484,10 @@ async def _deploy_workflow(entity_id: str = "", user_id: str = "", **kwargs: Any
     context = runtime_tool_call_context_from_kwargs(kwargs, entity_id=entity_id, user_id=user_id or None)
     workspace_id = str(kwargs.get("target_workspace_id") or context.workspace_id or "").strip() or None
     async with async_session() as db:
-        wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"), workspace_id=workspace_id)
+        wf = await _resolve_workflow(
+            db, entity_id, kwargs.get("workflow"), workspace_id=workspace_id,
+            caller=kwargs, user_id=user_id, access="write",
+        )
         if wf is None:
             return _error("Workflow not found")
         validation = svc.validate_workflow_definition(wf)
@@ -1288,16 +1531,24 @@ async def _deploy_workflow(entity_id: str = "", user_id: str = "", **kwargs: Any
         config = dict(kwargs.get("trigger_config") or {})
         if trigger_type == "mcp" and kwargs.get("description"):
             config["description"] = str(kwargs["description"])
-        binding = await svc.create_workflow_binding(
-            db,
-            entity_id=entity_id,
-            workflow_id=wf.id,
-            workspace_id=workspace_id,
-            name=str(kwargs.get("name") or wf.name),
-            trigger_type=trigger_type,
-            trigger_config=config,
-            variables=kwargs.get("variables") if isinstance(kwargs.get("variables"), dict) else {},
+        from packages.core.services.url_secret_tokens import (
+            UrlSecretTokenInUseError,
+            WeakUrlSecretTokenError,
         )
+
+        try:
+            binding = await svc.create_workflow_binding(
+                db,
+                entity_id=entity_id,
+                workflow_id=wf.id,
+                workspace_id=workspace_id,
+                name=str(kwargs.get("name") or wf.name),
+                trigger_type=trigger_type,
+                trigger_config=config,
+                variables=kwargs.get("variables") if isinstance(kwargs.get("variables"), dict) else {},
+            )
+        except (WeakUrlSecretTokenError, UrlSecretTokenInUseError) as exc:
+            return _error(str(exc))
         await db.commit()
         return _dump({"ok": True, "created": True, "deployment": _binding_dict(binding), "validation": validation})
 
@@ -1306,7 +1557,9 @@ async def _delete_workflow(entity_id: str = "", **kwargs: Any) -> str:
     from packages.core.services import workflow_service as svc
 
     async with async_session() as db:
-        wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"))
+        wf = await _resolve_workflow(
+            db, entity_id, kwargs.get("workflow"), caller=kwargs, access="write",
+        )
         if wf is None:
             return _error("Workflow not found")
         bindings = await svc.list_bindings(db, entity_id, workflow_id=wf.id)
@@ -1400,6 +1653,14 @@ async def _run_workflow(entity_id: str = "", user_id: str = "", **kwargs: Any) -
             return _error("Workflow nesting limit reached")
         binding, workflow = match
         execution_workspace_id = workspace_id or binding.workspace_id
+        if execution_workspace_id and execution_workspace_id != workspace_id and not (
+            await _caller_may_access_workspace(
+                db, entity_id, str(execution_workspace_id), caller=kwargs, user_id=user_id, access="write",
+            )
+        ):
+            # The binding chose a Workspace the call never named, so the gate
+            # never judged it.
+            return _error("Workflow is not published as an Agent tool", available=[wf.name for _, wf in pairs])
         runtime_context = {
             key: value
             for key, raw_value in (
@@ -1494,7 +1755,9 @@ async def _test_workflow(entity_id: str = "", user_id: str = "", **kwargs: Any) 
 
     inputs = kwargs.get("inputs") if isinstance(kwargs.get("inputs"), dict) else {}
     async with async_session() as db:
-        wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"))
+        wf = await _resolve_workflow(
+            db, entity_id, kwargs.get("workflow"), caller=kwargs, user_id=user_id, access="write",
+        )
         if wf is None:
             return _error("Workflow not found")
         validation = svc.validate_workflow_definition(wf)
@@ -1585,7 +1848,7 @@ async def _list_workflow_runs(entity_id: str = "", **kwargs: Any) -> str:
         return _error(str(exc), code="invalid_workflow_run_filters")
     async with async_session() as db:
         if kwargs.get("workflow"):
-            wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"))
+            wf = await _resolve_workflow(db, entity_id, kwargs.get("workflow"), caller=kwargs)
             if wf is None:
                 return _error("Workflow not found")
             filters["workflow_ids"] = list(dict.fromkeys([
@@ -1597,6 +1860,7 @@ async def _list_workflow_runs(entity_id: str = "", **kwargs: Any) -> str:
                 db,
                 entity_id,
                 **filters,
+                readable_workspace_ids=await _caller_readable_workspace_ids(db, entity_id, kwargs),
                 limit=limit,
                 offset=offset,
             )
@@ -1758,11 +2022,15 @@ async def _resume_workflow_run(entity_id: str = "", user_id: str = "", **kwargs:
         return _error(f"Could not resume workflow run: {outcome}")
     async with async_session() as db:
         run = await svc.get_run(db, run_id, entity_id)
+        if outcome == "revised" and run is not None:
+            from packages.core.services.workflow_run_control import superseded_run_id
+
+            # The change is made by the run's next version, on the Workflow as it is now.
+            run = await svc.get_run(db, superseded_run_id(run.trigger_data) or "", entity_id) or run
         return _dump({"ok": True, "run": _run_dict(run) if run else None})
 
 
 async def _retry_workflow_run(entity_id: str = "", user_id: str = "", **kwargs: Any) -> str:
-    from packages.core.ai.workflow_runner import WorkflowRunner
     from packages.core.services import workflow_service as svc
 
     supplied = kwargs.get("supplied_output")
@@ -1796,25 +2064,148 @@ async def _retry_workflow_run(entity_id: str = "", user_id: str = "", **kwargs: 
             return _error(f"Could not retry workflow run: {exc}")
         await db.commit()
         retry_id = retry.id
-    queued = WorkflowRunner.enqueue(retry_id) is not False
+    queued, retry = await _enqueue_new_attempt(retry_id, entity_id)
+    return _dump({"ok": queued, "queued": queued, "run": _run_dict(retry, detailed=False) if retry else None})
+
+
+async def _enqueue_new_attempt(run_id: str, entity_id: str):
+    """Queue a new attempt; one no worker took is failed, as the run page does. Returns (queued, run)."""
+    from packages.core.ai.workflow_runner import WorkflowRunner
+    from packages.core.services import workflow_service as svc
+
+    queued = WorkflowRunner.enqueue(run_id) is not False
     async with async_session() as db:
-        retry = await svc.get_run(db, retry_id, entity_id)
-        if not queued and retry is not None:
+        run = await svc.get_run(db, run_id, entity_id)
+        if not queued and run is not None:
             from datetime import datetime, timezone
 
             from packages.core.ai.workflow_runner import mark_workflow_terminal_effects_pending
             from packages.core.services.workflow_chat_projection import project_workflow_run_status
             from packages.core.services.workflow_run_trace import update_workflow_history_summary
 
-            # As the run page's retry does: never leave an attempt running with no worker.
-            retry.status = "failed"
-            retry.error = "Workflow could not be queued. Please retry this run."
-            retry.completed_at = datetime.now(timezone.utc)
-            mark_workflow_terminal_effects_pending(retry)
-            update_workflow_history_summary(retry)
-            await project_workflow_run_status(db, run=retry)
+            # Never leave an attempt running with no worker.
+            run.status = "failed"
+            run.error = "Workflow could not be queued. Please retry this run."
+            run.completed_at = datetime.now(timezone.utc)
+            mark_workflow_terminal_effects_pending(run)
+            update_workflow_history_summary(run)
+            await project_workflow_run_status(db, run=run)
             await db.commit()
-        return _dump({"ok": queued, "queued": queued, "run": _run_dict(retry, detailed=False) if retry else None})
+        return queued, run
+
+
+async def _revise_workflow_result(entity_id: str = "", user_id: str = "", **kwargs: Any) -> str:
+    from packages.core.services import workflow_service as svc
+
+    notes = kwargs.get("notes")
+    unit_versions = kwargs.get("unit_versions")
+    if notes is not None and not isinstance(notes, str):
+        return _error("notes must be text")
+    if unit_versions is not None and not isinstance(unit_versions, dict):
+        return _error("unit_versions must be an object of unit id to version id")
+    workspace_id = _run_workspace_id(kwargs)
+    async with async_session() as db:
+        run = await svc.get_run(db, str(kwargs.get("run_id") or ""), entity_id)
+        if (
+            run is None
+            # An agent in a Workspace changes only that Workspace's results.
+            or (workspace_id and str(run.workspace_id or "") != workspace_id)
+            or not await _user_can_control_workflow_run(db, run=run, entity_id=entity_id, user_id=user_id)
+        ):
+            return _error("Workflow run not found")
+        try:
+            revised = await svc.revise_finished_run(
+                db, run=run, user_id=user_id, notes=(notes or "")[:2000], unit_versions=unit_versions,
+            )
+        except svc.WorkflowRevisionError as exc:
+            await db.rollback()
+            return _error(f"Could not revise this result: {exc}")
+        version = await svc.workflow_result_version_number(db, revised)
+        # Asked for in a chat, the next version reports there (a progress row, its result and any
+        # stop), as a Flow started from that chat does; otherwise it keeps the chat its run had.
+        await _attach_revision_to_chat(
+            db, revised=revised, entity_id=entity_id, user_id=user_id, version=version,
+            conversation_id=str(kwargs.get("conversation_id") or "").strip(),
+        )
+        revised_id, revised_of = revised.id, run.id
+        await db.commit()
+    queued, revised = await _enqueue_new_attempt(revised_id, entity_id)
+    return _dump({
+        "ok": queued,
+        "queued": queued,
+        "run_id": revised_id,
+        "version": version,
+        "revision_of_run_id": revised_of,
+        "run": _run_dict(revised, detailed=False) if revised else None,
+    })
+
+
+async def _attach_revision_to_chat(
+    db: Any,
+    *,
+    revised: Any,
+    entity_id: str,
+    user_id: str,
+    version: int | None,
+    conversation_id: str,
+) -> None:
+    """Report a revision started from a chat into that chat, with its own progress row."""
+    if not conversation_id:
+        return
+    from sqlalchemy import and_, or_, select
+
+    from packages.core.models.task import Conversation
+    from packages.core.models.workflow import WorkflowBinding, WorkflowDefinition
+    from packages.core.services.conversation_messages import add_message
+    from packages.core.services.workflow_chat_projection import workflow_progress_steps
+
+    conversation = (await db.execute(
+        select(Conversation).where(
+            Conversation.id == conversation_id,
+            Conversation.entity_id == entity_id,
+            or_(
+                Conversation.user_id == user_id,
+                # A Workspace chat is shared by its members; it must be the run's own Workspace.
+                and_(Conversation.user_id.is_(None), Conversation.workspace_id == revised.workspace_id),
+            ),
+        )
+    )).scalar_one_or_none()
+    if conversation is None:
+        return
+    # The Workspace names the Flow on its binding; the definition's own name may be a slug.
+    binding = await db.get(WorkflowBinding, revised.binding_id) if revised.binding_id else None
+    workflow = await db.get(WorkflowDefinition, revised.workflow_id) if revised.workflow_id else None
+    title = str(getattr(binding, "name", "") or getattr(workflow, "name", "") or "Workflow")
+    label = f"{title}, version {version}" if version else title
+    origin = {
+        "enabled": True,
+        "route_source": "agent_tool",
+        "conversation_id": conversation.id,
+        "projection": {"progress": True, "step_outputs": "explicit", "final_output": True},
+        "wait_bridge": True,
+    }
+    activity = await add_message(
+        db,
+        conversation.id,
+        role="system",
+        content=f"Started {label}. Preparing the first workflow step.",
+        message_kind="workflow_activity",
+        refs=[
+            {"type": "workflow", "id": revised.workflow_id, "title": title},
+            {"type": "workflow_run", "id": revised.id},
+        ],
+        meta={
+            "workflow_run_id": revised.id,
+            "workflow_binding_id": revised.binding_id,
+            "workflow_title": label,
+            "workflow_status": "queued",
+            "workflow_route_source": "agent_tool",
+            "workflow_steps": workflow_progress_steps(revised, activity_status="queued"),
+        },
+    )
+    trigger_data = dict(revised.trigger_data or {})
+    trigger_data["_workflow_chat_origin"] = {**origin, "activity_message_id": activity.id}
+    revised.trigger_data = trigger_data
 
 
 async def _import_workflow(entity_id: str = "", **kwargs: Any) -> str:
@@ -2010,5 +2401,6 @@ def get_tools() -> list[tuple[dict, Any]]:
         (CANCEL_RUN_SCHEMA, _cancel_workflow_run),
         (RESUME_RUN_SCHEMA, _resume_workflow_run),
         (RETRY_RUN_SCHEMA, _retry_workflow_run),
+        (REVISE_RESULT_SCHEMA, _revise_workflow_result),
         (IMPORT_WORKFLOW_SCHEMA, _import_workflow),
     ]

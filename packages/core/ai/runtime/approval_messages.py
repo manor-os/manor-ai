@@ -10,6 +10,8 @@ from packages.core.ai.runtime.approvals import RuntimeApprovalAction
 
 __all__ = [
     "approval_args_hash",
+    "approval_attachment_summary",
+    "approval_retry_arguments",
     "approval_stable_target_payload",
     "approval_stable_target_hash",
     "approval_content_preview",
@@ -193,12 +195,109 @@ def _coerce_control_bool(value: Any) -> Any:
     return value
 
 
+_APPROVAL_PREVIEW_MAX_CHARS = 3000
+
+
+def _inline_bytes_size(encoded: str) -> int:
+    data = "".join(encoded.split())
+    padding = len(data) - len(data.rstrip("="))
+    return max(0, len(data) * 3 // 4 - padding)
+
+
+def _summarize_inline_bytes(value: Any) -> tuple[Any, bool]:
+    """Show inline base64 file data as its decoded size, for display only."""
+    if isinstance(value, dict):
+        out: dict[str, Any] = {}
+        summarized = False
+        for key, item in value.items():
+            if str(key).endswith("base64") and isinstance(item, str):
+                size_key = "size_bytes" if "size_bytes" not in value else f"{key}_size_bytes"
+                out[size_key] = _inline_bytes_size(item)
+                summarized = True
+                continue
+            out[key], changed = _summarize_inline_bytes(item)
+            summarized = summarized or changed
+        return out, summarized
+    if isinstance(value, list):
+        items = [_summarize_inline_bytes(item) for item in value]
+        return [item for item, _ in items], any(changed for _, changed in items)
+    return value, False
+
+
+_APPROVAL_PREVIEW_FIELD_LIMITS = (1500, 600, 200)
+
+
+def _shorten_strings(value: Any, limit: int) -> Any:
+    if isinstance(value, str):
+        return value if len(value) <= limit else value[:limit].rstrip() + "…"
+    if isinstance(value, dict):
+        return {key: _shorten_strings(item, limit) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_shorten_strings(item, limit) for item in value]
+    return value
+
+
 def approval_preview_arguments(arguments: dict[str, Any], *, tool_name: str = "") -> dict[str, Any]:
+    """The reviewer's view of a call.
+
+    Inline file bytes are replaced by their size, and an over-long call keeps
+    its fields with each long text shortened, so the card still shows the
+    recipient, the start of the body and every attachment. Such a preview is
+    marked ``truncated``: it is never the exact call to replay.
+    """
     clean = _strip_context(_approval_operation_arguments(arguments, tool_name))
+    display, summarized = _summarize_inline_bytes(clean)
+    encoded = json.dumps(display, ensure_ascii=False, default=str)
+    if len(encoded) > _APPROVAL_PREVIEW_MAX_CHARS:
+        for limit in _APPROVAL_PREVIEW_FIELD_LIMITS:
+            shortened = _shorten_strings(display, limit)
+            if len(json.dumps(shortened, ensure_ascii=False, default=str)) <= _APPROVAL_PREVIEW_MAX_CHARS:
+                display, summarized = shortened, True
+                break
+        else:
+            return {"preview": encoded[:_APPROVAL_PREVIEW_MAX_CHARS], "truncated": True}
+    preview = display if isinstance(display, dict) else {"payload": display}
+    return {**preview, "truncated": True} if summarized else preview
+
+
+def approval_retry_arguments(arguments: dict[str, Any], *, tool_name: str = "") -> dict[str, Any] | None:
+    """The exact arguments an approved retry may replay, when they fit a preview."""
+    clean = _strip_context(_approval_operation_arguments(arguments, tool_name))
+    if not isinstance(clean, dict):
+        return None
     encoded = json.dumps(clean, ensure_ascii=False, default=str)
-    if len(encoded) <= 3000:
-        return clean if isinstance(clean, dict) else {"payload": clean}
-    return {"preview": encoded[:3000], "truncated": True}
+    return clean if len(encoded) <= _APPROVAL_PREVIEW_MAX_CHARS else None
+
+
+def _human_size(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.1f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def approval_attachment_summary(arguments: dict[str, Any]) -> str:
+    """List the files a call attaches: name, type and size, or document id."""
+    items = arguments.get("attachments") if isinstance(arguments, dict) else None
+    if not isinstance(items, list):
+        return ""
+    lines: list[str] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        filename = str(item.get("filename") or "").strip()
+        document_id = str(item.get("document_id") or "").strip()
+        content_type = str(item.get("content_type") or "").strip()
+        data = item.get("data_base64")
+        details = [content_type] if content_type else []
+        if isinstance(data, str) and data:
+            details.append(_human_size(_inline_bytes_size(data)))
+        if filename and document_id:
+            details.append(f"document {document_id}")
+        label = filename or (f"Workspace document {document_id}" if document_id else "Unnamed file")
+        lines.append(f"- {label}" + (f" ({', '.join(details)})" if details else ""))
+    return "Attachments:\n" + "\n".join(lines) if lines else ""
 
 
 def approval_content_preview(value: Any, *, limit: int = 1800) -> str:
@@ -353,6 +452,7 @@ def describe_runtime_approval_action(tool_name: str, arguments: dict[str, Any]) 
         # lists) when all they needed was "Manor is about to <do thing>".
         return ""
 
+
     if tool_name == "mcp__linkedin__create_post":
         text = _trunc(_str("text"))
         return f'Publish LinkedIn post: "{text}"'
@@ -391,15 +491,26 @@ def describe_runtime_approval_action(tool_name: str, arguments: dict[str, Any]) 
         msg = _trunc(_str("message"))
         return f'Publish Facebook post: "{msg}"'
 
+    if tool_name in (
+        "mcp__gmail__create_draft",
+        "mcp__outlook__create_draft",
+        "mcp__email__create_draft",
+        "mcp__gmail__update_draft",
+        "mcp__email__update_draft",
+    ):
+        # Who it goes to and its subject: the body is the card's own preview.
+        to = _str("to") or _str("recipient") or "(unspecified)"
+        subject = _trunc(_str("subject"), 80) or "(no subject)"
+        return f'Prepare email to {to}: "{subject}"'
     if tool_name in ("mcp__gmail__send_draft", "mcp__email__send_draft"):
         draft_id = _str("draft_id") or _str("id") or "?"
         to = _str("to") or _str("recipient")
         subject = _trunc(_str("subject"), 80)
         if to and subject:
-            return f'Send prepared Gmail draft to {to}: "{subject}"'
+            return f'Send prepared draft to {to}: "{subject}"'
         if to:
-            return f"Send prepared Gmail draft to {to}"
-        return f"Send prepared Gmail draft ({draft_id})"
+            return f"Send prepared draft to {to}"
+        return f"Send prepared draft ({draft_id})"
     if tool_name in (
         "mcp__gmail__send_email",
         "mcp__gmail__send_message",
@@ -533,6 +644,9 @@ def describe_runtime_approval_action(tool_name: str, arguments: dict[str, Any]) 
     if manor_action in ("toggle_scheduled_job",):
         job = _payload_str("job_id", "id") or "(automation)"
         return f"Toggle automation: {job}"
+    if manor_action in ("update_scheduled_job",):
+        job = _payload_str("job_id", "id") or "(automation)"
+        return f"Change automation: {job}"
     if manor_action in ("run_scheduled_job_now",):
         job = _payload_str("job_id", "id") or "(automation)"
         return f"Run automation now: {job}"
@@ -744,6 +858,7 @@ def runtime_approval_runtime_metadata(
             **({"chrome_basic_approval_policy_v1": dict(item["chrome_basic_approval_policy_v1"])}
                if isinstance(item.get("chrome_basic_approval_policy_v1"), dict) else {}),
         }
+    continues_turn = approved_call_continues_turn(tool_name)
     return {
         "extra_tool_names": [tool_name],
         **({"chrome_basic_approval_policy_v1": dict(item["chrome_basic_approval_policy_v1"])}
@@ -752,18 +867,37 @@ def runtime_approval_runtime_metadata(
             {
                 "name": tool_name,
                 "arguments": retry_args,
-                # The approved action gets one deterministic attempt. After
-                # it returns, the model may summarize the result but cannot
-                # improvise another side-effecting tool call in this turn.
-                "disable_followup_tools": True,
+                # The approved action gets one deterministic attempt; the loop
+                # refuses an exact repeat of it for the rest of the turn. An
+                # ordinary action then lets the turn finish what the user
+                # asked, each later action under its own approval. Browser
+                # and tool-surface approvals grant that one call only.
+                "disable_followup_tools": not continues_turn,
             }
         ],
         "approval_resume_guidance": (
             "Execute the supplied approved tool call exactly once. Do not "
             "rediscover, rewrite, or issue a second copy of the action. After "
+            "the call returns, continue with the rest of the user's request "
+            "from its actual result; later actions follow the usual approval "
+            "rules. If nothing else was asked, report the result."
+            if continues_turn else
+            "Execute the supplied approved tool call exactly once. Do not "
+            "rediscover, rewrite, or issue a second copy of the action. After "
             "the call returns, report its actual result without retrying it."
         ),
     }
+
+
+# Approving one of these grants that single call: continuing would hand the
+# model browser authority or a widened tool list the approval did not cover.
+_SINGLE_CALL_APPROVAL_TOOLS = frozenset({"search_tools", "acquire_capabilities", "call_tool"})
+
+
+def approved_call_continues_turn(tool_name: str) -> bool:
+    """Whether the turn keeps its tools after this approved call succeeds."""
+    name = str(tool_name or "").strip()
+    return bool(name) and not name.startswith("mcp__chrome__") and name not in _SINGLE_CALL_APPROVAL_TOOLS
 
 
 def _chrome_basic_resume_guidance() -> str:
@@ -840,6 +974,12 @@ def runtime_approval_rejected_message(item: dict[str, Any]) -> str:
     )
 
 
+# What a person reviews, anywhere in the call (a generation's prompt sits in
+# its params); a bare identifier only when the call carries no content at all.
+_PUBLIC_CONTENT_KEYS = ("text", "message", "content", "body", "caption", "prompt", "subject", "title")
+_PUBLIC_IDENTIFIER_KEYS = ("name", "job_id", "path", "id")
+
+
 def approval_public_content(payload: Any) -> str:
     if isinstance(payload, dict):
         intent = payload.get("operation_intent")
@@ -849,17 +989,22 @@ def approval_public_content(payload: Any) -> str:
             # expect.state.text is an assertion, never a publication receipt.
             text = publication.get("text")
             return text.strip()[:1800] if isinstance(text, str) else ""
-        for key in ("text", "message", "content", "body", "caption", "subject", "title", "name", "job_id", "path", "id"):
+    return _public_value(payload, _PUBLIC_CONTENT_KEYS) or _public_value(payload, _PUBLIC_IDENTIFIER_KEYS)
+
+
+def _public_value(payload: Any, keys: tuple[str, ...]) -> str:
+    if isinstance(payload, dict):
+        for key in keys:
             val = payload.get(key)
             if isinstance(val, str) and val.strip():
                 return val.strip()[:1800]
-        for val in payload.values():
-            nested = approval_public_content(val)
-            if nested:
-                return nested
-    if isinstance(payload, list):
-        for val in payload:
-            nested = approval_public_content(val)
-            if nested:
-                return nested
+        values = payload.values()
+    elif isinstance(payload, list):
+        values = payload
+    else:
+        return ""
+    for val in values:
+        nested = _public_value(val, keys)
+        if nested:
+            return nested
     return ""

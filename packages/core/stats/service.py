@@ -91,6 +91,37 @@ def stat_freshness_status(stat: WorkspaceStat, *, now: datetime | None = None) -
     return "fresh"
 
 
+VALUE_LIMIT_KINDS = ("at_least", "at_most")
+
+
+def parse_value_limit(raw: object) -> Optional[dict[str, float]]:
+    """A Stat's limit, checked: ``{"at_least": n}`` or ``{"at_most": n}``; None or {} means none."""
+    if raw is None or raw == {}:
+        return None
+    if not isinstance(raw, dict) or len(raw) != 1 or next(iter(raw)) not in VALUE_LIMIT_KINDS:
+        raise StatError('a limit is {"at_least": number} or {"at_most": number}')
+    kind, value = next(iter(raw.items()))
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal, str)):
+        raise StatError("a limit's value must be a number")
+    try:
+        number = float(_normalize_stat_number(value))
+    except (StatError, ValueError, ArithmeticError):
+        raise StatError("a limit's value must be a number") from None
+    return {kind: number}
+
+
+def value_limit_state(stat: WorkspaceStat) -> Optional[str]:
+    """Whether the current value keeps the Stat's limit: kept, broken, unknown (no value yet), or None (no limit)."""
+    limit = stat.value_limit
+    if not limit:
+        return None
+    if stat.current_value is None:
+        return "unknown"
+    kind, bound = next(iter(limit.items()))
+    value = float(stat.current_value)
+    return "kept" if (value >= bound if kind == "at_least" else value <= bound) else "broken"
+
+
 def _normalize_stat_number(value: object) -> Decimal:
     """Return the exact value that fits the persisted NUMERIC(24, 6)."""
     if isinstance(value, bool):
@@ -232,6 +263,7 @@ async def create_stat(
     library_key: Optional[str] = None,
     goal_eligible: bool = True,
     install_schedule: bool = True,
+    value_limit: Optional[dict[str, Any]] = None,
 ) -> WorkspaceStat:
     key = str(key or "").strip().lower()
     value_type = str(value_type or "number").strip().lower()
@@ -265,6 +297,7 @@ async def create_stat(
         collector_config=dict(collector_config or {}),
         collection_cadence=str(collection_cadence).strip().lower() if collection_cadence else None,
         freshness_limit_seconds=freshness_limit_seconds,
+        value_limit=parse_value_limit(value_limit),
         origin=str(origin or "user").strip().lower(),
         library_key=library_key,
         goal_eligible=bool(goal_eligible),
@@ -290,6 +323,7 @@ async def create_stat_from_library(
     collector_overrides: Optional[dict[str, Any]] = None,
     origin: str = "library",
     install_schedule: bool = True,
+    value_limit: Optional[dict[str, Any]] = None,
 ) -> WorkspaceStat:
     entry = get_library_entry(library_key)
     if entry is None:
@@ -335,6 +369,7 @@ async def create_stat_from_library(
         library_key=entry.key,
         goal_eligible=entry.goal_eligible,
         install_schedule=install_schedule,
+        value_limit=value_limit,
     )
 
 
@@ -425,7 +460,10 @@ async def update_stat(db: AsyncSession, stat: WorkspaceStat, **fields: Any) -> W
     allowed = {
         "name", "description", "unit", "window", "collector_config",
         "collection_cadence", "freshness_limit_seconds", "status", "goal_eligible", "collector_type",
+        "value_limit",
     }
+    if "value_limit" in fields:
+        fields["value_limit"] = parse_value_limit(fields["value_limit"])
     from packages.core.stats.assessment import validate_review_definition
     collector_type = fields.get("collector_type", stat.collector_type)
     _validate_definition(key=stat.key, value_type=stat.value_type, collector_type=collector_type,
@@ -710,7 +748,7 @@ async def _collect_workspace_internal(
     *,
     window_start: Optional[datetime],
     window_end: datetime,
-) -> tuple[Decimal, dict[str, Any]]:
+) -> tuple[Optional[Decimal], dict[str, Any]]:
     metric = str((stat.collector_config or {}).get("metric") or "").strip()
     task_base = [Task.entity_id == stat.entity_id, Task.workspace_id == stat.workspace_id]
 
@@ -845,6 +883,33 @@ async def _collect_workspace_internal(
         )
         value = Decimal(completed * 100) / Decimal(judged) if judged else Decimal("0")
         return value, {"metric": metric, "judged": judged, "completed": completed, "total": total}
+
+    if metric in {"flow_unattended_rate", "flow_revision_rate", "flow_cost_per_run"}:
+        from packages.core.services import flow_quality
+
+        slug = str((stat.collector_config or {}).get("workflow_slug") or "").strip() or None
+        workflow_ids = None
+        if slug:
+            workflow_ids = await flow_quality.workflow_ids_for_slug(db, workspace_id=stat.workspace_id, slug=slug)
+            if not workflow_ids:
+                raise StatError(f"no Flow named {slug!r} in this Workspace")
+        numbers, complete = await flow_quality.flow_numbers(
+            db, entity_id=stat.entity_id, workspace_id=stat.workspace_id,
+            since=window_start, until=window_end, workflow_ids=workflow_ids,
+        )
+        counts = flow_quality.total(numbers).as_dict()
+        field = {"flow_unattended_rate": "unattended_rate", "flow_revision_rate": "revision_rate",
+                 "flow_cost_per_run": "cost_p90"}[metric]
+        evidence = {"metric": metric, "workflow_slug": slug, "complete": complete,
+                    **{key: counts[key] for key in ("runs", "judged", "completed", "failed", "unattended",
+                                                    "reviewed", "revised", "costed_runs", "cost_median")}}
+        value = counts[field]
+        if value is None:
+            # Nothing to judge yet is not zero.
+            gap = {"unattended_rate": "no_judged_runs", "revision_rate": "no_reviewed_runs",
+                   "cost_p90": "no_costed_runs"}[field]
+            return None, {**evidence, "gaps": [gap]}
+        return Decimal(str(value)), evidence
 
     if metric == "knowledge_ready_documents":
         total = int((await db.execute(

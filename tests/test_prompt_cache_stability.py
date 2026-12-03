@@ -146,9 +146,8 @@ def test_loop_keeps_the_system_prompt_identical_across_rounds_and_never_stores_t
     # After a tool call the final-answer marker joins the turn context, not the system prompt.
     assert "Final Response Stream Marker" in next(m for m in sent[1] if runtime_is_turn_context_message(m))["content"]
     assert not any(runtime_is_turn_context_message(m) for m in result.messages)
-    # The speaker's preferences follow the tool result, so the prefix before it still matches.
-    assert not any("REPLY-PREFERENCES" in str(m.get("content")) for m in sent[0])
-    assert "REPLY-PREFERENCES" in sent[1][-1]["content"]
+    # The speaker's preferences come last in every request, after the request and any tool result.
+    assert all("REPLY-PREFERENCES" in request[-1]["content"] for request in sent)
     assert not any("REPLY-PREFERENCES" in str(m.get("content")) for m in result.messages)
 
 

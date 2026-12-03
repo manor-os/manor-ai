@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 import threading
 
 import pytest
@@ -345,13 +346,81 @@ async def test_publish_site_by_path_links_an_existing_project(entity_fs, tool_db
 async def test_publish_site_refuses_projects_without_a_site_target(entity_fs, tool_db):
     root, eid = entity_fs
     owner = await _create_tool_user(tool_db, eid, role="owner")
-    (root / "Code/data").mkdir(parents=True)
-    (root / "Code/data/index.html").write_bytes(b"<html></html>")
-    project = await _create_project(tool_db, eid, "Code/data", profile="generic")
+    (root / "Code/album").mkdir(parents=True)
+    (root / "Code/album/index.html").write_bytes(b"<html></html>")
+    project = await _create_project(tool_db, eid, "Code/album", profile="release_package")
     _, handler = site_tools.get_tools()[0]
-    out = json.loads(await handler(entity_id=eid, user_id=owner.id, project_id=project.id, name="Data"))
+    out = json.loads(await handler(entity_id=eid, user_id=owner.id, project_id=project.id, name="Album"))
     assert out["published"] is False
     assert "cannot be published as a site" in out["error"]
+
+
+def _live_snapshot(eid: str, site) -> Path:
+    from packages.core.services import site_publisher as sp
+
+    return Path(sp.site_serving_root(eid, site))
+
+
+@pytest.mark.asyncio
+async def test_a_project_with_one_page_and_no_index_serves_that_page_at_its_address(entity_fs, tool_db):
+    """A game saved as ``tower-defense.html`` next to its script is a project
+    like any other; publishing it must not need the file renamed to index.html."""
+    from packages.core.models.site import Site
+
+    root, eid = entity_fs
+    owner = await _create_tool_user(tool_db, eid, role="owner")
+    (root / "Code/tower").mkdir(parents=True)
+    page = b'<html><body><script src="game.js"></script></body></html>'
+    (root / "Code/tower/tower-defense.html").write_bytes(page)
+    (root / "Code/tower/game.js").write_bytes(b"console.log(1)")
+    (root / "Code/tower/notes.md").write_bytes(b"# notes")
+    project = await _create_project(tool_db, eid, "Code/tower", profile="generic")
+    _, handler = site_tools.get_tools()[0]
+
+    # Asked for by a file inside the project or by the project: the same site.
+    by_file = json.loads(await handler(entity_id=eid, user_id=owner.id, path="Code/tower/tower-defense.html", name="Tower"))
+    assert by_file["published"] is True and by_file["project_id"] == project.id, by_file
+    by_project = json.loads(await handler(entity_id=eid, user_id=owner.id, project_id=project.id, name="Tower"))
+    assert by_project["site_id"] == by_file["site_id"] and by_project["revision"] == 2
+    assert "front_page" not in by_project
+
+    async with tool_db() as session:
+        site = await session.get(Site, by_project["site_id"])
+    live = _live_snapshot(eid, site)
+    assert (live / "index.html").read_bytes() == page and (live / "game.js").exists()
+    # A site still serves browser-ready files only.
+    assert not (live / "notes.md").exists() and by_project["excluded_files"] == ["notes.md"]
+
+
+@pytest.mark.asyncio
+async def test_a_project_with_no_page_is_published_as_a_page_that_shows_its_files(entity_fs, tool_db):
+    from packages.core.models.site import Site
+
+    root, eid = entity_fs
+    owner = await _create_tool_user(tool_db, eid, role="owner")
+    (root / "Code/poems").mkdir(parents=True)
+    (root / "Code/poems/autumn.md").write_bytes("# Autumn <b>\n落叶".encode())
+    (root / "Code/poems/cover.png").write_bytes(b"\x89PNG")
+    (root / "Code/poems/print.docx").write_bytes(b"PK")
+    (root / "Code/poems/credentials.txt").write_bytes(b"token")
+    project = await _create_project(tool_db, eid, "Code/poems", profile="generic")
+    async with tool_db() as session:
+        (await session.get(type(project), project.id)).name = "Autumn poems"
+        await session.commit()
+    _, handler = site_tools.get_tools()[0]
+
+    out = json.loads(await handler(entity_id=eid, user_id=owner.id, project_id=project.id, name="Poems"))
+    assert out["published"] is True and "lists and shows the project's files" in out["front_page"], out
+    async with tool_db() as session:
+        site = await session.get(Site, out["site_id"])
+    live = _live_snapshot(eid, site)
+    front = (live / "index.html").read_text()
+    # Text is shown in place (escaped), images are shown, other files are links; all are published.
+    assert "<h1>Autumn poems</h1>" in front and "# Autumn &lt;b&gt;\n落叶" in front
+    assert '<img src="cover.png"' in front and '<a href="print.docx">' in front
+    assert (live / "print.docx").exists() and (live / "autumn.md").exists()
+    # A file whose name marks it as a secret is never published, here either.
+    assert "credentials" not in front and not (live / "credentials.txt").exists()
 
 
 @pytest.mark.asyncio

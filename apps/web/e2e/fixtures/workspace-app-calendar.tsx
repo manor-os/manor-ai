@@ -26,7 +26,13 @@ const narrow = params.has("narrow");
 const demo = params.has("demo");
 // A refresh icon beside a published post's counts runs its entry in place.
 const refresh = params.has("refresh");
-const deletePost = params.has("delete-post");
+// A post's Delete asks once and answers its Flow's own confirmation, so no form opens.
+const confirmedDelete = params.has("confirmed-delete");
+const deletePost = params.has("delete-post") || confirmedDelete;
+const deleteStarts: Array<Record<string, unknown>> = [];
+(window as unknown as { deleteStarts: typeof deleteStarts }).deleteStarts = deleteStarts;
+// The calendar's own items are publish times (periods); an approved one gives way to its platform posts.
+const periods = params.has("periods");
 let deletedPostId: string | undefined;
 const deletionRun = {
   id: "delete-post-run", workspace_id: workspaceId, workflow_id: "cancel-post", binding_id: "cancel-post",
@@ -37,6 +43,7 @@ if (deletePost) {
   api.workspaces.setupStatus = async () => ({ ready: true, incomplete_checks: [] } as any);
   api.workflows.listRuns = async () => [];
   api.workflows.runBinding = async (_bindingId, data) => {
+    deleteStarts.push(data?.variables || {});
     deletedPostId = String(data?.variables?.slot_project_id);
     for (const campaign of campaigns) campaign.items = campaign.items.filter((item) => item.id !== deletedPostId);
     return deletionRun as any;
@@ -176,9 +183,16 @@ const component: WorkspaceAppDataComponent = {
       key: "progress", type: "progress" as const, source: "pending_slots", title: "Upcoming publishing", limit: 5,
       stage_labels: { ready: "Ready to publish", scheduled: "Awaiting production", leased: "Processing", awaiting_review: "Waiting for your review" },
     },
+    ...(periods ? [{
+      key: "calendar_videos", type: "progress" as const, source: "publish_times", title: "Publish times", limit: 100,
+      item_action: { action: "workflow:delete-period", input: "period_project_id", label: "Delete", stages: ["scheduled", "approved"] },
+      stage_labels: { scheduled: "Waiting for its video", approved: "Approved" },
+    }] : []),
     {
       key: "calendar_slots", type: "progress" as const, source: "slots", title: "Publishing calendar", limit: 100,
-      item_action: { action: "workflow:cancel-post", input: "slot_project_id", label: "Cancel this post", stages: ["scheduled", "preparation_blocked", "ready"] },
+      item_action: { action: "workflow:cancel-post", input: "slot_project_id", label: "Cancel this post", stages: ["scheduled", "preparation_blocked", "ready"],
+        ...(confirmedDelete ? { confirm: "Delete this post?", confirm_input: "delete_permanently" } : {}) },
+      ...(periods ? { item_actions: [{ action: "workflow:retime-post", input: "slot_project_id", label: "Pick a new time", stages: ["preparation_blocked"] }] } : {}),
       ...(refresh ? { result_action: { action: refreshAction, input: "slot_project_id", label: "Refresh data", stages: ["published"] } } : {}),
       stage_labels: { published: "Published", ready: "Ready to publish", scheduled: "Awaiting production", leased: "Processing", awaiting_review: "Waiting for your review", preparation_blocked: "Production needs attention", publication_blocked: "Publishing needs attention", verification_required: "Needs review" },
     },
@@ -197,9 +211,10 @@ const component: WorkspaceAppDataComponent = {
       { key: "results", title: "Published content", blocks: ["published"] },
       { key: "reference", title: "Plan & reporting", blocks: ["tracking", "proposal", "reports", "schedule"] },
     ],
-    hidden_blocks: ["schedule", "calendar_slots"],
+    hidden_blocks: ["schedule", "calendar_slots", ...(periods ? ["calendar_videos"] : [])],
     calendar: {
-      block: "calendar_slots", date_field: ["due_at"], rollup_block: "plan_rollup", context_block: "tracking",
+      block: periods ? "calendar_videos" : "calendar_slots", date_field: ["due_at"], rollup_block: "plan_rollup", context_block: "tracking",
+      ...(periods ? { extra_blocks: ["calendar_slots"], hide_stages: ["approved"], reschedule: { enabled: true } } : {}),
       attention_stages: ["awaiting_review", "preparation_blocked", "publication_blocked", "verification_required"], collection_title: "Campaigns",
     },
   },
@@ -247,7 +262,10 @@ api.workspaces.appViewComponentData = async (_id, componentKey, options): Promis
   if (componentKey !== component.key || !campaign) throw new Error("Unexpected campaign request");
   const items = campaign.items;
   const summary = campaignSummary(campaign);
-  const calendar: WorkspaceAppDataBlockResult = options.block === "calendar_slots" && options.cursor === "calendar-page-2"
+  const calendar: WorkspaceAppDataBlockResult = periods
+    ? { key: "calendar_slots", type: "progress", source: "slots", title: "Publishing calendar", status: "ready",
+      items: items.map((item) => ({ ...item, parent_id: campaign.id, revision: 3 })), next_cursor: null }
+    : options.block === "calendar_slots" && options.cursor === "calendar-page-2"
     ? { key: "calendar_slots", type: "progress", source: "slots", title: "Publishing calendar", status: "ready", items: items.slice(3), next_cursor: null }
     : {
       key: "calendar_slots", type: "progress", source: "slots", title: "Publishing calendar", status: calendarError ? "error" : "ready",
@@ -260,6 +278,15 @@ api.workspaces.appViewComponentData = async (_id, componentKey, options): Promis
     { key: "issues", type: "progress", source: "issue_slots", title: "Action needed", status: "ready", items: items.filter((item) => component.display!.calendar!.attention_stages.includes(item.status || "")) },
     { key: "progress", type: "progress", source: "pending_slots", title: "Upcoming publishing", status: "ready", items: items.filter((item) => ["ready", "scheduled", "leased"].includes(item.status || "")) },
     calendar,
+    ...(periods ? [{
+      key: "calendar_videos", type: "progress" as const, source: "publish_times", title: "Publish times", status: "ready" as const, next_cursor: null,
+      items: [
+        // Approved: its posts stand in for it on the calendar.
+        { id: "period-approved", title: "Video for Oct 22", status: "approved", calendar_at: "2026-10-22T10:00:00Z", parent_id: campaign.id, revision: 2 },
+        { id: "period-next", title: "Video for Oct 23", status: "scheduled", calendar_at: "2026-10-23T02:00:00Z", parent_id: campaign.id, revision: 1,
+          prepare_at: "2026-10-22T20:00:00Z", publication_deadline_at: "2026-10-23T02:30:00Z" },
+      ],
+    }] : []),
     { key: "published", type: "records", source: "publications", title: "Published content", status: "ready", items: items.filter((item) => item.status === "published").map((item, index) => ({
       ...item, id: `${item.id}:0`, href: `https://example.com/posts/${item.id}`, metrics: [
         { id: `${item.id}-views`, metric_key: "views", label: "Views", value: campaign.id === "raise-that-flag" ? 0 : 12840 + index * 2450, unit: "count", value_type: "number", status: "fresh", updated_at: item.published_at },
@@ -327,6 +354,8 @@ const view = {
   available_actions: [launch,
     { key: "workflow:end-campaign", kind: "workflow", binding_id: "end-campaign", workflow_id: "end-campaign", title: "End a Campaign", description: "", inputs: [{ key: "campaign_project_id", label: "Campaign to end", type: "string", required: true }] },
     { key: "workflow:cancel-post", kind: "workflow", binding_id: "cancel-post", workflow_id: "cancel-post", title: "Cancel a Post", description: "", inputs: [{ key: "slot_project_id", label: "Post to cancel", type: "string", required: true }] },
+    { key: "workflow:delete-period", kind: "workflow", binding_id: "delete-period", workflow_id: "delete-period", title: "Delete a Publish Time", description: "", inputs: [{ key: "period_project_id", label: "Publish time", type: "string", required: true }] },
+    { key: "workflow:retime-post", kind: "workflow", binding_id: "retime-post", workflow_id: "retime-post", title: "Pick a New Post Time", description: "", inputs: [{ key: "slot_project_id", label: "Post", type: "string", required: true }] },
     { key: refreshAction, kind: "workflow", binding_id: "refresh", workflow_id: "refresh", title: "Refresh post data", description: "", inputs: [] }],
 };
 

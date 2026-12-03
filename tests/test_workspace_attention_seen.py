@@ -10,6 +10,98 @@ from packages.core.workspace_chat.attention import workspace_attention, mark_wor
 from test_workspace_chat_pending_count import _register, _workspace, _seed, _card, _page, _sidebar_stats, _badge_total, BASE
 
 
+def test_attention_identity_uses_request_snapshot_without_guessing_collection_members():
+    from packages.core.services.attention_display import attention_display_context
+    from packages.core.services.workflow_service import validate_workflow_steps
+
+    action = {"title": "Review posts plan", "review": {"posts": [{"title": "First post"}]}}
+    display = attention_display_context(action, requested_at=BASE, workflow_name="Content batch")
+    assert display["subject_title"] == "Content batch"
+    assert display["action_label"] == "Review posts plan"
+    assert display["time_source"] == "request"
+    snapshot = {"attention_context": {"subject_title": "November launch", "subject_subtitle": "Acme"},
+                "attention_requested_at": "2026-11-15T10:30:00+08:00"}
+    frozen = attention_display_context(action, result=snapshot, subject_title="Changed current project", requested_at=BASE)
+    assert frozen["subject_title"] == "November launch"
+    assert frozen["requested_at"] == "2026-11-15T02:30:00+00:00"
+    assert attention_display_context({"attention_context": {"subject_title": "[Demo] My song"}})["subject_title"] == "[Demo] My song"
+    for title in ("{{missing}}", generate_ulid(), {"title": "raw JSON"}):
+        legacy = attention_display_context({**action, "attention_context": {"subject_title": title}},
+                                           started_at=BASE, workflow_name="Content batch")
+        assert legacy["subject_title"] == "Content batch" and legacy["time_source"] == "run_start"
+    for context in ({"subject_title": []}, {"subject_title": "Batch", "requested_at": "forged"}):
+        report = validate_workflow_steps([
+            {"id": "start", "type": "trigger", "next": ["review"]},
+            {"id": "review", "type": "wait", "config": {"attention_context": context}},
+        ])
+        assert any(error["code"] == "invalid_attention_context" for error in report["errors"])
+
+
+@pytest.mark.asyncio
+async def test_attention_display_enrichment_keeps_requests_separate_and_scopes_related_objects(db_session):
+    from packages.core.models.workflow import WorkflowRun, WorkflowProject
+    from packages.core.services.attention_display import attach_attention_display
+
+    entity, workspace, elsewhere = generate_ulid(), generate_ulid(), generate_ulid()
+    project = WorkflowProject(id=generate_ulid(), entity_id=entity, workspace_id=elsewhere,
+                              project_type="content_batch", created_by="owner",
+                              state={"display": {"title": "Private batch"}})
+    runs = [WorkflowRun(id=generate_ulid(), workflow_id=generate_ulid(), entity_id=entity,
+                        workspace_id=wid, current_step_id="review", status="paused", started_at=BASE,
+                        definition_snapshot={"name": name},
+                        trigger_data={"_workflow_runtime_context": {"workflow_project_id": project.id}},
+                        step_results={"review": {"attention_context": {"subject_title": title}}})
+            for wid, name, title in [(workspace, "Make music video", "Make to Spark"),
+                                     (elsewhere, "Private flow", "Private song")]]
+    db_session.add_all([project, *runs])
+    await db_session.flush()
+    items = [{"source_id": generate_ulid(), "created_at": BASE + timedelta(seconds=index)} for index in range(3)]
+    actions = [{"workflow_run_id": run.id, "step_id": "review", "title": "Review storyboard"}
+               for run in (runs[0], runs[0], runs[1])]
+    await attach_attention_display(db_session, items, actions, entity_id=entity, workspace_id=workspace)
+    assert [item["display_context"]["subject_title"] for item in items] == ["Make to Spark", "Make to Spark", ""]
+    assert items[0]["display_context"]["requested_at"] != items[1]["display_context"]["requested_at"]
+    # A missing snapshot can use the workflow name, but never a foreign project.
+    runs[0].step_results = {"review": {}}
+    await db_session.flush()
+    await attach_attention_display(db_session, items[:1], actions[:1], entity_id=entity, workspace_id=workspace)
+    assert items[0]["display_context"]["subject_title"] == "Make music video"
+
+
+@pytest.mark.asyncio
+async def test_native_attention_preserves_legacy_identity_until_a_request_has_a_snapshot(db_session):
+    from types import SimpleNamespace
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.services.workflow_run_trace import build_execution_snapshot
+    from packages.core.services.workspace_app_sections import _runs_waiting_without_a_card
+
+    workspace = SimpleNamespace(id=generate_ulid(), entity_id=generate_ulid())
+    definition = SimpleNamespace(id=generate_ulid(), version=1, variables={}, steps=[{
+        "id": "review", "type": "wait", "name": "Review storyboard", "config": {"wait_type": "approval"},
+    }])
+    run = WorkflowRun(id=generate_ulid(), workflow_id=definition.id, entity_id=workspace.entity_id,
+                      workspace_id=workspace.id, status="paused", current_step_id="review", started_at=BASE,
+                      variables={"song_title": "Made to Spark"}, trigger_data={},
+                      execution_snapshot=build_execution_snapshot(definition),
+                      definition_snapshot={"name": "Make music video"},
+                      step_results={"review": {"status": "paused", "output": "Check the storyboard."}})
+    db_session.add(run)
+    await db_session.flush()
+    legacy = (await _runs_waiting_without_a_card(db_session, workspace))[0]
+    assert legacy["summary"] == "Made to Spark · Review storyboard"
+    assert legacy["display_context"]["subject_title"] == legacy["summary"]
+    assert legacy["display_context"]["time_source"] == "run_start"
+    run.step_results = {"review": {**run.step_results["review"],
+                                  "attention_context": {"subject_title": "Saved song title"},
+                                  "attention_requested_at": BASE.isoformat()}}
+    await db_session.flush()
+    updated = (await _runs_waiting_without_a_card(db_session, workspace))[0]
+    assert updated["key"] == legacy["key"] and updated["summary"] == legacy["summary"]
+    assert updated["display_context"]["subject_title"] == "Saved song title"
+    assert updated["display_context"]["action_label"] == "Review storyboard"
+    assert updated["display_context"]["time_source"] == "request"
+
+
 @pytest.mark.asyncio
 async def test_viewing_one_reminder_persists_without_resolving_other_cards(client, db_session):
     headers = await _register(client, "attention_view")

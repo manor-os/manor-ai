@@ -101,6 +101,17 @@ def document_derived_file_cleanup_bases(document_ids) -> set[str]:
     }
 
 
+# asyncpg allows at most 32767 bind parameters per statement. Each queued row
+# binds five values; IN lookups bind one value per target.
+_CLEANUP_INSERT_BATCH_ROWS = 1000
+_CLEANUP_LOOKUP_BATCH_SIZE = 5000
+
+
+def _batches(items: list, size: int) -> Iterator[list]:
+    for start in range(0, len(items), size):
+        yield items[start:start + size]
+
+
 def _validated_cleanup_bases(storage_bases) -> set[str]:
     validated: set[str] = set()
     for value in storage_bases:
@@ -149,34 +160,26 @@ async def enqueue_artifact_cleanup_jobs(
         for cleanup_base in sorted(cleanup_bases)
     ]
     dialect_name = db.get_bind().dialect.name
-    if dialect_name == "postgresql":
-        from sqlalchemy.dialects.postgresql import insert as dialect_insert
+    if dialect_name in {"postgresql", "sqlite"}:
+        if dialect_name == "postgresql":
+            from sqlalchemy.dialects.postgresql import insert as dialect_insert
+        else:
+            from sqlalchemy.dialects.sqlite import insert as dialect_insert
 
-        statement = (
-            dialect_insert(WorkspaceArtifactPurgeJob)
-            .values(values)
-            .on_conflict_do_nothing(
-                index_elements=[
-                    WorkspaceArtifactPurgeJob.entity_id,
-                    WorkspaceArtifactPurgeJob.storage_base,
-                ]
+        # A large Workspace yields thousands of targets; batch the rows so one
+        # statement stays under the driver's bind-parameter limit.
+        for batch in _batches(values, _CLEANUP_INSERT_BATCH_ROWS):
+            statement = (
+                dialect_insert(WorkspaceArtifactPurgeJob)
+                .values(batch)
+                .on_conflict_do_nothing(
+                    index_elements=[
+                        WorkspaceArtifactPurgeJob.entity_id,
+                        WorkspaceArtifactPurgeJob.storage_base,
+                    ]
+                )
             )
-        )
-        await db.execute(statement)
-    elif dialect_name == "sqlite":
-        from sqlalchemy.dialects.sqlite import insert as dialect_insert
-
-        statement = (
-            dialect_insert(WorkspaceArtifactPurgeJob)
-            .values(values)
-            .on_conflict_do_nothing(
-                index_elements=[
-                    WorkspaceArtifactPurgeJob.entity_id,
-                    WorkspaceArtifactPurgeJob.storage_base,
-                ]
-            )
-        )
-        await db.execute(statement)
+            await db.execute(statement)
     else:
         for value in values:
             try:
@@ -186,12 +189,14 @@ async def enqueue_artifact_cleanup_jobs(
             except IntegrityError:
                 continue
 
-    existing_jobs = (await db.execute(
-        select(WorkspaceArtifactPurgeJob).where(
-            WorkspaceArtifactPurgeJob.entity_id == entity_id,
-            WorkspaceArtifactPurgeJob.storage_base.in_(cleanup_bases),
-        ).with_for_update()
-    )).scalars().all()
+    existing_jobs = []
+    for batch in _batches(sorted(cleanup_bases), _CLEANUP_LOOKUP_BATCH_SIZE):
+        existing_jobs.extend((await db.execute(
+            select(WorkspaceArtifactPurgeJob).where(
+                WorkspaceArtifactPurgeJob.entity_id == entity_id,
+                WorkspaceArtifactPurgeJob.storage_base.in_(batch),
+            ).with_for_update()
+        )).scalars().all())
     conflicting = [
         job.storage_base
         for job in existing_jobs
@@ -222,10 +227,11 @@ async def clear_artifact_cleanup_jobs(
     cleanup_bases = _validated_cleanup_bases(storage_bases)
     if not cleanup_bases:
         return
-    await db.execute(delete(WorkspaceArtifactPurgeJob).where(
-        WorkspaceArtifactPurgeJob.entity_id == entity_id,
-        WorkspaceArtifactPurgeJob.storage_base.in_(cleanup_bases),
-    ))
+    for batch in _batches(sorted(cleanup_bases), _CLEANUP_LOOKUP_BATCH_SIZE):
+        await db.execute(delete(WorkspaceArtifactPurgeJob).where(
+            WorkspaceArtifactPurgeJob.entity_id == entity_id,
+            WorkspaceArtifactPurgeJob.storage_base.in_(batch),
+        ))
     await db.flush()
 
 
@@ -581,15 +587,25 @@ async def purge_entity_knowledge(
     entity_id: str,
 ) -> None:
     """Delete all Entity Knowledge as part of terminal Entity deletion only."""
+    await _purge_knowledge(db, entity_id, owner_id=None)
 
-    document_rows = (await db.execute(
-        select(Document.id, Document.fs_path)
-        .where(
-            Document.entity_id == entity_id,
-        )
-        .order_by(Document.id)
-        .with_for_update()
-    )).all()
+
+async def purge_personal_knowledge(db: AsyncSession, entity_id: str, owner_id: str) -> None:
+    if not owner_id:
+        raise ValueError("A personal Knowledge purge requires an owner")
+    await _purge_knowledge(db, entity_id, owner_id=owner_id)
+    from packages.core.services.tool_cache_version import bump_tool_cache_version
+    await bump_tool_cache_version(entity_id, "documents")
+
+
+async def _purge_knowledge(db: AsyncSession, entity_id: str, *, owner_id: str | None) -> None:
+    folders = select(DocumentFolder.id).where(DocumentFolder.entity_id == entity_id)
+    documents = select(Document.id, Document.fs_path).where(Document.entity_id == entity_id)
+    if owner_id is not None:
+        folders = folders.where(DocumentFolder.owner_id == owner_id)
+        documents = documents.where(Document.owner_id == owner_id)
+    folder_ids = set(await db.scalars(folders.order_by(DocumentFolder.id).with_for_update()))
+    document_rows = (await db.execute(documents.order_by(Document.id).with_for_update())).all()
     document_ids = {row.id for row in document_rows}
     version_rows = (await db.execute(
         select(DocumentVersion.fs_path)
@@ -597,18 +613,15 @@ async def purge_entity_knowledge(
         .order_by(DocumentVersion.id)
         .with_for_update()
     )).all() if document_ids else []
-    folder_ids = set((await db.execute(
-        select(DocumentFolder.id)
-        .where(DocumentFolder.entity_id == entity_id)
-        .order_by(DocumentFolder.id)
-        .with_for_update()
-    )).scalars().all())
+    if owner_id is not None:
+        from packages.core.services.knowledge_ownership import detach_retained_knowledge
+        await detach_retained_knowledge(db, entity_id, owner_id, folder_ids)
     group_ids = set((await db.execute(
         select(DocumentGroup.id)
         .where(DocumentGroup.entity_id == entity_id)
         .order_by(DocumentGroup.id)
         .with_for_update()
-    )).scalars().all())
+    )).scalars().all()) if owner_id is None else set()
     document_source_bases = _validated_cleanup_bases(
         row.fs_path for row in document_rows if row.fs_path
     )

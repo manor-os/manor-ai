@@ -1,6 +1,7 @@
 """Maintenance Celery tasks for runtime filesystem housekeeping."""
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 
@@ -82,6 +83,81 @@ def cleanup_chat_uploads() -> dict:
         return {"ok": False, "error": str(exc)}
 
 
+@celery_app.task(name="maintenance.cleanup_knowledge_temp")
+def cleanup_knowledge_temp() -> dict:
+    """Delete expired files from Knowledge scratch directories.
+
+    Only directories named ``tmp``, ``temp`` or a sandbox-output spill name
+    are touched, and files a Document row points at are kept.
+    """
+    async def _run() -> dict:
+        from packages.core.services.knowledge_temp_cleanup import (
+            cleanup_expired_knowledge_temp_files,
+        )
+
+        return await cleanup_expired_knowledge_temp_files()
+
+    try:
+        return _run_async(_run())
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("maintenance.cleanup_knowledge_temp failed: %s", exc)
+        return {"ok": False, "error": str(exc)}
+
+
+@celery_app.task(name="maintenance.cleanup_work_artifacts")
+def cleanup_work_artifacts() -> dict:
+    """Permanently delete expired tool work files that nothing refers to."""
+    async def _run() -> dict:
+        from packages.core.services.work_artifact_cleanup import cleanup_expired_work_artifacts
+
+        return await cleanup_expired_work_artifacts()
+
+    try:
+        return _run_async(_run())
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("maintenance.cleanup_work_artifacts failed: %s", exc)
+        return {"ok": False, "error": str(exc)}
+
+
+@celery_app.task(name="maintenance.settle_staged_approval_outputs")
+def settle_staged_approval_outputs() -> dict:
+    """Keep or delete files held for approvals that were decided without settling them."""
+
+    async def _run() -> dict:
+        from packages.core.database import async_session
+        from packages.core.services.approval_staged_outputs import settle_abandoned_staged_outputs
+
+        async with async_session() as db:
+            settled = await settle_abandoned_staged_outputs(db)
+            await db.commit()
+        return {"ok": True, "settled": settled}
+
+    try:
+        return _run_async(_run())
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("maintenance.settle_staged_approval_outputs failed: %s", exc)
+        return {"ok": False, "error": str(exc)}
+
+
+@celery_app.task(name="maintenance.sweep_approval_blobs")
+def sweep_approval_blobs() -> dict:
+    """Delete file data held for approvals that no pending or granted request names."""
+
+    async def _run() -> dict:
+        from packages.core.ai.runtime.approval_blobs import sweep_unreferenced
+        from packages.core.database import async_session
+
+        async with async_session() as db:
+            deleted = await sweep_unreferenced(db)
+        return {"ok": True, "deleted": deleted}
+
+    try:
+        return _run_async(_run())
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("maintenance.sweep_approval_blobs failed: %s", exc)
+        return {"ok": False, "error": str(exc)}
+
+
 @celery_app.task(name="maintenance.cleanup_document_upload_recovery")
 def cleanup_document_upload_recovery() -> dict:
     """Remove expired browser-upload intents and unreferenced source bytes."""
@@ -91,10 +167,17 @@ def cleanup_document_upload_recovery() -> dict:
             cleanup_expired_document_upload_recovery_intents,
         )
 
+        from packages.core.services.document_upload_parts import cleanup_expired_parts
+
         report = await cleanup_expired_document_upload_recovery_intents(
             limit=_env_int("DOCUMENT_UPLOAD_RECOVERY_CLEANUP_LIMIT", 200),
         )
-        return {"ok": True, **report}
+        # Parts of chunked uploads that were never completed.
+        parts = await asyncio.to_thread(
+            cleanup_expired_parts,
+            limit=_env_int("DOCUMENT_UPLOAD_PARTS_CLEANUP_LIMIT", 500),
+        )
+        return {"ok": True, **report, "parts": parts}
 
     try:
         return _run_async(_run())

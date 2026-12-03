@@ -71,14 +71,17 @@ def factory(db_session):
 
 
 
-async def test_without_wait_seconds_a_heartbeat_answers_at_once(db_session, factory) -> None:
+async def test_without_wait_seconds_a_heartbeat_answers_at_once(db_session, factory, monkeypatch) -> None:
+    async def unexpected_wait(*_args, **_kwargs):
+        pytest.fail("A heartbeat without wait_seconds must not wait for a wake")
+
+    monkeypatch.setattr(wake, "wait_for_wake", unexpected_wait)
     worker = await _account(
         db_session, entity_id="ent_lp_0", user_id="user_lp_0", worker_id="worker_lp_0", targeted_only=True,
     )
     async with factory() as db:
-        started = time.monotonic()
-        response = await _heartbeat_inner(_beat(0), await db.get(Worker, worker.id), db)
-    assert time.monotonic() - started < 1.5
+        request = HeartbeatRequest(capacity=HeartbeatCapacity(can_accept_leases=1))
+        response = await _heartbeat_inner(request, await db.get(Worker, worker.id), db)
     assert response.new_leases == [] and response.long_poll is True
 
 
@@ -116,25 +119,29 @@ async def test_an_instruction_queued_for_a_waiting_worker_reaches_it_at_once(db_
         db_session, entity_id="ent_lp_4", user_id="user_lp_4", worker_id="worker_lp_4", targeted_only=True,
     )
     waiting = asyncio.Event()
+    wake_results: list[bool | None] = []
     real_wait = wake.wait_for_wake
 
     async def watched_wait(worker_id: str, timeout: float) -> bool | None:
+        assert worker_id == worker.id
         waiting.set()
-        return await real_wait(worker_id, timeout)
+        result = await real_wait(worker_id, timeout)
+        wake_results.append(result)
+        return result
 
     monkeypatch.setattr(wake, "wait_for_wake", watched_wait)
 
     async def poll():
         async with factory() as db:
-            return await _heartbeat_inner(_beat(20), await db.get(Worker, worker.id), db), time.monotonic()
+            return await _heartbeat_inner(_beat(20), await db.get(Worker, worker.id), db)
 
     polling = asyncio.create_task(poll())
-    # Initial checkout may be slow; measure only after the heartbeat enters its wait.
     await asyncio.wait_for(waiting.wait(), timeout=10)
-    queued_at = time.monotonic()
     assert await queue_instruction("worker_lp_4", "open_view", {"session_id": "s1"})
-    response, returned_at = await asyncio.wait_for(polling, timeout=10)
-    assert returned_at - queued_at < 1.5
+    response = await asyncio.wait_for(polling, timeout=10)
+    # Prove the real wake independently of subsequent database checkout and
+    # commit latency. The 10 s deadline still rules out the 20 s poll timeout.
+    assert wake_results == [True]
     assert [(i.type, i.payload) for i in response.instructions] == [("open_view", {"session_id": "s1"})]
     # Delivered once.
     async with factory() as db:
@@ -160,18 +167,55 @@ async def test_a_wait_longer_than_the_redis_read_timeout_still_wakes(db_session,
         return short
 
     monkeypatch.setattr(wake, "_redis", short_redis)
-    try:
-        async def poll():
-            async with factory() as db:
-                return await _heartbeat_inner(_beat(20), await db.get(Worker, worker.id), db), time.monotonic()
+    sliced = asyncio.Event()
+    empty_reads = 0
+    woken_at: float | None = None
+    wake_results: list[bool | None] = []
+    real_blpop = short.blpop
+    real_wait = wake.wait_for_wake
 
-        polling = asyncio.create_task(poll())
-        await asyncio.sleep(1.5)  # three read timeouts into the wait
+    async def watched_blpop(keys, timeout=0):
+        nonlocal empty_reads
+        assert 0 < timeout < 0.5  # each server-side read fits the client's socket timeout
+        result = await real_blpop(keys, timeout=timeout)
+        if result is None:
+            empty_reads += 1
+            if empty_reads >= 3:
+                sliced.set()
+        return result
+
+    async def watched_wait(worker_id: str, timeout: float) -> bool | None:
+        nonlocal woken_at
+        result = await real_wait(worker_id, timeout)
+        wake_results.append(result)
+        if result:
+            woken_at = time.monotonic()
+        return result
+
+    monkeypatch.setattr(short, "blpop", watched_blpop)
+    monkeypatch.setattr(wake, "wait_for_wake", watched_wait)
+
+    async def poll():
+        async with factory() as db:
+            return await _heartbeat_inner(_beat(20), await db.get(Worker, worker.id), db)
+
+    polling = asyncio.create_task(poll())
+    try:
+        # Observe repeated real reads past the socket timeout, rather than
+        # sleeping while the heartbeat may still be checking out leases.
+        await asyncio.wait_for(sliced.wait(), timeout=10)
+        assert not polling.done()
         queued_at = time.monotonic()
         assert await queue_instruction("worker_lp_5", "open_view", {"session_id": "s5"})
-        response, returned_at = await asyncio.wait_for(polling, timeout=10)
+        response = await asyncio.wait_for(polling, timeout=10)
     finally:
+        if not polling.done():
+            polling.cancel()
+        await asyncio.gather(polling, return_exceptions=True)
         await short.aclose()
-    assert returned_at - queued_at < 1.5
+    assert wake_results == [True]
+    # Keep the 1.5 s limit on the actual wake; subsequent DB work has its own
+    # unchanged 10 s response deadline, below the heartbeat's 20 s timeout.
+    assert woken_at is not None and woken_at - queued_at < 1.5
     assert [(i.type, i.payload) for i in response.instructions] == [("open_view", {"session_id": "s5"})]
     assert response.next_heartbeat_in_seconds == 1

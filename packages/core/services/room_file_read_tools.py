@@ -197,6 +197,7 @@ async def _list_room_files(
         .where(
             ChatRoomMessage.room_id == room_id,
             ChatRoomMessage.created_at >= floor,
+            ChatRoomMessage.ai_context_allowed.is_(True),
             ChatRoomFile.deleted_at.is_(None),
         )
         .order_by(ChatRoomMessage.created_at.desc(), ChatRoomFile.id.desc())
@@ -289,6 +290,7 @@ async def _read_room_file(
             *file_scope,
             ChatRoomMessage.room_id == room_id,
             ChatRoomMessage.created_at >= floor,
+            ChatRoomMessage.ai_context_allowed.is_(True),
             ChatRoomFile.deleted_at.is_(None),
         )
     )).scalar_one_or_none()
@@ -433,6 +435,7 @@ async def read_room_file_source_bytes(
                 ChatRoomFile.id == file_id,
                 ChatRoomMessage.room_id == room_id,
                 ChatRoomMessage.created_at >= floor,
+                ChatRoomMessage.ai_context_allowed.is_(True),
                 ChatRoomFile.deleted_at.is_(None),
                 ChatRoomFile.name != "",
             )
@@ -522,6 +525,7 @@ async def find_named_room_file_source_ids(
             .where(
                 ChatRoomMessage.room_id == room_id,
                 ChatRoomMessage.created_at >= floor,
+                ChatRoomMessage.ai_context_allowed.is_(True),
                 ChatRoomFile.deleted_at.is_(None),
                 ChatRoomFile.name != "",
                 func.strpos(func.lower(literal(current_message)), func.lower(ChatRoomFile.name)) > 0,

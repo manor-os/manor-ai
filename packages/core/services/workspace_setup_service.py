@@ -58,6 +58,8 @@ from packages.core.services.workspace_ledger_matching import (
 # along with the seed in finalize_setup. Add back if any task creation
 # moves into setup again.
 
+from packages.core.services.workspace_language import WORKSPACE_LANGUAGE_SETTING, chosen_language
+
 logger = logging.getLogger(__name__)
 
 _PUBLIC_TEMPLATE_AGENT_SOURCE = "template"
@@ -1190,6 +1192,16 @@ async def finalize_setup(
     if "app_view" in fields:
         from packages.core.services.workspace_app_view import normalize_app_view_config
         operating_model["app_view"] = normalize_app_view_config(fields["app_view"])
+    from packages.core.strategist.planning_policy import normalize_planning_policy
+
+    planning_policy = normalize_planning_policy(fields.get("strategist"))
+    if planning_policy:
+        # The Draft's planning policy wins over a Blueprint's; keys only a
+        # Blueprint sets (cadence, contracts) stay.
+        operating_model["strategist"] = {
+            **dict(operating_model.get("strategist") or {}),
+            **planning_policy,
+        }
 
     # Create Workspace record
     from packages.core.services.plan_gate import enforce_workspace_capacity
@@ -1212,6 +1224,8 @@ async def finalize_setup(
             {
                 **copy.deepcopy(fields.get("_blueprint_settings") or {}),
                 **({"created_by_user_id": session.user_id} if session.user_id else {}),
+                # Only a language the person chose: without one the Workspace follows each person's setting.
+                **({WORKSPACE_LANGUAGE_SETTING: chosen_language(fields)} if chosen_language(fields) else {}),
             },
             infer_if_absent=not bool(
                 fields.get("_blueprint_disable_business_ledger_matching")
@@ -1256,6 +1270,7 @@ async def finalize_setup(
     # two services that happen to choose the same display name but need
     # different tools, skills, MCP servers, or instructions.
     custom_agent_cache: dict[str, tuple[str, str]] = {}
+    created_agent_ids: set[str] = set()
     total_agents = len(agent_mappings)
     custom_count = sum(1 for m in agent_mappings if m.get("strategy") == "create_custom")
     _report("provisioning_agents_started", total=total_agents, custom=custom_count)
@@ -1301,6 +1316,7 @@ async def finalize_setup(
                     mapping=mapping,
                 )
                 custom_agent_cache[design_cache_key] = (agent_id, agent_name)
+                created_agent_ids.add(agent_id)
             except Exception as exc:
                 logger.exception(
                     "Failed to provision custom agent for service %s",
@@ -1344,6 +1360,22 @@ async def finalize_setup(
             )
             agent_id = resolved_agent.id
         agent_name = resolved_agent.name
+        if "agent_model" in mapping:
+            from packages.core.services.agent_service import AgentModelChangeError, set_mapped_agent_model
+
+            try:
+                await set_mapped_agent_model(
+                    db,
+                    session.entity_id,
+                    agent_id,
+                    mapping["agent_model"],
+                    requester_user_id=session.user_id or None,
+                    created_here=agent_id in created_agent_ids,
+                )
+            except AgentModelChangeError as exc:
+                raise WorkspaceProvisioningError(
+                    f"Could not set the model for service {mapping.get('service_key')!r}: {exc}"
+                ) from exc
 
         # AgentSubscription carries the workspace-specific framing so
         # the Agent itself stays a general worker. The custom_prompt
@@ -1986,6 +2018,17 @@ async def finalize_setup(
         )
 
         linked_stat = stats_by_key.get(g.get("stat_key"))
+        from packages.core.goals.period import (
+            normalize_goal_period,
+            validate_period_for_stat_window,
+        )
+
+        try:
+            period = normalize_goal_period(g.get("period"))
+            if linked_stat is not None:
+                validate_period_for_stat_window(period, linked_stat.window)
+        except ValueError as exc:
+            raise WorkspaceProvisioningError(str(exc)) from exc
         measurement_source = None if linked_stat else default_workspace_measurement_source(
             g.get("measurement_source"),
             workspace_id=workspace_id,
@@ -2004,6 +2047,7 @@ async def finalize_setup(
             metric_key=metric_key,
             target_value=target_val,
             baseline_value=baseline_val,
+            period=period,
             measurement_source=measurement_source,
             measurement_cadence=None if linked_stat else measurement_cadence,
             priority=int(g.get("priority", 3)),
@@ -2012,6 +2056,9 @@ async def finalize_setup(
         )
         db.add(goal)
         await db.flush()
+        from packages.core.revisions import record_created
+
+        await record_created(db, goal, summary=f"Added the goal “{goal.title}”")
         goals_created += 1
 
         # Schedule periodic measurement only for automatic sources. Manual
@@ -2493,6 +2540,19 @@ async def dispatch_workspace_post_commit(
             warnings.append(f"starter_document:{group.id}: {exc}")
     if starter_documents_dispatched:
         _report("starter_documents_dispatched", count=starter_documents_dispatched)
+
+    # A Workspace with no picture of its own gets a cover made for its App page.
+    from packages.core.services.workspace_cover import wants_cover
+
+    if wants_cover(workspace):
+        try:
+            from packages.core.tasks.workspace_cover_tasks import generate_workspace_cover_task
+
+            generate_workspace_cover_task.delay(workspace.id)
+            _report("cover_dispatched")
+        except Exception as exc:  # noqa: BLE001 - the page keeps its colour band
+            logger.warning("Failed to dispatch the cover of workspace %s", workspace.id, exc_info=True)
+            warnings.append(f"cover: {exc}")
 
     if workspace.heartbeat_enabled:
         try:

@@ -90,8 +90,12 @@ def declared_model_limits(metadata: dict | None, model: str | None = None) -> di
     bound = str(raw.get("model") or "").strip()
     called = str(model or (metadata or {}).get("_resolved_model") or "").strip()
     # A credential's limits describe its bound model only; another route
-    # (fallback, per-round override) keeps its own catalog limits.
-    if not bound or (called and called != bound):
+    # (fallback, per-round override) keeps its own catalog limits. A saved
+    # alias (claude-opus-5-5) is the model it calls (anthropic/claude-opus-5.5):
+    # without that the window typed for it was ignored and the 200K cap applied.
+    from packages.core.ai.llm_client import _same_model
+
+    if not bound or (called and not _same_model(bound, called)):
         return {}
     try:
         return normalize_model_limits(raw.get("context_window_tokens"), raw.get("max_output_tokens"))
@@ -116,9 +120,20 @@ def model_context_window_tokens(model: str | None) -> int | None:
         return None
     from packages.core.services.model_pricing import cached_context_windows, catalog_model_ids
 
+    from packages.core.ai.llm_client import LLM_MODEL_ALIASES
+
     model_id = str(model).strip()
-    known = [*cached_context_windows(model_id)]
-    known.extend(MODEL_CONTEXT_WINDOWS[key] for key in catalog_model_ids(model_id) if key in MODEL_CONTEXT_WINDOWS)
+    # A saved alias (claude-opus-5-5) is the catalog id it resolves to on every call
+    # (anthropic/claude-opus-5.5); without it the loop budgeted a 1M model at 128K
+    # and compacted every few rounds.
+    ids = list(dict.fromkeys((model_id, LLM_MODEL_ALIASES.get(model_id.lower(), model_id))))
+    known = [window for candidate in ids for window in cached_context_windows(candidate)]
+    known.extend(
+        MODEL_CONTEXT_WINDOWS[key]
+        for candidate in ids
+        for key in catalog_model_ids(candidate)
+        if key in MODEL_CONTEXT_WINDOWS
+    )
     return min(known) if known else None
 
 

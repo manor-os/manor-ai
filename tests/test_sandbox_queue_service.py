@@ -72,6 +72,18 @@ def test_single_runner_fallback_uses_deployable_capacity_defaults(monkeypatch) -
             "pool": "default",
         }
     ]
+    # Extra runners (another cloud's hosts) join the fallback runner instead of replacing it.
+    extra = '[{"id":"contabo-computer","base_url":"https://203.0.113.9/manor-computer-runner","pool":"computer"}]'
+    runners = configured_sandbox_runners(raw_json="", fallback_url="http://10.0.0.20:8000", extra_json=extra)
+    assert [(r["id"], r["base_url"], r["pool"]) for r in runners] == [
+        ("default", "http://10.0.0.20:8000", "default"),
+        ("contabo-computer", "https://203.0.113.9/manor-computer-runner", "computer"),
+    ]
+    with pytest.raises(ValueError, match="duplicate Sandbox runner id: default"):
+        configured_sandbox_runners(
+            raw_json="", fallback_url="http://10.0.0.20:8000",
+            extra_json='[{"id":"default","base_url":"https://203.0.113.9/x"}]',
+        )
 
 
 def test_effective_runner_limits_follow_observation_with_optional_caps() -> None:

@@ -37,6 +37,7 @@ from packages.core.blueprints.freshness import (
     BLUEPRINT_VERSION_KEY,
     CONTENT_FINGERPRINT_KEY,
     FIRST_CONTENT_VERSION,
+    SECTION_FINGERPRINTS_KEY,
     blueprint_content_fingerprint,
     installed_blueprint_record,
 )
@@ -305,6 +306,11 @@ async def adopt_package(
     match = await match_components(db, workspace=workspace, payload=payload)
     settings = dict(workspace.settings or {})
     record = dict(installed_blueprint_record(settings))
+    if not record:
+        # Never installed from anything, so no install left setup owed. Without
+        # this the record reads as a legacy install missing its setup contract,
+        # which blocks the Workspace's work.
+        record["live_setup_requirements"] = []
     manifest = payload.get("manifest") or {}
     record.update({
         BLUEPRINT_ID_KEY: package_ref,
@@ -359,6 +365,50 @@ async def adopt_package(
     return describe_match(match)
 
 
+async def start_own_package(db, *, workspace, by_user_id: str | None) -> dict[str, Any]:
+    """Make a Workspace nobody installed from a package the first release of its own.
+
+    A Workspace built from scratch runs content no release describes, so it
+    could not be upgraded, reverted or exported as "the next version". Its
+    current content is recorded as release 1.0.0 of a package named after it,
+    and the Workspace is linked to that release exactly: it reads as current,
+    not as behind. Caller commits.
+    """
+    import json
+
+    from sqlalchemy.orm.attributes import flag_modified
+
+    from packages.core.blueprints.exporter import export_workspace
+    from packages.core.blueprints.registry import sync_installed_package
+
+    payload = json.loads(json.dumps(
+        await export_workspace(db, workspace.id, title=workspace.name), default=str))
+    # Two Workspaces of one name are two packages: the id keeps their histories apart.
+    name = package_name(payload, scope=await package_scope(db, payload, workspace.entity_id))
+    scope, _, base = name.partition("/")
+    stamp_package(payload, f"{scope}/{base[:60]}-{workspace.id[-8:].lower()}")
+    ref, release = await release_team_package(
+        db, entity_id=workspace.entity_id, payload=payload, published_by=by_user_id)
+    await adopt_package(
+        db, workspace=workspace, payload=release.payload, package_ref=ref, release=release, by_user_id=by_user_id)
+    settings = dict(workspace.settings or {})
+    record = dict(installed_blueprint_record(settings))
+    # Adoption marks a Workspace as behind its package; this one IS the release.
+    record.pop("adopted_package", None)
+    record.update({
+        BLUEPRINT_VERSION_KEY: release.version,
+        CONTENT_FINGERPRINT_KEY: release.content_fingerprint,
+        SECTION_FINGERPRINTS_KEY: deepcopy(release.section_fingerprints),
+        "title": (release.manifest or {}).get("title") or workspace.name,
+    })
+    await sync_installed_package(db, record)
+    settings["_blueprint"] = record
+    workspace.settings = settings
+    flag_modified(workspace, "settings")
+    await db.flush()
+    return record
+
+
 __all__ = [
     "ADOPTED_FINGERPRINT",
     "BlueprintVersionConflictError",
@@ -375,6 +425,7 @@ __all__ = [
     "package_name",
     "package_scope",
     "release_team_package",
+    "start_own_package",
     "stamp_package",
     "team_package_owner",
     "team_package_ref",

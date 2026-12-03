@@ -14,6 +14,8 @@ part lives in its skill. Adding a part means adding a skill and one entry to
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import contextvars
 import functools
 import json
 import logging
@@ -34,6 +36,8 @@ CANDIDATES_FIELD = "_candidates"
 DESIGN_FAILURES_FIELD = "_design_failures"
 # Draft field set once the person has been told their Workspace starts without its own App page.
 APP_GAP_TOLD_FIELD = "_app_gap_told"
+# On a candidate: what it failed on when the Workspace built from it was read. It is back for its designer.
+FAILED_ON_WORKSPACE = "failed_on_workspace"
 # Runs the App designer gets before the Workspace starts on the standard page.
 APP_DESIGN_TRIES = 2
 # The lead's tool that runs one wave of designers; a part without a tool of its own uses it.
@@ -43,6 +47,12 @@ PARTS_COMMAND_TOOL = "ws_design_parts"
 DESIGN_CONCURRENCY = 3
 # One wave, every attempt included: a stuck provider cannot hold the lead longer.
 DESIGN_WAVE_TIMEOUT_SECONDS = 900.0
+# One designer run. Below half the wave, so a run that hangs is stopped with time
+# left to run it again; the longest sound model call seen was 297 s (2026-11-04).
+# On 2026-11-19 two of two builds lost their whole wave to one hung workflows call.
+DESIGN_RUN_TIMEOUT_SECONDS = 420.0
+# How long before a run's deadline fires its waiting point is read.
+_SNAPSHOT_LEAD_SECONDS = 0.05
 DESIGN_RETRY_DELAY_SECONDS = 2.0
 DESIGN_STAGGER_SECONDS = 0.25
 # How often a waiting lead renews its hold on the Draft.
@@ -54,6 +64,14 @@ DESIGNER_TOOL_RESULT_MAX_CHARS = 80_000
 
 Check = Callable[[Any, Any], tuple[Any, list[str], list[str]]]
 ToolExecutor = Callable[[str, dict[str, Any]], Awaitable[str]]
+
+
+class DesignerModelError(RuntimeError):
+    """A designer's model call failed before it designed anything."""
+
+
+class DesignRunTimeout(TimeoutError):
+    """A designer run stopped at its deadline; the message says where it was waiting."""
 
 
 @dataclass
@@ -115,6 +133,8 @@ class PartDesigner:
     apply: Callable[..., Awaitable[tuple[dict[str, Any] | None, dict[str, Any] | None]]] | None = None
     # Whether there is anything to design yet; ``False`` skips the part.
     needed: Callable[[Any], bool] = lambda _context: True
+    # The one Draft field ``accept`` writes the whole design to, for a part that can be taken back whole.
+    accepted_field: str | None = None
 
     async def design(self, context: Any, **kwargs: Any) -> Any:
         """Run the designer once; the result has candidate, details, warnings, notes, attempts."""
@@ -215,6 +235,11 @@ def accept_candidate(fields: dict[str, Any], part: str) -> tuple[dict[str, Any] 
     record = pending_candidates(fields).get(part)
     if record is None:
         return None, {"error": f"no {designer.title} design is waiting; command one with {designer.command_tool}"}
+    if record.get(FAILED_ON_WORKSPACE):
+        # Accepted once already: what it showed on the Workspace built from it is why it is back.
+        return None, {"error": f"this {designer.title} design failed when it was read on the Workspace built from "
+                               f"it; send it back with {sendback_hint(designer)}",
+                      "findings": list(record[FAILED_ON_WORKSPACE])}
     # The Draft may have changed since the design was checked.
     normalized, errors, _ = designer.check(designer.context_from_draft(fields), record.get("value"))
     if errors:
@@ -223,6 +248,31 @@ def accept_candidate(fields: dict[str, Any], part: str) -> tuple[dict[str, Any] 
     summary = designer.accept(fields, normalized)
     drop_candidate(fields, part)
     return summary, None
+
+
+def return_failed_part(fields: dict[str, Any], part: str, findings: list[str]) -> bool:
+    """Put an accepted ``part`` back as a waiting candidate: built, it failed for the reasons in ``findings``.
+
+    The candidate cannot be accepted again as it is, and whoever sends it back
+    hands the designer these findings (``with_findings``). False when nothing
+    of the part was accepted.
+    """
+    designer = part_designers().get(part)
+    accepted = fields.get(designer.accepted_field) if designer is not None and designer.accepted_field else None
+    if accepted is None:
+        return False
+    fields.pop(designer.accepted_field)
+    keep_candidate(fields, part, {"value": accepted, FAILED_ON_WORKSPACE: [str(item)[:400] for item in findings[:8]]})
+    return True
+
+
+def with_findings(record: dict[str, Any] | None, feedback: str | None) -> str | None:
+    """``feedback`` for a candidate being sent back, with what it failed on when built."""
+    findings = (record or {}).get(FAILED_ON_WORKSPACE)
+    if not findings:
+        return feedback
+    read = "Read on the Workspace built from this design, it failed: " + " | ".join(findings)
+    return f"{feedback}\n\n{read}" if feedback else read
 
 
 def sendback_hint(designer: PartDesigner) -> str:
@@ -334,6 +384,16 @@ async def run_part_designer(
     note = designer.revise_note(context)
     if note:
         message += f"\n\n{note}"
+
+    def on_tool_start(name: str, _args: dict[str, Any]) -> None:
+        report_design_activity(designer.part, name)
+
+    def on_tool_end(name: str, result: str, *_rest: Any) -> None:
+        try:
+            ok = json.loads(result).get("ok") is not False
+        except (TypeError, ValueError, AttributeError):
+            ok = True
+        report_design_activity(designer.part, name, ok=ok)
     # Logged as the caller's source plus ".<part>_designer"; the caller still pays.
     with runtime_usage_subsource_scope(f"{designer.part}_designer"):
         loop = await runtime_execute_subagent_loop(
@@ -352,7 +412,13 @@ async def run_part_designer(
             conversation_id=None,
             active_user_message=brief,
             tool_result_max_chars=DESIGNER_TOOL_RESULT_MAX_CHARS,
+            on_tool_start=on_tool_start,
+            on_tool_end=on_tool_end,
         )
+    if getattr(loop.result, "stop_reason", None) == "error" and state.get("candidate") is None:
+        # The model call failed and nothing was designed: a technical failure the
+        # wave retries, not a design note for the lead.
+        raise DesignerModelError(str(getattr(loop.result, "error", None) or "the model call failed"))
     return PartDesignResult(
         candidate=state.get("candidate"),
         warnings=state.get("warnings") or [],
@@ -410,19 +476,22 @@ async def design_wave(
     workspace_id: str | None,
     surface: Any,
     keepalive: Callable[[], Awaitable[None]] | None = None,
+    on_outcome: Callable[[DesignOutcome], Awaitable[None]] | None = None,
     concurrency: int = DESIGN_CONCURRENCY,
     timeout: float = DESIGN_WAVE_TIMEOUT_SECONDS,
 ) -> list[DesignOutcome]:
     """Run ``jobs``' designers at once and return their outcomes in order.
 
     At most ``concurrency`` run together; after a provider rate-limits one,
-    the rest run one at a time. A run that fails for a technical reason is
-    tried once more after a pause; ``timeout`` bounds the whole wave, so a
-    provider that never answers ends as a failed outcome instead of holding
-    the lead. One member's failure never stops another. Their database work
-    queues as one caller, and ``keepalive`` runs every
+    the rest run one at a time. A run that fails for a technical reason, or
+    runs past ``DESIGN_RUN_TIMEOUT_SECONDS``, is tried once more after a
+    pause; ``timeout`` bounds the whole wave, so a provider that never answers
+    ends as a failed outcome instead of holding the lead. One member's failure
+    never stops another. Their database work queues as one caller.
+    ``on_outcome`` gets each outcome as its designer ends (the lead records it
+    then, not when the slowest is done), and ``keepalive`` runs every
     ``DESIGN_KEEPALIVE_SECONDS`` meanwhile (the lead renews its hold on the
-    Draft); an error it raises stops the wave and is raised.
+    Draft); an error either raises stops the wave and is raised.
     """
     from packages.core.database_runtime import DatabaseAdmissionGroup, database_admission_group
 
@@ -432,10 +501,35 @@ async def design_wave(
     rate_limited = False
 
     async def attempt(job: DesignJob) -> Any:
-        return await job.designer.design(
-            job.context, brief=job.brief, feedback=job.feedback, entity_id=entity_id, user_id=user_id,
-            workspace_id=workspace_id, surface=surface, sent_back=job.sent_back,
-        )
+        """One designer run, stopped at ``DESIGN_RUN_TIMEOUT_SECONDS`` or the wave's end.
+
+        The run is stopped from outside, whatever it waits on: on 2026-11-19 a
+        model request whose stream deadlines never fired held two waves to the
+        end. The stop says where the run was waiting and what its request got.
+        """
+        from packages.core.ai.llm_client import llm_call_probe_scope
+
+        bound = min(DESIGN_RUN_TIMEOUT_SECONDS, deadline - time.monotonic())
+        if bound <= 0:
+            raise DesignRunTimeout("the wave ran out of time")
+        running = asyncio.current_task()
+        seen: dict[str, str] = {}
+        with llm_call_probe_scope() as probe:
+            # Where the run waits and what its request has received, read just before the deadline
+            # cancels it: afterwards the request has ended and says nothing of how it stood.
+            snapshot = asyncio.get_running_loop().call_later(
+                bound, lambda: seen.update(at=waiting_at(running), request=probe.describe()))
+            try:
+                async with asyncio.timeout(bound + _SNAPSHOT_LEAD_SECONDS):
+                    return await job.designer.design(
+                        job.context, brief=job.brief, feedback=job.feedback, entity_id=entity_id,
+                        user_id=user_id, workspace_id=workspace_id, surface=surface, sent_back=job.sent_back,
+                    )
+            except TimeoutError as exc:
+                raise DesignRunTimeout(f"no design within {bound:.0f}s; waiting at {seen.get('at', 'an unknown point')}; "
+                                       f"{seen.get('request') or probe.describe()}") from exc
+            finally:
+                snapshot.cancel()
 
     async def run(index: int, job: DesignJob) -> DesignOutcome:
         nonlocal rate_limited
@@ -444,28 +538,28 @@ async def design_wave(
         # A short stagger spreads the designers' first model and database calls.
         await asyncio.sleep(index * DESIGN_STAGGER_SECONDS)
         for tries in (1, 2):
-            remaining = deadline - time.monotonic()
-            if remaining <= 1:
+            if deadline - time.monotonic() <= 1:
                 outcome.error = outcome.error or "the wave ran out of time"
                 break
             outcome.attempts = tries
             try:
-                async with asyncio.timeout(remaining):
-                    async with slots:
-                        if rate_limited:
-                            async with serial:
-                                outcome.result = await attempt(job)
-                        else:
+                async with slots:
+                    report_design_activity(job.designer.part, "designing", attempt=tries)
+                    if rate_limited:
+                        async with serial:
                             outcome.result = await attempt(job)
+                    else:
+                        outcome.result = await attempt(job)
                 outcome.error = None
                 break
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - a provider fault is retried, then reported
-                outcome.error = "timed out" if isinstance(exc, (TimeoutError, asyncio.TimeoutError)) else repr(exc)
+                timed_out = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+                outcome.error = "timed out" if timed_out else repr(exc)
                 rate_limited = rate_limited or _rate_limited(exc)
-                logger.warning("%s designer run %d failed: %s", job.designer.part, tries, outcome.error,
-                               exc_info=not isinstance(exc, (TimeoutError, asyncio.TimeoutError)))
+                logger.warning("%s designer run %d failed: %s", job.designer.part, tries,
+                               str(exc) or outcome.error if timed_out else outcome.error, exc_info=not timed_out)
                 if tries == 1:
                     await asyncio.sleep(min(DESIGN_RETRY_DELAY_SECONDS * (4 if rate_limited else 1),
                                             max(0.0, deadline - time.monotonic() - 1)))
@@ -474,6 +568,8 @@ async def design_wave(
             # Seen by operators, never by the person: the lead builds the part itself.
             logger.error("Part designer failed for a technical reason: part=%s entity=%s attempts=%d error=%s",
                          job.designer.part, entity_id, outcome.attempts, outcome.error)
+        report_design_activity(job.designer.part, "designed" if outcome.error is None else "not_designed",
+                               ok=outcome.error is None)
         return outcome
 
     group_token = database_admission_group.set(DatabaseAdmissionGroup(limit=1))
@@ -481,22 +577,63 @@ async def design_wave(
         tasks = [asyncio.create_task(run(index, job)) for index, job in enumerate(jobs)]
     finally:
         database_admission_group.reset(group_token)
-    keeper = None
-    if keepalive is not None:
-        async def keep() -> None:
-            while True:
-                await asyncio.sleep(DESIGN_KEEPALIVE_SECONDS)
-                await keepalive()
-        keeper = asyncio.create_task(keep())
+    # ``on_outcome`` and ``keepalive`` both run here, one at a time: they use the lead's session.
+    renewed = time.monotonic()
     try:
-        waiting = set(tasks) | ({keeper} if keeper is not None else set())
-        while any(not task.done() for task in tasks):
-            done, waiting = await asyncio.wait(waiting, return_when=asyncio.FIRST_COMPLETED)
-            if keeper is not None and keeper in done:
-                keeper.result()  # raises what stopped the keepalive
+        pending: set[asyncio.Task] = set(tasks)
+        while pending:
+            wait = None if keepalive is None else max(0.0, renewed + DESIGN_KEEPALIVE_SECONDS - time.monotonic())
+            done, pending = await asyncio.wait(pending, timeout=wait, return_when=asyncio.FIRST_COMPLETED)
+            if on_outcome is not None:
+                for task in sorted(done, key=tasks.index):
+                    await on_outcome(task.result())
+            if keepalive is not None and time.monotonic() - renewed >= DESIGN_KEEPALIVE_SECONDS:
+                await keepalive()
+                renewed = time.monotonic()
         return [task.result() for task in tasks]
     finally:
-        for task in [*tasks, *([keeper] if keeper is not None else [])]:
+        for task in tasks:
             if not task.done():
                 task.cancel()
-        await asyncio.gather(*tasks, *([keeper] if keeper is not None else []), return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+def waiting_at(task: asyncio.Task) -> str:
+    """Where ``task`` is suspended: its await chain as ``file:line function``, innermost last."""
+    frames: list[str] = []
+    awaited: Any = task.get_coro()
+    while awaited is not None and len(frames) < 64:
+        frame = next((getattr(awaited, name) for name in ("cr_frame", "gi_frame", "ag_frame")
+                      if getattr(awaited, name, None) is not None), None)
+        if frame is not None:
+            frames.append(f"{Path(frame.f_code.co_filename).name}:{frame.f_lineno} {frame.f_code.co_name}")
+        awaited = next((getattr(awaited, name) for name in ("cr_await", "gi_yieldfrom", "ag_await")
+                        if getattr(awaited, name, None) is not None), None)
+    return " > ".join(frames[-6:]) or "an unknown point"
+
+
+# ── What the designers are doing, for whoever follows the lead ─────────────
+
+_design_activity: contextvars.ContextVar[Callable[[dict[str, Any]], None] | None] = contextvars.ContextVar(
+    "_design_activity", default=None)
+
+
+@contextlib.contextmanager
+def design_activity_scope(sink: Callable[[dict[str, Any]], None] | None):
+    """Send every designer step made inside the scope to ``sink`` (a dict per step)."""
+    token = _design_activity.set(sink)
+    try:
+        yield
+    finally:
+        _design_activity.reset(token)
+
+
+def report_design_activity(part: str, name: str, *, ok: bool | None = None, **detail: Any) -> None:
+    """Tell the scope's sink what ``part``'s designer is doing; never fails the design."""
+    sink = _design_activity.get()
+    if sink is None:
+        return
+    try:
+        sink({"part": part, "name": name, "ok": ok, **({"summary": detail} if detail else {})})
+    except Exception:  # noqa: BLE001 - following along must never stop the work
+        logger.debug("design activity sink failed", exc_info=True)

@@ -129,11 +129,29 @@ async def _api(
         clean = {k: v for k, v in params.items() if v is not None and v != ""}
         if clean:
             qs = "?" + urlencode(clean)
+    # The store address is whatever the connection was saved with, and the reply
+    # is returned to the agent, so it is fetched as a public site only: no
+    # private or loopback address, and no "?" that would swallow the API path.
+    from packages.core.services.dashboard_http import (
+        DashboardHttpError,
+        create_public_https_transport,
+        resolve_public_https_target,
+    )
+
+    if "?" in base or "#" in base:
+        raise _WooError("WooCommerce site_url must be the store's root address.")
     url = f"{base}/wp-json/wc/v3/{path.lstrip('/')}{qs}"
+    try:
+        target = await resolve_public_https_target(url, allow_nonstandard_port=True, allow_http=True)
+    except DashboardHttpError as exc:
+        raise _WooError(f"WooCommerce site_url is not a reachable public address: {exc}") from None
     token = base64.b64encode(f"{key}:{secret}".encode()).decode()
     headers = {"Authorization": f"Basic {token}", "Accept": "application/json"}
-    async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
-        resp = await client.request(method, url, headers=headers, json=body)
+    async with httpx.AsyncClient(
+        timeout=_TIMEOUT, trust_env=False, follow_redirects=False,
+        transport=create_public_https_transport(target),
+    ) as client:
+        resp = await client.request(method, target.url, headers=headers, json=body)
 
     if resp.status_code == 401:
         raise _WooError("WooCommerce authentication failed. Check the consumer key/secret.")

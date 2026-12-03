@@ -205,6 +205,54 @@ async def test_public_media_stays_available_without_knowledge_registration(monke
 
 
 @pytest.mark.asyncio
+async def test_attachment_speech_to_text_reports_its_usage_with_an_entry_built_scope(monkeypatch):
+    import io
+    from types import SimpleNamespace
+    from fastapi import UploadFile
+    from packages.core.ai.runtime import RUNTIME_CHAT_ATTACHMENT_VOICE_SOURCE
+    from packages.core.services import file_context, metering, upload_security
+    from packages.core.services.voice import whisper
+
+    async def inspect(*args, **kwargs):
+        return "audio/wav"
+
+    async def credit(*args, **kwargs):
+        return None
+
+    async def transcribe(*args, **kwargs):
+        return SimpleNamespace(text="hello", duration_seconds=12.0, model="openai/whisper-1",
+                               usage={"prompt_tokens": 120, "completion_tokens": 8})
+
+    recorded = []
+
+    async def meter(_db, event, *, scope=None, **_kwargs):
+        recorded.append((event, scope))
+
+    class FakeDb:
+        async def commit(self):
+            return None
+
+    url = "/api/v1/fs/entity/uploads/chat/song.wav"
+    monkeypatch.setattr(upload_security, "inspect_upload_content", inspect)
+    monkeypatch.setattr(file_context, "_save_chat_upload", lambda *args: ("uploads/chat/song.wav", url))
+    monkeypatch.setattr(file_context, "runtime_assert_credit_available", credit)
+    monkeypatch.setattr(whisper, "transcribe_blob", transcribe)
+    monkeypatch.setattr(metering, "meter_usage", meter)
+
+    await file_context.build_file_context(
+        [UploadFile(filename="song.wav", file=io.BytesIO(b"attachment bytes"))], [], "entity", FakeDb(),
+        workspace_id="workspace", user_id="internal-user", surface=ChatSurface.PUBLIC_CUSTOMER_CHAT,
+    )
+
+    [(event, scope)] = recorded
+    assert (event.kind, event.seconds, event.source, event.byok) == (
+        "whisper", 12.0, RUNTIME_CHAT_ATTACHMENT_VOICE_SOURCE, False,
+    )
+    assert (event.prompt_tokens, event.completion_tokens) == (120, 8)
+    assert scope == metering.UsageScope(entity_id="entity", workspace_id="workspace", user_id="internal-user")
+
+
+@pytest.mark.asyncio
 async def test_private_chat_attachment_adapter_marks_internal_surface(monkeypatch):
     from apps.api.routers import chat
     calls = []
@@ -215,6 +263,38 @@ async def test_private_chat_attachment_adapter_marks_internal_surface(monkeypatc
     monkeypatch.setattr(chat, "prepare_runtime_file_context_turn", prepare)
     await chat._build_attachments("hello", None, [], "entity", object(), workspace_id="workspace", user_id="user")
     assert calls[0]["surface"] == ChatSurface.WORKSPACE_CHAT
+
+
+@pytest.mark.asyncio
+async def test_chat_refuses_uploads_over_the_message_limit_before_reading_them(monkeypatch):
+    from types import SimpleNamespace
+
+    from apps.api.errors import CodedError
+    from apps.api.routers import chat
+
+    mb = 1024 * 1024
+    prepared = []
+
+    async def prepare(**kwargs):
+        prepared.append(kwargs)
+
+    def uploads(*sizes):
+        return [UploadFile(filename=f"clip-{index}.mp4", file=io.BytesIO(), size=size)
+                for index, size in enumerate(sizes)]
+
+    monkeypatch.setattr(chat, "prepare_runtime_file_context_turn", prepare)
+    monkeypatch.setattr(chat, "get_settings", lambda: SimpleNamespace(MANOR_CHAT_MAX_ATTACHMENT_MB=2))
+
+    # The limit is on the whole message, and exactly the limit still passes.
+    await chat._build_attachments("hello", None, uploads(mb, mb), "entity", object())
+    assert len(prepared) == 1
+
+    with pytest.raises(CodedError) as refused:
+        await chat._build_attachments("hello", None, uploads(mb, mb + 1), "entity", object())
+    assert refused.value.status_code == 413
+    assert refused.value.detail["code"] == "lib.api.chat_attachments_too_large"
+    assert refused.value.detail["vars"] == {"max": 2}
+    assert len(prepared) == 1
 
 
 @pytest.mark.asyncio

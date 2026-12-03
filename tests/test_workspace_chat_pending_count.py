@@ -413,11 +413,12 @@ async def test_retried_workflow_and_nested_or_foreign_requests_do_not_add_action
         db_session.add(card)
     run = WorkflowRun(
         id=generate_ulid(), entity_id=me["entity_id"], workspace_id=workspace_id,
-        workflow_id=generate_ulid(), status="failed",
+        workflow_id=generate_ulid(), status="failed", created_at=BASE,
     )
+    # A retry starts after the run it retries ended, in a later transaction.
     retry = WorkflowRun(
         id=generate_ulid(), entity_id=me["entity_id"], workspace_id=workspace_id,
-        workflow_id=run.workflow_id, status="running",
+        workflow_id=run.workflow_id, status="running", created_at=BASE + timedelta(minutes=1),
         retry_of_run_id=None if legacy_retry else run.id,
         trigger_data={"retry_of_run_id": run.id} if legacy_retry else {},
     )
@@ -598,6 +599,36 @@ async def test_workflow_retry_count_accepts_user_variable_shapes(
     page = await _page(client, headers, workspace_id)
     stats = await _sidebar_stats(client, headers, workspace_id)
     assert page["open_action_count"] == _badge_total(stats) == expected
+
+
+@pytest.mark.asyncio
+async def test_sidebar_counts_each_kind_once_from_one_read(client, db_session):
+    """The list reads Tasks, Goals, Agents and open approvals together; each
+    count lands in its own stat and spent approvals do not count."""
+    from packages.core.models.goal import Goal
+    from packages.core.models.task import Task
+
+    headers = await _register(client, "ws_sidebar_counts")
+    me = (await client.get("/api/v1/auth/me", headers=headers)).json()
+    workspace_id = await _workspace(client, headers)
+    db_session.add_all([
+        *(Task(id=generate_ulid(), entity_id=me["entity_id"], workspace_id=workspace_id,
+               title=f"Task {status}", status=status)
+          for status in ("pending", "in_progress", "completed")),
+        Goal(id=generate_ulid(), entity_id=me["entity_id"], workspace_id=workspace_id,
+             title="Grow", metric_key="orders", target_value=10, status="active"),
+        *(HitlRequest(
+            id=generate_ulid(), entity_id=me["entity_id"], workspace_id=workspace_id,
+            action_key="external.social.publish", resource_kind="platform", risk_level="high",
+            origin_kind="tool_call", status=status, dedup_key=f"tool:{generate_ulid()}",
+        ) for status in ("pending", "consumed")),
+    ])
+    await db_session.commit()
+
+    stats = await _sidebar_stats(client, headers, workspace_id)
+    assert (stats["tasks"], stats["tasks_active"], stats["goals"]) == (3, 2, 1)
+    assert stats["open_approval_requests"] == 1
+    assert stats["hitl_tasks"] == 0
 
 
 @pytest.mark.asyncio
@@ -868,31 +899,56 @@ async def test_cleanup_migration_closes_existing_stale_workflow_cards(client, db
 
 @pytest.mark.asyncio
 async def test_open_decisions_are_found_through_the_open_card_index(client, db_session):
-    # Catches: the open-card filter drifting from the index condition (or being
-    # sent as bound parameters), which leaves the index unusable and reads every
-    # message's metadata on the Workspace list and each chat page.
+    # Catches: a lookup drifting from its index (or sending a JSON key as a bound
+    # parameter), which leaves the index unusable, and the open-card filter losing
+    # its statistics. Without them the planner guessed nearly every message was an
+    # open card and read every message's metadata on each Workspace list.
     import importlib.util
+    import re
     from pathlib import Path
 
     from sqlalchemy import event, text
 
-    from packages.core.models.task import MESSAGE_OPEN_CARD_CONDITION
+    from packages.core.models.task import (
+        MESSAGE_OPEN_CARD_CONDITION,
+        MESSAGE_OPEN_CARD_FILTER,
+        MESSAGE_RUNTIME_INPUT_QUESTION_CONDITION,
+        MESSAGE_RUNTIME_INPUT_REQUEST_ID,
+    )
     from packages.core.workspace_chat.pending_actions import pending_actions_by_workspace
     from packages.core.workspace_chat.service import unresolved_pending_messages
 
-    path = Path(__file__).resolve().parents[1] / (
-        "packages/core/migrations/versions/20261111_01_message_open_cards_index.py"
-    )
-    spec = importlib.util.spec_from_file_location("open_cards_migration", path)
-    migration = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(migration)
-    assert migration._CONDITION == MESSAGE_OPEN_CARD_CONDITION
+    def migration(name: str):
+        path = Path(__file__).resolve().parents[1] / f"packages/core/migrations/versions/{name}.py"
+        spec = importlib.util.spec_from_file_location(name, path)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    assert migration("20261111_01_message_open_cards_index")._CONDITION == MESSAGE_OPEN_CARD_CONDITION
+    lookups = migration("20261116_01_message_card_lookup_indexes")
+    assert lookups._OPEN_CARD_CONDITION == MESSAGE_OPEN_CARD_CONDITION
+    assert lookups._RUNTIME_INPUT_REQUEST_ID == MESSAGE_RUNTIME_INPUT_REQUEST_ID
+    assert lookups._RUNTIME_INPUT_QUESTION_CONDITION == MESSAGE_RUNTIME_INPUT_QUESTION_CONDITION
     headers = await _register(client, "ws_open_card_index")
     me = (await client.get("/api/v1/auth/me", headers=headers)).json()
     workspace_id = await _workspace(client, headers)
-    main_id, _ = await _seed(db_session, me["entity_id"], workspace_id)
+    main_id, thread_id = await _seed(db_session, me["entity_id"], workspace_id)
     db_session.add(_card(main_id, "approval", created_at=BASE))
-    # Another company's open cards, on both halves of the condition, stay out.
+    # A pending request_input with no card: its saved question is its card.
+    asked = HitlRequest(
+        id=generate_ulid(), entity_id=me["entity_id"], workspace_id=workspace_id,
+        origin_kind="tool_call", status="pending", dedup_key=generate_ulid(),
+    )
+    db_session.add(asked)
+    question = Message(
+        id=generate_ulid(), conversation_id=thread_id, role="assistant", content="Which tone?",
+        author_kind="agent", message_kind="message", created_at=BASE,
+        meta={"runtime_input_request_id": asked.id, "runtime_input_role": "question"},
+    )
+    db_session.add(question)
+    # Another company's open cards, on both halves of the condition, and a
+    # question naming this company's request, stay out.
     other_headers = await _register(client, "ws_open_card_other")
     other = (await client.get("/api/v1/auth/me", headers=other_headers)).json()
     other_main, _ = await _seed(db_session, other["entity_id"], await _workspace(client, other_headers))
@@ -901,6 +957,11 @@ async def test_open_decisions_are_found_through_the_open_card_index(client, db_s
         id=generate_ulid(), conversation_id=other_main, role="assistant", content="Tools",
         author_kind="agent", message_kind="message", created_at=BASE,
         meta={"hitl_requests": [{"id": generate_ulid(), "prompt": "Approve?"}]},
+    ))
+    db_session.add(Message(
+        id=generate_ulid(), conversation_id=other_main, role="assistant", content="Which tone?",
+        author_kind="agent", message_kind="message", created_at=BASE,
+        meta={"runtime_input_request_id": asked.id, "runtime_input_role": "question"},
     ))
     # Ordinary history, so the planner weighs the indexes as it does on real chats.
     db_session.add_all(
@@ -930,12 +991,33 @@ async def test_open_decisions_are_found_through_the_open_card_index(client, db_s
         )
     finally:
         event.remove(engine, "before_cursor_execute", record)
-    assert list(counts) == [workspace_id] and len(counts[workspace_id]) == 1
+    assert list(counts) == [workspace_id] and len(counts[workspace_id]) == 2
+    assert [
+        set(decision["messages"]) for decision in counts[workspace_id].values()
+        if asked.id in decision["request_ids"]
+    ] == [{question.id}]
     assert [message.conversation_id for message in pinned] == [main_id]
 
     raw = (await (await db_session.connection()).get_raw_connection()).driver_connection
+    # The planner's estimate for the open-card filter follows the real rows.
+    open_cards = await raw.fetchval(f"SELECT count(*) FROM messages WHERE {MESSAGE_OPEN_CARD_FILTER}")
+    estimate_line = (await raw.fetch(f"EXPLAIN SELECT 1 FROM messages WHERE {MESSAGE_OPEN_CARD_FILTER}"))[0][0]
+    estimate = int(re.search(r"rows=(\d+)", estimate_line).group(1))
+    assert estimate <= 2 * open_cards + 5, (estimate, open_cards)
+
+    # A test chat is small enough to read through a conversation's own messages;
+    # without those shortcuts each statement must show it can use its index.
     await raw.execute("SET LOCAL enable_seqscan = off")
-    assert len(sent) == 2
+    await raw.execute("SET LOCAL enable_nestloop = off")
+    expected = {
+        "IS TRUE": "ix_messages_open_card_flag",
+        "runtime_input_request_id": "ix_messages_runtime_input_questions",
+        "pending_action": "ix_messages_open_cards",
+    }
+    used = []
     for statement, parameters in sent:
         plan = "\n".join(row[0] for row in await raw.fetch("EXPLAIN " + statement, *parameters))
-        assert "ix_messages_open_cards" in plan, plan
+        marker = next(key for key in expected if key in statement)
+        assert expected[marker] in plan, plan
+        used.append(expected[marker])
+    assert sorted(used) == sorted(expected.values())

@@ -47,8 +47,9 @@ Skills needs no match.
 - `agent_name`: a role name ("Editor", "内容编辑").
 - `system_prompt`: 5-10 sentences describing the Agent's capability as a
   general worker reusable in any Workspace -- its name, its core skills, how
-  it works, ending with a scope guard ("Stay in this capability; defer other
-  requests."). Not this Workspace's business: that is added later.
+  it works, ending with a scope line ("Stay focused on this capability; hand
+  other work to the Workspace's other agents."). Never a refusal or a ban on
+  tools. Not this Workspace's business: that is added later.
 - `missing_skill_specs`: only for a capability no matched Skill covers, or a
   method, playbook or SOP the person supplied that this Agent must apply.
   One Skill per role and method, named after both; its `system_prompt` is the

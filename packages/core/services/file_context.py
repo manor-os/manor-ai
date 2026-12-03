@@ -1052,9 +1052,8 @@ async def build_file_context(
             from packages.core.services.voice.whisper import (
                 WhisperError,
                 transcribe_blob,
-                whisper_cost_usd,
             )
-            from packages.core.services.usage_service import record_media_usage
+            from packages.core.services.metering import UsageEvent, UsageScope, meter_usage, whisper_token_counts
 
             user_key = None
             stt_model = None
@@ -1109,17 +1108,15 @@ async def build_file_context(
 
             # Bill against the workspace entity. Best-effort.
             try:
-                await record_media_usage(
+                await meter_usage(
                     db,
-                    entity_id=entity_id,
-                    kind="whisper",
-                    model=result.model,
-                    cost_usd=whisper_cost_usd(result.duration_seconds, result.model, getattr(result, "usage", None)),
-                    units=int(result.duration_seconds),
-                    workspace_id=workspace_id,
-                    user_id=user_id,
-                    source=RUNTIME_CHAT_ATTACHMENT_VOICE_SOURCE,
-                    byok=bool(user_key),
+                    UsageEvent(
+                        kind="whisper", model=result.model, source=RUNTIME_CHAT_ATTACHMENT_VOICE_SOURCE,
+                        byok=bool(user_key), seconds=float(result.duration_seconds),
+                        units=int(result.duration_seconds), **whisper_token_counts(getattr(result, "usage", None)),
+                        provider_usage=getattr(result, "usage", None),
+                    ),
+                    scope=UsageScope(entity_id=entity_id, workspace_id=workspace_id, user_id=user_id),
                 )
                 await db.commit()
             except Exception:

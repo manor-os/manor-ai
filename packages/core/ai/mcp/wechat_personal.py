@@ -118,6 +118,10 @@ async def call_tool(
             "and finish the connection again."
         )
 
+    if not session_id.replace("-", "").replace("_", "").isalnum():
+        # A session id is one path segment; anything else would address another runner route.
+        return _error("Stored WeChat session id is not valid. Reconnect by scanning the QR code.")
+
     session_prefix = f"/sessions/{session_id}"
 
     try:

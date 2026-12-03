@@ -9,7 +9,9 @@ calls them as ``call_tool(name=..., arguments={...})``.
 
 The agentic loop unwraps each such call into the real tool call (same call id)
 right after the model emits it, so authorization, approvals, evidence, UI and
-memory all see the real tool. The registered ``call_tool`` handler only runs
+memory all see the real tool. A call may name a tool search_tools has not
+loaded yet (a Skill's instructions name its tools): the loop first looks it up
+with search_tools' exact mode, so only a tool that search would return loads. The registered ``call_tool`` handler only runs
 for calls the loop did not unwrap; it reports why, or delegates to the target
 through the normal governed execution path.
 """
@@ -30,9 +32,10 @@ def call_tool_schema() -> dict[str, Any]:
         "function": {
             "name": CALL_TOOL_NAME,
             "description": (
-                "Call a tool listed under 'Tools callable through call_tool' in the turn context "
-                "(tools loaded by search_tools). Pass its exact name and arguments that match its "
-                "parameters. Tools in your own tool list are called directly, not through this."
+                "Call a tool that is not in your own tool list by its exact name: one under 'Tools "
+                "callable through call_tool' in the turn context, or one a Skill or the tool index "
+                "names (no need to load it with search_tools first). Pass arguments that match "
+                "its parameters."
             ),
             "parameters": {
                 "type": "object",
@@ -100,13 +103,15 @@ def runtime_unwrap_gateway_call(
     tool_call: dict[str, Any],
     *,
     reachable: set[str],
+    reasons: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Return the real call for a ``call_tool`` call, or the call plus a rejection.
 
     ``reachable`` is the set the model may call right now: declared tools and
-    loaded gateway tools after every narrowing of this round. A rejected call is
-    left as ``call_tool`` with the reason in its arguments; its handler reports
-    the reason without executing anything.
+    loaded gateway tools after every narrowing of this round. ``reasons`` says
+    why a looked-up name did not load. A rejected call is left as ``call_tool``
+    with the reason in its arguments; its handler reports the reason without
+    executing anything.
     """
     if tool_call.get("name") != CALL_TOOL_NAME:
         return tool_call, None
@@ -117,9 +122,9 @@ def runtime_unwrap_gateway_call(
             "the name must be a tool loaded by search_tools, not call_tool itself."
         )
     elif target[0] not in reachable:
-        reason = (
-            f"'{target[0]}' is not loaded for this request. Use search_tools to find and load it, "
-            "then call it through call_tool."
+        reason = (reasons or {}).get(target[0]) or (
+            f"'{target[0]}' is not a tool you can call here. Use search_tools to find the tool "
+            "for this step, then call it through call_tool by the exact name it returns."
         )
     else:
         return {**tool_call, "name": target[0], "arguments": target[1]}, None

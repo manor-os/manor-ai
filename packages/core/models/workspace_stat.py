@@ -44,6 +44,9 @@ class WorkspaceStat(Base, TimestampMixin):
     collector_config: Mapped[dict] = mapped_column(JSONB, nullable=False, server_default="{}")
     collection_cadence: Mapped[Optional[str]] = mapped_column(String(64))
     freshness_limit_seconds: Mapped[Optional[int]] = mapped_column(Integer)
+    # The value this Stat must stay within: {"at_least": n} or {"at_most": n}; None when it has none.
+    # A Blueprint carries it, and the Stat's readers say whether the current value keeps it.
+    value_limit: Mapped[Optional[dict]] = mapped_column(JSONB(none_as_null=True))
 
     # user | ai | blueprint | library
     origin: Mapped[str] = mapped_column(String(24), nullable=False, default="user")

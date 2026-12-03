@@ -8,26 +8,21 @@ import AudioWaveform from "../ui/AudioWaveform";
 import Button from "../ui/Button";
 import { IconMusicNote, IconPlay } from "../icons";
 import Modal from "../ui/Modal";
+import { useDocumentThumbnail } from "../ui/useDocumentThumbnail";
 import type { ReviewArtifactReference, ReviewArtifactKind } from "./WorkflowApprovalReview";
 
 const VISUAL_KINDS = new Set<ReviewArtifactKind>(["image", "presentation", "document"]);
 
 function thumbnailFor(kind: ReviewArtifactKind, documentId: string): Promise<string> {
   const options = { cache: true };
-  if (kind === "image") return api.documents.imageThumbnail(documentId, options);
-  if (kind === "video") return api.documents.videoThumbnail(documentId, options);
   if (kind === "presentation") return api.documents.presentationThumbnail(documentId, options);
   return api.documents.thumbnail(documentId, options);
 }
 
 function useThumbnail(kind: ReviewArtifactKind, documentId?: string) {
-  return useQuery({
-    queryKey: ["workflow-review-thumbnail", documentId, kind],
-    queryFn: () => thumbnailFor(kind, documentId!),
-    enabled: Boolean(documentId && kind),
-    staleTime: Infinity,
-    retry: false,
-  });
+  const name = kind === "image" ? "preview.jpg" : kind === "video" ? "preview.mp4" : kind === "presentation" ? "preview.pptx" : "preview.pdf";
+  const thumbnail = useDocumentThumbnail(documentId, name);
+  return { data: thumbnail.src, onError: thumbnail.onError };
 }
 
 /** A page or picture; pressing it enlarges it here, without leaving the review. */
@@ -42,7 +37,7 @@ function ReviewTile({ artifact, caption, onOpen, frame = false }: {
   return (
     <button type="button" className={`workflow-review-tile${frame ? " workflow-review-tile--frame" : ""}`} onClick={onOpen} title={artifact.label}>
       {src && !broken
-        ? <img src={src} alt={artifact.label || caption} loading="lazy" onError={() => setBroken(true)} />
+        ? <img src={src} alt={artifact.label || caption} loading="lazy" onError={!artifact.imageSrc && thumbnail.onError ? thumbnail.onError : () => setBroken(true)} />
         : <span className="workflow-review-tile__placeholder" aria-hidden="true" />}
       <span className="workflow-review-tile__caption">{caption}</span>
       {frame && artifact.description && <span className="workflow-review-tile__description">{artifact.description}</span>}
@@ -164,7 +159,7 @@ function ReviewVideo({ artifact }: { artifact: ReviewArtifactReference }) {
       style={ratio ? { aspectRatio: ratio } : undefined} onClick={() => setRequested(true)}
       aria-label={t("component.workflow_review.play", { name: label })} aria-busy={media.isFetching} disabled={media.isFetching}>
       {/* The whole frame, in its own shape: a vertical video is not cropped to a wide box. */}
-      {poster.data && <img src={poster.data} alt="" onLoad={(event) => {
+      {poster.data && <img src={poster.data} alt="" onError={poster.onError} onLoad={(event) => {
         const { naturalWidth, naturalHeight } = event.currentTarget;
         if (naturalWidth && naturalHeight) setRatio(`${naturalWidth} / ${naturalHeight}`);
       }} />}

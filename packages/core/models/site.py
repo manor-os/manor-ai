@@ -53,6 +53,12 @@ class Site(Base):
     connections: Mapped[dict] = mapped_column(
         JSONB, nullable=False, default=dict, server_default="{}"
     )
+    # What the host serves: "files" (the published snapshot) or
+    # "workspace_server" (requests passed to the Workspace's independent server).
+    target: Mapped[str] = mapped_column(String(24), nullable=False, default="files", server_default="files")
+    # Who may open it: "public", or "members" (signed in, and may read its
+    # Workspace, or belongs to its company when it has none).
+    access: Mapped[str] = mapped_column(String(16), nullable=False, default="public", server_default="public")
     # Code project this site was published from, when there is one.
     project_id: Mapped[Optional[str]] = mapped_column(String(26), nullable=True)
     published_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

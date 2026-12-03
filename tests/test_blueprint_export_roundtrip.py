@@ -112,3 +112,40 @@ async def test_the_release_an_install_runs_is_what_its_export_aligns_to(db_sessi
     record = {"package": {"ref": ref, "version": "1.0.0", "base": "exact"}}
     assert await installed_release_payload(db_session, record) == payload
     assert await installed_release_payload(db_session, {"package": {**record["package"], "base": "unverified"}}) is None
+
+
+@pytest.mark.asyncio
+async def test_a_skill_bound_to_a_workspace_service_travels_with_its_export(db_session, isolated_test_redis):
+    # 2026-11-28: a restaurant Workspace bound its own Skills on its services;
+    # the export dropped their ids and embedded none, so an install had no Skill.
+    from packages.core.models.skill import Skill
+    from packages.core.models.workspace import Workspace
+    from packages.core.services.skill_service import workspace_bound_skills
+
+    db = db_session
+    await seed_builtin_skills(db)
+    payload = json.loads(Path("packages/core/blueprints/configs/practical/practical-meeting-notes-v1.json").read_text())
+    source = await install_blueprint(db, payload=payload, entity_id=generate_ulid(), mode=InstallMode.LIVE,
+                                     create_missing_agents=True)
+    workspace = await db.get(Workspace, source.workspace_id)
+    skill = Skill(entity_id=workspace.entity_id, workspace_id=workspace.id, name="Action item digest",
+                  slug="action-item-digest", system_prompt="List each action item with its owner.", status="active")
+    db.add(skill)
+    await db.flush()
+    workspace.operating_model = {**workspace.operating_model, "skill_bindings": [{
+        "skill_id": skill.id, "binding_key": "skill:action-item-digest", "owner_scope": "service",
+        "owner_service_key": "practical.meeting-notes", "capability_type": "skill",
+    }]}
+    await db.flush()
+
+    exported = json.loads(json.dumps(await export_workspace(db, workspace.id, title="Notes"), default=str))
+    [binding] = exported["recipe"]["operating_model"]["skill_bindings"]
+    assert "skill_id" not in binding
+    assert binding["skill_key"] in {item["slug"] for item in exported["embedded"]["skills"]}
+
+    installed = await install_blueprint(db, payload=exported, entity_id=generate_ulid(), mode=InstallMode.LIVE,
+                                        create_missing_agents=True)
+    copy = await db.get(Workspace, installed.workspace_id)
+    bound = await workspace_bound_skills(db, copy)
+    assert [(row.name, service) for row, service, _ in bound] == [("Action item digest", "practical.meeting-notes")]
+    assert bound[0][0].entity_id == copy.entity_id and bound[0][0].id != skill.id

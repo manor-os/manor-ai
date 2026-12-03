@@ -223,6 +223,10 @@ async def test_unread_count(client: AsyncClient):
     resp2 = await client.get("/api/v1/notifications", headers=headers)
     assert resp2.json()["unread_count"] == 1
 
+    # A page past the end still counts what is listed and what is unread.
+    past_end = (await client.get("/api/v1/notifications?limit=1&offset=5", headers=headers)).json()
+    assert (past_end["items"], past_end["total"], past_end["unread_count"]) == ([], 2, 1)
+
     # Filter unread_only
     resp3 = await client.get("/api/v1/notifications?unread_only=true", headers=headers)
     assert resp3.json()["total"] == 1

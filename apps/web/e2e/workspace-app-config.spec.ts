@@ -161,8 +161,9 @@ test("saving Page settings retains publication record bindings and the Main acti
   await expect(page.getByRole("combobox", { name: "Main action", exact: true })).toBeVisible();
   await page.getByRole("textbox", { name: "Title", exact: true }).fill("Release dashboard");
   const preview = page.getByRole("complementary", { name: "Live preview" });
-  await expect(preview.locator(".workspace-app-view__hero")).toBeVisible();
-  await expect(preview.getByRole("button", { name: "Publish content Start a new publication", exact: true })).toBeVisible();
+  // The main action opens the page from its brand cover.
+  await expect(preview.locator(".workspace-app-view__banner-primary")).toBeVisible();
+  await expect(preview.getByRole("button", { name: "Publish content", exact: true })).toBeVisible();
   const section = page.getByRole("region", { name: "Data on this page", exact: true });
   await expect(section.getByText("publication_data", { exact: true })).toHaveCount(0);
   await expect(section.getByRole("textbox", { name: "Content title Proposal", exact: true })).toHaveCount(0);
@@ -346,7 +347,7 @@ for (const width of [1440, 390]) {
     await expect(main).toBeFocused();
     await main.click();
     await page.getByRole("option", { name: "Connect flow: Saved Flow", exact: true }).click();
-    await expect(page.getByRole("complementary", { name: "Live preview" }).getByRole("button", { name: "Saved Flow Generate an article", exact: true })).toBeVisible();
+    await expect(page.getByRole("complementary", { name: "Live preview" }).getByRole("button", { name: "Saved Flow", exact: true })).toBeVisible();
     await expect(page.getByText("Save to add the selected flow to this page.")).toBeVisible();
     await page.screenshot({ path: testInfo.outputPath(`empty-app-config-${width}.png`), fullPage: true, animations: "disabled" });
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(true);

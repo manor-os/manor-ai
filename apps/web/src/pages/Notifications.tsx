@@ -5,6 +5,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { api } from "../lib/api";
 import { relativeTime } from "../lib/format";
 import { localizeEventText } from "../lib/eventCopy";
+import { threadNotifications } from "../lib/notificationThreads";
 import PageHeader from "../components/ui/PageHeader";
 import TabSwitcher from "../components/ui/TabSwitcher";
 import Select from "../components/ui/Select";
@@ -85,6 +86,7 @@ const TYPE_ICONS: Record<string, ComponentType<IconProps>> = {
   channel_inbound_message: IconMail,
   workflow: IconFlow,
   automation_paused: IconPause,
+  workspace_report: IconReport,
   workspace_setup_required: IconConnection,
   workspace_update_available: IconSparkles,
   system_health: IconServer,
@@ -125,6 +127,7 @@ const TYPE_LABELS: Record<string, string> = {
   channel_inbound_message: "Channel message",
   workflow: "Workflow",
   automation_paused: "Automation paused",
+  workspace_report: "Workspace update",
   workspace_setup_required: "Workspace setup",
   workspace_update_available: "Workspace update",
   system_health: "System health",
@@ -180,8 +183,8 @@ export default function Notifications() {
 
 
   const markReadMutation = useMutation({
-    mutationFn: (id: string) => api.notifications.markRead(id),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["notifications"] }),
+    mutationFn: (ids: string[]) => Promise.all(ids.map((id) => api.notifications.markRead(id))),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["notifications"] }),
   });
 
   const markAllReadMutation = useMutation({
@@ -195,19 +198,20 @@ export default function Notifications() {
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => api.notifications.delete(id),
-    onSuccess: () => queryClient.invalidateQueries({ queryKey: ["notifications"] }),
+    mutationFn: (ids: string[]) => Promise.all(ids.map((id) => api.notifications.delete(id))),
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ["notifications"] }),
   });
 
-  const handleClick = async (notification: any) => {
-    if (!notification.read_at) markReadMutation.mutate(notification.id);
-    const inviteToken =
-      typeof notification.metadata?.invite_token === "string"
-        ? notification.metadata.invite_token
+  const handleClick = async (notification: any, unreadIds: string[] = notification.read_at ? [] : [notification.id]) => {
+    if (unreadIds.length) markReadMutation.mutate(unreadIds);
+    // Invite notifications name the invite, never its token.
+    const inviteId =
+      typeof notification.metadata?.invite_id === "string"
+        ? notification.metadata.invite_id
         : "";
-    if (notification.type === "team_invite_received" && inviteToken) {
+    if (notification.type === "team_invite_received") {
       queryClient.invalidateQueries({ queryKey: ["people-me"] });
-      navigate(`/account?team_invite=${encodeURIComponent(inviteToken)}`);
+      navigate(inviteId ? `/account?team_invite_id=${encodeURIComponent(inviteId)}` : "/account");
       return;
     }
     if (isVideoNotification(notification)) {
@@ -232,14 +236,15 @@ export default function Notifications() {
 
   const rows = useMemo(() => {
     const standardRows = showStandardNotifications
-      ? (notificationQuery.data?.items || [])
+      ? threadNotifications((notificationQuery.data?.items || [])
           .filter((notification) => (
             typeFilter === ALL_NOTIFICATION_TYPES || notification.type === typeFilter
-          ))
-          .map((notification) => ({
-            key: `notification:${notification.id}`,
+          )))
+          .map((thread) => ({
+            key: thread.key,
             source: "notification" as const,
-            notification,
+            notification: thread.latest,
+            thread,
             actionLabel: undefined,
           }))
       : [];
@@ -373,15 +378,17 @@ export default function Notifications() {
             <StandardRow
               key={row.key}
               notification={row.notification}
+              unread={row.thread ? row.thread.unreadIds.length > 0 : !row.notification.read_at}
+              updateCount={row.thread?.items.length ?? 1}
               onClick={() => {
                 if (row.source === "notification") {
-                  void handleClick(row.notification);
+                  void handleClick(row.notification, row.thread.unreadIds);
                   return;
                 }
               }}
               onDelete={() => {
                 if (row.source === "notification") {
-                  deleteMutation.mutate(row.notification.id);
+                  deleteMutation.mutate(row.thread.items.map((item) => item.id));
                   return;
                 }
               }}
@@ -407,9 +414,13 @@ export default function Notifications() {
    ══════════════════════════════════════════════════════════════════════════ */
 
 function StandardRow({
-  notification: n, onClick, onDelete, actionLabel,
+  notification: n, unread, updateCount, onClick, onDelete, actionLabel,
 }: {
   notification: any;
+  /** Something folded into this row is still unread. */
+  unread: boolean;
+  /** How many events this row stands for; the row shows the newest. */
+  updateCount: number;
   onClick: () => void;
   onDelete: () => void;
   actionLabel?: string;
@@ -431,8 +442,9 @@ function StandardRow({
       <NotificationTypeIcon type={n.type} size={18} />
       <div className="inset-row-copy">
         <div className="inset-row-title">
-          <span className={n.read_at ? "" : "is-unread"}>{localizeEventText(n.title || "") || t("page.notifications.notification")}</span>
-          {!n.read_at && <span className="inset-row-dot" aria-hidden="true" />}
+          <span className={unread ? "is-unread" : ""}>{localizeEventText(n.title || "") || t("page.notifications.notification")}</span>
+          {unread && <span className="inset-row-dot" aria-hidden="true" />}
+          {updateCount > 1 && <span className="inset-row-count">{t("page.notifications.thread_updates", { count: updateCount })}</span>}
         </div>
         {n.content && <div className="inset-row-desc">{localizeEventText(n.content)}</div>}
       </div>

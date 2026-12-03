@@ -277,6 +277,9 @@ async def list_client_trials(db, user, source_workspace_id):
             .order_by(ClientWorkspaceDelivery.accepted_at.desc().nullslast(), ClientWorkspaceDelivery.id)
         )
     ).all()
+    from packages.core.services.delivery_auto_sync import sync_views
+
+    sync = await sync_views(db, deliveries)
     items = []
     for delivery in deliveries:
         role = await team_access(db, delivery)
@@ -291,6 +294,7 @@ async def list_client_trials(db, user, source_workspace_id):
             "customer_name": customer_name,
             "title": (delivery.payload or {}).get("manifest", {}).get("title"),
             "phase": delivery.phase,
+            "auto_sync": sync[delivery.id],
             "access": access_label(role),
             "target_workspace_id": delivery.target_workspace_id,
             "target_entity_id": delivery.target_entity_id,

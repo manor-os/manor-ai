@@ -221,7 +221,10 @@ async def selected_media_model_contract(
             # The generation tool accepts this range; upstream routes can be narrower.
             duration_by_mode[mode] = {"type": "integer", "minimum": 4, "maximum": 15, "default": 5}
             duration_source[mode] = "tool_validation; provider may impose narrower limits"
-    resolutions = ["480p", "720p"] if model == "bytedance/seedance-2.0-fast" else ["480p", "720p", "1080p"]
+    resolutions = (
+        list(capabilities.get("resolutions") or [])
+        or (["480p", "720p"] if model == "bytedance/seedance-2.0-fast" else ["480p", "720p", "1080p"])
+    )
     return {
         "kind": kind,
         "model": model,

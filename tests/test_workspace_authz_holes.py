@@ -267,3 +267,127 @@ async def test_missing_or_legacy_workspace_role_is_read_only(client: AsyncClient
             user_id=member["id"],
             role="member",
         )
+
+
+async def _members_only_with_viewer(client: AsyncClient, prefix: str) -> dict:
+    """A members-only Workspace, its owner, a viewer member and an outsider."""
+    owner_headers = await _auth(client, f"{prefix}_owner")
+    entity_id = await _entity_id(client, owner_headers)
+    me = (await client.get("/api/v1/auth/me", headers=owner_headers)).json()
+    ws_id = await _make_members_only_workspace(
+        entity_id, f"{prefix} private", me.get("user_id") or me.get("id"),
+    )
+    viewer = await _create_entity_user(entity_id, f"{prefix}_viewer", role="member")
+    async with db_module.async_session() as db:
+        from packages.core.governance.approval_policy_service import initialize_workspace_approval
+
+        await initialize_workspace_approval(db, await db.get(Workspace, ws_id))
+        db.add(WorkspaceStaff(
+            workspace_id=ws_id, staff_id=None, user_id=viewer["id"],
+            role="viewer", status="active",
+        ))
+        await db.commit()
+    outsider = await _create_entity_user(entity_id, f"{prefix}_outsider", role="member")
+    return {
+        "entity_id": entity_id,
+        "workspace_id": ws_id,
+        "owner_headers": owner_headers,
+        "viewer": viewer,
+        "outsider": outsider,
+    }
+
+
+@pytest.mark.asyncio
+async def test_workspace_sub_routers_hide_members_only_workspace_from_non_members(
+    client: AsyncClient,
+):
+    """Observability, governance and human-queue reads use the Workspace read gate.
+
+    Same-company membership is not enough: an entity member outside a
+    members-only Workspace gets 404 on every read, as on /workspaces/{id}.
+    """
+    seed = await _members_only_with_viewer(client, "subrouter")
+    ws_id = seed["workspace_id"]
+    async with db_module.async_session() as db:
+        task = await create_task(db, seed["entity_id"], title="Private", workspace_id=ws_id)
+        await db.commit()
+        task_id = task.id
+
+    reads = [
+        f"/api/v1/workspaces/{ws_id}/timeline?correlation_id=c1",
+        f"/api/v1/workspaces/{ws_id}/strategy/reviews",
+        f"/api/v1/workspaces/{ws_id}/strategy/reviews/01JNOREVIEW0000000000000000",
+        f"/api/v1/workspaces/{ws_id}/automation-health",
+        f"/api/v1/workspaces/{ws_id}/tasks/{task_id}/provenance",
+        f"/api/v1/workspaces/{ws_id}/governance",
+        f"/api/v1/workspaces/{ws_id}/governance/revisions",
+        f"/api/v1/workspaces/{ws_id}/human-queue",
+        f"/api/v1/workspaces/{ws_id}/human-participation",
+    ]
+    for path in reads:
+        denied = await client.get(path, headers=seed["outsider"]["headers"])
+        assert denied.status_code == 404, f"{path} leaked: {denied.status_code} {denied.text}"
+
+    # Writes keep their manage check, and do not confirm the Workspace exists.
+    policy = {"policy": {"max_risk_level": "low", "budget_caps_per_kind": {}}}
+    hidden_write = await client.put(
+        f"/api/v1/workspaces/{ws_id}/governance",
+        headers=seed["outsider"]["headers"], json=policy,
+    )
+    assert hidden_write.status_code == 404, hidden_write.text
+    viewer_write = await client.put(
+        f"/api/v1/workspaces/{ws_id}/governance",
+        headers=seed["viewer"]["headers"], json=policy,
+    )
+    assert viewer_write.status_code == 403, viewer_write.text
+
+    # A Workspace member still reads them (the gate does not over-block).
+    for path in reads:
+        if "/strategy/reviews/" in path:
+            continue  # that review id does not exist; its 404 is not the gate
+        allowed = await client.get(path, headers=seed["viewer"]["headers"])
+        assert allowed.status_code == 200, f"{path}: {allowed.status_code} {allowed.text}"
+
+
+@pytest.mark.asyncio
+async def test_public_task_code_requires_workspace_read_and_write(
+    client: AsyncClient, monkeypatch,
+):
+    """A public task code grants status changes, so minting one is a Workspace write."""
+    from apps.api.routers import public_task
+
+    stored: dict[str, str] = {}
+
+    class _FakeRedis:
+        def setex(self, key, _ttl, value):
+            stored[key] = value
+
+    monkeypatch.setattr(public_task, "_redis", lambda: _FakeRedis())
+
+    seed = await _members_only_with_viewer(client, "pubtask")
+    async with db_module.async_session() as db:
+        task = await create_task(
+            db, seed["entity_id"], title="Field visit", workspace_id=seed["workspace_id"],
+        )
+        await db.commit()
+        task_id = task.id
+
+    outsider = await client.post(
+        "/api/v1/public/task/generate-code",
+        headers=seed["outsider"]["headers"], json={"task_id": task_id},
+    )
+    assert outsider.status_code == 404, outsider.text
+
+    viewer = await client.post(
+        "/api/v1/public/task/generate-code",
+        headers=seed["viewer"]["headers"], json={"task_id": task_id},
+    )
+    assert viewer.status_code == 403, viewer.text
+    assert stored == {}
+
+    owner = await client.post(
+        "/api/v1/public/task/generate-code",
+        headers=seed["owner_headers"], json={"task_id": task_id},
+    )
+    assert owner.status_code == 200, owner.text
+    assert len(stored) == 1

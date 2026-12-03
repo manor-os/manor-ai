@@ -128,3 +128,51 @@ def test_a_designer_reads_its_whole_context(monkeypatch):
     ))
 
     assert next(m["content"] for m in sent[1] if m.get("role") == "tool") == result
+
+
+def test_a_workflow_runs_result_survives_its_inputs(monkeypatch):
+    """Local run 2026-11-29: a plan gate's rejection sat after 40 KB of inputs
+    and file reads; the agent saw "completed" without the reasons and asked
+    for a diagnosis. The result is delivered whatever the run read."""
+    from types import SimpleNamespace
+
+    from packages.core.ai.tools.workflow_tools import _dump, _run_dict
+
+    menu = "".join(f"WH01-{i:02d},Dish {i},Appetizers,,,,,,\n" for i in range(600))
+    problems = {"ok": False, "problems": [{"item_key": "post-02", "reasons": ["dish D047 not on the menu"]}]}
+    run = SimpleNamespace(
+        id="run1", workflow_id="wf1", workspace_id="ws1", binding_id="b1", trigger_source="mcp",
+        status="completed", current_step_id="rejected", error=None, started_at=None, completed_at=None,
+        variables={"start": {"plan": "p" * 15_000}, "menu_read": {"content": menu}, "__result": problems},
+        step_results={"start": {"inputs": "p" * 19_000}, "menu_read": {"output": {"content": menu}},
+                      "rejected": {"status": "completed", "output": problems}},
+        trigger_data={"plan": "p" * 4_000},
+    )
+    seen = _delivered(monkeypatch, _dump({"ok": True, "run": _run_dict(run)}))
+    assert len(seen) <= loop.LOOP_TOOL_RESULT_MAX_CHARS
+    assert "dish D047 not on the menu" in seen
+
+
+def test_a_paused_runs_wait_survives_its_inputs(monkeypatch):
+    """Local run 2026-11-30: a plan gate paused at the owner's approval card came
+    back as 400 KB with only "paused" in front; the agent polled it six times."""
+    from types import SimpleNamespace
+
+    from packages.core.ai.tools.workflow_tools import _dump, _run_dict
+
+    card = "Next week: three posts.\n\nBefore these can publish: post-01: connect a social account."
+    run = SimpleNamespace(
+        id="run1", workflow_id="wf1", workspace_id="ws1", binding_id="b1", trigger_source="mcp",
+        status="paused", current_step_id="approve_plan", error=None, started_at=None, completed_at=None,
+        variables={"start": {"plan": "p" * 40_000}},
+        step_results={"start": {"inputs": "p" * 40_000},
+                      "approve_plan": {"status": "paused", "wait_type": "approval", "output": card,
+                                       "review": {"items": ["p" * 30_000]}}},
+        trigger_data={"plan": "p" * 4_000},
+    )
+    seen = _delivered(monkeypatch, _dump({"ok": True, "run": _run_dict(run)}))
+    assert "connect a social account" in seen
+    assert "an agent cannot answer it for them" in seen
+    timer = SimpleNamespace(**{**vars(run), "step_results": {"approve_plan": {"wait_type": "timer"}}})
+    assert "a person" not in _run_dict(timer)["waiting"]["answered_by"]
+    assert "waiting" not in _run_dict(SimpleNamespace(**{**vars(run), "status": "running"}))

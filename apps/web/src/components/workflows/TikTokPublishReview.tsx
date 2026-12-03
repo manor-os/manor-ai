@@ -1,13 +1,14 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ComponentProps } from "react";
 import { api, isTikTokApprovalPreviewUrl } from "../../lib/api";
 import { getPreferredTimeZone } from "../../lib/format";
+import { closeDetail, openDetail } from "../../stores/detail";
 import Button from "../ui/Button";
 import Checkbox from "../ui/Checkbox";
 import Select from "../ui/Select";
 import Textarea from "../ui/Textarea";
 import MediaPreview from "./MediaPreview";
 
-interface TikTokReview {
+export interface TikTokReview {
   kind: "tiktok_publish";
   version: 1 | 2;
   review_id: string;
@@ -54,6 +55,16 @@ export interface TikTokPublishConsent {
   photo_cover_index?: number;
 }
 
+// Two text levels, as everywhere: 13px body for what you read, choose and agree to;
+// 12px secondary for notes. Section names match the caption's label.
+const SECTION_LABEL = "block text-xs font-semibold text-stone-500";
+const NOTE = "text-xs text-[var(--text-muted)]";
+
+/** A choice in this form is body text; the shared checkbox draws its label secondary. */
+function OptionCheckbox(props: ComponentProps<typeof Checkbox>) {
+  return <Checkbox {...props} style={props.disabled ? undefined : { color: "var(--text-default)" }} />;
+}
+
 const PRIVACY_LABELS: Record<string, string> = {
   PUBLIC_TO_EVERYONE: "Everyone",
   MUTUAL_FOLLOW_FRIENDS: "Friends",
@@ -65,6 +76,22 @@ export function isTikTokPublishApproval(hitl: { tool?: string; review?: unknown 
   const review = hitl.review as Partial<TikTokReview> | null;
   return review?.kind === "tiktok_publish"
     || /^(?:mcp__)?tiktok(?:__|[./])post_(?:video|photo)$/.test(hitl.tool || "");
+}
+
+/** The post is approved only here: a bare "approve" carries no consent and stays pending. */
+export function openTikTokPublishReview(hitlId: string, { disabled, onApprove, onReject }: {
+  disabled?: boolean;
+  onApprove: (consent: TikTokPublishConsent) => void | Promise<void>;
+  onReject: () => void | Promise<void>;
+}) {
+  openDetail({
+    key: `tiktok-review:${hitlId}`,
+    title: "Review TikTok post",
+    body: <TikTokPublishReview hitlId={hitlId} disabled={disabled}
+      onApprove={(consent) => { closeDetail(); return onApprove(consent); }}
+      onReject={() => { closeDetail(); return onReject(); }} />,
+    width: 680,
+  });
 }
 
 function parseReview(value: unknown): TikTokReview {
@@ -144,7 +171,7 @@ export default function TikTokPublishReview({
 
   const deadline = publicationWindow && new Date(publicationWindow.deadline_at).toLocaleString(undefined, { timeZone: getPreferredTimeZone(), timeZoneName: "short" });
   if (expired && publicationWindow) return (
-    <div className="flex min-w-0 flex-col gap-4" role="status">
+    <div className="flex min-w-0 flex-col gap-4 text-[13px]" role="status">
       <p className="font-medium">Publishing window ended</p>
       <p>The deadline was {deadline}. This review can no longer publish the post.</p>
       <p>Return to the workflow to arrange a new publishing window and review. Retrying this approval cannot extend it.</p>
@@ -157,7 +184,7 @@ export default function TikTokPublishReview({
   );
 
   if (!review) return (
-    <div className="flex min-w-0 flex-col gap-4">
+    <div className="flex min-w-0 flex-col gap-4 text-[13px]">
       <p role={error ? "alert" : "status"}>{error || "Loading the latest TikTok account and video details…"}</p>
       <div className="flex flex-wrap gap-2">
         {error && <Button disabled={disabled} onClick={() => setAttempt((value) => value + 1)}>Retry</Button>}
@@ -166,7 +193,7 @@ export default function TikTokPublishReview({
     </div>
   );
   return <>
-    {deadline && <p className="mb-4 text-sm" role="status">Publishing deadline: {deadline}. Publication must start before this time.</p>}
+    {deadline && <p className="mb-4 text-[13px]" role="status">Publishing deadline: {deadline}. Publication must start before this time.</p>}
     <TikTokPublishForm key={review.review_id} review={review} disabled={disabled} onApprove={(consent) => {
       if (expiresAt !== null && performance.now() >= expiresAt) { setExpired(true); return; }
       return onApprove(consent);
@@ -284,11 +311,14 @@ function TikTokPublishForm({ review, disabled, onApprove, onReject }: {
   };
 
   return (
-    <div className="flex min-w-0 flex-col gap-5 text-sm" data-tiktok-publish-review>
-      <p>Posting to <strong className="break-words">{creator.creator_nickname}</strong></p>
+    <div className="flex min-w-0 flex-col gap-5 text-[13px] text-[var(--text-default)]" data-tiktok-publish-review>
+      <p>Posting to <strong className="break-words font-semibold">{creator.creator_nickname}</strong></p>
       {isVideo && previewUrlAllowed && (
-        <MediaPreview refItem={{ url: review.media.url || "", name: review.media.name, type: "video" }} maxHeight={300}
-          onVideoReady={previewReady} onPreviewError={previewError} />
+        // A vertical video at its own shape, not letterboxed across the dialog.
+        <div className="mx-auto w-[170px] max-w-full">
+          <MediaPreview refItem={{ url: review.media.url || "", name: review.media.name, type: "video" }} maxHeight={300}
+            onVideoReady={previewReady} onPreviewError={previewError} />
+        </div>
       )}
       {!isVideo && <div className="grid grid-cols-2 gap-2" aria-label="TikTok photo previews">
         {photoItems.map((item, index) => <button key={item.url} type="button" disabled={locked}
@@ -297,57 +327,56 @@ function TikTokPublishForm({ review, disabled, onApprove, onReject }: {
           onClick={() => update({ photo_cover_index: index })}><MediaPreview refItem={item} maxHeight={220}
             onPreviewReady={() => photoPreviewReady(index)} onPreviewError={previewError} /></button>)}
       </div>}
-      {isVideo && <p className="text-xs text-stone-500">Maximum video duration: {maxDuration} seconds.</p>}
       <Textarea label="Caption" ariaLabel="TikTok caption" value={draft.caption} disabled={locked} error={captionError}
         onChange={(event) => update({ caption: event.target.value })} />
       <div className="flex flex-col gap-2">
-        <span>Who can view this post?</span>
+        <span className={SECTION_LABEL}>Who can view this post?</span>
         <Select ariaLabel="TikTok privacy" value={draft.privacy_level} placeholder="Select privacy" disabled={locked}
           options={creator.privacy_level_options.map((level) => ({
             value: level, label: PRIVACY_LABELS[level], disabled: branded && level === "SELF_ONLY",
             description: branded && level === "SELF_ONLY" ? "Branded content visibility cannot be set to private." : undefined,
           }))} onChange={(privacy_level) => update({ privacy_level })} />
-        {branded && <p className="text-xs text-stone-500">Branded content cannot be private. “Only me” is unavailable.</p>}
+        {branded && <p className={NOTE}>Branded content cannot be private. “Only me” is unavailable.</p>}
       </div>
-      <fieldset className="flex min-w-0 flex-col gap-3">
-        <legend className="mb-3 font-medium">Allow viewers to</legend>
+      <fieldset className="flex min-w-0 flex-row flex-wrap gap-x-5 gap-y-2">
+        <legend className={`${SECTION_LABEL} mb-2`}>Allow viewers to</legend>
         {interactions.map(([kind, label]) => (
-          <Checkbox key={kind} label={`${label}${interactionDisabled(kind) ? " (disabled in TikTok settings)" : ""}`}
+          <OptionCheckbox key={kind} label={`${label}${interactionDisabled(kind) ? " (disabled in TikTok settings)" : ""}`}
             checked={interactionAllowed(kind)} disabled={locked || interactionDisabled(kind)}
             onChange={(value) => updateInteraction(kind, value)} />
         ))}
       </fieldset>
       <div className="flex flex-col gap-3">
-        <Checkbox label="Disclose commercial content" checked={draft.commercial_content} disabled={locked}
+        <OptionCheckbox label="Disclose commercial content" checked={draft.commercial_content} disabled={locked}
           onChange={(commercial_content) => update({ commercial_content, brand_organic_toggle: false, brand_content_toggle: false, branded_content_policy_confirmed: false })} />
-        <p className="text-xs text-stone-500">Turn this on if this post promotes yourself, a brand, product, or service.</p>
+        <p className={NOTE}>Turn this on if this post promotes yourself, a brand, product, or service.</p>
         {draft.commercial_content && <>
-          <Checkbox label="Your brand" checked={draft.brand_organic_toggle} disabled={locked}
+          <OptionCheckbox label="Your brand" checked={draft.brand_organic_toggle} disabled={locked}
             onChange={(brand_organic_toggle) => update({ brand_organic_toggle })} />
-          <p className="text-xs text-stone-500">You are promoting yourself or your own business.</p>
-          <Checkbox label="Branded content" checked={draft.brand_content_toggle} disabled={locked || draft.privacy_level === "SELF_ONLY"}
+          <p className={NOTE}>You are promoting yourself or your own business.</p>
+          <OptionCheckbox label="Branded content" checked={draft.brand_content_toggle} disabled={locked || draft.privacy_level === "SELF_ONLY"}
             onChange={(brand_content_toggle) => update({ brand_content_toggle, branded_content_policy_confirmed: false })} />
-          <p className="text-xs text-stone-500">You are promoting another brand or a third party.{draft.privacy_level === "SELF_ONLY" ? " Choose a non-private audience to enable branded content." : ""}</p>
+          <p className={NOTE}>You are promoting another brand or a third party.{draft.privacy_level === "SELF_ONLY" ? " Choose a non-private audience to enable branded content." : ""}</p>
           {(draft.brand_organic_toggle || branded) && <p role="status">Your post will be labeled as “{branded ? "Paid partnership" : "Promotional content"}”.</p>}
           {!disclosureValid && <p role="status">Choose your brand, branded content, or both to continue.</p>}
         </>}
       </div>
       <div className="flex flex-col gap-3">
         <p>By posting, you agree to TikTok’s {branded && <><a className="underline" href="https://www.tiktok.com/legal/page/global/bc-policy/en" target="_blank" rel="noreferrer">Branded Content Policy</a> and </>}<a className="underline" href="https://www.tiktok.com/legal/page/global/music-usage-confirmation/en" target="_blank" rel="noreferrer">Music Usage Confirmation</a>.</p>
-        <Checkbox label="I agree to TikTok’s Music Usage Confirmation" checked={draft.music_usage_confirmed} disabled={locked}
+        <OptionCheckbox label="I agree to TikTok’s Music Usage Confirmation" checked={draft.music_usage_confirmed} disabled={locked}
           onChange={(music_usage_confirmed) => update({ music_usage_confirmed })} />
-        {branded && <Checkbox label="I agree to TikTok’s Branded Content Policy" checked={draft.branded_content_policy_confirmed} disabled={locked}
+        {branded && <OptionCheckbox label="I agree to TikTok’s Branded Content Policy" checked={draft.branded_content_policy_confirmed} disabled={locked}
           onChange={(branded_content_policy_confirmed) => update({ branded_content_policy_confirmed })} />}
-        <Checkbox label={`I consent to upload and post ${isVideo ? "this video" : "these photos"} to the TikTok account shown above with these settings.`}
+        <OptionCheckbox label={`I consent to upload and post ${isVideo ? "this video" : "these photos"} to the TikTok account shown above with these settings.`}
           checked={draft.consent_confirmed} disabled={locked}
           onChange={(consent_confirmed) => setDraft((previous) => ({ ...previous, consent_confirmed }))} />
       </div>
-      <p className="text-xs text-stone-500">TikTok may take a few minutes to process this post before it appears on your profile. The publishing result will appear when processing finishes.</p>
-      {disabledReason && <p role="status">{disabledReason}</p>}
+      <p className={NOTE}>TikTok may take a few minutes to process this post before it appears on your profile. The publishing result will appear when processing finishes.</p>
       {submissionError && <p role="alert">{submissionError}</p>}
-      <div className="flex flex-wrap gap-2" title={disabledReason || undefined}>
-        <Button variant="primary" disabled={locked || !valid} onClick={() => void submit(true)}>Post to TikTok</Button>
+      <div className="flex flex-wrap items-center justify-end gap-2" title={disabledReason || undefined}>
+        {disabledReason && <p role="status" className={`mr-auto ${NOTE}`}>{disabledReason}</p>}
         <Button variant="outline" disabled={locked} onClick={() => void submit(false)}>Cancel publishing</Button>
+        <Button variant="primary" disabled={locked || !valid} onClick={() => void submit(true)}>Post to TikTok</Button>
       </div>
     </div>
   );

@@ -9,7 +9,6 @@ channel requirements that had no account at install time.
 from __future__ import annotations
 
 import logging
-import secrets
 from typing import Any
 
 from sqlalchemy import select
@@ -20,8 +19,54 @@ from packages.core.models.channel import ChannelConfig
 from packages.core.models.document import Channel
 from packages.core.models.workspace import AgentSubscription, Workspace
 from packages.core.services.provider_keys import canonical_provider_key
+from packages.core.services.url_secret_tokens import (
+    UrlSecretTokenInUseError,
+    new_url_secret_token,
+    require_strong_url_secret_token,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def new_public_channel_token() -> str:
+    """A new public webchat link token: 256 random bits, URL-safe.
+
+    The token alone opens the public chat, so it must not be guessable from
+    ids or creation time. Existing tokens stay valid; lookups match exactly.
+    """
+    return new_url_secret_token()
+
+
+async def settle_public_channel_token(
+    db: AsyncSession,
+    *,
+    supplied: object,
+    stored: str | None,
+    channel_config_id: str | None,
+    generate: bool,
+) -> str | None:
+    """The link token to store when a caller may name one.
+
+    Omitted: ``stored`` stays, or a new one when ``generate``. ``stored`` sent
+    back (legacy formats included) is kept. Any other value must be as strong
+    as a generated token (WeakUrlSecretTokenError) and must not already open
+    another channel (UrlSecretTokenInUseError).
+    """
+    if isinstance(supplied, str):
+        supplied = supplied.strip()
+    if supplied is None or supplied == "":
+        return stored or (new_public_channel_token() if generate else None)
+    if stored and supplied == stored:
+        return stored
+    token = require_strong_url_secret_token(supplied, field="public_token")
+    query = select(ChannelConfig.id).where(ChannelConfig.config["public_token"].astext == token)
+    if channel_config_id:
+        query = query.where(ChannelConfig.id != channel_config_id)
+    if await db.scalar(query.limit(1)) is not None:
+        raise UrlSecretTokenInUseError(
+            "public_token already opens another channel; choose another or omit it to have one generated"
+        )
+    return token
 
 
 def new_workspace_channel_config(
@@ -43,7 +88,7 @@ def new_workspace_channel_config(
     }
     # Webchat channels get a public access token for QR/link sharing.
     if channel_type == "webchat":
-        config["public_token"] = secrets.token_urlsafe(24)
+        config["public_token"] = new_public_channel_token()
     return ChannelConfig(
         id=generate_ulid(),
         entity_id=entity_id,

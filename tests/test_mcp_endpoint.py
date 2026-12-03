@@ -6,8 +6,10 @@ case uses the full application, isolated PostgreSQL/Redis and real persistence.
 """
 from __future__ import annotations
 
+import ast
 import json
 import subprocess
+from pathlib import Path
 from urllib.parse import quote
 
 import pytest
@@ -21,6 +23,7 @@ from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from apps.api.deps import get_current_user
 from apps.api.mcp import tools_workspace, transfers
 from apps.api.mcp.manor_api import ManorApi
+from apps.api.mcp.registry import ToolError, route
 from apps.api.routers import mcp as mcp_routes
 from apps.api.routers import oauth_provider as oauth_routes
 from packages.core.database import get_db
@@ -200,7 +203,7 @@ async def test_protocol_handshake_and_tool_listing(mcp_http):
     assert {"export_blueprint", "install_blueprint", "stage_workspace_change", "deliver_to_client"} <= set(tools)
     assert tools["list_workspaces"]["annotations"]["readOnlyHint"] is True
     for name in ("apply_workspace_change", "upsert_skill", "discard_workspace_change", "upsert_workflow",
-                 "run_workflow", "retry_workflow_run", "toggle_scheduled_job", "run_scheduled_job", "install_blueprint",
+                 "run_workflow", "retry_workflow_run", "revise_workflow_result", "toggle_scheduled_job", "run_scheduled_job", "install_blueprint",
                  "configure_knowledge_starter", "send_workspace_chat_message"):
         assert tools[name]["annotations"]["destructiveHint"] is True
     from packages.core.services.workspace_operation_service import OPERATION_PATCH_OP_CATALOG
@@ -248,9 +251,10 @@ async def test_tool_calls_carry_the_acting_client_to_rest_and_log_it_without_arg
     # The internal REST token a tool sends names the same client; a web token names none.
     claims = auth_service.decode_token(token, audience=MCP_TOKEN_AUDIENCE)
     app = http._transport.app
-    assert (await ManorApi(app, claims=claims).get("/api/v1/auth/me"))["auth_client"] == client_id
+    me = route("/api/v1/auth/me")
+    assert (await ManorApi(app, claims=claims).get(me))["auth_client"] == client_id
     claims.pop("azp")
-    assert (await ManorApi(app, claims=claims).get("/api/v1/auth/me"))["auth_client"] is None
+    assert (await ManorApi(app, claims=claims).get(me))["auth_client"] is None
 
 
 def _scoped_token(scope):
@@ -527,6 +531,51 @@ async def test_a_draft_turn_that_ended_without_a_reply_does_not_read_as_answered
     assert draft["reply"] is None and draft["question"] is None
     assert "continue_workspace_draft" in draft["next_step"]
     assert "finalize_workspace_draft" not in draft["next_step"]
+
+
+async def test_finalizing_a_planned_draft_confirms_the_plan_and_leaves_the_build_running():
+    from apps.api.mcp import tools_create
+    from apps.api.mcp.manor_api import ManorApiError
+    from apps.api.mcp.registry import ToolContext, ToolError
+
+    class _DraftApi(_RecordingApi):
+        plan = {"phase": "plan", "ready": True, "confirmed": False, "missing": []}
+
+        async def request(self, method, path, *, json_body=None, params=None, files=None, headers=None):
+            self.calls.append((method, path, json_body, False))
+            if path.endswith("/build"):
+                if not self.plan["ready"]:
+                    raise ManorApiError(409, {"code": "plan_not_ready",
+                                              "message": "The plan is not complete yet; still needed: services"})
+                self.plan = {"phase": "building", "ready": False, "confirmed": True, "missing": []}
+                return {"id": "draft-1", "status": "active", "working": True, "plan": self.plan,
+                        "build_progress": {"agents": "pending"}}
+            return {"id": "draft-1", "status": "active", "ready": False, "working": False, "plan": self.plan,
+                    "messages": [{"role": "assistant", "content": "Here is the plan."}]}
+
+    api = _DraftApi()
+    ctx = ToolContext(api=api, claims={"sub": USER_ID, "entity_id": ENTITY}, request=None)
+    draft = await tools_create.get_workspace_draft(ctx, {"draft_id": "draft-1"})
+    assert "nothing is built yet" in draft["next_step"] and "finalize_workspace_draft" in draft["next_step"]
+
+    building = await tools_create.finalize_workspace_draft(ctx, {"draft_id": "draft-1"})
+    assert [path for _, path, _, _ in api.calls][-1] == "/api/v1/workspace-drafts/draft-1/build"
+    assert "workspace_id" not in building and building["plan"]["phase"] == "building"
+    assert building["working"] is True and "finalized_workspace_id is set" in building["note"]
+    # A build turn that stopped short is Manor's to follow up: nothing is confirmed again.
+    stopped = await tools_create.get_workspace_draft(ctx, {"draft_id": "draft-1"})
+    assert "by itself" in stopped["next_step"] and "finalize_workspace_draft" not in stopped["next_step"]
+    builds = [path for _, path, _, _ in api.calls if path.endswith("/build")]
+    again = await tools_create.finalize_workspace_draft(ctx, {"draft_id": "draft-1"})
+    assert "by itself" in again["note"]
+    assert [path for _, path, _, _ in api.calls if path.endswith("/build")] == builds
+    api.plan = {**api.plan, "delayed": True}
+    delayed = await tools_create.get_workspace_draft(ctx, {"draft_id": "draft-1"})
+    assert "longer than expected" in delayed["next_step"] and "nothing to do now" in delayed["next_step"]
+
+    api.plan = {"phase": "plan", "ready": False, "confirmed": False, "missing": ["services"]}
+    with pytest.raises(ToolError, match="still needed: services.*continue_workspace_draft"):
+        await tools_create.finalize_workspace_draft(ctx, {"draft_id": "draft-1"})
 
 
 async def test_operation_schemas_preserve_existing_blueprint_configuration_shapes():
@@ -886,6 +935,8 @@ async def test_an_upload_is_only_usable_by_the_user_and_team_that_created_it(mcp
 # removing or re-shaping a route without updating the tool fails here.
 
 _CANNED = (
+    ("POST", "/api/v1/workspaces/ws-1/blueprint/releases", {"version": "1.1.0", "published": True}),
+    ("POST", "/api/v1/workspaces/ws-1/rehearsals", {"passed": True, "rehearsal": {"steps": []}}),
     ("GET", "/api/v1/workspaces/ws-1", {"artifact_folder_id": "folder-1"}),
     ("GET", "/api/v1/workspaces/ws-1/operation/current", {"state": {}}),
     ("POST", "/api/v1/workspaces/ws-1/operation/drafts", {"id": "draft-1"}),
@@ -906,6 +957,8 @@ _CANNED = (
     ("GET", "/api/v1/tasks/task-1/logs", []),
     ("GET", "/api/v1/jobs/job-1/runs", []),
     ("GET", "/api/v1/workspace-drafts", []),
+    ("GET", "/api/v1/workspace-drafts/draft-plan", {"id": "draft-plan", "status": "active",
+                                                    "plan": {"phase": "plan", "ready": True}}),
     ("POST", "/api/v1/workspaces/ws-1/chat/messages", {"id": "msg-1", "conversation_id": "conv-1"}),
 )
 
@@ -915,7 +968,19 @@ _VALID_STEPS = [{"id": "start", "type": "trigger", "config": {}, "next": ["n"]},
 _OPERATION_SAMPLES = {
     "operating_model.replace": {"services": [{"key": "support", "name": "Support"}]},
     "operating_model.update": {"strategist": {"priors": ["Use approved Knowledge"]}},
-    "app_view.update": {"title": "Customer support", "visual": "plain"},
+    "app_view.update": {"title": "Customer support", "visual": "plain", "data_sources": {
+        "reports": {"type": "workflow_projects", "project_type": "report",
+                    "producer_workflows": ["workflow_definition:report"], "fields": [["summary"]]},
+        "customers": {"type": "ledger_records", "ledger": "relationship_ledger",
+                      "filter": {"relationship_type": "customer"},
+                      "fields": [["identity_key"], ["display_name"], ["stage"]], "key_field": ["identity_key"],
+                      "label_fields": [["display_name"]], "stage_field": ["stage"]},
+    }, "components": [{"type": "data_view", "key": "reports",
+                       "context": {"kind": "project", "source": "reports", "display": "cards", "summary": "preview"},
+                       "blocks": [{"key": "preview", "type": "summary", "source": "reports",
+                                   "fields": [{"field": ["summary"], "label": "Summary"}]}]},
+                      {"type": "data_view", "key": "customers", "context": {"kind": "workspace"},
+                       "blocks": [{"key": "pipeline", "type": "progress", "source": "customers", "view": "board"}]}]},
     "workflow_binding.attach": {"workflow_id": "wf-1", "primary": True, "slug": "guest-metrics"},
     "evaluation.update": {"scorecard": [{"metric_key": "quality", "weight": 1}], "target_score": 90},
     "budget_policy.update": {"monthly_budget_credits": 20},
@@ -936,7 +1001,7 @@ _OPERATION_SAMPLES = {
     "integration_scope.update": {"disabled_providers": ["slack"]},
     "integration.remove": {"provider": "slack"}, "integration.enable": {"provider": "slack"},
     "channel.upsert": {"channel_type": "webchat", "linked_service_key": "support"},
-    "agent_binding.upsert": {"service_key": "support", "agent_id": "agent-1"},
+    "agent_binding.upsert": {"service_key": "support", "agent_id": "agent-1", "agent_model": "inherit"},
     "agent_binding.remove": {"service_key": "support"}, "agent_mappings.replace": {"agent_mappings": []},
     "process.upsert": {"process_key": "triage", "description": "Review incoming questions"},
     "strategist.update": {"priors": ["Use approved Knowledge"]},
@@ -1014,10 +1079,11 @@ def _samples(upload_id):
         "continue_workspace_draft": [{"draft_id": "draft-1", "message": "Orders come in by email.",
                                       "wait_seconds": 5}],
         "get_workspace_draft": [{"draft_id": "draft-1"}, {"status": "ready"}],
+        "preview_workspace_draft_page": [{"draft_id": "draft-1"}],
         "list_workspace_recommendations": [{}],
         "update_workspace_draft_fields": [{"draft_id": "draft-1", "fields": {"heartbeat_enabled": False}}],
         "apply_blueprint_to_workspace_draft": [{"draft_id": "draft-1", "blueprint_id": "bp-1"}],
-        "finalize_workspace_draft": [{"draft_id": "draft-1"}],
+        "finalize_workspace_draft": [{"draft_id": "draft-1"}, {"draft_id": "draft-plan"}],
         "send_workspace_chat_message": [
             {**ws, "message": "What is waiting on me?", "wait_seconds": 0},
             {**ws, "message": "Retry this step.", "thread_ref_kind": "task", "thread_ref_id": "task-1",
@@ -1048,7 +1114,18 @@ def _samples(upload_id):
         ],
         "get_workspace_app_design": [{**ws, "design_id": "design-1"}],
         "test_workspace_app_view": [ws, {**ws, "draft_id": "draft-2"}],
+        "dismiss_workspace_app_project": [
+            {**ws, "component_key": "deliveries", "project_id": "project-1"},
+            {**ws, "component_key": "deliveries", "project_id": "child-1", "block": "items", "context_id": "project-1"},
+        ],
         "upsert_workflow": [
+            {"name": "Review content batch", "steps": [
+                {"id": "start", "type": "trigger", "next": ["review"]},
+                {"id": "review", "type": "wait", "config": {"wait_type": "approval",
+                    "review_title": "Review posts plan", "attention_context": {"subject_title": "November launch"}},
+                 "next": ["end"]},
+                {"id": "end", "type": "end"},
+            ]},
             {"name": "Flow", "steps": _VALID_STEPS, "workspace_id": "ws-1", "trigger_type": "manual"},
             {"workflow_id": "wf-1", "name": "Flow 2", "steps": _VALID_STEPS, "expected_version": 3},
             {"name": "Revisable image", "variables": [{"key": "notes", "default": ""},
@@ -1064,13 +1141,31 @@ def _samples(upload_id):
             ]},
         ],
         "run_workflow": [{"workflow_id": "wf-1", "variables": {"topic": "x"}},
-                         {"workflow_id": "wf-1", "wait": False}],
+                         {"workflow_id": "wf-1", "wait": False},
+                         {"workflow_id": "wf-1", "wait": False, "capture": "full"}],
+        "list_workspace_flows": [ws],
+        "get_workflow": [{"workflow_id": "wf-1"}],
         "get_workflow_run": [{"run_id": "run-1"}],
+        "list_workflow_runs": [
+            {**ws, "status": ["failed", "paused"], "since": "2026-11-01T00:00:00Z", "limit": 20},
+            {"workflow_id": "wf-1", "binding_id": "binding-1", "cursor": "abc", "include_test": True,
+             "include_nested": True, "until": "2026-11-20T00:00:00Z"},
+        ],
+        "get_workflow_run_trace": [{"run_id": "run-1"}, {"run_id": "run-1", "step_id": "draft", "cursor": "c",
+                                                         "limit": 10, "calls_limit": 20},
+                                   {"run_id": "run-1", "capture_id": "01CAPTURE"}],
+        "cancel_workflow_run": [{"run_id": "run-1"}],
+        "pause_workflow_run": [{"run_id": "run-1"}],
+        "resume_workflow_run": [{"run_id": "run-1"}, {"run_id": "run-1", "expected_step_id": "review"}],
         "retry_workflow_run": [
             {"run_id": "run-1"},
             {"run_id": "run-1", "supplied_output": {
                 "step_id": "produce", "output": {"video_document_id": "doc-1"},
                 "document_ids": ["doc-1"], "note": "Made in chat."}},
+        ],
+        "revise_workflow_result": [
+            {"run_id": "run-1", "notes": "Shorter intro"},
+            {"run_id": "run-1", "notes": "Use the new take", "unit_versions": {"scene-1": "job-2"}},
         ],
         "list_run_input_choices": [{"workflow_id": "wf-1", "input_key": "creators", **ws}],
         "upsert_skill": [
@@ -1078,6 +1173,63 @@ def _samples(upload_id):
             {"skill_id": "sk-1", "description": "Updated", "expected_edit_version": 2},
         ],
         "list_stats": [ws],
+        "get_workspace_database": [ws],
+        "get_workspace_flow_quality": [ws, {**ws, "days": 7}],
+        "get_workspace_service": [ws],
+        "list_workspace_rehearsals": [ws, {**ws, "limit": 5}],
+        "build_workspace_server": [{**ws, "source": {"kind": "github", "repo": "acme/app", "ref": "main"}},
+                                   {**ws, "source": {"kind": "github", "repo": "acme/app", "path": "server"}},
+                                   {**ws, "source": {"kind": "project", "project_id": "p1"}, "dockerfile": "deploy/Dockerfile"},
+                                   {**ws, "source": {"kind": "github", "repo": "acme/app", "ref": "abc1234"},
+                                    "release": {"port": 3000, "health_path": "/health"}}],
+        "list_workspace_server_builds": [ws, {**ws, "limit": 5}],
+        "get_workspace_repository": [ws],
+        "inspect_workspace_repository": [{**ws, "url": "https://github.com/acme/app"},
+                                         {**ws, "url": "acme/app", "branch": "release", "path": "manor"}],
+        "link_workspace_repository": [{**ws, "url": "https://github.com/acme/app/tree/main/manor"}],
+        "set_workspace_repository_auto": [{**ws, "auto": False}],
+        "unlink_workspace_repository": [ws],
+        "deploy_workspace_repository": [ws, {**ws, "sha": "a" * 40}],
+        "rollback_workspace_repository": [{**ws, "deploy_id": "d1"}],
+        "get_workspace_server_build": [{**ws, "build_id": "b1"}],
+        "get_workspace_server": [ws],
+        "release_workspace_server": [{**ws, "build_id": "b1"},
+                                     {**ws, "build_id": "b1", "port": 3000, "health_path": "/health",
+                                      "migrate_command": "npx prisma migrate deploy", "outbound": ["api.stripe.com"],
+                                      "scenarios": [{"name": "up", "path": "/health", "expect_status": 200}],
+                                      "memory": "1g", "cpus": 1, "note": "first"}],
+        "switch_workspace_server": [{**ws, "version": 2}],
+        "set_workspace_server_env": [{**ws, "values": {"STRIPE_KEY": "sk_test_x", "OLD": None}}],
+        "set_workspace_server_entry": [{**ws, "access": "public", "online": True, "custom_domain": "app.example.com"}],
+        "check_workspace_server_domain": [ws],
+        "try_workspace_server": [ws, {**ws, "method": "POST", "path": "/orders", "body": {"a": 1}}],
+        "read_workspace_server_log": [ws, {**ws, "limit": 50}],
+        "rehearse_workspace_change": [
+            {**ws, "migrations": [{"version": 1, "name": "courses", "up_sql": "CREATE TABLE courses (id int)",
+                                   "down_sql": "DROP TABLE courses"}]},
+            {**ws, "service": {"files": {"handlers.py": "from manor_service import app\n"}, "endpoints": [
+                {"name": "list_courses", "method": "GET", "path": "/courses", "effect": "read", "summary": "All"}]}},
+        ],
+        "release_workspace_service": [{**ws, "note": "first", "service": {
+            "files": {"handlers.py": "from manor_service import app\n"},
+            "endpoints": [{"name": "list_courses", "method": "GET", "path": "/courses", "effect": "read",
+                           "summary": "All courses"}]}}],
+        "switch_workspace_service": [{**ws, "version": 1}],
+        "call_workspace_service": [
+            {**ws, "endpoint": "list_courses"},
+            {**ws, "endpoint": "sign_up", "path_values": {"title": "Pottery"}, "body": {"email": "a@example.com"}},
+        ],
+        "read_workspace_service_log": [ws, {**ws, "limit": 50}],
+        "create_workspace_database": [ws],
+        "apply_workspace_database_migrations": [{**ws, "migrations": [
+            {"version": 1, "name": "courses", "up_sql": "CREATE TABLE courses (id serial PRIMARY KEY)",
+             "down_sql": "DROP TABLE courses"}]}],
+        "revert_workspace_database": [{**ws, "version": 0}],
+        "read_workspace_database_table": [{**ws, "table": "courses"}, {**ws, "table": "courses", "limit": 10, "offset": 20}],
+        "query_workspace_database": [
+            {**ws, "sql": "SELECT 1"},
+            {**ws, "sql": "SELECT title FROM courses WHERE seats > $1", "params": [5], "limit": 10},
+        ],
         "upsert_stat": [
             {**ws, "key": "weekly_new_guests", "name": "New guests", "collector_type": "agent_review",
              "collector_config": {"workflow_slug": "guest-metrics", "assessment": {
@@ -1095,8 +1247,13 @@ def _samples(upload_id):
         "search_knowledge_content": [{"query": "annual plan price", **ws, "folder_id": "folder-1",
                                       "limit": 5}],
         "read_knowledge_document": [{"document_id": "doc-1"}, {"document_id": "doc-2"}],
+        "review_knowledge_document": [
+            {"document_id": "doc-1", "status": "rejected", "reason": "blurry"},
+            {"document_id": "doc-2", "status": "accepted", "supersedes": ["doc-1"]},
+        ],
         "list_tasks": [{**ws, "status": "blocked", "attention": True, "limit": 10}],
         "list_attention": [{**ws, "limit": 20}],
+        "list_tracking": [ws],
         "get_task": [{"task_id": "task-1", "log_limit": 5}],
         "list_scheduled_jobs": [{**ws, "status": "attention", "search": "digest"}],
         "get_scheduled_job": [{"job_id": "job-1"}],
@@ -1105,6 +1262,10 @@ def _samples(upload_id):
              "timezone": "Europe/London", "execution_type": "workflow",
              "execution_target": {"workflow_id": "wf-1"}},
             {"job_id": "job-1", "schedule_kind": "every", "every_seconds": 3600},
+            {"name": "Morning brief", **ws, "schedule_kind": "cron", "cron_expr": "0 8 * * *",
+             "execution_type": "agent", "agent_id": "agent-1", "payload_message": "Write the brief",
+             "default_delivery_mode": "conversation", "conversation_id": "conv-1"},
+            {"job_id": "job-1", "default_delivery_mode": "email"},
         ],
         "toggle_scheduled_job": [{"job_id": "job-1", "enabled": False}],
         "run_scheduled_job": [{"job_id": "job-1", "idempotency_key": "retry-1"}],
@@ -1128,14 +1289,34 @@ def _samples(upload_id):
                                                                     "resolution": "use_blueprint"}]},
                                     {**ws, "recommended": True, "target_version": "1.2.0"}],
         "revert_workspace_upgrade": [ws],
+        "deploy_workspace": [
+            {**ws, "upload_id": upload_id, "check_only": True, "adopt": True},
+            {**ws, "upload_id": upload_id, "release_notes": "From main"},
+        ],
         "publish_workspace_release": [
             {**ws, "upload_id": upload_id, "dry_run": True},
             {**ws, "upload_id": upload_id, "adopt": True, "release_notes": "Merged from staging"},
         ],
+        "list_workspace_changes": [
+            ws,
+            {**ws, "target_kind": "skill", "source": "mcp", "include_content": True, "limit": 50,
+             "since": "2026-11-01T00:00:00+00:00", "cursor": "2026-11-20T00:00:00+00:00,01JCHANGE"},
+            {**ws, "change_id": "01JCHANGE"},
+        ],
+        "revert_workspace_change": [
+            {**ws, "change_id": "01JCHANGE"},
+            {**ws, "change_id": "01JCHANGE", "dry_run": False, "fingerprint": "r3.v2"},
+        ],
+        "list_workspace_releases": [ws],
+        "get_workspace_drift": [ws, {**ws, "deep": True}],
         "list_clients": [{"search": "bakery"}],
         "deliver_to_client": [{"client_id": "client-1", "contact_id": "contact-1", **ws,
                                "knowledge_document_ids": ["doc-1"]}],
         "list_client_deliveries": [{"client_id": "client-1"}, {}, {"limit": 50, "offset": 50}],
+        "set_delivery_auto_sync": [
+            {"client_id": "client-1", "delivery_id": "delivery-1", "enabled": True, "source_managed": True},
+            {**ws, "enabled": False},
+        ],
         "publish_delivery_update": [
             {"client_id": "client-1", "delivery_id": "delivery-1"},
             {"client_id": "client-1", "delivery_id": "delivery-1",
@@ -1178,18 +1359,22 @@ async def test_every_mcp_tool_matches_a_live_route_and_its_body_model(monkeypatc
         for arguments in calls:
             await mcp_routes.dispatcher.tools[name].handler(ctx, arguments)
 
-    routes = [route for route in app.routes if isinstance(route, APIRoute)]
+    routes = [entry for entry in app.routes if isinstance(entry, APIRoute)]
     problems = []
     for method, path, body, multipart in api.calls:
+        try:  # an ordinary id is not mistaken for one that names another live route
+            ManorApi(app, claims={}).check_path(method, path)
+        except (ToolError, TypeError) as e:
+            problems.append(f"{method} {path}: {e}")
         scope = {"type": "http", "method": method, "path": path, "root_path": ""}
-        route = next((r for r in routes if r.matches(scope)[0] == Match.FULL), None)
-        if route is None:
+        matched = next((r for r in routes if r.matches(scope)[0] == Match.FULL), None)
+        if matched is None:
             problems.append(f"{method} {path}: no route")
             continue
-        if multipart or not route.dependant.body_params:
+        if multipart or not matched.dependant.body_params:
             continue
         _, errors = await request_body_to_args(
-            route.dependant.body_params, body if body is not None else {}, route._embed_body_fields,
+            matched.dependant.body_params, body if body is not None else {}, matched._embed_body_fields,
         )
         if errors:
             problems.append(f"{method} {path}: {[(e.get('loc'), e.get('type')) for e in errors]}")
@@ -1202,7 +1387,373 @@ async def test_every_mcp_tool_matches_a_live_route_and_its_body_model(monkeypatc
         "/api/v1/workspaces/ws-1/documents", "/api/v1/jobs/job-1/run_now",
         "/api/v1/workspaces/ws-1/app-view/design", "/api/v1/workspaces",
         "/api/v1/workspace-drafts/draft-1/messages", "/api/v1/workspace-drafts/draft-1/finalize",
+        "/api/v1/workspace-drafts/draft-plan/build",
         "/api/v1/workspaces/ws-1/chat/messages", "/api/v1/workspaces/ws-1/chat/messages/page",
+        "/api/v1/workspaces/ws-1/changes", "/api/v1/workspaces/ws-1/changes/01JCHANGE",
+        "/api/v1/workspaces/ws-1/changes/01JCHANGE/revert",
+        "/api/v1/workspaces/ws-1/blueprint/releases", "/api/v1/workspaces/ws-1/drift",
     }
 
 
+# ── Path guard: an argument never sends a tool's call to another route ──
+#
+# These run the real ManorApi against a stub that answers every request, so they
+# see the request as Manor's router would (decoded, dot segments resolved).
+
+def _stub_api(*routes):
+    """ManorApi over a stub app; requests it received are (method, path, query keys)."""
+    reached = []
+    app = FastAPI()
+
+    async def answer(request: Request):
+        reached.append((request.method, request.url.path, frozenset(request.query_params)))
+        if request.url.path.endswith("/export-blueprint-package"):
+            from packages.core.blueprints.package import pack, pack_source
+            packed = (pack_source if request.query_params.get("layout") == "source" else pack)(PAYLOAD, [])
+            return Response(packed, media_type="application/gzip")
+        return next((body for m, p, body in _CANNED if (m, p) == (request.method, request.url.path)), {})
+
+    for path in routes or ("/{path:path}",):
+        app.api_route(path, methods=["GET", "POST", "PUT", "PATCH", "DELETE"])(answer)
+    claims = {"sub": USER_ID, "entity_id": ENTITY, "scp": ["mcp"]}
+    return ManorApi(app, claims=claims), reached
+
+
+async def _dispatch(api, name, arguments):
+    from apps.api.mcp.registry import ToolContext
+
+    ctx = ToolContext(api=api, claims=api._claims, request=type("Req", (), {"base_url": "http://manor.test/"})())
+    reply = await mcp_routes.dispatcher.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+        "name": name, "arguments": arguments}}, ctx)
+    result = reply["result"]
+    return result["isError"], result["content"][0].get("text", "")
+
+
+_NOT_ONE_SEGMENT = (
+    "../../x/A/approve?x=", "run-1/retry", "..", ".", "run-1?x=1", "run-1#x", "run-1%2Fretry", "%2e%2e",
+    "run-1\\retry", "run-1\n", "run-1\x00", "run-1\ud800", "//evil.test/x", {"id": "run-1"},
+)
+
+
+@pytest.mark.parametrize("name,key,arguments", [
+    ("get_workflow_run", "run_id", {}),
+    ("get_workflow", "workflow_id", {}),
+    ("retry_workflow_run", "run_id", {}),
+    ("get_workspace", "workspace_id", {}),
+    ("apply_workspace_change", "draft_id", {"workspace_id": "ws-1", "review_fingerprint": "a" * 64}),
+    ("continue_workspace_draft", "draft_id", {"message": "Go on", "wait_seconds": 0}),
+    ("design_workspace_app_view", "workspace_id", {"brief": "Orders first"}),
+    ("set_delivery_auto_sync", "delivery_id", {"client_id": "client-1", "enabled": True}),
+    ("list_run_input_choices", "input_key", {"workflow_id": "wf-1", "workspace_id": "ws-1"}),
+])
+async def test_an_argument_that_is_not_one_path_segment_is_refused_before_any_request(
+    monkeypatch, name, key, arguments,
+):
+    # Catches: an id that redirects the call, a refusal that does not say which
+    # argument to fix, and one that reads as a crash.
+    redis = _FakeRedis()
+
+    async def fake_redis():
+        return redis
+
+    monkeypatch.setattr(tools_workspace, "_design_redis", fake_redis)
+    api, reached = _stub_api()
+    for bad in _NOT_ONE_SEGMENT:
+        failed, text = await _dispatch(api, name, {**arguments, key: bad})
+        assert reached == [], bad
+        assert failed and key in text and "internal error" not in text, (bad, text)
+    assert redis.values == {}  # nothing was started in the background either
+
+
+async def test_an_id_that_names_another_route_is_refused():
+    # "browse" is one clean segment, but /documents/browse is a different route.
+    api, reached = _stub_api("/api/v1/documents/browse", "/api/v1/documents/{doc_id}")
+    failed, text = await _dispatch(api, "read_knowledge_document", {"document_id": "browse"})
+    assert (failed, reached) == (True, []) and "document_id" in text
+    await api.get(route("/api/v1/documents/browse"))  # named by the tool itself: fine
+    assert [path for _, path, _ in reached] == ["/api/v1/documents/browse"]
+
+
+async def test_names_people_choose_reach_their_route_as_written():
+    # Run inputs and job keys are not limited to id characters.
+    api, reached = _stub_api()
+    for key in ("creators", "créateurs de l'été", "店铺"):
+        failed, text = await _dispatch(
+            api, "list_run_input_choices", {"workflow_id": "wf-1", "input_key": key, "workspace_id": "ws-1"})
+        assert not failed, text
+        assert reached[-1][1] == f"/api/v1/workflows/wf-1/run-inputs/{key}/choices"
+        failed, text = await _dispatch(api, "toggle_scheduled_job", {"job_id": key, "enabled": False})
+        assert not failed, text
+        assert reached[-1][1] == f"/api/v1/jobs/{key}/toggle"
+
+
+async def test_the_api_sends_only_paths_whose_values_route_filled_in():
+    # route() checks each value it fills in, so a path put together any other way
+    # (and a value formatted into route's own template) must not get through.
+    api, reached = _stub_api()
+    for path in ("/api/v1/auth/me", route("/api/v1/tasks") + "/task-1"):
+        with pytest.raises(TypeError, match="route"):
+            await api.get(path)
+    for template in ("/api/v1/x/../y", "/api/v1/x?y=1", "/api/v1//x", "/api/v1/x%2Fy", "/api/v1/%2e%2e", "api/v1"):
+        with pytest.raises(ToolError):
+            route(template)
+    assert reached == []
+
+    def constant(node):
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            return constant(node.left) and constant(node.right)
+        return (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                or isinstance(node, ast.Name) and node.id.isupper())
+
+    problems = []
+    for source in sorted(Path(tools_workspace.__file__).parent.glob("tools_*.py")):
+        for node in ast.walk(ast.parse(source.read_text())):
+            called = node.func.id if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) else None
+            if called == "route" and not constant(node.args[0]) or called == "RoutePath":
+                problems.append(f"{source.name}:{node.lineno}: {ast.unparse(node)}")
+    assert not problems, "\n".join(problems)
+
+
+def _mutations(arguments, suffix):
+    """The arguments once per string value, with ``suffix`` appended to that value."""
+    for key, value in arguments.items():
+        if isinstance(value, str):
+            yield key, {**arguments, key: value + suffix}
+        elif isinstance(value, dict):
+            for inner, changed in _mutations(value, suffix):
+                yield f"{key}.{inner}", {**arguments, key: changed}
+
+
+async def test_no_argument_of_any_mcp_tool_changes_which_route_it_calls(monkeypatch):
+    # Every tool, from its sample calls (a new tool is covered by adding its
+    # sample): normal ids work, and no text argument, once it carries a path,
+    # makes the tool send a request its own samples do not.
+    redis = _FakeRedis()
+
+    async def fake_redis():
+        return redis
+
+    async def available(*, entity_id, user_id):
+        return True
+
+    async def devops_on(_db, key, *, entity_id=None, user_id=None, fallback=False):
+        return key == "workspace_devops" or fallback
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    monkeypatch.setattr(transfers, "_redis", fake_redis)
+    monkeypatch.setattr(tools_workspace, "_design_redis", fake_redis)
+    # The developer tools exist only for developer accounts.
+    monkeypatch.setattr("packages.core.services.feature_flags.is_enabled", devops_on)
+    monkeypatch.setattr("packages.core.database.async_session", lambda: _Session())
+    await redis.set(tools_workspace._DESIGN_KEY + "design-1", json.dumps(
+        {"user_id": USER_ID, "entity_id": ENTITY, "workspace_id": "ws-1", "status": "done", "draft_id": "draft-2"}))
+    upload = await transfers.create(kind=transfers.UPLOAD, user_id=USER_ID, entity_id=ENTITY,
+                                    filename="blueprint.json", content_type="application/json")
+    await transfers.store_upload(upload, json.dumps(PAYLOAD).encode(), "application/json")
+
+    api, reached = _stub_api()
+    problems = []
+    for name, calls in _samples(upload.id).items():
+        reached.clear()
+        for arguments in calls:
+            failed, text = await _dispatch(api, name, arguments)
+            if failed:
+                problems.append(f"{name} {arguments}: {text}")
+        own = {(method, path) for method, path, _ in reached}
+        for arguments in calls:
+            for suffix in ("/other", "/../../other?zz=1", "?zz=1"):
+                for key, changed in _mutations(arguments, suffix):
+                    reached.clear()
+                    await _dispatch(api, name, changed)
+                    problems += [
+                        f"{name} {key}={suffix!r}: {method} {path}" for method, path, query in reached
+                        if (method, path) not in own or "zz" in query
+                    ]
+    assert not problems, "\n".join(problems)
+
+
+
+
+async def test_run_observability_tools_exist_only_for_developer_accounts(monkeypatch):
+    # Catches: the tools listed for every account, cancel/resume not marked
+    # destructive, resume able to set run variables, the next page lost, or a run id
+    # that sends the request to another route.
+    from apps.api.mcp.registry import ToolContext, ToolError
+
+    async def is_enabled(_db, key, *, entity_id=None, user_id=None, fallback=False):
+        return state["on"] if key == "workspace_devops" else fallback
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _Paged(_RecordingApi):
+        async def get_with_headers(self, path, **params):
+            self.calls.append(("GET", path, params, False))
+            return [{"id": "run-2"}], {"X-Next-Cursor": "next-1"}
+
+    state = {"on": False}
+    monkeypatch.setattr("packages.core.services.feature_flags.is_enabled", is_enabled)
+    monkeypatch.setattr("packages.core.database.async_session", lambda: _Session())
+    names = {"list_workflow_runs", "get_workflow_run_trace", "cancel_workflow_run",
+             "pause_workflow_run", "resume_workflow_run"}
+    api = _Paged()
+    ctx = ToolContext(api=api, claims={"sub": USER_ID, "entity_id": ENTITY},
+                      request=type("Req", (), {"base_url": "http://manor.test/"})())
+    listed = await mcp_routes.dispatcher.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}, ctx)
+    assert not names & {tool["name"] for tool in listed["result"]["tools"]}
+    state["on"] = True
+    listed = await mcp_routes.dispatcher.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}}, ctx)
+    tools = {tool["name"]: tool for tool in listed["result"]["tools"] if tool["name"] in names}
+    assert set(tools) == names
+    for name in ("list_workflow_runs", "get_workflow_run_trace"):
+        assert tools[name]["annotations"]["readOnlyHint"] is True
+    for name in ("cancel_workflow_run", "resume_workflow_run"):
+        assert tools[name]["annotations"]["destructiveHint"] is True
+    assert "variables" not in tools["resume_workflow_run"]["inputSchema"]["properties"]
+    listing = await mcp_routes.dispatcher.tools["list_workflow_runs"].handler(ctx, {"status": "failed"})
+    assert listing == {"runs": [{"id": "run-2"}], "next_cursor": "next-1"}
+    assert api.calls[-1][2]["status"] == ["failed"]
+    sent = len(api.calls)
+    for name in names - {"list_workflow_runs"}:
+        for bad in ("../../x/A/approve?x=", "a/b", "..", "x%2fy", "x#y", "x\n"):
+            with pytest.raises(ToolError, match="returned by list_workflow_runs"):
+                await mcp_routes.dispatcher.tools[name].handler(ctx, {"run_id": bad})
+            with pytest.raises(ToolError, match="returned by get_workflow_run_trace"):
+                await mcp_routes.dispatcher.tools["get_workflow_run_trace"].handler(
+                    ctx, {"run_id": "run-1", "capture_id": bad},
+                )
+    assert len(api.calls) == sent
+    # A kept record is read through the same tool; run_workflow asks for one only when told to.
+    await mcp_routes.dispatcher.tools["get_workflow_run_trace"].handler(
+        ctx, {"run_id": "run-1", "capture_id": "01CAPTURE", "limit": 5},
+    )
+    assert api.calls[-1][:2] == ("GET", "/api/v1/workflows/runs/run-1/trace/captures/01CAPTURE")
+    await mcp_routes.dispatcher.tools["run_workflow"].handler(ctx, {"workflow_id": "wf-1", "capture": "full"})
+    assert api.calls[-1][2]["capture"] == "full"
+    for args in ({"workflow_id": "wf-1"}, {"workflow_id": "wf-1", "capture": "summary"}):
+        await mcp_routes.dispatcher.tools["run_workflow"].handler(ctx, args)
+        assert "capture" not in api.calls[-1][2]
+
+
+async def test_change_history_tools_exist_only_for_developer_accounts(monkeypatch):
+    # Catches: the tools listed or callable for every account, marked as writes,
+    # filters lost on the way to the route, content sent when not asked for, or no
+    # declared Workspace for a Workspace-scoped token's check.
+    from apps.api.mcp.registry import ToolContext
+
+    async def is_enabled(_db, key, *, entity_id=None, user_id=None, fallback=False):
+        return state["on"] if key == "workspace_devops" else fallback
+
+    class _Session:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            return False
+
+    class _Api(_RecordingApi):
+        async def request(self, method, path, *, json_body=None, params=None, **kwargs):
+            self.params = params
+            return await super().request(method, path, json_body=json_body, params=params, **kwargs)
+
+    state = {"on": False}
+    monkeypatch.setattr("packages.core.services.feature_flags.is_enabled", is_enabled)
+    monkeypatch.setattr("packages.core.database.async_session", lambda: _Session())
+    reads = {"list_workspace_changes", "list_workspace_releases", "get_workspace_drift"}
+    names = reads | {"revert_workspace_change"}
+    api = _Api()
+    ctx = ToolContext(api=api, claims={"sub": USER_ID, "entity_id": ENTITY},
+                      request=type("Req", (), {"base_url": "http://manor.test/"})())
+    dispatcher = mcp_routes.dispatcher
+
+    listed = await dispatcher.handle({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}, ctx)
+    assert not names & {tool["name"] for tool in listed["result"]["tools"]}
+    for name in names:
+        called = await dispatcher.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": name, "arguments": {"workspace_id": "ws-1"}}}, ctx)
+        assert called["result"]["isError"] and "unknown tool" in called["result"]["content"][0]["text"]
+    assert api.calls == []
+
+    state["on"] = True
+    listed = await dispatcher.handle({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}}, ctx)
+    tools = {tool["name"]: tool for tool in listed["result"]["tools"] if tool["name"] in names}
+    assert set(tools) == names
+    for name in names:
+        assert tools[name]["annotations"]["readOnlyHint"] is (name in reads)
+        assert tools[name]["annotations"]["idempotentHint"] is (name in reads)
+        assert await dispatcher.tools[name].workspace_refs(ctx, {"workspace_id": "ws-1"}) == {"ws-1"}
+    # Undoing an addition deletes the item it added.
+    assert tools["revert_workspace_change"]["annotations"]["destructiveHint"] is True
+
+    called = await dispatcher.handle({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+        "name": "list_workspace_changes",
+        "arguments": {"workspace_id": "ws-1", "target_kind": "skill", "limit": 20}}}, ctx)
+    assert called["result"]["isError"] is False
+    assert api.calls[-1][:2] == ("GET", "/api/v1/workspaces/ws-1/changes")
+    assert {key: value for key, value in api.params.items() if value is not None} == {
+        "target_kind": "skill", "limit": 20}
+    handler = dispatcher.tools["list_workspace_changes"].handler
+    await handler(ctx, {"workspace_id": "ws-1", "include_content": True})
+    assert api.params["include_content"] is True
+    await handler(ctx, {"workspace_id": "ws-1", "change_id": "01JCHANGE", "limit": 5})
+    assert api.calls[-1][:2] == ("GET", "/api/v1/workspaces/ws-1/changes/01JCHANGE")
+    assert not any(value is not None for value in (api.params or {}).values())
+    await dispatcher.tools["list_workspace_releases"].handler(ctx, {"workspace_id": "ws-1"})
+    assert api.calls[-1][:2] == ("GET", "/api/v1/workspaces/ws-1/blueprint/releases")
+
+    # The route's defaults decide a bare call (a dry run); given values pass unchanged.
+    revert = dispatcher.tools["revert_workspace_change"].handler
+    await revert(ctx, {"workspace_id": "ws-1", "change_id": "01JCHANGE"})
+    assert api.calls[-1][:3] == ("POST", "/api/v1/workspaces/ws-1/changes/01JCHANGE/revert", {})
+    await revert(ctx, {"workspace_id": "ws-1", "change_id": "01JCHANGE", "dry_run": False, "fingerprint": "r3.v2"})
+    assert api.calls[-1][2] == {"dry_run": False, "fingerprint": "r3.v2"}
+
+    # The quick check unless deep is asked for.
+    drift = dispatcher.tools["get_workspace_drift"].handler
+    await drift(ctx, {"workspace_id": "ws-1"})
+    assert api.calls[-1][:2] == ("GET", "/api/v1/workspaces/ws-1/drift")
+    assert not any(value is not None for value in (api.params or {}).values())
+    await drift(ctx, {"workspace_id": "ws-1", "deep": True})
+    assert {key: value for key, value in api.params.items() if value is not None} == {"deep": True}
+
+
+@pytest.mark.asyncio
+async def test_an_external_agent_can_read_a_workspace_flow_before_changing_it():
+    """2026-11-29: changing a staging Flow over MCP needed its id, version and runtime steps,
+    and no tool read them; upsert_workflow could only overwrite blind."""
+    from apps.api.mcp.registry import ToolContext
+
+    class _Api:
+        def __init__(self):
+            self.calls = []
+
+        async def get(self, path, **params):
+            self.calls.append((str(path), params))
+            if str(path).endswith("/bindings"):
+                return [{"id": "binding-1", "workflow_id": "wf-1", "name": "Plan gate", "trigger_type": "manual",
+                         "enabled": True, "status": "active", "variables": {"menu_path": "/api/v1/fs/e/menu.csv"},
+                         "config": {"workspace_blueprint_workflow_slug": "rma-plan-gate", "secret": "x"}}]
+            return {"id": "wf-1", "version": 4, "steps": []}
+
+    api = _Api()
+    ctx = ToolContext(api=api, claims={"sub": USER_ID, "entity_id": ENTITY},
+                      request=type("Req", (), {"base_url": "http://manor.test/"})())
+    flows = await mcp_routes.dispatcher.tools["list_workspace_flows"].handler(ctx, {"workspace_id": "ws-1"})
+    assert flows == {"flows": [{"binding_id": "binding-1", "workflow_id": "wf-1", "name": "Plan gate",
+                                "slug": "rma-plan-gate", "trigger_type": "manual", "enabled": True,
+                                "status": "active", "variables": {"menu_path": "/api/v1/fs/e/menu.csv"}}]}
+    assert api.calls[-1] == ("/api/v1/workflows/bindings", {"workspace_id": "ws-1"})
+    definition = await mcp_routes.dispatcher.tools["get_workflow"].handler(ctx, {"workflow_id": "wf-1"})
+    assert definition["version"] == 4 and str(api.calls[-1][0]) == "/api/v1/workflows/wf-1"
+    with pytest.raises(ToolError, match="returned by list_workspace_flows"):
+        await mcp_routes.dispatcher.tools["get_workflow"].handler(ctx, {"workflow_id": "../runs"})

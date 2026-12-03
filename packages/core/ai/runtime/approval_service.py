@@ -42,10 +42,12 @@ from packages.core.ai.runtime.approval_messages import (
     CHROME_APPROVAL_CONTEXT_KEYS,
     RuntimeApprovalContinuationError,
     approval_args_hash,
+    approval_attachment_summary,
     approval_content_preview,
     approval_paths,
     approval_preview_arguments,
     approval_public_content,
+    approval_retry_arguments,
     runtime_approval_prompt,
     runtime_approval_continuation,
     runtime_approval_rejected_message,
@@ -124,6 +126,13 @@ def _chrome_publication_review(arguments: dict[str, Any]) -> dict[str, Any] | No
     ):
         return None
     return {key: publication[key] for key in ("destination_url", "account", "text", "document_ids")}
+
+
+def _chrome_publication_text(action, arguments: dict[str, Any]) -> str:
+    """The text a Chrome publication sends, when the call declares one."""
+    if getattr(action, "action_key", None) != _CHROME_PUBLICATION_ACTION:
+        return ""
+    return approval_public_content(arguments) if _chrome_publication_review(arguments) else ""
 
 
 async def _chrome_publication_binding(
@@ -970,6 +979,37 @@ async def _standing_grant(
     return decision.allowed
 
 
+async def _planned_action_preauthorized(
+    *, name: str, arguments: dict[str, Any], entity_id: str, user_id: str,
+    workspace_id: str | None, account_id: str | None,
+) -> bool:
+    """Spend one call of the attached ``planned_action_v1`` grant for this exact call.
+
+    The grant id comes only from the Workflow's trusted context (a runtime-only
+    argument the provider never sees), and ``account_id`` only from the MCP
+    preflight. Any mismatch returns False and the normal approval path runs.
+    """
+    grant_id = str(arguments.get("_workflow_action_grant_id_from_context") or "").strip()
+    if not grant_id or not workspace_id or not account_id:
+        return False
+    from packages.core import database
+    from packages.core.services.planned_action_grants import authorize_planned_action_call
+
+    public_arguments = {key: value for key, value in arguments.items() if not key.startswith("_")}
+    async with database.async_session() as grant_db:
+        grant = await authorize_planned_action_call(
+            grant_db, grant_id=grant_id, entity_id=entity_id, user_id=user_id,
+            workspace_id=workspace_id, tool_name=name, arguments=public_arguments,
+            account_id=account_id,
+        )
+        if grant is None:
+            await grant_db.rollback()
+            return False
+        await grant_db.commit()
+    logger.info("Planned action grant spent: grant_id=%s tool=%s", grant_id, name)
+    return True
+
+
 @dataclass(frozen=True)
 class RuntimeApprovalResolution:
     message: str
@@ -1333,6 +1373,23 @@ def _delegated_runtime_approval_metadata(
     }
 
 
+async def _frozen_runtime_continuation(
+    tool_name: str, arguments: dict[str, Any], *, entity_id: str,
+) -> dict[str, Any]:
+    """The exact call to replay, with large inline file bytes held outside the row."""
+    from packages.core.ai.runtime import approval_blobs
+
+    try:
+        frozen, blobs = await approval_blobs.externalize(arguments, entity_id=entity_id)
+    except Exception as exc:  # noqa: BLE001 - storage outage: the call cannot be frozen
+        logger.warning("approval file data could not be stored tool=%s", tool_name, exc_info=True)
+        raise RuntimeApprovalContinuationError(
+            "The attached file data could not be stored for approval."
+        ) from exc
+    continuation = runtime_approval_continuation(tool_name, frozen)
+    return {**continuation, "blobs": blobs} if blobs else continuation
+
+
 async def _runtime_render_context(
     db,
     *,
@@ -1358,10 +1415,16 @@ async def _runtime_render_context(
         conv = await load_runtime_approval_conversation(db, conversation_id, entity_id)
         if conv is not None:
             workspace = await runtime_approval_workspace_context(db, conv)
-    public_content = chrome_review_target_label or approval_public_content(
+    # A publication card names what is published; the control it is typed
+    # into ("Type your answer...") says nothing about it.
+    publication_text = _chrome_publication_text(action, arguments)
+    public_content = publication_text or chrome_review_target_label or approval_public_content(
         arguments if action.action_key == _CHROME_PUBLICATION_ACTION else args_preview
     )
     content_preview = approval_content_preview(public_content) if public_content else ""
+    attachments = approval_attachment_summary(arguments)
+    if attachments:
+        content_preview = f"{content_preview}\n\n{attachments}" if content_preview else attachments
     confirmation_receipt = _chrome_confirmation_receipt(tool_name, arguments)
     from packages.core.ai.runtime.approval_reviews import ReviewRequest, prepare_review
 
@@ -1373,8 +1436,9 @@ async def _runtime_render_context(
         "tool": tool_name,
         "args_hash": approval_args_hash(arguments, tool_name=tool_name),
         "args_preview": args_preview,
-        "retry_args": args_preview if not args_preview.get("truncated") else None,
-        "continuation": runtime_approval_continuation(tool_name, arguments),
+        # The preview may summarise file bytes; a retry replays the real call.
+        "retry_args": approval_retry_arguments(arguments, tool_name=tool_name),
+        "continuation": await _frozen_runtime_continuation(tool_name, arguments, entity_id=entity_id),
         "paths": paths,
         "workspace": workspace,
         "content": content_preview,
@@ -1607,7 +1671,9 @@ def _runtime_hitl_payload(
 ) -> str:
     """The blocking __hitl__ tool result. Shape is a frontend contract —
     identical to the pre-rewrite payload, with approval_token = request id."""
-    chrome_target_label = str(render.get("chrome_review_target_label") or "").strip()
+    chrome_target_label = _chrome_publication_text(action, arguments) or str(
+        render.get("chrome_review_target_label") or ""
+    ).strip()
     prompt = runtime_approval_prompt(
         action,
         tool_name,
@@ -1621,9 +1687,11 @@ def _runtime_hitl_payload(
     from packages.core.ai.runtime.approval_reviews import review_provider_for
 
     reviewer = review_provider_for(tool_name, action.action_key)
+    # Files the call already made while waiting (see staged_approvals) are its review.
+    staged_review = isinstance(render.get("staged_outputs"), dict)
     publish_review = (
         {"review": render["review"]}
-        if reviewer is not None and isinstance(render.get("review"), dict)
+        if (reviewer is not None or staged_review) and isinstance(render.get("review"), dict)
         else {}
     )
     one_time = reviewer is not None and reviewer.one_time
@@ -1654,7 +1722,7 @@ def _runtime_hitl_payload(
             **choices,
             **confirmation_receipt,
             **publish_review,
-            **({"review_read_only": True} if reviewer is not None and reviewer.read_only else {}),
+            **({"review_read_only": True} if (reviewer is not None and reviewer.read_only) or staged_review else {}),
         },
         "message": (
             "Workspace governance requires approval before this action. "
@@ -2140,6 +2208,7 @@ async def guard_runtime_tool_action(
                 })
 
         from packages.core.ai.runtime.approval_classifier import (
+            runtime_action_inside_workflow,
             runtime_effect_gate,
             runtime_policy_action_for_classification,
         )
@@ -2160,6 +2229,24 @@ async def guard_runtime_tool_action(
         # its facts carry gate=leaf_only, so only an explicit action/resource
         # rule for that exact key can ask or deny.
         action, _impact = runtime_policy_action_for_classification(classification)
+        if workflow_run_id and classification.effect is RuntimeToolEffect.ACTION:
+            from packages.core.governance.service import rehearsal_performs, workflow_run_is_rehearsal
+
+            # Before any approval setting is read: a run that only tries the
+            # Workflow out does not act outside Manor, whatever the mode is,
+            # and has nobody to ask.
+            if not rehearsal_performs(**action.policy_effect()) and await workflow_run_is_rehearsal(
+                db, str(workflow_run_id),
+            ):
+                return json.dumps({
+                    "error": "not_performed_in_rehearsal", "status": "not_performed", "action_executed": False,
+                    "message": (
+                        "This run only tries the Workflow out on sample values, so this action was not carried "
+                        "out: nothing was sent, published, paid, deleted or asked. Finish the rest of this step "
+                        "and say plainly that this action was not performed."
+                    ),
+                    "tool": name,
+                }, ensure_ascii=False)
         if preview and (
             action.action_key in GATE_RESOLVED_ACTION_KEYS
             or _relayed_blocker_call(name, arguments) is not None
@@ -2174,6 +2261,10 @@ async def guard_runtime_tool_action(
             action = await _runtime_blocker_relay_action(
                 db, action=action, params=blocker_params, entity_id=entity_id,
             )
+        if workflow_execution:
+            # The running Workflow passed its own approval path: rules on
+            # outside-Workflow aliases (AI video generation) do not ask again.
+            action = runtime_action_inside_workflow(action)
 
         if not operation_id and not arguments.get("approval_token") and classification.effect is not RuntimeToolEffect.READ_ONLY:
             if not preview:
@@ -2237,6 +2328,32 @@ async def guard_runtime_tool_action(
                 "tool": name,
             }, ensure_ascii=False)
 
+        if (
+            workflow_execution
+            and not preview
+            and str(arguments.get("_workflow_action_grant_id_from_context") or "").strip()
+        ):
+            # An approved plan item covers this exact later call. A deny rule
+            # still wins; an ask rule is what the plan approval answered.
+            from packages.core.governance.service import check_step_policy
+            planned_policy = await check_step_policy(
+                db, entity_id=entity_id, user_id=user_id, workspace_id=workspace_id,
+                kind=action.kind, action_key=action.action_key,
+                resource_kind=action.resource_kind, resource_id=action.resource_id,
+                risk_level=action.risk_level, capability_id=action.capability_id,
+                operation=action.operation, **action.policy_effect(), aliases=action.aliases,
+                restrict_only_keys=action.restrict_only_keys,
+                account_id=account_id, task_id=task_id, workflow_run_id=workflow_run_id,
+            )
+            if not planned_policy.allowed and not planned_policy.pause_for_hitl:
+                return json.dumps({"error": "blocked_by_governance", "tool": name,
+                    "message": planned_policy.reason, "matched_rule": planned_policy.matched_rule})
+            if await _planned_action_preauthorized(
+                name=name, arguments=arguments, entity_id=entity_id, user_id=user_id,
+                workspace_id=workspace_id, account_id=account_id,
+            ):
+                return None
+
         approval_token = str(arguments.get("approval_token") or "").strip()
         if approval_token:
             if await _chrome_ref_approval_token_preflight_failed(
@@ -2294,6 +2411,8 @@ async def guard_runtime_tool_action(
                 # allow. Re-enter ordinary policy with the conservative call.
                 classification = unapproved_classification
                 action, impact = runtime_policy_action_for_classification(classification)
+                if workflow_execution:
+                    action = runtime_action_inside_workflow(action)
                 authorization = classification.authorization
                 if authorization is None:
                     return json.dumps({
@@ -4395,23 +4514,28 @@ async def resolve_pending_runtime_approval_turn_from_reply(
 
     from packages.core.models.hitl_request import HitlRequest
 
-    pending_ids = list((await db.execute(
-        select(HitlRequest.id).where(
+    pending = (await db.execute(
+        select(HitlRequest.id, HitlRequest.context).where(
             HitlRequest.entity_id == entity_id,
             HitlRequest.origin_conversation_id == conversation_id,
             HitlRequest.origin_kind == _RUNTIME_ORIGIN_KIND,
             HitlRequest.status == ApprovalStatus.PENDING,
         )
-    )).scalars().all())
+    )).all()
 
-    if len(pending_ids) != 1:
+    if len(pending) != 1:
+        return None
+    hitl_id, context = pending[0]
+    # A TikTok post is approved only from its review form, so a typed "yes"
+    # cannot approve it; it is about something else and goes to the model.
+    if choice != "reject" and (context or {}).get("tool") in _TIKTOK_PUBLISH_TOOLS:
         return None
     return await resolve_runtime_approval_turn(
         db,
         conversation_id=conversation_id,
         entity_id=entity_id,
         user_id=user_id,
-        hitl_id=pending_ids[0],
+        hitl_id=hitl_id,
         action=choice,
     )
 

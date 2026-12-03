@@ -4,6 +4,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import ReactMarkdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
+import remarkCjkFriendly from "remark-cjk-friendly";
 import pdfWorkerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url";
 import { api } from "../lib/api";
 import type { Comment, CommentAnchor, Document, DocumentGrant, DocumentShare, UserSummary } from "../lib/types";
@@ -17,6 +18,7 @@ import AiEditPreviewControls, { AiEditPreviewInteractionShield } from "../compon
 import MediaInsertDialog from "../components/MediaInsertDialog";
 import MarkdownTable from "../components/MarkdownTable";
 import { PageHeaderTitle } from "../components/ui/PageHeader";
+import FloatingChatLauncherSlot from "../components/FloatingChatLauncherSlot";
 import Dropdown from "../components/ui/Dropdown";
 import { IconSparkles, IconFolder, IconArrowLeft, IconEdit, IconDownload, IconClose, IconDocument, IconPlus, IconShare, IconInfo, IconText, IconSignature, IconTrash, IconCheck, IconUndo, IconRedo, IconHighlighter, IconPenLine, IconEraser, IconCopy, IconRefresh, IconComment, IconPlay } from "../components/icons";
 import CommentThread from "../components/CommentThread";
@@ -6084,7 +6086,7 @@ function MarkdownViewer({
         }}
       >
         <ReactMarkdown
-          remarkPlugins={[remarkGfm, remarkBreaks]}
+          remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkBreaks]}
           rehypePlugins={[commentMarkerPlugin]}
           components={{
             a({ href, children, ...props }: any) {
@@ -7524,6 +7526,7 @@ function FileViewerDocument() {
           </PageHeaderTitle>
         </div>
         <div className="manor-editor-actions">
+          <FloatingChatLauncherSlot />
           {!isTaskOutputPreview && canEditCurrentDoc && category === "audio" && (
             <AiEditButton
               onClick={handleOpenAiEdit}

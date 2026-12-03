@@ -1347,6 +1347,29 @@ async def test_platform_subdomain_rejected_as_custom(client, published):
     assert r.status_code == 422
 
 
+@pytest.mark.asyncio
+async def test_app_host_is_never_bound_or_served_as_a_site(client, published, db_session, monkeypatch):
+    """A site's scripts must not run on the host that holds app sessions."""
+    from packages.core.config import get_settings
+    from packages.core.models.site import Site
+
+    monkeypatch.setattr(get_settings(), "APP_URL", "https://app.example.com/workspaces")
+    monkeypatch.setattr(get_settings(), "PUBLIC_BASE_URL", "https://app.example.com")
+    headers, site = published
+
+    r = await client.post(
+        f"/api/v1/sites/{site['id']}/domain", headers=headers, json={"domain": "app.example.com"}
+    )
+    assert r.status_code == 422
+
+    # A row bound before the check existed is not served on the app host either.
+    row = await db_session.get(Site, site["id"])
+    row.custom_domain = "app.example.com"
+    await db_session.commit()
+    r = await client.get("/api/v1/site-host/index.html", headers={"host": "app.example.com"})
+    assert r.status_code == 404
+
+
 # ── Hosting not configured (MANOR_SITES_DOMAIN unset) ────────────────────────
 
 

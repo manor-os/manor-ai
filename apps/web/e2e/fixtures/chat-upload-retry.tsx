@@ -5,6 +5,7 @@ import { MemoryRouter } from "react-router-dom";
 import EmbeddedChat, { ArtifactSummaryCards, ArtifactViewer, type OutputArtifact } from "../../src/components/EmbeddedChat";
 import ChatInputFooter, { createChatMessageAttachmentSnapshot, type AttachedItem } from "../../src/components/ChatInputFooter";
 import { useAuthStore } from "../../src/stores/auth";
+import { useConfigStore } from "../../src/stores/config";
 import { useDisplayPreferences } from "../../src/stores/displayPreferences";
 import { setLocale } from "../../src/lib/i18n";
 import { api } from "../../src/lib/api";
@@ -16,6 +17,8 @@ await setLocale("zh");
 useAuthStore.setState({ token: "synthetic-upload-test-token", isLoading: false,
   user: { id: "upload-user", entity_id: "upload-entity", name: "Upload Test", role: "owner" } as any });
 useDisplayPreferences.setState({ interfaceMode: "professional", hasSelectedInterfaceMode: true });
+// The server reports this through /config; the fixture's HEIC files are far smaller.
+useConfigStore.setState({ chat_max_attachment_mb: 1 });
 const originalFetch = window.fetch.bind(window);
 const composerMode = new URLSearchParams(window.location.search).has("composer");
 const downloadMode = new URLSearchParams(window.location.search).has("download");

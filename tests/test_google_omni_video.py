@@ -60,7 +60,8 @@ def _runtime(captured: dict, response: _FakeResponse):
 
 
 @pytest.mark.asyncio
-async def test_omni_sends_frames_inline_and_saves_the_inline_video(monkeypatch):
+@pytest.mark.parametrize("model", [MODEL, "google/gemini-omni-1.2-flash"])
+async def test_omni_sends_frames_inline_and_saves_the_inline_video(monkeypatch, model):
     """Frames go inline with the user's key; the clip comes back as base64 and is saved
     from a data URL, so the key never reaches a URL taken from the response."""
     captured: dict = {}
@@ -79,8 +80,10 @@ async def test_omni_sends_frames_inline_and_saves_the_inline_video(monkeypatch):
         {"type": "model_output", "content": [{"type": "video", "mime_type": "video/mp4", "data": "VIDEO"}]},
     ]})
 
+    job = _job(first_frame_url="/fs/first.png", last_frame_url="/fs/last.png")
+    job.model = model
     result = await video_adapters.GoogleInteractionsVideoAdapter().submit(
-        _job(first_frame_url="/fs/first.png", last_frame_url="/fs/last.png"),
+        job,
         "AIza-user-key",
         "https://generativelanguage.googleapis.com/v1beta/",
         _runtime(captured, response),
@@ -90,7 +93,7 @@ async def test_omni_sends_frames_inline_and_saves_the_inline_video(monkeypatch):
     assert captured["url"] == "https://generativelanguage.googleapis.com/v1beta/interactions"
     assert captured["headers"]["x-goog-api-key"] == "AIza-user-key"
     payload = captured["payload"]
-    assert payload["model"] == "gemini-omni-1.1-flash"
+    assert payload["model"] == model.split("/", 1)[1]
     assert payload["response_format"] == {"type": "video", "resolution": "720p", "aspect_ratio": "9:16"}
     assert payload["input"][:2] == [
         {"type": "image", "data": "FRAME", "mime_type": "image/png"},
@@ -114,6 +117,36 @@ async def test_omni_without_a_video_reports_a_blocked_prompt(monkeypatch):
 
     assert captured["url"] == "https://generativelanguage.googleapis.com/v1beta/interactions"
     assert "no video" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_omni_retries_a_submit_that_never_connected_but_not_one_dropped_after_sending():
+    # Local 2026-11-13: a third of Omni jobs failed on ConnectError within seconds and the run
+    # re-sent them by hand; a connection never made reaches no provider and is safe to try again.
+    import httpx
+
+    def raising(error):
+        class Client:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, *exc):
+                return None
+
+            async def post(self, url, json=None, headers=None):
+                raise error
+        runtime = media_tasks._video_adapter_runtime()
+        return video_adapters.VideoAdapterRuntime(**{**runtime.__dict__, "http_client_cls": Client})
+
+    adapter = video_adapters.GoogleInteractionsVideoAdapter()
+    with pytest.raises(video_adapters.ProviderSubmitUnavailable):
+        await adapter.submit(_job(), "AIza-user-key", "", raising(httpx.ConnectError("connection refused")))
+    # Sent and then dropped: the provider may have started the paid generation, so it is not retried here.
+    with pytest.raises(httpx.RemoteProtocolError):
+        await adapter.submit(_job(), "AIza-user-key", "", raising(httpx.RemoteProtocolError("Server disconnected")))
 
 
 def test_google_video_routes_and_capabilities():

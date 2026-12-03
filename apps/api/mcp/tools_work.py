@@ -5,10 +5,11 @@ import re
 import secrets
 from typing import Any
 
-from apps.api.mcp.registry import Tool, ToolContext, ToolError, boolean, obj, require, string
+from apps.api.mcp.registry import Tool, ToolContext, ToolError, boolean, obj, require, route, string
+from packages.core.services.scheduled_job_delivery import SCHEDULED_JOB_DELIVERY_MODES
 
-_TASKS = "/api/v1/tasks"
-_JOBS = "/api/v1/jobs"
+_TASKS = route("/api/v1/tasks")
+_JOBS = route("/api/v1/jobs")
 
 _TASK_LIST_KEYS = ("id", "title", "status", "priority", "task_type", "workspace_id",
                    "owner_service_key", "owner_agent_name", "agent_name", "assignee_name",
@@ -23,7 +24,7 @@ _JOB_LIST_KEYS = ("id", "job_id", "name", "workspace_id", "schedule_kind", "cron
 _JOB_FIELDS = ("name", "job_type", "schedule_kind", "cron_expr", "every_seconds", "run_at",
                "timezone", "payload_message", "agent_id", "execution_type", "execution_target",
                "default_delivery_mode")
-_JOB_CREATE_ONLY_FIELDS = ("workspace_id", "stop_after")
+_JOB_CREATE_ONLY_FIELDS = ("workspace_id", "stop_after", "conversation_id")
 _JOB_TYPE_BY_KIND = {"cron": "cron", "every": "interval", "at": "once"}
 
 
@@ -42,10 +43,13 @@ async def list_tasks(ctx: ToolContext, args: dict) -> Any:
 
 
 async def list_attention(ctx: ToolContext, args: dict) -> Any:
-    workspace_id = require(args, "workspace_id")
     return await ctx.api.get(
-        f"/api/v1/workspaces/{workspace_id}/attention-items", limit=_limit(args, 50),
+        route("/api/v1/workspaces/{workspace_id}/attention-items", args), limit=_limit(args, 50),
     )
+
+
+async def list_tracking(ctx: ToolContext, args: dict) -> Any:
+    return await ctx.api.get(route("/api/v1/workspaces/{workspace_id}/tracking", args))
 
 
 def _log(entry: dict) -> dict:
@@ -56,9 +60,8 @@ def _log(entry: dict) -> dict:
 
 
 async def get_task(ctx: ToolContext, args: dict) -> Any:
-    task_id = require(args, "task_id")
-    task = await ctx.api.get(f"{_TASKS}/{task_id}")
-    logs = await ctx.api.get(f"{_TASKS}/{task_id}/logs") or []
+    task = await ctx.api.get(route(_TASKS + "/{task_id}", args))
+    logs = await ctx.api.get(route(_TASKS + "/{task_id}/logs", args)) or []
     log_limit = min(max(int(args.get("log_limit") or 20), 0), 200)
     return {
         "task": task,
@@ -81,9 +84,9 @@ async def list_scheduled_jobs(ctx: ToolContext, args: dict) -> Any:
 
 
 async def get_scheduled_job(ctx: ToolContext, args: dict) -> Any:
-    job_id = require(args, "job_id")
-    job = await ctx.api.get(f"{_JOBS}/{job_id}")
-    runs = await ctx.api.get(f"{_JOBS}/{job_id}/runs", limit=min(max(int(args.get("run_limit") or 10), 1), 50))
+    job = await ctx.api.get(route(_JOBS + "/{job_id:name}", args))
+    run_limit = min(max(int(args.get("run_limit") or 10), 1), 50)
+    runs = await ctx.api.get(route(_JOBS + "/{job_id:name}/runs", args), limit=run_limit)
     return {"job": job, "recent_runs": runs}
 
 
@@ -103,25 +106,23 @@ async def upsert_scheduled_job(ctx: ToolContext, args: dict) -> Any:
         extra = [key for key in _JOB_CREATE_ONLY_FIELDS if key in args]
         if extra:
             raise ToolError(f"{', '.join(extra)} can only be set when creating a job")
-        return await ctx.api.put(f"{_JOBS}/{job_id}", body)
+        return await ctx.api.put(route(_JOBS + "/{job_id:name}", args), body)
     require(args, "name")
     body.update({key: args[key] for key in _JOB_CREATE_ONLY_FIELDS if key in args})
     return await ctx.api.post(_JOBS, {**body, "job_id": args.get("new_job_key") or _new_job_key(args)})
 
 
 async def toggle_scheduled_job(ctx: ToolContext, args: dict) -> Any:
-    job_id = require(args, "job_id")
     if not isinstance(args.get("enabled"), bool):
         raise ToolError("'enabled' must be true or false")
-    job = await ctx.api.post(f"{_JOBS}/{job_id}/toggle", {"enabled": args["enabled"]})
+    job = await ctx.api.post(route(_JOBS + "/{job_id:name}/toggle", args), {"enabled": args["enabled"]})
     return {key: job.get(key) for key in _JOB_LIST_KEYS}
 
 
 async def run_scheduled_job(ctx: ToolContext, args: dict) -> Any:
-    job_id = require(args, "job_id")
     key = args.get("idempotency_key")
     queued = await ctx.api.post(
-        f"{_JOBS}/{job_id}/run_now", headers={"Idempotency-Key": key} if key else None,
+        route(_JOBS + "/{job_id:name}/run_now", args), headers={"Idempotency-Key": key} if key else None,
     )
     return {**queued, "note": "Queued. Read the outcome with get_scheduled_job (recent_runs)."}
 
@@ -147,10 +148,19 @@ TOOLS = [
          "What in a Workspace may need a person now, most urgent first: approvals and inputs "
          "waiting on someone, Strategist proposals waiting for a decision, connected accounts "
          "to reconnect, unfinished setup, paused automations, budget used, goals off pace, "
-         "blocked or overdue work. Each item has its kind, urgency, how long it has waited (stage) and "
+         "blocked or overdue work, and what a Task or automation check found that needs a decision "
+         "(finding). Each item has its kind, urgency, how long it has waited (stage) and "
          "the ids it came from (evidence). Kept in step with the Workspace every few minutes.",
          list_attention,
          properties={"workspace_id": _WORKSPACE_ID, "limit": {**_LIMIT, "default": 50}},
+         required=("workspace_id",), read_only=True, idempotent=True),
+    Tool("list_tracking", "List what a Workspace tracks",
+         "What a Workspace keeps an eye on and how often: its automations and schedules, the review "
+         "cadence, how much it says on its own (proactivity), Goal measurement and what is always "
+         "watched. Change a schedule with upsert_scheduled_job, proactivity with "
+         "stage_workspace_heartbeat_policy_update.",
+         list_tracking,
+         properties={"workspace_id": _WORKSPACE_ID},
          required=("workspace_id",), read_only=True, idempotent=True),
     Tool("get_task", "Get task",
          "One task: its details and result (actual_output), what blocks it (its current "
@@ -183,7 +193,9 @@ TOOLS = [
          "Create (no job_id) or update a scheduled job. Schedule: schedule_kind cron + cron_expr "
          "(with timezone), every + every_seconds, or at + run_at (ISO time). What it runs: "
          "execution_type workflow with execution_target {workflow_id}, skill with {skill_id}, "
-         "or agent with agent_id + payload_message. On update only the fields you pass change. "
+         "or agent with agent_id + payload_message. default_delivery_mode says where each run's "
+         "result goes; without it the result stays in the run history and nobody is messaged. "
+         "On update only the fields you pass change. "
          "A job created while its Workspace is paused waits and starts when the Workspace starts.",
          upsert_scheduled_job,
          properties={"job_id": _JOB_ID | {"description": "Update this job; omit to create."},
@@ -198,6 +210,15 @@ TOOLS = [
                      "execution_target": obj("Target ids, e.g. {\"workflow_id\": \"…\"}."),
                      "agent_id": string("Agent that runs payload_message (execution_type agent)."),
                      "payload_message": string("Instruction sent to the agent on each run."),
+                     "default_delivery_mode": string(
+                         "Where each run's result goes: workspace_chat (the Workspace's chat), "
+                         "conversation (the job's conversation_id), or a channel that reaches the "
+                         "job's owner (inapp, email, telegram, wechat, slack, discord). A channel "
+                         "the owner has not connected is refused.",
+                         enum=list(SCHEDULED_JOB_DELIVERY_MODES)),
+                     "conversation_id": string(
+                         "Conversation the job reports in when default_delivery_mode is "
+                         "conversation: one of the Workspace's, or your own (create only)."),
                      "stop_after": string("ISO time after which the job stops (create only)."),
                      "new_job_key": string("Unique key for a new job; generated from the name if omitted.")},
          destructive=True),

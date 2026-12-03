@@ -19,6 +19,8 @@ import { useMutation, useQueryClient, useQuery } from "@tanstack/react-query";
 import { agentListQueryOptions, skillListQueryOptions, useCatalogScope } from "../lib/catalogQueries";
 import { chatFlowEntrypointsQueryOptions, chatMentionUsersQueryOptions } from "../lib/chatCatalogQueries";
 import { useLocation } from "react-router-dom";
+import { createPortal } from "react-dom";
+import { useFloatingChatLauncherSlot } from "../lib/floatingChatLauncherSlot";
 import {
   api,
   ApiError,
@@ -45,7 +47,7 @@ import {
   pendingHITLIds,
   parseToolCalls,
   useDebounced,
-  formatRuntimeQueueStatus,
+  runtimeWaitPresentation,
   resolveGlobalWorkflowMessageAction,
 } from "../lib/chatStream";
 import {
@@ -95,7 +97,7 @@ import ManorAvatar from "./ui/ManorAvatar";
 import AgentActivityOrb, { inferAgentActivity } from "./ui/AgentActivityOrb";
 import UserAvatar from "./ui/UserAvatar";
 import ChatActionCard, { ApprovalSummary } from "./ui/ChatActionCard";
-import ApprovalActionBar from "./ui/ApprovalActionBar";
+import ApprovalDecisionCard, { approvalBatch, openApprovals } from "./approvals/ApprovalDecisionCard";
 import { isTikTokPublishApproval } from "./workflows/TikTokPublishReview";
 import { chatMessageAnchorId } from "../lib/chatMessageAnchor";
 import { priorMatchingEntries } from "../lib/chatHistoryScan";
@@ -1648,6 +1650,9 @@ function extractApprovalPaths(content: unknown) {
 /** `showLauncher`: the corner button. Off on ordinary pages, where Manor is in
  *  the sidebar; the panel still opens from AI edit and selection actions. */
 export default function FloatingChat({ showLauncher = true }: { showLauncher?: boolean } = {}) {
+  // On a phone the button is drawn in the page's header row when it offers a
+  // slot, so it never covers the page's own controls.
+  const launcherSlot = useFloatingChatLauncherSlot();
   const catalogScope = useCatalogScope();
   const toast = useToastStore();
   const queryClient = useQueryClient();
@@ -1769,9 +1774,8 @@ export default function FloatingChat({ showLauncher = true }: { showLauncher?: b
     },
     [],
   );
-  const runtimeQueueStatus = currentSession?.runtimeQueue
-    ? formatRuntimeQueueStatus(currentSession.runtimeQueue)
-    : currentSession?.runtimeStatus === "queued" ? t("component.chat_runtime_queue.waiting") : undefined;
+  const runtimeWait = runtimeWaitPresentation(currentSession);
+  const runtimeQueueStatus = runtimeWait.status;
   const activeAssistantMessage = useMemo(
     () => assistantWorking
       ? [...messages].reverse().find((message) => message.role === "assistant") || null
@@ -1859,6 +1863,8 @@ export default function FloatingChat({ showLauncher = true }: { showLauncher?: b
     () => visibleWorkflowMessageEntries.map(({ message }) => message),
     [visibleWorkflowMessageEntries],
   );
+  // Open approvals one card can approve together (a shared batch).
+  const openApprovalList = useMemo(() => openApprovals(visibleWorkflowMessages), [visibleWorkflowMessages]);
   const priorUserMessages = useMemo(
     () => priorMatchingEntries(messages, (message) =>
       Boolean(message?.role === "user" && toDisplayText(message?.content).trim()),
@@ -4262,10 +4268,10 @@ export default function FloatingChat({ showLauncher = true }: { showLauncher?: b
 
   return (
     <>
-      {/* ---- Floating Button ---- */}
-      {showLauncher && <button
+      {/* ---- Launcher: the corner, or the page's header slot on a phone ---- */}
+      {showLauncher && ((launcher) => (launcherSlot ? createPortal(launcher, launcherSlot) : launcher))(<button
         type="button"
-        className="float-chat-btn"
+        className={launcherSlot ? "float-chat-btn manor-editor-tool-button" : "float-chat-btn"}
         data-tour="chat-input"
         data-open={open ? "true" : "false"}
         aria-label={t("component.floating_chat.chat_with_manor_ai")}
@@ -4289,7 +4295,12 @@ export default function FloatingChat({ showLauncher = true }: { showLauncher?: b
           }
           setOpen(true);
         }}
-        style={{
+        style={launcherSlot ? {
+          width: 32,
+          height: 32,
+          padding: 0,
+          flex: "0 0 auto",
+        } : {
           position: "fixed",
           bottom: 24,
           right: 24,
@@ -4308,8 +4319,8 @@ export default function FloatingChat({ showLauncher = true }: { showLauncher?: b
         }}
       >
         <svg
-          width="20"
-          height="20"
+          width={launcherSlot ? 16 : 20}
+          height={launcherSlot ? 16 : 20}
           viewBox="0 0 24 24"
           fill="none"
           stroke="currentColor"
@@ -4319,7 +4330,7 @@ export default function FloatingChat({ showLauncher = true }: { showLauncher?: b
         >
           <path d="M21 15a2 2 0 01-2 2H7l-4 4V5a2 2 0 012-2h14a2 2 0 012 2z" />
         </svg>
-      </button>}
+      </button>)}
 
       {/* ---- Chat Panel ---- */}
       <FloatingPanel
@@ -4708,11 +4719,8 @@ export default function FloatingChat({ showLauncher = true }: { showLauncher?: b
                     <CreditLimitNotice detail={msg.limit_detail} compact />
                   )}
 
-                  {/* HITL requests — see EmbeddedChat for the full
-                    rationale. Unresolved approvals get their buttons
-                    in the sticky <ApprovalActionBar> at the bottom;
-                    inline cards only show the description and
-                    resolved-state badge. */}
+                  {/* HITL requests — decided in this bubble with the same
+                    card every chat surface uses (see EmbeddedChat). */}
                   {msg.hitl_requests && msg.hitl_requests.length > 0 && (
                     <div className="chat-hitl-cards">
                       {msg.hitl_requests.map((hitl) => {
@@ -4723,7 +4731,15 @@ export default function FloatingChat({ showLauncher = true }: { showLauncher?: b
                             key={hitl.id}
                             className={`chat-hitl-card ${hitl.type === "approval" ? "chat-hitl-card--approval" : ""}`}
                           >
-                            {hitl.type === "approval" ? (
+                            {isUnresolvedApproval ? (
+                              <ApprovalDecisionCard
+                                hitl={hitl}
+                                disabled={streaming}
+                                onResolve={handleHITLAction}
+                                sourceAnchorId={chatMessageAnchorId(msg.id, i)}
+                                batch={approvalBatch(hitl, openApprovalList)}
+                              />
+                            ) : hitl.type === "approval" ? (
                               <ApprovalSummary
                                 prompt={hitl.prompt}
                                 action={hitl.action}
@@ -4733,6 +4749,7 @@ export default function FloatingChat({ showLauncher = true }: { showLauncher?: b
                                 content={hitl.content}
                                 argsPreview={hitl.args_preview}
                                 operation={hitl.operation}
+                                review={hitl.review}
                               />
                             ) : (
                               <p className="chat-hitl-prompt">{hitl.prompt}</p>
@@ -4817,6 +4834,8 @@ export default function FloatingChat({ showLauncher = true }: { showLauncher?: b
                             pendingActionKind={assistantPendingActionKindForMessage(msg)}
                             hitlRequests={msg.hitl_requests}
                             queueStatus={messageQueueStatus}
+                          queueActivity={messageQueueStatus ? runtimeWait.activity : undefined}
+                          queueFeed={messageQueueStatus ? runtimeWait.feed : undefined}
                             responseSurfaceSubmissionReceipts={responseSurfaceSubmissionReceipts}
                             collapseLongFinal
                           />
@@ -5007,16 +5026,6 @@ export default function FloatingChat({ showLauncher = true }: { showLauncher?: b
 
           </div>
         </div>
-
-        {/* Sticky approval bar (same component used by EmbeddedChat). The
-            "floating" variant matches the 12 px padding and 100% width that
-            .floating-chat-footer uses for its own composer. */}
-        <ApprovalActionBar
-          messages={visibleWorkflowMessages}
-          disabled={streaming}
-          onResolve={handleHITLAction}
-          variant="floating"
-        />
 
         <WorkflowRunHost
           conversationId={currentConvId || streamingConvId}

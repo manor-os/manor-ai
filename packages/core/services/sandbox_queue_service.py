@@ -654,12 +654,19 @@ def configured_sandbox_runners(
     raw_json: str | None = None,
     *,
     fallback_url: str | None = None,
+    extra_json: str | None = None,
 ) -> list[dict[str, Any]]:
-    """Parse runner config while retaining the one-runner migration path."""
+    """Parse runner config while retaining the one-runner migration path.
+
+    ``SANDBOX_EXTRA_RUNNERS_JSON`` (same entry shape) is added to whichever of
+    the two applies: hosts outside the deployment's own runner config, such
+    as rented machines on another cloud.
+    """
 
     settings = get_settings()
     raw = settings.SANDBOX_RUNNERS_JSON if raw_json is None else raw_json
     fallback = settings.SANDBOX_SERVICE_URL if fallback_url is None else fallback_url
+    extra = getattr(settings, "SANDBOX_EXTRA_RUNNERS_JSON", "") if extra_json is None else extra_json
     if str(raw or "").strip():
         parsed = json.loads(str(raw))
         if not isinstance(parsed, list):
@@ -667,6 +674,13 @@ def configured_sandbox_runners(
     elif str(fallback or "").strip():
         parsed = [{"id": "default", "base_url": str(fallback).strip()}]
     else:
+        parsed = []
+    if str(extra or "").strip():
+        extra_parsed = json.loads(str(extra))
+        if not isinstance(extra_parsed, list):
+            raise ValueError("SANDBOX_EXTRA_RUNNERS_JSON must be a JSON list")
+        parsed = [*parsed, *extra_parsed]
+    if not parsed:
         return []
 
     runners: list[dict[str, Any]] = []
@@ -1959,6 +1973,19 @@ async def adopt_follower_reservations(
 # ever claims these tickets: they hold no runner slot.
 
 SANDBOX_EXEC_WAIT_REASON = "sandbox_exec_slot"
+#: The reason of a run parked on a command that is running (not on its place
+#: in the line): it resumes when the command has ended.
+SANDBOX_EXEC_RUNNING_REASON = "sandbox_exec_running"
+#: ``until`` on a ticket's payload: what the command must have done for the run to wake.
+EXEC_WAIT_UNTIL_STARTED = "started"
+EXEC_WAIT_UNTIL_ENDED = "ended"
+
+
+def waits_for_command_end(reservation: SandboxReservation | None) -> bool:
+    """Whether a ticket is parked on a command that is running, to resume once it ends."""
+
+    payload = getattr(reservation, "request_payload", None)
+    return isinstance(payload, dict) and payload.get("until") == EXEC_WAIT_UNTIL_ENDED
 
 
 async def enqueue_exec_slot_wait(
@@ -1971,8 +1998,15 @@ async def enqueue_exec_slot_wait(
     wait_seconds: int,
     now: datetime | None = None,
     continuation: dict[str, Any] | None = None,
+    until_ended: bool = False,
 ) -> SandboxReservation:
-    """The run's ticket for one command waiting for a slot (idempotent per call).
+    """The run's ticket for one command it parked on (idempotent per call).
+
+    By default the command waits for a slot and the run wakes once it left
+    the line. ``until_ended``: the command is running, and the run wakes once
+    it has ended; a turn waiting for long work holds no worker meanwhile, and
+    is not bound by a worker's time limit. ``wait_seconds`` is then how soon
+    the run looks again by itself.
 
     ``continuation``: what the parked tool call needs to carry on with the
     same command once it resumes (kept on the ticket's payload, never what
@@ -1980,6 +2014,7 @@ async def enqueue_exec_slot_wait(
     """
 
     current_time = now or datetime.now(timezone.utc)
+    until = EXEC_WAIT_UNTIL_ENDED if until_ended else EXEC_WAIT_UNTIL_STARTED
     key = f"{tool_call_id}:exec-slot"[:255]
     existing = (
         await db.execute(
@@ -1995,7 +2030,9 @@ async def enqueue_exec_slot_wait(
             existing.deadline_at = current_time + timedelta(seconds=max(1, wait_seconds))
             existing.version += 1
         payload = dict(existing.request_payload or {})
-        payload.update({**(continuation or {}), "sandbox_id": sandbox_id, "execution_id": execution_id})
+        payload.update({
+            **(continuation or {}), "sandbox_id": sandbox_id, "execution_id": execution_id, "until": until,
+        })
         existing.request_payload = payload
         run.reservation_id = existing.id
         return existing
@@ -2015,6 +2052,7 @@ async def enqueue_exec_slot_wait(
             "wait": SANDBOX_EXEC_WAIT_KIND,
             "sandbox_id": sandbox_id,
             "execution_id": execution_id,
+            "until": until,
         },
     )
     db.add(reservation)

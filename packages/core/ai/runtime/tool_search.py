@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import difflib
 import json
 import logging
 import time
@@ -32,7 +33,7 @@ from packages.core.ai.runtime.tool_bindings import (
 )
 from packages.core.ai.runtime.tool_context import runtime_tool_call_context_from_kwargs
 from packages.core.ai.runtime.envelope import runtime_effective_tool_scope
-from packages.core.ai.runtime.profiles import RuntimeProfile
+from packages.core.ai.runtime.profiles import EXTERNAL_RUNTIME_PROFILES, RuntimeProfile
 from packages.core.services.provider_keys import canonical_provider_key
 from packages.core.services.workspace_integration_scope import (
     integration_provider_for_tool,
@@ -43,8 +44,10 @@ from packages.core.ai.runtime.manor_capability_catalog import (
     MANOR_PLATFORM_MCP_PROVIDERS,
 )
 from packages.core.ai.runtime.tool_discovery import (
+    PROVIDER_TOOL_NAMES_CAP,
     SEARCH_TOOLS_MAX_QUERIES,
     runtime_mcp_provider_from_tool_name,
+    SEARCH_TOOLS_SEMANTIC_MIN_RESULTS,
     runtime_prepare_search_tools_request,
     runtime_search_tools_payload,
     runtime_tool_query_score,
@@ -128,7 +131,7 @@ def runtime_search_tools_schema() -> dict:
                     "max_results": {
                         "type": "integer",
                         "description": (
-                            "Default 5 or 3/step; exact: name count; cap 8."
+                            "Default 5 or 3/step, never fewer than 5 by meaning; exact: name count; cap 8."
                         ),
                     },
                     "kinds": {
@@ -895,6 +898,39 @@ async def _runtime_skill_match_readiness(
     return readiness
 
 
+def _suggest_close_names(payload: dict[str, Any], *, requested: Iterable[str], known: set[str]) -> None:
+    """Name the in-scope tools closest to exact names that matched nothing.
+
+    A misspelled or half-remembered name (``chrome_status`` for
+    ``mcp__chrome__status``) otherwise costs a semantic search to recover.
+    Suggestions are names from this search's own scope, never a grant.
+    """
+    found = {
+        str(match.get(key) or "")
+        for match in payload.get("matches") or ()
+        for key in ("name", "slug")
+    }
+    pool = sorted(name for name in known if name)
+    suggestions: dict[str, list[str]] = {}
+    for name in requested:
+        if name in found or name in pool:
+            continue
+        short = name.rsplit("__", 1)[-1]
+        close = difflib.get_close_matches(name, pool, n=3, cutoff=0.75) or [
+            candidate for candidate in pool if candidate.rsplit("__", 1)[-1] == short
+        ][:3]
+        if close:
+            suggestions[name] = close
+    if suggestions:
+        payload["did_you_mean"] = suggestions
+        payload["hint"] = " ".join(part for part in (
+            str(payload.get("hint") or "").strip(),
+            "Did you mean: " + "; ".join(
+                f"{name} -> {', '.join(close)}" for name, close in suggestions.items()
+            ) + "?",
+        ) if part)
+
+
 async def runtime_execute_search_tools_handler(
     *,
     arguments: Mapping[str, Any],
@@ -931,6 +967,7 @@ async def runtime_execute_search_tools_handler(
         provider_key=arguments.get("provider_key"),
         exact_names=arguments.get("exact_names"),
         max_results=arguments.get("max_results"),
+        semantic_min_results=SEARCH_TOOLS_SEMANTIC_MIN_RESULTS,
     )
     if not search_request.ok:
         return json.dumps({"error": search_request.error})
@@ -1080,6 +1117,17 @@ async def runtime_execute_search_tools_handler(
             if _child_allows_tool(str(name))
         )
         scoped_available_names = {name for name in scoped_available_names if _child_allows_tool(name)}
+
+    if runtime_envelope is not None and getattr(runtime_envelope, "profile", None) != RuntimeProfile.WORKSPACE_ARCHITECT:
+        # Draft tools act on an architect session's draft; elsewhere they only
+        # take result slots. That session receives them up front.
+        from packages.core.ai.runtime.workspace_drafts import runtime_workspace_architect_tool_names
+
+        architect_only = runtime_workspace_architect_tool_names()
+        scoped_tool_schemas = tuple(
+            (name, schema) for name, schema in scoped_tool_schemas if str(name) not in architect_only
+        )
+        scoped_available_names = {name for name in scoped_available_names if name not in architect_only}
 
     if requested_kinds != _CAPABILITY_KINDS:
         def _requested_tool_kind(name: str) -> bool:
@@ -1318,6 +1366,7 @@ async def runtime_execute_search_tools_handler(
     live_schema_by_name: dict[str, dict[str, Any]] = {}
     live_account_ids_by_name: dict[str, tuple[str, ...]] = {}
     live_tool_by_name: dict[str, Any] = {}
+    authoritative_providers: set[str] = set()
     if live_mcp_schema_loader is not None and "mcp_tool" in requested_kinds:
         from packages.core.services.official_remote_mcp import (
             OfficialRemoteMCPProvider,
@@ -1602,6 +1651,7 @@ async def runtime_execute_search_tools_handler(
     # Group only actual final callable tool results. Companion tools are
     # intentionally appended outside the search-result slot budget.
     servers_summary: list[dict] | None = None
+    provider_listing_cut = False
     if visible_matches:
         server_lookup = server_idx or {}
         grouped: dict[str, dict] = {}
@@ -1624,6 +1674,25 @@ async def runtime_execute_search_tools_handler(
             grouped[provider]["matched_tools"] += 1
             if len(grouped[provider]["top_tools"]) < 3:
                 grouped[provider]["top_tools"].append(name)
+        if search_request.mode == "provider":
+            # Live discovery replaces static schemas for providers that answered.
+            catalog_names = [
+                name for name, _schema in scoped_tool_schemas
+                if runtime_mcp_provider_from_tool_name(name) not in authoritative_providers
+            ]
+            catalog_names.extend(live_schema_by_name)
+            for key, entry in grouped.items():
+                action_names = sorted({
+                    tool_name.split("__", 2)[2]
+                    for tool_name in catalog_names
+                    if runtime_mcp_provider_from_tool_name(tool_name) == key
+                    and (bound_tools is None or tool_name in bound_tools or tool_name in live_schema_by_name)
+                })
+                entry["available_tools"] = len(action_names)
+                if len(action_names) > entry["matched_tools"]:
+                    provider_listing_cut = True
+                    entry["tool_names"] = action_names[:PROVIDER_TOOL_NAMES_CAP]
+                    entry["load_more"] = f"mode=exact with exact_names prefixed by mcp__{key}__"
         servers_summary = [grouped[key] for key in order] or None
 
     not_in_scope: list[dict] = []
@@ -1758,6 +1827,15 @@ async def runtime_execute_search_tools_handler(
             else None
         ),
     )
+    if search_request.mode == "exact" and getattr(runtime_envelope, "profile", None) not in EXTERNAL_RUNTIME_PROFILES:
+        # External audiences never learn tool names, not even their own misses.
+        _suggest_close_names(
+            payload,
+            requested=search_request.exact_names,
+            known=set(scoped_available_names) | set(live_schema_by_name) | {
+                str(getattr(skill, "slug", "") or "") for skill in searchable_skills
+            },
+        )
     skill_readiness = await _runtime_skill_match_readiness(
         [match for match in payload["matches"] if match.get("kind") == "skill"],
         descriptors_by_id={str(getattr(skill, "id", "") or ""): skill for skill in searchable_skills},
@@ -1784,6 +1862,13 @@ async def runtime_execute_search_tools_handler(
         readiness = skill_readiness.get(id(match))
         if readiness is not None and match["availability"]["state"] == INVOCABLE_UNDER_POLICY_STATE:
             match["availability"].update(readiness)
+            if match["availability"]["state"] != INVOCABLE_UNDER_POLICY_STATE:
+                # One answer to "can I use this now": a Skill that needs setup
+                # or tools outside this scope is not available, and says where
+                # to set it up.
+                match["available"] = False
+                if readiness.get("setup_url"):
+                    match["setup_url"] = readiness["setup_url"]
     if skill_readiness:
         # Not hidden: Skills that cannot run here follow every invocable match.
         payload["matches"].sort(key=lambda match: (
@@ -1793,7 +1878,10 @@ async def runtime_execute_search_tools_handler(
     payload["discovery"] = {
         "assessment_status": selection.status if search_request.mode == "semantic" else "not_requested",
         "examined_candidates": selection.examined, "next_cursor": selection.next_cursor,
-        "catalog_complete": cursor == 0 and selection.next_cursor is None and not skill_discovery_error and len(searchable_skills) < 200,
+        "catalog_complete": (
+            cursor == 0 and selection.next_cursor is None and not skill_discovery_error
+            and len(searchable_skills) < 200 and not provider_listing_cut
+        ),
         "assessment_failure": selection.failure,
         "capability_availability": "not_established", "action_executed": False,
         "instruction": "Discovery is not a business execution. Try suitable callable tools. No match, a matcher failure, or one disconnected provider does not prove the task impossible. Continue paging when next_cursor is present.",

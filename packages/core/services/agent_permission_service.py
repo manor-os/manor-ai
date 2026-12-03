@@ -347,6 +347,25 @@ async def resolve_usable_mcp_providers(
     runtime-owned and exempt from that scan) derives the provider keys
     from its own view of the tool schemas instead.
     """
+    usable, _complete = await resolve_usable_mcp_providers_checked(
+        db, user_id=user_id, entity_id=entity_id, provider_keys=provider_keys,
+    )
+    return usable
+
+
+async def resolve_usable_mcp_providers_checked(
+    db: AsyncSession,
+    *,
+    user_id: str,
+    entity_id: str,
+    provider_keys: Iterable[str],
+) -> tuple[frozenset[str], bool]:
+    """``resolve_usable_mcp_providers`` and whether every decision was checked.
+
+    False when any decision was a fail-open guess or saw a registry error. A
+    caller that states what is connected (rather than pre-filtering a search)
+    must not present a guess as fact.
+    """
     canonical_keys = tuple(dict.fromkeys(
         canonical
         for key in provider_keys
@@ -355,15 +374,30 @@ async def resolve_usable_mcp_providers(
     live_keys = tuple(key for key in canonical_keys if _availability_is_presence(key))
     stable_keys = tuple(key for key in canonical_keys if key not in live_keys)
     usable: set[str] = set()
+    complete = True
     if live_keys:
-        usable |= (await _decide_usable_providers(
+        decided = await _decide_usable_providers(
             db, user_id=user_id, entity_id=entity_id, provider_keys=live_keys,
-        )).usable
+        )
+        usable |= decided.usable
+        complete = complete and decided.complete
     if stable_keys:
-        usable |= await _cached_usable_providers(
+        stable_usable, stable_complete = await _cached_usable_providers(
             db, user_id=user_id, entity_id=entity_id, provider_keys=stable_keys,
         )
-    return frozenset(usable)
+        usable |= stable_usable
+        complete = complete and stable_complete
+    return frozenset(usable), complete
+
+
+def presence_provider_keys(provider_keys: Iterable[str]) -> tuple[str, ...]:
+    """Providers usable while a live connection is present (a paired browser
+    or CLI worker), not through a stored Integration account."""
+    return tuple(dict.fromkeys(
+        canonical
+        for key in provider_keys
+        if (canonical := canonical_provider_key(key)) and _availability_is_presence(canonical)
+    ))
 
 
 def _availability_is_presence(provider: str) -> bool:
@@ -386,8 +420,9 @@ async def _cached_usable_providers(
     user_id: str,
     entity_id: str,
     provider_keys: tuple[str, ...],
-) -> set[str]:
-    """Stored-row decisions, cached per actor until a relevant write commits."""
+) -> tuple[set[str], bool]:
+    """Stored-row decisions, cached per actor until a relevant write commits,
+    and whether they were all checked (only checked decisions are cached)."""
     from packages.core import read_cache
     from packages.core.services import integration_availability_cache as availability
 
@@ -396,10 +431,10 @@ async def _cached_usable_providers(
         decided = await _decide_usable_providers(
             db, user_id=user_id, entity_id=entity_id, provider_keys=provider_keys,
         )
-        return set(decided.usable)
+        return set(decided.usable), decided.complete
     read = await read_cache.lookup(availability.snapshot_key(entity_id, user_id, versions, provider_keys))
     if read.hit and isinstance(read.value, list):
-        return set(read.value) & set(provider_keys)
+        return set(read.value) & set(provider_keys), True
     try:
         decided = await _decide_usable_providers(
             db, user_id=user_id, entity_id=entity_id, provider_keys=provider_keys,
@@ -413,7 +448,7 @@ async def _cached_usable_providers(
                 read, sorted(decided.usable),
                 ttl=availability.SNAPSHOT_TTL, max_ttl=availability.SNAPSHOT_MAX_TTL,
             )
-        return set(decided.usable)
+        return set(decided.usable), decided.complete
     finally:
         await read_cache.abandon(read)
 

@@ -359,3 +359,35 @@ async def test_replaced_message_card_cannot_be_marked_approved_by_an_older_click
     await _assert_pending(db_session, ctx)
     card = await db_session.get(Message, ctx["message_id"])
     assert card.pending_action["approval_token"] == "replacement-review"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("patches,task_id,applied", [
+    ([{"op": "heartbeat_policy.update", "payload": {"proactivity": "low"}}], None, True),
+    # Anything more than how much Manor says on its own is still reviewed,
+    ([{"op": "heartbeat_policy.update", "payload": {"proactivity": "low", "cadence": "hourly"}}], None, False),
+    # and so is the same change made by background work rather than the person.
+    ([{"op": "heartbeat_policy.update", "payload": {"proactivity": "low"}}], "task-1", False),
+])
+async def test_asking_manor_to_say_less_takes_effect_without_a_review(client, db_session, patches, task_id, applied):
+    from types import SimpleNamespace
+
+    username = f"quiet_{generate_ulid().lower()}"
+    registered = await client.post("/api/v1/auth/register", json={
+        "username": username, "email": f"{username}@test.com", "password": "pass123", "entity_name": "Quiet",
+    })
+    headers = {"Authorization": f"Bearer {registered.json()['access_token']}"}
+    user = (await db_session.execute(select(User).where(User.email == f"{username}@test.com"))).scalar_one()
+    ws = (await client.post("/api/v1/workspaces", headers=headers, json={"name": "Shop"})).json()
+    envelope = SimpleNamespace(profile="workspace_operator", task_id=task_id, entity_id=user.entity_id)
+
+    result = json.loads(await runtime_workspace_operation_action(
+        entity_id=user.entity_id, workspace_id=ws["id"], user_id=user.id,
+        params={"action": "create_draft", "patches": patches, "_runtime_envelope_from_context": envelope},
+    ))
+
+    workspace = await db_session.get(Workspace, ws["id"])
+    await db_session.refresh(workspace)
+    assert bool(result.get("applied")) is applied
+    assert ((workspace.settings or {}).get("strategist") or {}).get("proactivity") == ("low" if applied else None)
+    assert ("approval_token" in result) is not applied

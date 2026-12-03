@@ -19,7 +19,6 @@ from packages.core.ai.runtime.integration_setup_links import runtime_integration
 from packages.core.ai.runtime.integration_skill_registry import (
     INTEGRATION_SKILL_ROUTES,
     integration_provider_keys_for_skill,
-    integration_skill_route_for_message,
 )
 from packages.core.ai.tools import mcp_builtin
 from packages.core.credentials.dev_provider import DevKeyProvider
@@ -53,10 +52,8 @@ def test_lark_catalog_exposes_one_managed_oauth_connector():
     assert "lark" not in mcp_builtin._CONTEXT_ONLY_SERVERS
 
 
-@pytest.mark.parametrize("message", ["Read my Lark messages", "Open this Feishu document", "读取飞书多维表格"])
-def test_lark_and_feishu_requests_select_the_same_operational_skill(message):
-    route = integration_skill_route_for_message(message)
-    assert route == INTEGRATION_SKILL_ROUTES["lark"]
+def test_lark_route_uses_one_operational_skill():
+    route = INTEGRATION_SKILL_ROUTES["lark"]
     assert route.child_skill == "mcp_lark"
     assert route.status == "available"
     assert route.parent_skill == "platform-communications"

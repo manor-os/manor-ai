@@ -92,3 +92,34 @@ async def test_purge_workspace_removes_only_its_twilio_voice_sessions(db_session
     assert await db_session.get(TwilioVoiceCallSession, preserved_session.id) is not None
 
 
+
+
+@pytest.mark.asyncio
+async def test_purge_workspace_removes_its_own_database(db_session):
+    from packages.core.services import workspace_database as wsdb
+
+    entity_id = generate_ulid()
+    workspace_id = generate_ulid()
+    db_session.add(Workspace(
+        id=workspace_id,
+        entity_id=entity_id,
+        name="database purge",
+        deleted_at=datetime.now(timezone.utc) - timedelta(days=31),
+    ))
+    await wsdb.provision(db_session, workspace_id=workspace_id, entity_id=entity_id)
+    await wsdb.apply_migrations(db_session, workspace_id=workspace_id, migrations=[
+        wsdb.Migration(1, "orders", "CREATE TABLE orders (id serial PRIMARY KEY)", "DROP TABLE orders"),
+    ])
+    await db_session.commit()
+
+    assert await purge_workspace(db_session, workspace_id) is True
+    await db_session.commit()
+
+    assert await wsdb.get_runtime(db_session, workspace_id) is None
+    admin = await wsdb._admin()
+    try:
+        schema = wsdb.schema_name_for(workspace_id)
+        assert await admin.fetchval("SELECT count(*) FROM pg_namespace WHERE nspname = $1", schema) == 0
+        assert await admin.fetchval("SELECT count(*) FROM pg_roles WHERE rolname LIKE $1", f"{schema}_%") == 0
+    finally:
+        await admin.close()

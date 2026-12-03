@@ -169,6 +169,7 @@ async def test_workspace_flow_start_does_not_promote_background_origin(
     monkeypatch.setattr(workflow_tools, "async_session", lambda: _SessionContext(db))
     monkeypatch.setattr(workflow_tools, "_workspace_flow_rows", AsyncMock(return_value=[row]))
     monkeypatch.setattr("packages.core.services.workspace_flow_launcher.launch_workspace_flow", launch)
+    monkeypatch.setattr(workflow_tools, "_task_flow_origin_message", AsyncMock(return_value="task-anchor"))
     context = {
         "_runtime_envelope_from_context": SimpleNamespace(
             profile=profile, surface=surface, metadata={"chat_mode": "flows"},
@@ -190,8 +191,15 @@ async def test_workspace_flow_start_does_not_promote_background_origin(
     assert launch.await_args.kwargs["source"] == (
         "global_chat" if expected and surface == "global_owner_chat" else "mcp"
     )
-    # A historical user message is projection context, never a manual receipt.
-    assert launch.await_args.kwargs["origin_message_id"] == "old-user-message"
+    # A historical user message is projection context, never a manual receipt; a Task's
+    # start hangs off its own anchor message instead.
+    assert launch.await_args.kwargs["origin_message_id"] == (
+        "task-anchor" if origin == "task" else "old-user-message"
+    )
+    # Inside a Task nobody reviews a starter form: complete inputs start the run.
+    assert launch.await_args.kwargs["starter_policy"] == (
+        "only_missing" if origin == "task" else "always_review"
+    )
 
 
 @pytest.mark.asyncio
@@ -524,3 +532,123 @@ async def test_revoked_run_starter_no_longer_retains_control(monkeypatch) -> Non
         entity_role="member",
     ) is False
     can_read.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_a_task_flow_start_has_its_own_anchor_in_an_empty_thread(db_session) -> None:
+    # 2026-11-28 local: a Strategist Task's thread had no user message, so every Flow
+    # start failed with origin_message_not_found.
+    from packages.core.ai.tools import workflow_tools
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.task import Conversation
+
+    conversation = Conversation(
+        id=generate_ulid(), entity_id=generate_ulid(), workspace_id=generate_ulid(), scope="workspace_thread",
+    )
+    db_session.add(conversation)
+    await db_session.flush()
+
+    async def anchor(tool_call_id):
+        return await workflow_tools._task_flow_origin_message(
+            db_session, conversation_id=conversation.id, task_id="task-1", tool_call_id=tool_call_id,
+            user_id="user-1", flow_title="List records", binding_id="binding-1",
+        )
+
+    first = await anchor("call-1")
+    assert first and await anchor("call-1") == first  # a resumed call reuses its launch
+    assert await anchor("call-2") != first  # a second start in the same Task is its own launch
+
+
+@pytest.mark.asyncio
+async def test_a_task_sees_only_its_workspaces_flows(db_session, monkeypatch) -> None:
+    # 2026-11-28 local: a Task in one restaurant Workspace listed the same-named Flows of
+    # another Workspace too, and kept re-listing to tell them apart.
+    from packages.core.ai.tools import workflow_tools
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.user import Entity, User
+    from packages.core.models.workflow import WorkflowBinding, WorkflowDefinition
+    from packages.core.models.workspace import Workspace
+
+    entity_id, user_id = generate_ulid(), generate_ulid()
+    here = Workspace(id=generate_ulid(), entity_id=entity_id, name="Shop A")
+    there = Workspace(id=generate_ulid(), entity_id=entity_id, name="Shop B")
+    db_session.add_all([
+        Entity(id=entity_id, name="Two shops"), here, there,
+        User(id=user_id, entity_id=entity_id, email=f"{user_id}@test.com", password_hash="x",
+             role="owner", status="active"),
+    ])
+    for workspace in (here, there):
+        workflow = WorkflowDefinition(id=generate_ulid(), entity_id=entity_id, name="list-records")
+        db_session.add_all([workflow, WorkflowBinding(
+            entity_id=entity_id, workflow_id=workflow.id, workspace_id=workspace.id, name="list-records",
+        )])
+    await db_session.flush()
+    monkeypatch.setattr(
+        "packages.core.services.workspace_workflow_router.normalize_chat_entrypoint",
+        lambda binding, _workflow: SimpleNamespace(title=binding.name),
+    )
+    monkeypatch.setattr(
+        "packages.core.services.workspace_access.user_can_read_workspace", AsyncMock(return_value=True),
+    )
+
+    in_task = await workflow_tools._workspace_flow_rows(
+        db_session, entity_id=entity_id, user_id=user_id, run_workspace_id=here.id, run_task_id="task-1",
+    )
+    workspace_chat = await workflow_tools._workspace_flow_rows(
+        db_session, entity_id=entity_id, user_id=user_id, run_workspace_id=here.id,
+    )
+    global_chat = await workflow_tools._workspace_flow_rows(db_session, entity_id=entity_id, user_id=user_id)
+
+    assert [row[3].id for row in in_task] == [here.id]
+    assert {row[3].id for row in workspace_chat} == {here.id, there.id}
+    assert {row[3].id for row in global_chat} == {here.id, there.id}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("conversation_workspace", "conversation_user", "expected"),
+    [
+        ("same", None, True),
+        ("other", None, False),
+        ("same", "someone-else", False),
+    ],
+)
+async def test_agent_in_shared_workspace_chat_can_start_that_workspaces_flow(
+    db_session, monkeypatch, conversation_workspace, conversation_user, expected,
+) -> None:
+    """A Workspace chat has no owner; an agent there starts its Workspace's Flows, not another's."""
+    from packages.core.ai.tools import workflow_tools
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.task import Conversation, Message
+
+    entity_id, workspace_id, conversation_id = generate_ulid(), generate_ulid(), generate_ulid()
+    db_session.add_all([
+        Conversation(
+            id=conversation_id, entity_id=entity_id, user_id=conversation_user,
+            workspace_id=workspace_id if conversation_workspace == "same" else generate_ulid(),
+            scope="workspace_main",
+        ),
+        Message(id=generate_ulid(), conversation_id=conversation_id, role="user", content="Start production"),
+    ])
+    await db_session.flush()
+    row = _flow_row(binding_id="binding-a", workspace_id=workspace_id, workspace_name="Studio")
+    launch = AsyncMock(return_value=SimpleNamespace(created=True, run=SimpleNamespace(
+        id="run-a", workflow_id=row[2].id, workspace_id=workspace_id, binding_id=row[1].id,
+        trigger_source="mcp", status="running", current_step_id=None, error=None,
+        started_at=None, completed_at=None, variables={}, step_results={}, trigger_data={},
+    )))
+    monkeypatch.setattr(workflow_tools, "async_session", lambda: _SessionContext(db_session))
+    monkeypatch.setattr(workflow_tools, "_workspace_flow_rows", AsyncMock(return_value=[row]))
+    monkeypatch.setattr("packages.core.services.workspace_flow_launcher.launch_workspace_flow", launch)
+
+    result = json.loads(await workflow_tools._start_workspace_flow(
+        entity_id=entity_id, user_id="user-a", binding_id=row[1].id,
+        conversation_id=conversation_id, source_brief="Produce the approved script",
+        _runtime_envelope_from_context=SimpleNamespace(
+            profile="workspace_operator", surface="workspace_chat", metadata={}, task_id=None,
+        ),
+    ))
+
+    assert (result.get("ok") is True) is expected
+    if not expected:
+        assert result["error"] == "conversation_not_found" and launch.await_count == 0

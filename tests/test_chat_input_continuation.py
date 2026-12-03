@@ -169,7 +169,6 @@ async def test_worker_parks_visible_question_and_resumes_same_chat(client, db_se
 
     monkeypatch.setattr(chat_service, "resolve_runtime_chat_context", _context_factory(None))
     monkeypatch.setattr(chat_service, "runtime_execute_chat_agent_loop", model_loop)
-    monkeypatch.setattr(chat_service, "record_chat_llm_usage", AsyncMock())
     first = await execute_runtime_run_once(run_id=event["run_id"], worker_id="initial")
     assert first["waiting"] is True
     question = await db_session.scalar(select(Message).where(
@@ -228,7 +227,6 @@ async def test_parking_a_turn_never_cancels_its_open_approval(client, db_session
 
     monkeypatch.setattr(chat_service, "resolve_runtime_chat_context", _context_factory(None))
     monkeypatch.setattr(chat_service, "runtime_execute_chat_agent_loop", model_loop)
-    monkeypatch.setattr(chat_service, "record_chat_llm_usage", AsyncMock())
     first = await execute_runtime_run_once(run_id=run.id, worker_id="initial")
     assert first["waiting"] is True
     db_session.expire_all()

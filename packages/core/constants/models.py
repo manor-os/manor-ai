@@ -49,7 +49,12 @@ DEFAULTS = {
 
 _MODEL_INPUT_MODALITIES = {
     "openai/gpt-4": frozenset({"text"}),
+    "openai/gpt-6.2-astra": frozenset({"text", "image"}),
+    "openai/gpt-6.2-sol": frozenset({"text", "image"}),
     "openai/gpt-6-astra": frozenset({"text", "image"}),
+    "openai/gpt-6.1-sol": frozenset({"text", "image"}),
+    "openai/gpt-6.1-terra": frozenset({"text", "image"}),
+    "openai/gpt-6-luna": frozenset({"text", "image"}),
     "openai/gpt-5.6-sol": frozenset({"text", "image"}),
     "openai/gpt-5.6-terra": frozenset({"text", "image"}),
     "openai/gpt-5.6-luna": frozenset({"text", "image"}),
@@ -61,14 +66,21 @@ _MODEL_INPUT_MODALITIES = {
     "deepseek/deepseek-v4-flash": frozenset({"text"}),
     # Product Catalog IDs stay gateway-neutral. Vercel maps these Qwen IDs to
     # its ``alibaba/*`` namespace at the provider boundary.
+    "qwen/qwen4-max": frozenset({"text", "image", "video"}),
     "qwen/qwen3.8-max": frozenset({"text", "image", "video"}),
     "qwen/qwen3.7-flash": frozenset({"text", "image", "video"}),
     "qwen/qwen3.6-plus": frozenset({"text", "image", "video"}),
     # Accept settings saved during the short-lived Vercel-canonical migration.
+    "alibaba/qwen4-max": frozenset({"text", "image", "video"}),
     "alibaba/qwen3.8-max": frozenset({"text", "image", "video"}),
     "alibaba/qwen3.7-flash": frozenset({"text", "image", "video"}),
     "alibaba/qwen3.6-plus": frozenset({"text", "image", "video"}),
     # Gemini chat models accept video for understanding via the native API.
+    "google/gemini-4-neon": frozenset({"text", "image", "video"}),
+    "google/gemini-4-hydrogen": frozenset({"text", "image", "video"}),
+    "google/gemini-4-carbon": frozenset({"text", "image", "video"}),
+    "google/gemini-4-argon": frozenset({"text", "image", "video"}),
+    "google/gemini-3.8-flash": frozenset({"text", "image", "video"}),
     "google/gemini-3.6-flash": frozenset({"text", "image", "video"}),
     "google/gemini-3.5-flash-lite": frozenset({"text", "image", "video"}),
     "google/gemini-2.5-pro": frozenset({"text", "image", "video"}),
@@ -107,33 +119,31 @@ CATALOG = {
     "primary": [
         # First entry = the factory default in ``DEFAULTS``; keep them in sync.
         {"id": "openai/gpt-5.6-luna",          "name": "GPT-5.6 Luna",       "tier": "budget",   "quality": "good",    "tag": "Recommended"},
-        {"id": "openai/gpt-6-astra",           "name": "GPT-6 Astra",        "tier": "premium",  "quality": "highest", "tag": "New"},
-        {"id": "anthropic/claude-sonnet-4.6",  "name": "Claude Sonnet 4.6",  "tier": "balanced", "quality": "high",    "tag": "Balanced"},
-        {"id": "anthropic/claude-fable-5.1",   "name": "Claude Fable 5.1",   "tier": "premium",  "quality": "highest", "tag": "Most capable"},
-        {"id": "anthropic/claude-fable-5",     "name": "Claude Fable 5",     "tier": "premium",  "quality": "highest", "tag": ""},
+        {"id": "openai/gpt-6.2-astra",         "name": "GPT-6.2 Astra",      "tier": "premium",  "quality": "highest", "tag": "New"},
+        {"id": "openai/gpt-6.2-sol",           "name": "GPT-6.2 Sol",        "tier": "balanced", "quality": "highest", "tag": "New"},
+        {"id": "openai/gpt-6.1-terra",         "name": "GPT-6.1 Terra",      "tier": "balanced", "quality": "high",    "tag": "New"},
+        {"id": "openai/gpt-6-luna",            "name": "GPT-6 Luna",         "tier": "budget",   "quality": "good",    "tag": "New"},
+        {"id": "anthropic/claude-fable-5.2",   "name": "Claude Fable 5.2",   "tier": "premium",  "quality": "highest", "tag": "Most capable"},
+        {"id": "anthropic/claude-sonnet-5.5",  "name": "Claude Sonnet 5.5",  "tier": "balanced", "quality": "highest", "tag": "New"},
+        {"id": "anthropic/claude-haiku-5.5",   "name": "Claude Haiku 5.5",   "tier": "budget",   "quality": "good",    "tag": "New"},
+        {"id": "anthropic/claude-fable-5.1",   "name": "Claude Fable 5.1",   "tier": "premium",  "quality": "highest", "tag": ""},
         {"id": "anthropic/claude-opus-5.5",    "name": "Claude Opus 5.5",    "tier": "premium",  "quality": "highest", "tag": "New"},
         {"id": "anthropic/claude-opus-5",      "name": "Claude Opus 5",      "tier": "premium",  "quality": "highest", "tag": ""},
-        {"id": "anthropic/claude-opus-4.7",    "name": "Claude Opus 4.7",    "tier": "premium",  "quality": "highest", "tag": ""},
         {"id": "openai/gpt-5.6-sol",           "name": "GPT-5.6 Sol",        "tier": "premium",  "quality": "highest", "tag": ""},
         {"id": "openai/gpt-5.6-terra",         "name": "GPT-5.6 Terra",      "tier": "balanced", "quality": "high",    "tag": "Value"},
-        {"id": "openai/gpt-5.5",               "name": "GPT-5.5",            "tier": "premium",  "quality": "highest", "tag": ""},
         {"id": "openai/gpt-5.5-pro",           "name": "GPT-5.5 Pro",        "tier": "premium",  "quality": "highest", "tag": "Pro"},
-        {"id": "anthropic/claude-opus-4.6",    "name": "Claude Opus 4.6",    "tier": "premium",  "quality": "highest", "tag": ""},
-        {"id": "anthropic/claude-haiku-4.5",   "name": "Claude Haiku 4.5",   "tier": "budget",   "quality": "good",    "tag": "Fast"},
-        {"id": "google/gemini-3.6-flash",      "name": "Gemini 3.6 Flash",   "tier": "balanced", "quality": "high",    "tag": "New"},
+        {"id": "google/gemini-4-neon",         "name": "Gemini 4 Neon",      "tier": "balanced", "quality": "highest", "tag": "New"},
+        {"id": "google/gemini-4-hydrogen",     "name": "Gemini 4 Hydrogen",  "tier": "balanced", "quality": "high",    "tag": "New"},
+        {"id": "google/gemini-4-carbon",       "name": "Gemini 4 Carbon",    "tier": "balanced", "quality": "highest", "tag": "New"},
+        {"id": "google/gemini-4-argon",        "name": "Gemini 4 Argon",     "tier": "balanced", "quality": "highest", "tag": ""},
+        {"id": "google/gemini-3.8-flash",      "name": "Gemini 3.8 Flash",   "tier": "balanced", "quality": "high",    "tag": "New"},
         {"id": "google/gemini-3.5-flash-lite", "name": "Gemini 3.5 Flash Lite", "tier": "budget", "quality": "good",   "tag": "New"},
         {"id": "moonshotai/kimi-k3",           "name": "Kimi K3",            "tier": "premium",  "quality": "highest", "tag": ""},
-        {"id": "moonshotai/kimi-k2.6",         "name": "Kimi K2.6",          "tier": "premium",  "quality": "highest", "tag": ""},
-        {"id": "qwen/qwen3.8-max",             "name": "Qwen 3.8 Max",       "tier": "balanced", "quality": "highest", "tag": "New"},
+        {"id": "qwen/qwen4-max",               "name": "Qwen 4 Max",         "tier": "balanced", "quality": "highest", "tag": "New"},
         {"id": "qwen/qwen3.7-flash",           "name": "Qwen 3.7 Flash",     "tier": "cheap",    "quality": "good",    "tag": "Cheapest"},
         {"id": "qwen/qwen3.6-plus",            "name": "Qwen 3.6 Plus",      "tier": "balanced", "quality": "high",    "tag": "Coding"},
         {"id": "deepseek/deepseek-v4-pro",     "name": "DeepSeek 4 Pro",      "tier": "premium",  "quality": "highest", "tag": "Reasoning"},
         {"id": "deepseek/deepseek-v4-flash",   "name": "DeepSeek 4 Flash",    "tier": "budget",   "quality": "good",    "tag": "Fast"},
-        {"id": "openai/gpt-4.1",              "name": "GPT-4.1",            "tier": "balanced", "quality": "high",    "tag": ""},
-        {"id": "openai/gpt-4.1-mini",         "name": "GPT-4.1 Mini",       "tier": "budget",   "quality": "good",    "tag": "Value"},
-        {"id": "openai/gpt-4o",               "name": "GPT-4o",             "tier": "balanced", "quality": "high",    "tag": ""},
-        {"id": "google/gemini-2.5-pro",       "name": "Gemini 2.5 Pro",     "tier": "balanced", "quality": "high",    "tag": ""},
-        {"id": "google/gemini-2.5-flash",     "name": "Gemini 2.5 Flash",   "tier": "budget",   "quality": "good",    "tag": "Fastest"},
     ],
     "worker": [
         # Order = picker order. Models listed here must reliably support
@@ -144,11 +154,9 @@ CATALOG = {
         {"id": "deepseek/deepseek-v4-flash",   "name": "DeepSeek 4 Flash",    "tier": "cheap",    "quality": "good",    "tag": "Recommended"},
         {"id": "qwen/qwen3.7-flash",           "name": "Qwen 3.7 Flash",     "tier": "cheap",    "quality": "good",    "tag": "Cheapest"},
         {"id": "qwen/qwen3.6-plus",            "name": "Qwen 3.6 Plus",      "tier": "cheap",    "quality": "good",    "tag": "Value"},
-        {"id": "anthropic/claude-haiku-4.5",   "name": "Claude Haiku 4.5",   "tier": "budget",   "quality": "good",    "tag": "Reliable"},
-        {"id": "openai/gpt-4.1-mini",         "name": "GPT-4.1 Mini",       "tier": "budget",   "quality": "good",    "tag": ""},
+        {"id": "anthropic/claude-haiku-5.5",   "name": "Claude Haiku 5.5",   "tier": "budget",   "quality": "good",    "tag": "New"},
+        {"id": "openai/gpt-6-luna",            "name": "GPT-6 Luna",         "tier": "budget",   "quality": "good",    "tag": "New"},
         {"id": "google/gemini-3.5-flash-lite", "name": "Gemini 3.5 Flash Lite", "tier": "budget", "quality": "good",   "tag": "New"},
-        {"id": "google/gemini-2.5-flash",     "name": "Gemini 2.5 Flash",   "tier": "budget",   "quality": "good",    "tag": ""},
-        {"id": "google/gemini-2.5-flash-lite", "name": "Gemini Flash Lite",  "tier": "cheap",    "quality": "basic",   "tag": ""},
     ],
     # The product catalog includes native/BYOK models alongside the subset
     # that can use Vercel's image protocol.
@@ -291,6 +299,7 @@ CATALOG = {
         {"id": "xai/grok-imagine-video-1.5", "name": "Grok Imagine Video 1.5", "tier": "balanced", "quality": "high", "tag": "References"},
         {"id": "xai/grok-imagine-video-1.5-lite", "name": "Grok Imagine Video 1.5 Lite", "tier": "cheap", "quality": "good", "tag": "Cheapest"},
         {"id": "xai/grok-imagine-video", "name": "Grok Imagine Video", "tier": "budget", "quality": "good", "tag": ""},
+        {"id": "google/gemini-omni-1.2-flash", "name": "Google Gemini Omni 1.2 Flash", "tier": "balanced", "quality": "high", "tag": "Native audio"},
     ],
     "embedding": [
         {
@@ -342,35 +351,32 @@ CONTEXT_WINDOW_ROLES = ("primary", "worker")
 # smaller of this snapshot and the live data
 # (``packages/core/services/model_context_window.py``).
 MODEL_CONTEXT_WINDOWS: dict[str, int] = {
-    "anthropic/claude-fable-5": 1_000_000,
     "anthropic/claude-fable-5.1": 1_000_000,
-    "anthropic/claude-haiku-4.5": 200_000,
-    "anthropic/claude-opus-4.6": 1_000_000,
-    "anthropic/claude-opus-4.7": 1_000_000,
+    "anthropic/claude-fable-5.2": 1_000_000,
+    "anthropic/claude-haiku-5.5": 1_000_000,
     "anthropic/claude-opus-5": 1_000_000,
     "anthropic/claude-opus-5.5": 1_000_000,
-    "anthropic/claude-sonnet-4.6": 1_000_000,
+    "anthropic/claude-sonnet-5.5": 1_000_000,
     "deepseek/deepseek-v4-flash": 1_000_000,
     "deepseek/deepseek-v4-pro": 1_000_000,
-    "google/gemini-2.5-flash": 1_000_000,
-    "google/gemini-2.5-flash-lite": 1_048_576,
-    "google/gemini-2.5-pro": 1_048_576,
     "google/gemini-3.5-flash-lite": 1_000_000,
-    "google/gemini-3.6-flash": 1_000_000,
-    "moonshotai/kimi-k2.6": 262_000,
+    "google/gemini-3.8-flash": 1_000_000,
+    "google/gemini-4-argon": 1_000_000,
+    "google/gemini-4-carbon": 1_000_000,
+    "google/gemini-4-hydrogen": 1_000_000,
+    "google/gemini-4-neon": 1_000_000,
     "moonshotai/kimi-k3": 1_000_000,
-    "openai/gpt-4.1": 1_047_576,
-    "openai/gpt-4.1-mini": 1_047_576,
-    "openai/gpt-4o": 128_000,
-    "openai/gpt-5.5": 1_000_000,
     "openai/gpt-5.5-pro": 1_000_000,
     "openai/gpt-5.6-luna": 1_050_000,
     "openai/gpt-5.6-sol": 1_050_000,
     "openai/gpt-5.6-terra": 1_050_000,
-    "openai/gpt-6-astra": 1_050_000,
+    "openai/gpt-6-luna": 1_050_000,
+    "openai/gpt-6.1-terra": 1_050_000,
+    "openai/gpt-6.2-astra": 1_050_000,
+    "openai/gpt-6.2-sol": 1_050_000,
     "qwen/qwen3.6-plus": 1_000_000,
     "qwen/qwen3.7-flash": 991_000,
-    "qwen/qwen3.8-max": 262_144,
+    "qwen/qwen4-max": 1_000_000,
 }
 
 
@@ -426,7 +432,11 @@ def model_preference_is_available(
     normalized = str(model_id or "").strip()
     if not normalized or normalized in disabled_models:
         return False
-    if not platform_model_billable(role, normalized) and not byok_custom_model_is_bound(role, normalized, settings):
+    if (
+        not platform_model_billable(role, normalized)
+        and not byok_custom_model_is_bound(role, normalized, settings)
+        and not byok_provider_key_serves(role, normalized, settings)
+    ):
         return False
     if role not in CATALOG_ONLY_ROLES:
         return True
@@ -438,12 +448,33 @@ def model_preference_is_available(
     return byok_custom_model_is_bound(role, normalized, settings)
 
 
+def byok_provider_key_serves(role: str, model_id: str, settings: dict | None) -> bool:
+    """Whether ``settings`` saves a chat key for the provider of ``model_id``."""
+    if not settings or not model_id:
+        return False
+    from packages.core.services.byok_provider_keys import (
+        chat_provider_for_model,
+        provider_routes_from_settings,
+    )
+    from packages.core.services.model_resolver import PRIMARY_BYOK_FALLBACK_LLM_ROLES
+
+    if role not in PRIMARY_BYOK_FALLBACK_LLM_ROLES:
+        return False
+    provider = chat_provider_for_model(model_id)
+    return bool(provider and provider in provider_routes_from_settings(settings))
+
+
 def byok_custom_model_is_bound(role: str, model_id: str, settings: dict | None) -> bool:
     """Whether ``settings`` holds a BYOK key for ``role`` bound to ``model_id``."""
     settings = settings or {}
     key = str((settings.get("llm_api_keys") or {}).get(role) or "").strip()
     bound = str((settings.get("llm_api_key_models") or {}).get(role) or "").strip()
-    return bool(key and model_id and bound == model_id)
+    if key and model_id and bound == model_id:
+        return True
+    from packages.core.services.byok_provider_keys import role_key_bindings
+
+    binding = role_key_bindings(settings).get(role)
+    return bool(binding and model_id and binding["model"] == model_id)
 
 
 VIDEO_MODEL_CAPABILITIES = {
@@ -621,6 +652,9 @@ VIDEO_MODEL_CAPABILITIES = {
     # a first frame, interpolation to a last frame, and image references. Google
     # states no reference limit; Manor sends at most the six its docs show.
     "google/gemini-omni-1.1-flash": {
+        # Omni renders 720p: a 1080p request comes back 720 × 1280 and is
+        # billed at the 1080p rate, so requests are clamped to what it makes.
+        "resolutions": ["720p"],
         "text_to_video": True,
         "requires_first_frame": False,
         "first_frame": True,
@@ -693,6 +727,35 @@ def video_model_capabilities(model: str | None) -> dict:
     return dict(DEFAULT_VIDEO_MODEL_CAPABILITIES)
 
 
+def video_model_min_duration(model: str | None) -> int | None:
+    """The shortest clip, in seconds, a video model's catalog entry declares.
+
+    ``None`` when the entry declares no duration schema; callers then keep
+    their own conservative floor.
+    """
+    schema = (video_model_capabilities(model).get("generation_schema") or {}).get("duration") or {}
+    minimums = [
+        int(mode_schema["minimum"])
+        for mode_schema in schema.values()
+        if isinstance(mode_schema, dict) and isinstance(mode_schema.get("minimum"), int)
+    ]
+    return min(minimums) if minimums else None
+
+
+def catalog_min_video_duration(default: int) -> int:
+    """The shortest clip any catalog video model accepts, never above ``default``.
+
+    Tool input schemas use it as their floor, so a length one model accepts is
+    never refused before the handler fits it to the selected model.
+    """
+    declared = [
+        value
+        for model in VIDEO_MODEL_CAPABILITIES
+        if (value := video_model_min_duration(model)) is not None
+    ]
+    return min([default, *declared])
+
+
 def timestamped_stt_model(selected: str | None) -> str:
     """The STT model to use when speech must come back with timings.
 
@@ -733,6 +796,7 @@ def resolve_model_for_role(
     """Resolve model for a given role.
 
     Priority: user_prefs.models.{role} > entity_settings.models.{role}
+              > user/entity models.{tier} (text roles' AI Models tier)
               > platform default override
               > env LLM_MODEL (for primary only) > DEFAULTS[role]
 
@@ -762,6 +826,28 @@ def resolve_model_for_role(
         m = (entity_settings.get("models") or {}).get(role)
         if model_preference_is_available(role, m, disabled_models=disabled, settings=entity_settings):
             return str(m).strip()
+
+    # The AI Models tier a text role follows (user, then entity) beats the
+    # platform's default for that role.
+    from packages.core.services.model_resolver import text_role_model_tier
+
+    tier = text_role_model_tier(role)
+    if tier:
+        from packages.core.services.model_resolver import _role_has_own_key
+
+        tier_disabled = set(
+            ((platform_settings or {}).get("disabled_models") or {}).get(tier) or []
+        )
+        for settings in (user_prefs, entity_settings):
+            m = ((settings or {}).get("models") or {}).get(tier)
+            if (
+                not _role_has_own_key(role, settings)
+                and str(m or "").strip() not in disabled
+                and model_preference_is_available(
+                    tier, m, disabled_models=tier_disabled, settings=settings,
+                )
+            ):
+                return str(m).strip()
 
     # Platform admin default override
     override = ((platform_settings or {}).get("default_overrides") or {}).get(role)

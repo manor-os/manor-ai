@@ -2,6 +2,11 @@
 
 Supports: plain text, markdown, HTML, PDF, CSV, JSON.
 Each extractor returns the text content as a string.
+
+Parsing runs on a small pool of its own threads, never on the event loop: a
+large spreadsheet or document can take seconds, and a caller's timeout can only
+fire while the loop keeps running. The pool also keeps a burst of extractions
+from occupying the loop's default executor, which other blocking calls share.
 """
 import asyncio
 import csv
@@ -11,7 +16,9 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from packages.core.services.office_process import run_in_process_group
@@ -26,16 +33,41 @@ PDF_OCR_MAX_PAGES = 50
 PDF_OCR_MAX_SECONDS = 120
 PDF_OCR_PROCESS_TIMEOUT_SECONDS = 30
 PDF_OCR_RENDER_MAX_DIMENSION = 3000
+# Extractions that run at once in one process; the rest wait their turn.
+EXTRACT_THREADS = 4
+
+_pool: ThreadPoolExecutor | None = None
+_pool_pid: int | None = None
+_pool_lock = threading.Lock()
+
+
+def _extract_pool() -> ThreadPoolExecutor:
+    """This process's extraction pool; a forked worker builds its own."""
+    global _pool, _pool_pid
+    with _pool_lock:
+        if _pool is None or _pool_pid != os.getpid():
+            _pool = ThreadPoolExecutor(max_workers=EXTRACT_THREADS, thread_name_prefix="text-extract")
+            _pool_pid = os.getpid()
+        return _pool
+
+
+async def _off_loop(fn, *args, **kwargs):
+    return await asyncio.get_running_loop().run_in_executor(_extract_pool(), lambda: fn(*args, **kwargs))
 
 
 async def extract_text(
     file_path: str, mime_type: str = None, file_type: str = None,
-    *, pdf_max_chars: int = MAX_EXTRACT_CHARS,
+    *, pdf_max_chars: int = MAX_EXTRACT_CHARS, ocr: bool = True,
 ) -> str:
     """Extract text from a file based on its type.
 
     Priority: mime_type > file_type > file extension.
     Returns empty string if extraction fails or type is unsupported.
+
+    ``ocr=False`` skips the OCR fallback for a PDF without a text layer. A
+    caller scanning many files under a time budget (searching Knowledge by
+    content) passes it: OCR takes up to minutes per file, so it belongs to a
+    caller that is reading that one file.
     """
     if not file_path or not os.path.isfile(file_path):
         return ""
@@ -45,31 +77,31 @@ async def extract_text(
 
     try:
         if effective_type in ("txt", "text", "log", "cfg", "ini", "env", "sh", "bash", "zsh"):
-            return _extract_plain_text(file_path)
+            return await _off_loop(_extract_plain_text, file_path)
         elif effective_type in ("md", "markdown"):
-            return _extract_markdown(file_path)
+            return await _off_loop(_extract_markdown, file_path)
         elif effective_type in ("html", "htm"):
-            return _extract_html(file_path)
+            return await _off_loop(_extract_html, file_path)
         elif effective_type in ("pdf",):
-            return await _extract_pdf(file_path, max_chars=pdf_max_chars)
+            return await _off_loop(_extract_pdf_sync, file_path, max_chars=pdf_max_chars, ocr=ocr)
         elif effective_type in ("csv", "tsv"):
-            return _extract_csv(file_path)
+            return await _off_loop(_extract_csv, file_path)
         elif effective_type in ("json", "jsonl"):
-            return _extract_json(file_path)
+            return await _off_loop(_extract_json, file_path)
         elif effective_type in ("py", "js", "ts", "tsx", "jsx", "java", "go", "rs", "c", "cpp", "h", "rb", "sql"):
-            return _extract_plain_text(file_path)  # source code
+            return await _off_loop(_extract_plain_text, file_path)  # source code
         elif effective_type in ("docx", "wps"):
-            return _extract_docx(file_path)
+            return await _off_loop(_extract_docx, file_path)
         elif effective_type in ("doc",):
             return await _extract_legacy_doc(file_path)
         elif effective_type in ("xlsx", "xlsm", "xls", "et"):
-            return _extract_xlsx(file_path)
+            return await _off_loop(_extract_xlsx, file_path)
         elif effective_type in ("pptx", "ppt", "dps"):
-            return _extract_pptx(file_path)
+            return await _off_loop(_extract_pptx, file_path)
         elif effective_type in ("yaml", "yml", "toml"):
-            return _extract_plain_text(file_path)  # config files
+            return await _off_loop(_extract_plain_text, file_path)  # config files
         elif mime_type and mime_type.startswith("text/"):
-            return _extract_plain_text(file_path)
+            return await _off_loop(_extract_plain_text, file_path)
         else:
             logger.info("Unsupported file type for extraction: %s (mime=%s)", effective_type, mime_type)
             return ""
@@ -111,20 +143,17 @@ def _extract_html(path: str) -> str:
     return text[:MAX_EXTRACT_CHARS]
 
 
-async def _extract_pdf(path: str, *, max_chars: int = MAX_EXTRACT_CHARS) -> str:
-    return await asyncio.to_thread(_extract_pdf_sync, path, max_chars=max_chars)
-
-
-def _extract_pdf_sync(path: str, *, max_chars: int) -> str:
+def _extract_pdf_sync(path: str, *, max_chars: int, ocr: bool = True) -> str:
     """Extract text from PDF using pypdf, PyPDF2, or pdfplumber.
 
     Tries libs in order of preference. ``pypdf`` is the maintained
     fork of PyPDF2. When the selected backend returns only whitespace, render
     the PDF page-by-page and run local Tesseract OCR. Missing OCR binaries or
-    OCR failures preserve the native extraction result.
+    OCR failures preserve the native extraction result. ``ocr=False`` returns
+    the native result as it is.
     """
     text, page_count = _extract_pdf_native(path, max_chars=max_chars)
-    if text.strip():
+    if text.strip() or not ocr:
         return text[:max_chars]
 
     ocr_text = _ocr_pdf_sync(path, page_count)

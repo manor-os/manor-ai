@@ -15,7 +15,7 @@ import asyncio
 from contextlib import asynccontextmanager, contextmanager
 import contextlib
 import contextvars
-from dataclasses import dataclass
+from dataclasses import dataclass, field as dataclass_field
 import inspect
 import json
 import logging
@@ -38,6 +38,7 @@ from packages.core.ai.provider_retry import (
     classify_provider_failure,
     note_provider_failure,
 )
+from packages.core.execution_scope import current_scope
 from packages.core.services.model_provider_adapters import native_chat_adapter_for_base_url
 
 from packages.core.services.model_gateway import (
@@ -50,6 +51,7 @@ from packages.core.services.model_gateway import (
     provider_for_model_id,
     provider_from_base_url as _provider_from_base_url_registry,
     resolve_official_model_route,
+    resolve_platform_model_relay,
     resolve_provider_base_url as _resolve_provider_base_url,
     route_pricing_source,
 )
@@ -73,12 +75,39 @@ LLM_MODEL_ALIASES: Dict[str, str] = {
     # etc.) are intentionally excluded — see CATALOG inclusion rule
     # in packages/core/constants/models.py for the reasoning.
     "gpt5": "openai/gpt-5",
-    "gpt6": "openai/gpt-6-astra",
-    "gpt-6": "openai/gpt-6-astra",
-    "chatgpt6": "openai/gpt-6-astra",
-    "chatgpt-6": "openai/gpt-6-astra",
+    # Bare "gpt6" tracks the newest Astra; pinned aliases stay on their version.
+    "gpt6": "openai/gpt-6.2-astra",
+    "gpt-6": "openai/gpt-6.2-astra",
+    "chatgpt6": "openai/gpt-6.2-astra",
+    "chatgpt-6": "openai/gpt-6.2-astra",
+    "gpt62": "openai/gpt-6.2-sol",
+    "gpt6.2": "openai/gpt-6.2-sol",
+    "gpt-6.2": "openai/gpt-6.2-sol",
+    "chatgpt62": "openai/gpt-6.2-sol",
+    "chatgpt6.2": "openai/gpt-6.2-sol",
+    "chatgpt-6.2": "openai/gpt-6.2-sol",
+    "gpt62-sol": "openai/gpt-6.2-sol",
+    "gpt6.2-sol": "openai/gpt-6.2-sol",
+    "gpt-6.2-sol": "openai/gpt-6.2-sol",
+    "gpt62-astra": "openai/gpt-6.2-astra",
+    "gpt6.2-astra": "openai/gpt-6.2-astra",
+    "gpt-6.2-astra": "openai/gpt-6.2-astra",
     "gpt6-astra": "openai/gpt-6-astra",
     "gpt-6-astra": "openai/gpt-6-astra",
+    "gpt6-luna": "openai/gpt-6-luna",
+    "gpt-6-luna": "openai/gpt-6-luna",
+    "gpt61": "openai/gpt-6.1-sol",
+    "gpt6.1": "openai/gpt-6.1-sol",
+    "gpt-6.1": "openai/gpt-6.1-sol",
+    "chatgpt61": "openai/gpt-6.1-sol",
+    "chatgpt6.1": "openai/gpt-6.1-sol",
+    "chatgpt-6.1": "openai/gpt-6.1-sol",
+    "gpt61-sol": "openai/gpt-6.1-sol",
+    "gpt6.1-sol": "openai/gpt-6.1-sol",
+    "gpt-6.1-sol": "openai/gpt-6.1-sol",
+    "gpt61-terra": "openai/gpt-6.1-terra",
+    "gpt6.1-terra": "openai/gpt-6.1-terra",
+    "gpt-6.1-terra": "openai/gpt-6.1-terra",
     "gpt56": "openai/gpt-5.6-sol",
     "gpt5.6": "openai/gpt-5.6-sol",
     "gpt-5.6": "openai/gpt-5.6-sol",
@@ -120,14 +149,33 @@ LLM_MODEL_ALIASES: Dict[str, str] = {
     "claude-opus-5": "anthropic/claude-opus-5",
     "opus-4.7": "anthropic/claude-opus-4.7",
     "claude-opus-4.7": "anthropic/claude-opus-4.7",
-    "fable": "anthropic/claude-fable-5.1",
-    "claude-fable": "anthropic/claude-fable-5.1",
+    "sonnet-5.5": "anthropic/claude-sonnet-5.5",
+    "sonnet-5-5": "anthropic/claude-sonnet-5.5",
+    "claude-sonnet-5.5": "anthropic/claude-sonnet-5.5",
+    "claude-sonnet-5-5": "anthropic/claude-sonnet-5.5",
+    "haiku-5.5": "anthropic/claude-haiku-5.5",
+    "haiku-5-5": "anthropic/claude-haiku-5.5",
+    "claude-haiku-5.5": "anthropic/claude-haiku-5.5",
+    "claude-haiku-5-5": "anthropic/claude-haiku-5.5",
+    # Bare "fable" tracks the newest Fable; pinned aliases stay on their version.
+    "fable": "anthropic/claude-fable-5.2",
+    "claude-fable": "anthropic/claude-fable-5.2",
+    "fable-5.2": "anthropic/claude-fable-5.2",
+    "fable-5-2": "anthropic/claude-fable-5.2",
+    "claude-fable-5.2": "anthropic/claude-fable-5.2",
+    "claude-fable-5-2": "anthropic/claude-fable-5.2",
     "fable-5.1": "anthropic/claude-fable-5.1",
     "fable-5-1": "anthropic/claude-fable-5.1",
     "claude-fable-5.1": "anthropic/claude-fable-5.1",
     "claude-fable-5-1": "anthropic/claude-fable-5.1",
     "fable-5": "anthropic/claude-fable-5",
     "claude-fable-5": "anthropic/claude-fable-5",
+    "gemini-4": "google/gemini-4-argon",
+    "gemini-4-argon": "google/gemini-4-argon",
+    "gemini-4-carbon": "google/gemini-4-carbon",
+    "gemini-4-neon": "google/gemini-4-neon",
+    "gemini-4-hydrogen": "google/gemini-4-hydrogen",
+    "gemini-3.8-flash": "google/gemini-3.8-flash",
     "gemini": "google/gemini-2.5-pro-preview-06-05",
     "gemini-flash": "google/gemini-2.0-flash-001",
 }
@@ -208,6 +256,46 @@ def _apply_tool_reasoning_effort(
         payload["reasoning"] = {"enabled": True}
 
 
+def requested_reasoning_effort(metadata: Optional[Dict[str, Any]], model: str | None) -> str | None:
+    """The effort a caller asked for (``metadata['_reasoning_effort']``), as the model accepts it.
+
+    A Workflow agent step may cap how long its model reasons: Claude, which
+    reasons by default, spent a whole round's output allowance reasoning on
+    one tool call and left the step with nothing written. The requested
+    level is used when the model's catalog lists it, else the nearest listed
+    level below it, else the lowest; None without a request or effort control.
+    """
+    wanted = str((metadata or {}).get("_reasoning_effort") or "").strip().lower()
+    if wanted not in _EFFORT_ORDER:
+        return None
+    from packages.core.services.model_pricing import cached_reasoning_efforts
+
+    supported = cached_reasoning_efforts(model)
+    if not supported:
+        return None
+    if wanted in supported:
+        return wanted
+    rank = {effort: index for index, effort in enumerate(_EFFORT_ORDER)}
+    known = sorted((effort for effort in supported if effort in rank), key=rank.__getitem__)
+    if not known:
+        return None
+    weaker = [effort for effort in known if rank[effort] <= rank[wanted]]
+    return weaker[-1] if weaker else known[0]
+
+
+_ANTHROPIC_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
+
+
+def _anthropic_output_effort(effort: str | None) -> str | None:
+    """``effort`` as the Messages API's ``output_config.effort`` takes it.
+
+    The gateway catalogs list ``none`` for models that can skip reasoning;
+    the Messages API has no such level, so ``none`` keeps the model default.
+    """
+    value = str(effort or "").strip().lower()
+    return value if value in _ANTHROPIC_EFFORTS else None
+
+
 def tool_reasoning_effort(model: str | None) -> str | None:
     """The effort to request for a tool call, from what the model accepts.
 
@@ -235,6 +323,11 @@ def tool_reasoning_effort(model: str | None) -> str | None:
     return stronger[0] if stronger else known[-1]
 
 
+# GPT-6 models whose reasoning effort has no ``none`` level (gateway
+# ``reasoning_options`` list low..max only).
+_GPT6_REASONING_REQUIRED_PREFIXES = ("gpt-6-astra", "gpt-6.1-sol", "gpt-6.2-astra", "gpt-6.2-sol")
+
+
 def _apply_chat_completion_compatibility(
     payload: Dict[str, Any],
     *,
@@ -246,17 +339,19 @@ def _apply_chat_completion_compatibility(
     Tool-turn reasoning is applied after the native adapter, see
     :func:`_apply_tool_reasoning_effort`.
 
-    GPT-6 Astra does not accept ``temperature`` on OpenAI, Vercel AI Gateway,
-    or OpenRouter. Omit Manor's generic sampling default for both plain and
-    tool-using calls, and map unsupported ``none`` reasoning to its lowest
-    supported effort.
+    Omit Manor's generic sampling default on GPT-6 Chat Completions routes.
+    Astra and Sol (6.1 and later) require reasoning even when the caller asks
+    for ``none``.
     """
 
     bare_model = str(model or "").strip().lower().split("/", 1)[-1]
-    if bare_model == "gpt-6-astra":
+    if bare_model.startswith(("gpt-6-", "gpt-6.")):
         payload.pop("temperature", None)
-        if payload.get("reasoning_effort") == "none":
+        if bare_model.startswith(_GPT6_REASONING_REQUIRED_PREFIXES) and payload.get("reasoning_effort") == "none":
             payload["reasoning_effort"] = "low"
+    if not _anthropic_accepts_sampling_params(bare_model.replace(".", "-")):
+        # Gateways drop it for these Claude models; a relay passes it on and the model refuses.
+        payload.pop("temperature", None)
 
 
 # Wall-clock time of the first real model-output SSE frame of the call in
@@ -299,6 +394,21 @@ def _unroutable_detail(routing: Any, model: str | None) -> tuple[str, str]:
             f"The model {model} has no Manor price, so it cannot run on Manor credits. "
             "Choose another model, or add your own API key for it.",
             "model_not_billable",
+        )
+    if getattr(routing, "source", "") == "company_model_not_allowed":
+        from packages.core.ai.runtime.output_policy import COMPANY_MODEL_NOT_ALLOWED_PREFIX
+
+        return (
+            f"{COMPANY_MODEL_NOT_ALLOWED_PREFIX}{model}. Choose one of the models your company allows, "
+            "or ask a company admin to allow it under Settings › Company rules.",
+            "company_model_not_allowed",
+        )
+    if getattr(routing, "source", "") == "byok_unusable":
+        return (
+            f"No usable BYOK binding is available for {model}. Calls with "
+            "your own key never switch to Manor credits. Check the key and model in AI models "
+            "and test them again.",
+            "byok_key_unusable",
         )
     return _missing_llm_key_detail(), "llm_configuration_missing"
 
@@ -386,9 +496,102 @@ def normalize_model_for_provider(model_id: str, base_url: str) -> str:
     return _normalize_model_for_provider(model_id, base_url)
 
 
+_PROVIDER_KEYS_METADATA_FIELD = "llm_provider_keys"
+_BYOK_BOUND_MODEL_METADATA_FIELD = "_byok_model"
+# The model a credential was explicitly saved and tested with (see model_resolver).
+_BYOK_TESTED_MODEL_METADATA_FIELD = "_byok_tested_model"
+
+
+def _same_model(saved: str, called: str) -> bool:
+    """Whether a saved model id and a call's model are one model (an alias and its catalog id)."""
+    saved, called = str(saved or "").strip(), str(called or "").strip()
+    if not saved or not called:
+        return False
+    return saved == called or _resolve_llm_model(saved) == _resolve_llm_model(called)
+
+
+def _requires_team_key(metadata: Optional[Dict[str, Any]]) -> bool:
+    """A missing model binding does not authorize an alternate payer or gateway."""
+    return bool(metadata and (
+        metadata.get("_byok_required") or (
+            _byok_owner_pays_bound_call(metadata) and any(metadata.get(field) for field in (
+                _BYOK_TESTED_MODEL_METADATA_FIELD, _BYOK_BOUND_MODEL_METADATA_FIELD,
+                _PROVIDER_KEYS_METADATA_FIELD, "_byok_relay",
+            ))
+        )
+    ))
+
+
+def _endpoint_wire_model(metadata: Optional[Dict[str, Any]], model_id: str) -> str:
+    """The id a key was saved and tested with, when the call names that model by another id."""
+    tested_model = str((metadata or {}).get(_BYOK_TESTED_MODEL_METADATA_FIELD) or "").strip()
+    if tested_model and tested_model != model_id and _same_model(tested_model, model_id):
+        return tested_model
+    return ""
+
+
+def bind_provider_key_for_model(
+    metadata: Optional[Dict[str, Any]],
+    model_id: Optional[str],
+) -> Optional[Dict[str, Any]]:
+    """Use the team's saved key for the provider of the model this call runs.
+
+    Resolved BYOK metadata carries every saved chat key by provider
+    (``llm_provider_keys``) next to the key chosen for the role's selected
+    model. A call can run another model (an agent's fixed model, a workflow
+    step's model, a vision switch), so the key is chosen here, by the model
+    actually called. A role credential saved with its own endpoint keeps
+    serving the exact model it was resolved for. Without a key for the
+    called model's provider, keep the BYOK restriction without a key.
+    """
+    if not metadata:
+        return metadata
+    routes = metadata.get(_PROVIDER_KEYS_METADATA_FIELD)
+    model = str(model_id or "").strip()
+    if not isinstance(routes, dict) or not routes or not model:
+        return metadata
+    bound_model = str(metadata.get(_BYOK_BOUND_MODEL_METADATA_FIELD) or "").strip()
+    tested_model = str(metadata.get(_BYOK_TESTED_MODEL_METADATA_FIELD) or "").strip()
+    if (bound_model and _same_model(bound_model, model)) or (tested_model and _same_model(tested_model, model)):
+        return metadata
+    provider = _model_provider_prefix(model)
+    route = routes.get(provider) if provider else None
+    if not isinstance(route, dict) or not str(route.get("api_key") or "").strip():
+        # A provider map is authoritative. A generic sk- prefix is not
+        # permission to use one provider's key against another provider.
+        return {
+            **{k: v for k, v in metadata.items() if k not in _LLM_ROUTING_METADATA_FIELDS},
+            "_byok_required": True,
+        }
+    key = str(route["api_key"]).strip()
+    base_url = str(route.get("base_url") or "").strip()
+    if (
+        not bound_model
+        and str(metadata.get("llm_api_key") or "").strip() == key
+        and str(metadata.get("llm_base_url") or "").strip() == base_url
+        and not metadata.get("api_key")
+        and not metadata.get("base_url")
+    ):
+        return metadata
+    bound = {
+        field: value
+        for field, value in metadata.items()
+        if field not in _LLM_ROUTING_METADATA_FIELDS
+        and field not in (_BYOK_BOUND_MODEL_METADATA_FIELD, _BYOK_TESTED_MODEL_METADATA_FIELD)
+    }
+    bound["llm_api_key"] = key
+    if base_url:
+        bound["llm_base_url"] = base_url
+    if route.get("relay"):
+        bound["_byok_relay"] = provider
+    bound["_resolved_model"] = model
+    return bound
+
+
 def _native_byok_key_from_metadata(metadata: Optional[Dict[str, Any]]) -> str:
     if not metadata:
         return ""
+    metadata = bind_provider_key_for_model(metadata, _metadata_model_id(metadata))
     for field, label in (
         ("llm_api_key", "metadata.llm_api_key"),
         ("api_key", "metadata.api_key"),
@@ -459,7 +662,7 @@ def get_api_key(metadata: Optional[Dict[str, Any]] = None) -> str:
                     _is_byok_call.set(True)
                     return key
     _is_byok_call.set(False)
-    if not _platform_model_routing_enabled():
+    if _requires_team_key(metadata) or not _platform_model_routing_enabled():
         return ""
     return ""
 
@@ -492,7 +695,9 @@ def _sanitize_api_key(key: str, source: str = "API key") -> str:
     key = _strip_api_key_wrappers(key)
     if not key:
         return ""
-    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in key) or len(key) < 20:
+    relay = _model_relay_route.get()
+    is_relay_key = relay is not None and key == relay.api_key
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in key) or (len(key) < 20 and not is_relay_key):
         logger.warning(
             "Invalid LLM API key in %s (whitespace/control chars or too short); ignoring. Preview: %r",
             source,
@@ -547,16 +752,23 @@ def _anthropic_request_headers(api_key: str) -> Dict[str, str]:
         raise LLMAuthConfigurationError(
             "Anthropic API key is empty or malformed after normalization."
         )
-    if not key.startswith("sk-ant-"):
+    relay = _model_relay_route.get()
+    via_relay = bool(relay and relay.provider == "anthropic" and key == relay.api_key)
+    if not key.startswith("sk-ant-") and not via_relay:
         raise LLMAuthConfigurationError(
             "Anthropic native calls require an Anthropic API key that starts with sk-ant-. "
             "Use an OpenRouter sk-or-... key for cross-provider routing."
         )
-    return {
+    headers = {
         "x-api-key": key,
         "anthropic-version": "2023-06-01",
         "content-type": "application/json",
     }
+    if via_relay and relay.is_byok:
+        # Third-party relays differ on which header carries the key (Claude
+        # Code's ANTHROPIC_AUTH_TOKEN is a bearer token): send both.
+        headers["authorization"] = f"Bearer {key}"
+    return headers
 
 
 def _model_provider_prefix(model_id: str) -> str | None:
@@ -592,8 +804,8 @@ def _byok_owner_pays_bound_call(metadata: Dict[str, Any]) -> bool:
     """Whether a saved key may serve the bound billing context's calls.
 
     When another company pays (a client delivery trial), only keys resolved
-    for that payer (``_byok_entity_id``) may be used; anything else falls
-    back to the platform route, charged to the payer.
+    for that payer (``_byok_entity_id``) may be used. A foreign key
+    requires resolving the payer's own routing policy.
     """
     bound = _billing_ctx_var.get()
     payer = getattr(bound, "payer_entity_id", None) if bound is not None else None
@@ -614,13 +826,29 @@ def _metadata_allows_native_byok(metadata: Optional[Dict[str, Any]], key: str) -
         return True
     if not _byok_owner_pays_bound_call(metadata):
         logger.warning(
-            "Ignoring native BYOK key because its owner does not pay for this call; using the platform route."
+            "Ignoring native BYOK key because its owner does not pay for this call."
         )
         return False
-    model_id = _metadata_model_id(metadata)
+    raw_model_id = _metadata_model_id(metadata)
+    bound_model = str(metadata.get(_BYOK_BOUND_MODEL_METADATA_FIELD) or "").strip()
+    if raw_model_id and bound_model and not _same_model(bound_model, raw_model_id):
+        return False
+    tested_model = str(metadata.get(_BYOK_TESTED_MODEL_METADATA_FIELD) or "").strip()
+    if tested_model and _same_model(tested_model, raw_model_id):
+        # The key was saved for this model after a live test: it is that endpoint's key,
+        # whatever its prefix (a relay hands out sk- keys for Claude). A key that only
+        # follows the role's model (never tested with it) keeps the checks below.
+        return True
+    # A catalog alias (claude-opus-5-5) names its provider only once resolved; a
+    # Workflow run's Claude rounds were marked BYOK on a saved OpenAI key while
+    # each call took the platform route, so most rounds reserved no credits.
+    model_id = _resolve_llm_model(raw_model_id) if raw_model_id else ""
     model_provider = _model_provider_prefix(model_id)
     if not model_provider:
         # Bare custom model IDs depend on the user's custom endpoint.
+        return True
+    if model_provider and metadata.get("_byok_relay") == model_provider:
+        # The team's relay for this provider: its key is the relay's own.
         return True
 
     base_url = str(metadata.get("llm_base_url") or metadata.get("base_url") or "").strip()
@@ -683,6 +911,14 @@ def _validate_llm_key_model_compatibility(api_key: str, base_url: str, model_id:
             f"A {key_provider} API key cannot call the selected {model_provider} model ({model_id}). "
             "Choose a model from the same provider."
         )
+
+
+def _validate_routed_key(routing: ResolvedLLMRouting, model: str) -> None:
+    # A team endpoint issues its own key. Its prefix does not identify which
+    # models that endpoint serves; the saved, tested binding does.
+    if getattr(routing, "is_model_relay", False) or getattr(routing, "source_detail", "") == "byok_tested_endpoint":
+        return
+    _validate_llm_key_model_compatibility(routing.api_key, routing.base_url, getattr(routing, "wire_model", "") or model)
 
 
 def get_llm_model() -> str:
@@ -792,6 +1028,31 @@ def get_llm_base_url_for_metadata(metadata: Optional[Dict[str, Any]] = None) -> 
     return get_llm_base_url()
 
 
+def _byok_relay_route(metadata: Dict[str, Any], model_id: str) -> ModelGatewayRoute | None:
+    """The team's key for ``model_id``'s provider when it goes through a relay.
+
+    A relay speaks the provider's own API with the relay's key, so the call is
+    routed like a platform model relay (provider protocol, pinned public
+    connection, no key-prefix check) but stays the team's (BYOK) call.
+    """
+    provider = str(metadata.get("_byok_relay") or "").strip()
+    if not provider or provider != _model_provider_prefix(model_id):
+        return None
+    if not _byok_owner_pays_bound_call(metadata):
+        return None
+    key = _sanitize_api_key(str(metadata.get("llm_api_key") or ""), "metadata.llm_api_key")
+    base_url = str(metadata.get("llm_base_url") or "").strip().rstrip("/")
+    if not key or key.startswith("sk-or-") or not base_url:
+        return None
+    if provider == "anthropic" and not base_url.endswith("/v1"):
+        # Relays publish Claude Code's ANTHROPIC_BASE_URL, which has no /v1.
+        base_url = f"{base_url}/v1"
+    return ModelGatewayRoute(
+        api_key=key, base_url=base_url, provider=provider, source="byok",
+        source_detail=f"model_relay:byok:{provider}",
+    )
+
+
 async def resolve_llm_routing_for_model(
     model: str,
     metadata: Optional[Dict[str, Any]] = None,
@@ -805,12 +1066,50 @@ async def resolve_llm_routing_for_model(
       4. Legacy env fallback for bare/custom model ids
     """
 
+    _model_relay_route.set(None)
+    _public_byok_base_url.set(None)
     model_id = str(model or "").strip()
+    bound = _billing_ctx_var.get()
+    if bound is not None and bound.entity_id and model_id:
+        # The company's allowed models: no Agent, Flow step or Workspace pin gets past this.
+        from packages.core.services.company_rules import allowed_models
+
+        allowed = await allowed_models(bound.entity_id)
+        if allowed is not None and model_id not in allowed:
+            _is_byok_call.set(False)
+            return ResolvedLLMRouting(api_key="", base_url="", provider=None, source="company_model_not_allowed")
+    if bound is not None and _platform_model_routing_enabled():
+        payer = await billing_context_payer(bound)
+        foreign = bool(metadata and not _byok_owner_pays_bound_call(metadata))
+        if foreign or not _requires_team_key(metadata):
+            # Utility/child calls need not carry the parent turn's metadata.
+            # Resolve the actual payer before treating an empty route as managed.
+            from packages.core.services.model_resolver import resolve_llm_metadata_for_user
+
+            verified = await resolve_llm_metadata_for_user(
+                "primary", entity_id=bound.entity_id, payer_entity_id=payer, selected_model=model_id,
+            )
+            if verified is not None or foreign:
+                metadata = verified
+        if bound.byok:
+            metadata = {**(metadata or {}), "_byok_required": True}
+    metadata = bind_provider_key_for_model(metadata, model_id)
     if metadata:
-        bound = _billing_ctx_var.get()
+        metadata = {**metadata, "_resolved_model": model_id}
         if bound is not None and not bound.payer_entity_id and bound.workspace_id:
             # Pin the payer before choosing a key so the owner check applies.
             await billing_context_payer(bound)
+        relay_route = _byok_relay_route(metadata, model_id)
+        if relay_route is not None:
+            _is_byok_call.set(True)
+            _model_relay_route.set(relay_route)
+            return relay_route
+        explicit_url = str(metadata.get("llm_base_url") or metadata.get("base_url") or "").strip().rstrip("/")
+        if _requires_team_key(metadata) and explicit_url and (
+            not explicit_url.isascii() or not _base_url_matches_model(explicit_url, model_id)
+        ):
+            _is_byok_call.set(False)
+            return ResolvedLLMRouting(api_key="", base_url="", provider=None, source="byok_unusable")
         user_key = metadata.get("llm_api_key") or metadata.get("api_key")
         if user_key and str(user_key).strip():
             key = _sanitize_api_key(str(user_key), "metadata.llm_api_key")
@@ -822,12 +1121,21 @@ async def resolve_llm_routing_for_model(
                     )
                 elif _metadata_allows_native_byok(metadata, key):
                     base_url = get_llm_base_url_for_metadata(metadata)
+                    if not explicit_url and _provider_from_base_url(base_url) in {"openrouter", "vercel"}:
+                        return ResolvedLLMRouting(api_key="", base_url="", provider=None, source="byok_unusable")
+                    tested_endpoint = explicit_url and not _provider_from_base_url(explicit_url) and _same_model(
+                        metadata.get(_BYOK_TESTED_MODEL_METADATA_FIELD), model_id,
+                    )
+                    if _platform_model_routing_enabled():
+                        _public_byok_base_url.set(base_url)
                     _is_byok_call.set(True)
                     return ResolvedLLMRouting(
                         api_key=key,
                         base_url=base_url,
                         provider=_provider_from_base_url(base_url) or detect_provider_from_key(key),
                         source="byok",
+                        source_detail="byok_tested_endpoint" if tested_endpoint else "",
+                        wire_model=_endpoint_wire_model(metadata, model_id),
                     )
                 else:
                     logger.warning(
@@ -844,6 +1152,10 @@ async def resolve_llm_routing_for_model(
                     )
                 elif _metadata_allows_native_byok(metadata, key):
                     base_url = get_llm_base_url_for_metadata(metadata)
+                    if not explicit_url and _provider_from_base_url(base_url) in {"openrouter", "vercel"}:
+                        return ResolvedLLMRouting(api_key="", base_url="", provider=None, source="byok_unusable")
+                    if _platform_model_routing_enabled():
+                        _public_byok_base_url.set(base_url)
                     _is_byok_call.set(True)
                     return ResolvedLLMRouting(
                         api_key=key,
@@ -853,6 +1165,15 @@ async def resolve_llm_routing_for_model(
                     )
 
     model_provider = detect_provider_from_model(model_id)
+    if _requires_team_key(metadata):
+        logger.warning("Refusing platform routing: no usable payer BYOK binding for %s.", model_id)
+        _is_byok_call.set(False)
+        return ResolvedLLMRouting(
+            api_key="",
+            base_url=get_llm_base_url(),
+            provider=model_provider,
+            source="byok_unusable",
+        )
     if not _platform_model_routing_enabled():
         _is_byok_call.set(False)
         return ResolvedLLMRouting(
@@ -861,6 +1182,21 @@ async def resolve_llm_routing_for_model(
             provider=model_provider,
             source="missing",
         )
+
+    # Chat relays are model-scoped across Primary and Worker. Resolve outside
+    # the managed fallback block so a broken relay cannot spend on another route.
+    from packages.core.constants.models import CATALOG
+
+    relay_role = "primary" if any(item["id"] == model_id for item in CATALOG["primary"]) else "worker"
+    relay = await resolve_platform_model_relay(relay_role, model_id)
+    if relay:
+        from packages.core.services.catalog_pricing import is_priceable
+
+        if not is_priceable(model_id, "text"):
+            raise ValueError("The configured model relay needs platform pricing before it can run.")
+        _is_byok_call.set(False)
+        _model_relay_route.set(relay)
+        return relay
 
     if model_provider:
         from packages.core.services.catalog_pricing import is_priceable
@@ -1009,6 +1345,53 @@ def get_llm_stream_max_duration() -> float:
     return _env_seconds("LLM_STREAM_MAX_DURATION_SECONDS", default=DEFAULT_LLM_STREAM_MAX_DURATION)
 
 
+#: Slowest healthy rate assumed for reasoning a route holds back: about half
+#: what Claude Opus 5.5 wrote through a BYOK relay that forwards only the
+#: answer (90 tokens/s, 2026-11-25).
+HIDDEN_REASONING_TOKENS_PER_SECOND = 50.0
+
+
+def _payload_asks_for_reasoning(payload: Dict[str, Any]) -> bool:
+    """Whether a request asks its model to reason before answering."""
+    if str(payload.get("reasoning_effort") or "none").strip().lower() != "none":
+        return True
+    reasoning = payload.get("reasoning")
+    if isinstance(reasoning, dict) and (
+        reasoning.get("enabled") is True
+        or str(reasoning.get("effort") or "none").strip().lower() != "none"
+    ):
+        return True
+    output_config = payload.get("output_config")
+    if isinstance(output_config, dict) and output_config.get("effort"):
+        return True
+    thinking = payload.get("thinking")
+    return isinstance(thinking, dict) and thinking.get("type") in {"enabled", "adaptive"}
+
+
+def _stream_first_token_timeout(payload: Dict[str, Any]) -> float:
+    """Max seconds one streaming request may wait for its first model output.
+
+    A model writes its reasoning before its first visible token, and a route
+    that does not stream reasoning (a relay that forwards only the answer)
+    stays silent all that time: Claude Opus 5.5 at medium effort spent over
+    240 s that way and was cut off as stalled. A worker request that asks for
+    reasoning may therefore wait as long as its model needs to write its
+    whole output allowance at ``HIDDEN_REASONING_TOKENS_PER_SECOND``, within
+    the stream's max duration. Chat keeps its shorter bound.
+    """
+    base = get_llm_stream_first_token_timeout()
+    if base <= 0 or not _is_worker_role() or not _payload_asks_for_reasoning(payload):
+        return base
+    allowance = payload.get("max_tokens") or payload.get("max_completion_tokens")
+    if isinstance(allowance, bool) or not isinstance(allowance, (int, float)) or allowance <= 0:
+        return base
+    wait = allowance / HIDDEN_REASONING_TOKENS_PER_SECOND
+    ceiling = get_llm_stream_max_duration()
+    if ceiling > 0:
+        wait = min(wait, ceiling)
+    return max(base, wait)
+
+
 def get_llm_request_deadline() -> float:
     """Max wall-clock seconds for one buffered request.
 
@@ -1153,6 +1536,7 @@ class _StreamWatch:
     started_at: float  # event-loop clock when the request was sent
     model: str
     route: str
+    first_token_timeout: Optional[float] = None  # None: the role's default
 
 
 _STREAM_WATCH_ATTR = "_manor_stream_watch"
@@ -1163,14 +1547,39 @@ async def _open_llm_stream(client: httpx.AsyncClient, url: str, *, headers: Dict
     """Open a streaming POST with a bound on how long the response may take to start.
 
     The yielded response carries a ``_StreamWatch`` (request start, model,
-    route) so ``_iter_stream_lines_with_idle_timeout`` measures the
-    first-token and total deadlines from when the request was sent.
+    route, first-output wait) so ``_iter_stream_lines_with_idle_timeout``
+    measures the first-token and total deadlines from when the request was sent.
     """
     watch = _StreamWatch(
         started_at=asyncio.get_running_loop().time(),
         model=str((json or {}).get("model") or "-"),
         route=_llm_route_label(url),
+        first_token_timeout=_stream_first_token_timeout(json or {}),
     )
+    with _probed_request(watch.model):
+        async with _open_watched_stream(client, url, watch, headers=headers, json=json) as response:
+            yield response
+
+
+@contextmanager
+def _probed_request(model: str):
+    """Mark one model request on the caller's ``LLMCallProbe``, if it set one."""
+    probe = _llm_call_probe.get()
+    if probe is not None:
+        probe.requests += 1
+        probe.model, probe.started_at, probe.last_output_at = model, time.monotonic(), None
+        probe.chunks, probe.ended = {}, False
+    try:
+        yield
+    finally:
+        if probe is not None:
+            probe.ended = True
+
+
+@asynccontextmanager
+async def _open_watched_stream(
+    client: httpx.AsyncClient, url: str, watch: _StreamWatch, *, headers: Dict[str, str], json: Dict[str, Any],
+):
     manager = client.stream("POST", url, headers=headers, json=json)
     timeout = get_llm_stream_response_timeout()
     try:
@@ -1287,6 +1696,10 @@ class LLMRateLimited(BaseException):
 # ---------------------------------------------------------------------------
 
 _client: Optional[httpx.AsyncClient] = None
+_model_relay_route: contextvars.ContextVar[ModelGatewayRoute | None] = contextvars.ContextVar("model_relay_route", default=None)
+# Pin native Cloud BYOK connections without changing the provider's protocol or headers.
+_public_byok_base_url: contextvars.ContextVar[str | None] = contextvars.ContextVar("public_byok_base_url", default=None)
+_model_relay_clients: dict[tuple[asyncio.AbstractEventLoop, str], httpx.AsyncClient] = {}
 _lock: Optional[asyncio.Lock] = None
 _lock_loop: Optional[asyncio.AbstractEventLoop] = None   # loop _lock was created on
 _client_loop: Optional[asyncio.AbstractEventLoop] = None  # loop _client was created on
@@ -1621,6 +2034,8 @@ _LLM_ROUTING_METADATA_FIELDS = (
     "_resolved_api_key",
     "llm_base_url",
     "base_url",
+    "_byok_relay",
+    "_byok_tested_model",
 )
 
 
@@ -1720,7 +2135,7 @@ def _route_metadata_for_resolved_model(
     if not metadata:
         return metadata
 
-    routed = dict(metadata)
+    routed = dict(bind_provider_key_for_model(metadata, resolved_model) or {})
     routed["_resolved_model"] = resolved_model
     if requested_model == resolved_model:
         return routed
@@ -1755,6 +2170,8 @@ def _route_metadata_for_resolved_model(
         return routed
 
     sanitized = dict(routed)
+    if _requires_team_key(routed):
+        sanitized["_byok_required"] = True
     for field in _LLM_ROUTING_METADATA_FIELDS:
         sanitized.pop(field, None)
     sanitized["_resolved_model"] = resolved_model
@@ -2533,6 +2950,8 @@ def _provider_error_body_preview(body: str, *, limit: int = 500) -> str:
 
 def _http_error_detail(exc: httpx.HTTPStatusError) -> str:
     status = exc.response.status_code if exc.response is not None else "?"
+    if _model_relay_route.get() is not None:
+        return f"Configured model relay failed (HTTP {status}). Check its protocol, model support, and credentials."
     body = ""
     try:
         body = (exc.response.text or "").strip() if exc.response is not None else ""
@@ -3152,12 +3571,40 @@ _ANTHROPIC_NO_SAMPLING_PREFIXES = (
     "claude-opus-4-7",
     "claude-opus-4-8",
     "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-haiku-5",
 )
 
 
 def _anthropic_accepts_sampling_params(wire_model: str) -> bool:
     model_lower = (wire_model or "").lower()
     return not model_lower.startswith(_ANTHROPIC_NO_SAMPLING_PREFIXES)
+
+
+# Models that reason on every request (omitting ``thinking`` runs adaptive
+# thinking) and return it as empty ``thinking`` blocks unless asked for
+# ``display: "summarized"``.
+_ANTHROPIC_ALWAYS_THINKING_PREFIXES = (
+    "claude-fable",
+    "claude-mythos",
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-haiku-5",
+)
+
+
+def _anthropic_thinking(wire_model: str) -> Optional[Dict[str, Any]]:
+    """The ``thinking`` request field for ``wire_model``, or None to leave its default.
+
+    A model that always reasons is asked for the summary of its reasoning,
+    the same thinking it does anyway (billed the same): without it the
+    stream carries only keep-alive pings while the model thinks, which an
+    idle deadline reads as a stalled stream. Models that reason only when
+    asked keep their default.
+    """
+    if (wire_model or "").lower().startswith(_ANTHROPIC_ALWAYS_THINKING_PREFIXES):
+        return {"type": "adaptive", "display": "summarized"}
+    return None
 
 
 def _anthropic_max_tokens(model: str, requested: Optional[int]) -> int:
@@ -3264,24 +3711,34 @@ async def _anthropic_messages_completion(
     call_type: str = "chat_completion",
     started_at: Optional[float] = None,
     prompt_cache: bool = False,
+    effort: Optional[str] = None,
 ) -> Tuple[str, Optional[List[Dict[str, Any]]], Dict[str, Any]]:
     started = started_at or time.time()
-    wire_model = normalize_model_for_provider(model, base_url)
+    wire_model = normalize_model_for_provider(model, base_url).replace(".", "-")
     system, anthropic_messages = _anthropic_messages_from_openai(messages)
     payload: Dict[str, Any] = {
         "model": wire_model,
         "messages": anthropic_messages,
         "max_tokens": _anthropic_max_tokens(wire_model, max_tokens),
     }
+    output_config: Dict[str, Any] = {}
     if response_format is not None and response_format.get("type") == "json_schema":
         # Native Messages uses output_config.format, without the OpenAI
         # schema name/strict wrapper. JSON object mode has no native equivalent.
-        payload["output_config"] = {"format": {
+        output_config["format"] = {
             "type": "json_schema",
             "schema": response_format["json_schema"]["schema"],
-        }}
+        }
+    native_effort = _anthropic_output_effort(effort)
+    if native_effort:
+        output_config["effort"] = native_effort
+    if output_config:
+        payload["output_config"] = output_config
     if _anthropic_accepts_sampling_params(wire_model):
         payload["temperature"] = temperature
+    thinking = _anthropic_thinking(wire_model)
+    if thinking:
+        payload["thinking"] = thinking
     if system:
         payload["system"] = system
     if prompt_cache:
@@ -3299,7 +3756,7 @@ async def _anthropic_messages_completion(
 
     headers = _anthropic_request_headers(api_key)
     response_format_fallback = None
-    if stream_handler is not None:
+    if stream_handler is not None or _llm_stream_transport_enabled():
         streamed_any_text = False
         tool_drafts = _ToolCallDraftEmitter(stream_handler)
         try:
@@ -3666,6 +4123,11 @@ def _record_llm_call(
                 byok=is_byok,
             )
         if not billing.suppress and not _llm_round_settled_by_callback.get():
+            if current_scope().capture == "full":
+                from packages.core.models.base import generate_ulid
+
+                # A loop files its record of this round under the id the row takes.
+                billing_payload["token_usage_log_id"] = usage["token_usage_log_id"] = generate_ulid()
             _schedule_billing_record(
                 billing,
                 billing_payload,
@@ -4051,22 +4513,33 @@ async def assert_credit_available(
     *,
     source: str = "system",
     session_factory: Any | None = None,
+    platform_key: bool = False,
     **kwargs: Any,
 ) -> None:
     """Public preflight gate for non-chat AI paths (image/video/etc.).
 
     Runs the same credit check used by ``chat_completion`` without
     requiring callers to manually manage billing context lifecycle.
+
+    ``platform_key`` says this spend runs on the platform's key whatever key
+    the surrounding chat turn uses. A media tool called from a chat on the
+    company's own model key still draws platform credits, so the turn's
+    own-key state must not waive the check.
     """
-    prev_ctx = _billing_ctx_var.get()
-    if prev_ctx is not None:
-        await _preflight_credit_check(session_factory=session_factory)
-        return
-    token = _billing_ctx_var.set(LLMBillingContext(entity_id=entity_id, source=source, **kwargs))
+    routed_token = _routed_call_byok_var.set(False) if platform_key else None
     try:
-        await _preflight_credit_check(session_factory=session_factory)
+        prev_ctx = _billing_ctx_var.get()
+        if prev_ctx is not None:
+            await _preflight_credit_check(session_factory=session_factory)
+            return
+        token = _billing_ctx_var.set(LLMBillingContext(entity_id=entity_id, source=source, **kwargs))
+        try:
+            await _preflight_credit_check(session_factory=session_factory)
+        finally:
+            _billing_ctx_var.reset(token)
     finally:
-        _billing_ctx_var.reset(token)
+        if routed_token is not None:
+            _routed_call_byok_var.reset(routed_token)
 
 
 # Bare-id (no slash) → provider mapping. Order is irrelevant since
@@ -4456,7 +4929,7 @@ def _schedule_billing_record(
 ) -> None:
     """Fire-and-forget LLM-usage write. Persists token totals + cost +
     workspace/agent/user dimensions to ``token_usage_logs`` and the
-    credit ledger via ``record_llm_usage``."""
+    credit ledger via ``metering.meter_usage``."""
     in_flight_entity_id = _in_flight_entity_id(billing)
 
     def _release_reserved() -> None:
@@ -4477,26 +4950,34 @@ def _schedule_billing_record(
     async def _write():
         try:
             from packages.core.database import async_session
-            from packages.core.services.usage_service import record_llm_usage
+            from packages.core.services.metering import UsageScope, meter_usage
+            from packages.core.services.usage_service import llm_usage_event
+
             if billing.payer_entity_id is None:
                 # A context whose credit check was skipped (BYOK, no Workspace
                 # budget) pins its payer on first use, so later calls agree.
                 try:
                     await billing_context_payer(billing)
                 except CreditExhaustedError:
-                    pass  # record_llm_usage refuses and logs the charge
+                    pass  # the writer refuses and logs the charge
+            event = llm_usage_event(usage, source=source, duration_ms=duration_ms)
+            if event is None:
+                return  # no tokens: the call never reached the provider
+            # ``billing`` is the bound context this call ran in, so its run and
+            # Task are the ones the old writer read back from the context.
+            scope = UsageScope(
+                entity_id=billing.entity_id,
+                # None resolves the Workspace's payer at write time.
+                payer_entity_id=billing.payer_entity_id,
+                workspace_id=billing.workspace_id,
+                user_id=billing.user_id,
+                agent_id=billing.agent_id,
+                conversation_id=billing.conversation_id,
+                operation_id=billing.operation_id,
+                task_id=billing.task_id or None,
+            )
             async with async_session() as db:
-                await record_llm_usage(
-                    db, entity_id=billing.entity_id,
-                    user_id=billing.user_id, agent_id=billing.agent_id,
-                    workspace_id=billing.workspace_id,
-                    conversation_id=billing.conversation_id,
-                    usage=usage, duration_ms=duration_ms, source=source,
-                    # None resolves the Workspace's payer at write time.
-                    payer_entity_id=billing.payer_entity_id,
-                    operation_id=billing.operation_id,
-                    task_id=billing.task_id,
-                )
+                await meter_usage(db, event, scope=scope)
                 await db.commit()
         finally:
             _release_reserved()
@@ -4571,64 +5052,127 @@ _SSE_HEARTBEAT_EVENT_TYPES = frozenset(
 )
 
 
-def _sse_payload_has_model_progress(decoded: Dict[str, Any]) -> bool:
-    """Return true when an SSE JSON payload contains model output or a terminal signal."""
+#: Anthropic's ``content_block_delta`` delta types, by the kind of output they carry.
+_ANTHROPIC_DELTA_KINDS = {"text_delta": "text", "thinking_delta": "reasoning", "input_json_delta": "tool"}
+
+
+def _sse_payload_progress_kind(decoded: Dict[str, Any]) -> Optional[str]:
+    """What model output an SSE JSON payload carries: ``text``, ``reasoning``,
+    ``tool``, ``other`` (a terminal signal or an event of another type), or
+    ``None`` when it carries none."""
 
     if decoded.get("error") or str(decoded.get("type") or "").strip().lower() == "error":
-        return True
+        return "other"
     usage = decoded.get("usage")
     if isinstance(usage, dict) and usage:
-        return True
+        return "other"
     event_type = str(decoded.get("type") or decoded.get("event") or "").strip().lower()
     if event_type and event_type not in _SSE_HEARTBEAT_EVENT_TYPES:
-        return True
+        delta = decoded.get("delta")
+        if event_type == "content_block_delta" and isinstance(delta, dict):
+            return _ANTHROPIC_DELTA_KINDS.get(str(delta.get("type") or ""), "other")
+        return "other"
     choices = decoded.get("choices")
     if not isinstance(choices, list):
-        return False
+        return None
     for choice in choices:
         if not isinstance(choice, dict):
             continue
-        if choice.get("finish_reason"):
-            return True
         delta = choice.get("delta")
         if not isinstance(delta, dict) or not delta:
             message = choice.get("message")
             delta = message if isinstance(message, dict) else {}
-        if not delta:
-            continue
-        content = delta.get("content")
-        if content:
-            return True
+        if delta.get("content"):
+            return "text"
         if delta.get("tool_calls") or delta.get("function_call"):
-            return True
+            return "tool"
         if _extract_reasoning_content(delta):
-            return True
-    return False
+            return "reasoning"
+        if choice.get("finish_reason"):
+            return "other"
+    return None
 
 
-def _sse_data_line_is_heartbeat(line: str) -> bool:
-    """Return true for keep-alives and empty OpenAI chunks that are not model progress.
+def _sse_payload_has_model_progress(decoded: Dict[str, Any]) -> bool:
+    """Return true when an SSE JSON payload contains model output or a terminal signal."""
+
+    return _sse_payload_progress_kind(decoded) is not None
+
+
+def _sse_data_line_progress(line: str) -> Optional[str]:
+    """The kind of model output a ``data:`` line carries, or ``None`` for a heartbeat.
 
     Gateways often drip ``data: {"choices":[{"delta":{}}]}`` while the origin is
     stuck. Those frames reset a naive idle timer even though no token arrived.
+    A payload that is not JSON (``[DONE]``) is progress of no particular kind.
     """
 
     stripped = str(line or "").strip()
     if not stripped.startswith("data:"):
-        return False
+        return "other"
     payload = stripped[5:].strip()
     if payload.lower() in _SSE_HEARTBEAT_EVENT_TYPES:
-        return True
+        return None
     try:
         decoded = json.loads(payload)
     except (TypeError, ValueError, json.JSONDecodeError):
-        return False
+        return "other"
     if not isinstance(decoded, dict):
-        return False
+        return "other"
     event_type = str(decoded.get("type") or decoded.get("event") or "").strip().lower()
     if event_type in _SSE_HEARTBEAT_EVENT_TYPES:
-        return True
-    return not _sse_payload_has_model_progress(decoded)
+        return None
+    return _sse_payload_progress_kind(decoded)
+
+
+def _sse_data_line_is_heartbeat(line: str) -> bool:
+    """Return true for keep-alives and empty OpenAI chunks that are not model progress."""
+
+    return _sse_data_line_progress(line) is None
+
+
+@dataclass
+class LLMCallProbe:
+    """What the model request in flight inside ``llm_call_probe_scope`` has received.
+
+    A caller that stops a run from outside (a deadline on a sub-agent) reads it
+    to say where the time went: a request still waiting for its first output,
+    one streaming reasoning without end, or one writing a long tool call.
+    """
+
+    requests: int = 0
+    model: str = ""
+    started_at: Optional[float] = None  # time.monotonic() when the current request was sent
+    last_output_at: Optional[float] = None
+    #: Model output chunks of the current request, by kind (text, reasoning, tool, other).
+    chunks: Dict[str, int] = dataclass_field(default_factory=dict)
+    ended: bool = True
+
+    def describe(self, now: Optional[float] = None) -> str:
+        if self.started_at is None:
+            return "no model request was made"
+        now = time.monotonic() if now is None else now
+        state = "ended" if self.ended else f"in flight for {now - self.started_at:.0f}s"
+        output = ", ".join(f"{kind} {count}" for kind, count in sorted(self.chunks.items())) or "none"
+        silent = "" if self.last_output_at is None else f", last output {now - self.last_output_at:.0f}s ago"
+        return f"request {self.requests} to {self.model or '-'} {state}; output chunks: {output}{silent}"
+
+
+_llm_call_probe: contextvars.ContextVar[Optional[LLMCallProbe]] = contextvars.ContextVar(
+    "_llm_call_probe", default=None,
+)
+
+
+@contextlib.contextmanager
+def llm_call_probe_scope():
+    """Record what each model request made inside the scope receives, for the caller."""
+
+    probe = LLMCallProbe()
+    token = _llm_call_probe.set(probe)
+    try:
+        yield probe
+    finally:
+        _llm_call_probe.reset(token)
 
 
 async def _iter_stream_lines_with_idle_timeout(response: httpx.Response):
@@ -4637,7 +5181,8 @@ async def _iter_stream_lines_with_idle_timeout(response: httpx.Response):
     Three deadlines, each disabled by a value ``<= 0``:
 
     - first token: from sending the request to the first model output
-      (``LLM_STREAM_FIRST_TOKEN_TIMEOUT_SECONDS``);
+      (``LLM_STREAM_FIRST_TOKEN_TIMEOUT_SECONDS``, longer for a worker request
+      that asks for reasoning: ``_stream_first_token_timeout``);
     - idle: between model outputs (``LLM_STREAM_IDLE_TIMEOUT_SECONDS``);
     - max duration: the whole stream (``LLM_STREAM_MAX_DURATION_SECONDS``).
 
@@ -4649,11 +5194,18 @@ async def _iter_stream_lines_with_idle_timeout(response: httpx.Response):
     loop = asyncio.get_running_loop()
     watch = getattr(response, _STREAM_WATCH_ATTR, None)
     started = watch.started_at if isinstance(watch, _StreamWatch) else loop.time()
-    first_token_timeout = get_llm_stream_first_token_timeout()
+    first_token_timeout = (
+        watch.first_token_timeout
+        if isinstance(watch, _StreamWatch) and watch.first_token_timeout is not None
+        else get_llm_stream_first_token_timeout()
+    )
     idle_timeout = get_llm_stream_idle_timeout()
     max_duration = get_llm_stream_max_duration()
     ceiling = started + max_duration if max_duration > 0 else None
     progress_at: Optional[float] = None
+    # Model output chunks by kind, for the stall log and a probing caller.
+    chunks: Dict[str, int] = {}
+    probe = _llm_call_probe.get()
     iterator = response.aiter_lines().__aiter__()
 
     def _next_deadline() -> Tuple[Optional[float], str]:
@@ -4684,14 +5236,16 @@ async def _iter_stream_lines_with_idle_timeout(response: httpx.Response):
                 "first_token": first_token_timeout,
                 "idle": idle_timeout,
                 "max_duration": max_duration,
-            }[phase]) from exc
+            }[phase], chunks) from exc
         stripped = (line or "").strip()
-        if (
-            not stripped.startswith("data:")
-            or not stripped[5:].strip()
-            or _sse_data_line_is_heartbeat(stripped)
-        ):
+        if not stripped.startswith("data:") or not stripped[5:].strip():
             continue
+        kind = _sse_data_line_progress(stripped)
+        if kind is None:
+            continue
+        chunks[kind] = chunks.get(kind, 0) + 1
+        if probe is not None:
+            probe.chunks, probe.last_output_at = chunks, time.monotonic()
         if _stream_first_output_at.get() is None:
             _stream_first_output_at.set(time.time())
         yield line
@@ -4706,7 +5260,9 @@ _STALL_MESSAGES = {
 }
 
 
-def _stream_stalled(response: Any, watch: Any, phase: str, elapsed: float, limit: float) -> LLMStreamStalled:
+def _stream_stalled(
+    response: Any, watch: Any, phase: str, elapsed: float, limit: float, chunks: Optional[Dict[str, int]] = None,
+) -> LLMStreamStalled:
     """Build the stall error and log what is known about the stalled stream."""
     received = getattr(response, "num_bytes_downloaded", None)
     bytes_received = received if isinstance(received, int) else None
@@ -4714,8 +5270,9 @@ def _stream_stalled(response: Any, watch: Any, phase: str, elapsed: float, limit
     route = watch.route if isinstance(watch, _StreamWatch) else "-"
     logger.warning(
         "LLM stream stalled [stalled_stream]: phase=%s model=%s route=%s elapsed_s=%.1f "
-        "limit_s=%.0f bytes_received=%s",
+        "limit_s=%.0f bytes_received=%s output_chunks=%s",
         phase, model, route, elapsed, limit, "-" if bytes_received is None else bytes_received,
+        ",".join(f"{kind}:{count}" for kind, count in sorted((chunks or {}).items())) or "none",
     )
     return LLMStreamStalled(
         _STALL_MESSAGES[phase].format(limit=limit),
@@ -4729,6 +5286,13 @@ async def _post_within_deadline(
     client: Any, url: str, *, headers: Dict[str, str], payload: Dict[str, Any],
 ) -> httpx.Response:
     """One buffered POST, bounded as a whole by ``get_llm_request_deadline``."""
+    with _probed_request(str(payload.get("model") or "-")):
+        return await _post_buffered_within_deadline(client, url, headers=headers, payload=payload)
+
+
+async def _post_buffered_within_deadline(
+    client: Any, url: str, *, headers: Dict[str, str], payload: Dict[str, Any],
+) -> httpx.Response:
     deadline = get_llm_request_deadline()
     if deadline <= 0:
         return await client.post(url, headers=headers, json=payload)
@@ -4994,7 +5558,7 @@ async def _chat_completion_attempt(
     # Manor credit gates while platform OpenRouter calls remain gated.
     await _preflight_routed_call(routing)
     try:
-        _validate_llm_key_model_compatibility(api_key, base_url, resolved_model)
+        _validate_routed_key(routing, resolved_model)
     except LLMAuthConfigurationError as exc:
         # Provider/key mismatch (e.g. an OpenAI key selecting a DeepSeek model).
         # This is raised before the main try below, so surface it as a clean
@@ -5004,7 +5568,7 @@ async def _chat_completion_attempt(
         return "", _failure_usage(resolved_model, str(exc))
 
     # Strip provider prefix when calling the provider directly (not OpenRouter)
-    wire_model = normalize_model_for_provider(resolved_model, base_url)
+    wire_model = getattr(routing, "wire_model", "") or normalize_model_for_provider(resolved_model, base_url)
 
     sanitized_messages = _audio_parts_for_base_url(
         _portable_late_system_messages(_sanitize_messages_for_llm(messages), model=resolved_model), base_url,
@@ -5029,6 +5593,7 @@ async def _chat_completion_attempt(
         payload,
         model_id=resolved_model,
         base_url=base_url,
+        provider=routing.provider if getattr(routing, "is_model_relay", False) else None,
     )
     provider_block = _openrouter_provider_block(base_url)
     if provider_block:
@@ -5052,7 +5617,7 @@ async def _chat_completion_attempt(
     started_at = time.time()
     response_format_fallback = None
     try:
-        if _is_anthropic_messages_api(base_url):
+        if (getattr(routing, "is_model_relay", False) and routing.provider == "anthropic") or _is_anthropic_messages_api(base_url):
             content, _tool_calls, usage = await _anthropic_messages_completion(
                 api_key=api_key,
                 base_url=base_url,
@@ -5065,6 +5630,7 @@ async def _chat_completion_attempt(
                 call_type="chat_completion",
                 started_at=started_at,
                 prompt_cache=prompt_cache_applied,
+                effort=reasoning_effort or requested_reasoning_effort(metadata, resolved_model),
             )
             return content, usage
 
@@ -5342,14 +5908,14 @@ async def _chat_completion_with_tools_attempt(
     # Manor credit gates while platform OpenRouter calls remain gated.
     await _preflight_routed_call(routing)
     try:
-        _validate_llm_key_model_compatibility(api_key, base_url, model)
+        _validate_routed_key(routing, model)
     except LLMAuthConfigurationError as exc:
         # Provider/key mismatch — surface as a clean failure_usage instead of
         # propagating unhandled (raised before the main try below).
         logger.warning("LLM key/model compatibility check failed: %s", exc)
         return "", None, _failure_usage(model, str(exc))
 
-    wire_model = normalize_model_for_provider(model, base_url)
+    wire_model = getattr(routing, "wire_model", "") or normalize_model_for_provider(model, base_url)
 
     sanitized_messages = _audio_parts_for_base_url(
         _portable_late_system_messages(_sanitize_messages_for_llm(messages), model=model), base_url,
@@ -5375,7 +5941,14 @@ async def _chat_completion_with_tools_attempt(
         payload,
         model_id=model,
         base_url=base_url,
+        provider=routing.provider if getattr(routing, "is_model_relay", False) else None,
     )
+    requested_effort = (
+        requested_reasoning_effort(metadata, model)
+        if normalized_tools and not native_chat_adapter_for_base_url(base_url) else None
+    )
+    if requested_effort:
+        payload["reasoning_effort"] = requested_effort
     _apply_tool_reasoning_effort(payload, model=model, tools=normalized_tools, base_url=base_url)
     provider_block = _openrouter_provider_block(base_url)
     if provider_block:
@@ -5401,7 +5974,7 @@ async def _chat_completion_with_tools_attempt(
     started_at = time.time()
     response_format_fallback = None
     try:
-        if _is_anthropic_messages_api(base_url):
+        if (getattr(routing, "is_model_relay", False) and routing.provider == "anthropic") or _is_anthropic_messages_api(base_url):
             return await _anthropic_messages_completion(
                 api_key=api_key,
                 base_url=base_url,
@@ -5416,6 +5989,7 @@ async def _chat_completion_with_tools_attempt(
                 call_type="chat_completion_with_tools",
                 started_at=started_at,
                 prompt_cache=prompt_cache_applied,
+                effort=requested_effort,
             )
 
         request_headers = _llm_request_headers(api_key, base_url)
@@ -5739,7 +6313,7 @@ async def _chat_completion_with_tools_attempt(
 
         # Fallback: try a different model if primary fails on tool-calling
         fallback = os.getenv("LLM_FALLBACK_MODEL", "").strip()
-        if fallback and fallback != model and e.response.status_code == 500 and not _is_anthropic_messages_api(base_url):
+        if fallback and fallback != model and e.response.status_code == 500 and not getattr(routing, "is_model_relay", False) and not _is_anthropic_messages_api(base_url):
             logger.warning("Primary model %s failed on tool-calling, trying fallback %s", model, fallback)
             try:
                 fallback_payload = {**payload, "model": fallback}
@@ -5911,6 +6485,24 @@ async def get_llm_client() -> httpx.AsyncClient:
     """
     global _client, _client_loop
     current_loop = asyncio.get_running_loop()
+    relay = _model_relay_route.get()
+    public_base_url = relay.base_url if relay else _public_byok_base_url.get()
+    if public_base_url:
+        for old_key in list(_model_relay_clients):
+            if old_key[0] is not current_loop:
+                old_client = _model_relay_clients.pop(old_key)
+                try:
+                    await old_client.aclose()
+                except Exception:
+                    pass  # The previous worker event loop may already be closed.
+        cache_key = (current_loop, public_base_url)
+        relay_client = _model_relay_clients.get(cache_key)
+        if relay_client is None:
+            from packages.core.services.platform_model_relays import relay_http_options
+
+            relay_client = httpx.AsyncClient(timeout=get_llm_timeout(), **await relay_http_options(public_base_url))
+            _model_relay_clients[cache_key] = relay_client
+        return relay_client
     if _client is not None and _client_loop is current_loop:
         return _client
     async with _get_lock():
@@ -5933,6 +6525,9 @@ async def close_llm_client() -> None:
     """Close the shared client. Call on app shutdown."""
     global _client, _client_loop
     async with _get_lock():
+        for relay_client in _model_relay_clients.values():
+            await relay_client.aclose()
+        _model_relay_clients.clear()
         if _client is not None:
             await _client.aclose()
             _client = None

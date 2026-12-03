@@ -14,6 +14,8 @@ const clientRows = [{ id: "customer", name: "Example Café", email: "marketing@e
 const contactRows = [{ id: "contact", name: "Marketing owner", email: "marketing@example.test" }];
 let deliveryRows: any[] = [];
 let accepted: any;
+const acceptanceRequests: boolean[] = [];
+Object.assign(window, { deliveryAcceptanceRequests: acceptanceRequests });
 const receipt = () => ({ id: "delivery", client_id: "customer", contact_id: "contact", source_workspace_id: "source", title: "Marketing Workspace", recipient_email: "marketing@example.test", status: "pending", expires_at: "2026-10-08T12:00:00Z", provider_access: "none" as const, can_manage: true });
 useAuthStore.setState({ user: { id: "fixture-user", entity_id: "customer-company", email: "marketing@example.test", role: "owner" } as any });
 api.clients.list = async () => ({ items: clientRows, total: clientRows.length });
@@ -26,7 +28,7 @@ api.workspaces.blueprintExportKnowledgeDocuments = async () => [];
 api.clients.prepareDelivery = async () => { const row = receipt(); deliveryRows.push(row); return { ...row, invite_path: "/client-delivery/private-test-token" }; };
 api.clients.changeInvite = async (_client, _delivery, action) => { const row = deliveryRows[0]; if (action === "revoke") row.status = "revoked"; return { ...row, ...(action === "rotate" ? { invite_path: "/client-delivery/rotated-test-token" } : {}) }; };
 api.clients.invitation = async () => accepted || receipt();
-api.clients.acceptDelivery = async () => { accepted = { ...receipt(), status: "delivered", target_workspace_id: "customer-workspace", target_entity_id: "customer-company" }; return accepted; };
+api.clients.acceptDelivery = async (_token, autoFollow) => { acceptanceRequests.push(!!autoFollow); accepted = { ...receipt(), status: "delivered", target_workspace_id: "customer-workspace", target_entity_id: "customer-company" }; return accepted; };
 api.people.me = async () => ({ active_entity: { id: "customer-company", name: "Customer company" } }) as any;
 const originalFetch = window.fetch.bind(window);
 window.fetch = async (input, init) => {

@@ -261,7 +261,7 @@ def test_scheduled_workflow_requires_declared_portable_target():
     [
         # Installed as an Agent Job, so it needs the Agent target even when unnamed.
         ({"schedule_kind": "cron", "cron_expr": "0 9 * * 1", "execution_target": {"workflow_slug": "gone"}},
-         "portable Agent service_key target"),
+         "requires a portable Agent target"),
         # A cadence the installer does not read would install a Job with no clock.
         ({"schedule": "0 9 * * 1", "execution_target": {"service_key": "social.x.poster"}}, "schedule_kind is required"),
         ({"schedule_kind": "cron", "cron_expr": "0 25 * * *", "execution_target": {"service_key": "social.x.poster"}},
@@ -423,16 +423,35 @@ def test_workflow_proposal_authorization_rejects_untrusted_scope(patch, match):
 
 
 @pytest.mark.parametrize("execution_type", ["agent", "agent_message"])
-def test_scheduled_agent_requires_portable_service_target(execution_type):
+@pytest.mark.parametrize("target, error", [
+    ({}, "requires a portable Agent target"),
+    ({"main_agent": False}, "requires a portable Agent target"),
+    ({"main_agent": "yes"}, "main_agent must be a boolean"),
+    ({"service_key": "support", "main_agent": True}, "names both a service and the main Agent"),
+])
+def test_scheduled_agent_requires_one_portable_agent_target(execution_type, target, error):
     payload = _v11_payload()
     payload["recipe"]["scheduled_jobs"] = [{
         "job_id": "targetless-agent",
         "execution_type": execution_type,
-        "execution_target": {},
+        "execution_target": target,
     }]
 
-    with pytest.raises(PayloadError, match="portable Agent service_key target"):
+    with pytest.raises(PayloadError, match=error):
         validate_payload(payload)
+
+
+def test_scheduled_agent_may_be_the_workspace_main_agent():
+    payload = _v11_payload()
+    payload["recipe"]["scheduled_jobs"] = [{
+        "job_id": "friday-reminder",
+        "schedule_kind": "cron",
+        "cron_expr": "0 16 * * 5",
+        "execution_target": {"main_agent": True},
+        "payload_message": "Remind the requester to send this week's material.",
+    }]
+
+    validate_payload(payload)
 
 
 # ── Migration: v1.0 → v1.1 ────────────────────────────────────────────
@@ -1115,6 +1134,16 @@ def test_forbidden_password_field_caught():
         validate_payload(p)
 
 
+def test_exempted_max_tokens_passes_and_other_tokens_still_fail():
+    # A Workflow agent step's output allowance contains "_token" but names a number, not a credential.
+    p = _v11_payload()
+    p["recipe"]["operating_model"]["max_tokens"] = 32000
+    validate_payload(p)
+    p["recipe"]["operating_model"]["refresh_max_tokens"] = "LEAK"
+    with pytest.raises(PayloadError, match="refresh_max_tokens|credential"):
+        validate_payload(p)
+
+
 def test_exempted_service_key_passes():
     # service_key contains "_key" substring but is exempted.
     p = _v11_payload()
@@ -1320,3 +1349,23 @@ def test_subworkflow_requires_declared_portable_component_key():
 def test_supported_versions_contains_current_and_predecessor():
     assert BLUEPRINT_VERSION in SUPPORTED_VERSIONS
     assert "1.0" in SUPPORTED_VERSIONS
+
+
+@pytest.mark.parametrize(
+    ("path", "contained"),
+    [
+        ("guide.md", True),
+        ("playbooks/intake.csv", True),
+        ("../guide.md", False),
+        ("../../../.ai/memory/ORG.md", False),
+        ("/etc/guide.md", False),
+        (".ai/memory/ORG.md", False),
+        ("docs/./guide.md", False),
+        ("docs\\guide.md", False),
+    ],
+)
+def test_starter_document_path_stays_inside_the_workspace_folder(path, contained):
+    """The author's path is joined onto the installer's Workspace folder."""
+    from packages.core.blueprints.payload import starter_document_path_is_contained
+
+    assert starter_document_path_is_contained(path) is contained

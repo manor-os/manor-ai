@@ -43,6 +43,8 @@ interface UseWebSocketOptions {
   onVideoReady?: (data: Record<string, any>) => void;
   /** A media job moved to another phase (submitting, generating, saving). */
   onMediaJobUpdate?: (data: Record<string, any>) => void;
+  /** A deploy from a Workspace's linked repository started or moved a step (services/workspace_repository). */
+  onWorkspaceRepositoryDeploy?: (data: Record<string, any>) => void;
 }
 
 type Subscriber = {
@@ -209,6 +211,11 @@ function dispatchMessage(event: MessageEvent) {
       case "media_job_update":
         for (const sub of subscribers.values()) {
           sub.optionsRef.current.onMediaJobUpdate?.(msg.data);
+        }
+        break;
+      case "workspace_repository_deploy":
+        for (const sub of subscribers.values()) {
+          sub.optionsRef.current.onWorkspaceRepositoryDeploy?.(msg.data);
         }
         break;
       case "resync":

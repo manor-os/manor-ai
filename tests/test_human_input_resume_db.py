@@ -269,6 +269,9 @@ async def test_workspace_task_input_card_cannot_resume_through_legacy_loop(
     card = posted[0]["pending_action"]
     assert card["kind"] == "human_input" and card["task_id"] == task.id and "step_id" not in card
     assert card["options"] == ["4C", "5A"]
+    assert card["display_context"]["subject_title"] == task.title
+    assert card["display_context"]["action_label"] == "Which unit?"
+    assert card["display_context"]["time_source"] == "request"
 
     # Chat prompt injection sees it as an answerable blocker.
     blockers = await list_open_task_blockers(

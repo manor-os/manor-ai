@@ -166,8 +166,11 @@ async def test_oauth_routes_pass_request_locale(monkeypatch, oauth_dependencies,
         http.get.return_value = SimpleNamespace(status_code=200, json=lambda: claims)
         http.post.return_value = SimpleNamespace(status_code=200, json=lambda: {"access_token": "google-token"})
         monkeypatch.setattr(auth.httpx, "AsyncClient", Mock(return_value=http))
+        # The redirect/state gates have their own tests (test_oauth_google_sign_in.py).
+        monkeypatch.setattr(auth.get_settings(), "APP_URL", "http://test")
+        monkeypatch.setattr(auth, "_verify_google_state", lambda *args: None)
         req = auth.OAuthGoogleRequest(
-            redirect_uri="manor://oauth",
+            redirect_uri="manor://oauth" if entry == "google_id_token" else "http://test/oauth/callback",
             code="code" if entry != "google_id_token" else None,
             id_token="identity" if entry == "google_id_token" else None,
             team_invite_token="invite" if entry == "google_team_invite" else None,

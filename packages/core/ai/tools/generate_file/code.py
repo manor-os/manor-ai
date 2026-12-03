@@ -25,6 +25,7 @@ from packages.core.ai.runtime.tool_context import runtime_tool_call_context_from
 from packages.core.contracts.file_engine import TEXT_CONTENT_TYPES, file_type_from_path
 
 from . import common
+from packages.core.services.code_projects import NON_WORKSPACE_PROJECTS_DIR
 from packages.core.services.file_refs import file_ref
 from packages.core.services.generated_file_refs import entity_fs_open_url
 from packages.core.services.workspace_layout import WorkspaceArtifactDir
@@ -493,6 +494,8 @@ async def _handle_code_under_entity_lock(
                     user_id=user_id or runtime_context.user_id,
                     tool_name="generate_file",
                     expected_content_sha256=content_sha256,
+                    # Outside a Workspace a code project is filed under Code, whatever made it.
+                    home_root=NON_WORKSPACE_PROJECTS_DIR,
                 )
                 meta = await runtime_generated_file_metadata(abs_target)
                 written.append(
@@ -524,6 +527,7 @@ async def _handle_code_under_entity_lock(
                     user_id=user_id or runtime_context.user_id,
                     tool_name="generate_file",
                     expected_content_sha256=entry_.sha256,
+                    home_root=NON_WORKSPACE_PROJECTS_DIR,
                 )
                 asset_receipt = runtime_code_projects.planned_file_payload(entry_, sync.document_id)
                 asset_receipt["fs_path"] = entry_.entity_rel

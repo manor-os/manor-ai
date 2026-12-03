@@ -3,6 +3,8 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
+from collections import OrderedDict
 from typing import Any
 
 from packages.core.services.sensitive_data import (
@@ -69,6 +71,19 @@ PUBLIC_TOOL_FAILURE_MESSAGE = (
     "This operation is temporarily unavailable. Please try again."
 )
 PUBLIC_REQUEST_FAILURE_MESSAGE = "Sorry, the request failed. Please try again."
+#: A company rule stopped the call (packages.core.services.company_rules): a reason, not a failure,
+#: so it is shown as written. Only a sentence starting with this prefix, built by llm_client, passes.
+COMPANY_MODEL_NOT_ALLOWED_PREFIX = "Your company does not allow the model "
+PUBLIC_COMPANY_MODEL_NOT_ALLOWED_MESSAGE = (
+    "Your company does not allow the model this work asked for. Choose one of the models your company "
+    "allows, or ask a company admin to allow it under Settings › Company rules."
+)
+# A failed turn that still delivered files: the files are attached to the
+# reply, so it must not read as if nothing happened.
+PUBLIC_PARTIAL_RESULT_MESSAGE = (
+    "Part of this request finished, and the files it produced are attached. "
+    "The rest could not finish. Please try again for the remaining part."
+)
 PUBLIC_WEBSITE_ACCESS_DENIED_MESSAGE = "The target website denied access (HTTP 403)."
 PUBLIC_FILE_EDIT_DENIED_MESSAGE = (
     "You don't have permission to edit this file. Ask the file owner for edit access."
@@ -390,6 +405,10 @@ def _runtime_typed_public_error_message(value: Any) -> str | None:
         return None
     if text in _PUBLIC_TYPED_ERROR_SENTENCES:
         return text
+    if text == "company_model_not_allowed":
+        return PUBLIC_COMPANY_MODEL_NOT_ALLOWED_MESSAGE
+    if text.startswith(COMPANY_MODEL_NOT_ALLOWED_PREFIX) and len(text) <= 400 and "\n" not in text:
+        return text
     mapped = _PUBLIC_TYPED_ERROR_MESSAGES.get(text)
     if mapped is not None:
         return mapped
@@ -605,6 +624,38 @@ def _runtime_known_tool_result_envelope(value: Any) -> tuple[str | None, Any]:
     if status == "completed":
         return "success", parsed
     return None, parsed
+
+
+# A tool result's JSON text -> its declared state. The privacy checks ask this
+# of the same stored result several times per projection, and chat history
+# projects the same messages on every load: parsing was most of their cost.
+# Keys are the texts themselves (str caches its hash); the total is bounded.
+_TEXT_RESULT_STATES: OrderedDict[str, str | None] = OrderedDict()
+_TEXT_RESULT_STATE_CHARS = [0]
+_TEXT_RESULT_STATE_BUDGET = 16 * 1024 * 1024
+_TEXT_RESULT_STATE_MIN = 1024
+_TEXT_RESULT_STATE_LOCK = threading.Lock()
+
+
+def _runtime_known_tool_result_state(value: Any) -> str | None:
+    """``_runtime_known_tool_result_envelope(value)[0]``, remembered for long JSON text."""
+
+    if not isinstance(value, str) or len(value) < _TEXT_RESULT_STATE_MIN:
+        return _runtime_known_tool_result_envelope(value)[0]
+    with _TEXT_RESULT_STATE_LOCK:
+        if value in _TEXT_RESULT_STATES:
+            _TEXT_RESULT_STATES.move_to_end(value)
+            return _TEXT_RESULT_STATES[value]
+    state = _runtime_known_tool_result_envelope(value)[0]
+    if len(value) <= _TEXT_RESULT_STATE_BUDGET // 8:
+        with _TEXT_RESULT_STATE_LOCK:
+            if value not in _TEXT_RESULT_STATES:
+                _TEXT_RESULT_STATES[value] = state
+                _TEXT_RESULT_STATE_CHARS[0] += len(value)
+                while _TEXT_RESULT_STATE_CHARS[0] > _TEXT_RESULT_STATE_BUDGET:
+                    evicted, _ = _TEXT_RESULT_STATES.popitem(last=False)
+                    _TEXT_RESULT_STATE_CHARS[0] -= len(evicted)
+    return state
 
 
 def _runtime_redact_signed_urls(value: Any) -> Any:
@@ -991,14 +1042,14 @@ def _runtime_tool_call_contains_private_failure(
         "rawResult",
     }
     if any(
-        _runtime_known_tool_result_envelope(value[key])[0] == "failure"
+        _runtime_known_tool_result_state(value[key]) == "failure"
         for key in result_keys
         if key in value
     ):
         return True
     if any(
         key in value
-        and _runtime_known_tool_result_envelope(value[key])[0] != "success"
+        and _runtime_known_tool_result_state(value[key]) != "success"
         and _runtime_value_contains_explicit_private_failure(value[key])
         for key in result_keys
     ):
@@ -1227,7 +1278,14 @@ def runtime_public_assistant_message_content(
         if str(content or "").strip() in _PUBLIC_FILE_PERMISSION_MESSAGES:
             return str(content).strip()
         # The BYOK sentence is the curated public body; keep its structured
-        # detail instead of collapsing the row to its bare error code.
+        # detail instead of collapsing the row to its bare error code. The typed
+        # failure kept with the reply says which one (a temporary outage at the
+        # provider, or a setting to check) even when the reply holds only the code.
+        failure = message_meta.get("limit_detail")
+        if isinstance(failure, dict) and failure.get("code") == BYOK_PROVIDER_ERROR_CODE:
+            typed = _runtime_byok_failure_projection(str(failure.get("message") or "").strip())
+            if typed is not None:
+                return typed
         byok_message = _runtime_byok_failure_projection(str(content or "").strip())
         if byok_message is not None:
             return byok_message
@@ -1330,10 +1388,12 @@ def runtime_assistant_stream_error_content(error_message: str) -> str:
 def runtime_assistant_stream_interrupted_content(
     partial_content: str | None = None,
 ) -> str:
+    # What happened, what is kept and what to do, in the reader's terms. The
+    # web client shows it in the viewer's language (lib/replyNotices.ts
+    # matches this sentence whole: change both together).
     note = (
-        "The response was interrupted before the assistant could finish. "
-        "Some tool-created files or media jobs may already exist, but this "
-        "run did not complete its final reply."
+        "This reply stopped before it finished. Anything it had already made, such as files, is saved. "
+        "Send your request again to pick it up."
     )
     partial = (partial_content or "").strip()
     if partial:

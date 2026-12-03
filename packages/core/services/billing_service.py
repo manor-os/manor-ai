@@ -100,11 +100,12 @@ def video_to_credits(*args: Any, **kwargs: Any) -> int:
     return int(impl.video_to_credits(*args, **kwargs))
 
 
-async def record_token_usage(*args: Any, **kwargs: Any):
+async def allocate_credit_usage(*args: Any, **kwargs: Any) -> None:
+    """Trace a usage row against the payer's grants (Cloud); nothing to allocate in OSS."""
     impl = _cloud_impl()
     if impl is None:
         return None
-    return await impl.record_token_usage(*args, **kwargs)
+    await impl._allocate_credit_usage(*args, **kwargs)
 
 
 async def get_credit_balance(*args: Any, **kwargs: Any):

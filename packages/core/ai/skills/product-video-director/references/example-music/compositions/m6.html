@@ -1,0 +1,26 @@
+<template id="m6-template">
+<div id="m6-root" data-composition-id="m6" data-width="1920" data-height="1080">
+<div class="pvk-stage"></div>
+<div id="m6-wrap" style="position:absolute;inset:0">
+<div id="m6-cv" style="position:absolute;left:330px;top:250px;width:420px;height:420px;border-radius:18px;box-shadow:0 30px 70px rgba(0,0,0,.45)"></div>
+<div class="pvk-window" id="m6-post" style="left:800px;top:250px;width:760px;padding:28px 32px;box-sizing:border-box"><div style="font-size:34px;font-weight:800">Made to Spark — Simon</div><div style="font-size:22px;line-height:1.45;color:var(--ink-muted);margin-top:12px">For the moments when you need a little fire to keep moving. Listen to “Made to Spark” by Simon and lean into that determination.</div><div style="margin-top:16px"><span class="pvk-tag">#MadeToSpark</span><span class="pvk-tag">#Simon</span><span class="pvk-tag">#MusicVideo</span><span class="pvk-tag">#Determination</span></div></div>
+<div class="pvk-end" id="m6-end" style="opacity:0"><b>Manor</b><div class="cta">Create your music workspace on Manor</div><div class="line">From song to campaign, with you in control</div></div>
+</div>
+<script>
+(function(){
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+const root = document.getElementById('m6-root');
+PVK.crop('#m6-cv', 'assets/references/campaign-two-covers.png', 0.0127, 0.068, 0.2484, 0.2445);
+tl.fromTo('#m6-cv',{opacity:0,x:-80,rotation:-4},{opacity:1,x:0,rotation:0,duration:0.8,ease:'expo.out'},0.1);
+tl.fromTo('#m6-post',{opacity:0,x:80},{opacity:1,x:0,duration:0.8,ease:'expo.out'},0.25);
+tl.to(['#m6-cv','#m6-post'],{y:-20,duration:3,ease:'sine.inOut'},1.0);
+tl.to('#m6-cv',{x:420,scale:0.4,opacity:0,duration:0.7,ease:'power3.in'},5.5);
+tl.to('#m6-post',{x:-120,scale:0.4,opacity:0,duration:0.7,ease:'power3.in'},5.55);
+tl.fromTo('#m6-end',{opacity:0,scale:0.94},{opacity:1,scale:1,duration:0.9,ease:'expo.out'},5.9);
+tl.to('#m6-wrap',{opacity:0,y:-24,duration:0.35,ease:'power2.in'},9.20);
+window.__timelines['m6'] = tl;
+})();
+</script>
+</div>
+</template>

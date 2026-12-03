@@ -1,6 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import Markdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import remarkCjkFriendly from "remark-cjk-friendly";
 import MarkdownTable from "../MarkdownTable";
 import { getFilePreviewKind } from "../../lib/filePreviewKind";
 import { createFilePreviewSource, filePreviewMediaBlob } from "../../lib/filePreviewSource";
@@ -112,7 +113,7 @@ export default function ReadOnlyFilePreview({
   if (previewContent == null) return <PreviewLoading />;
 
   if (kind === "markdown") {
-    return <div className="markdown-body" style={{ fontSize: 14, lineHeight: 1.7, color: "var(--text-strong)" }}><Markdown remarkPlugins={[remarkGfm]} components={{ table: ({ children }) => <MarkdownTable>{children}</MarkdownTable> }}>{previewContent}</Markdown></div>;
+    return <div className="markdown-body" style={{ fontSize: 14, lineHeight: 1.7, color: "var(--text-strong)" }}><Markdown remarkPlugins={[remarkGfm, remarkCjkFriendly]} components={{ table: ({ children }) => <MarkdownTable>{children}</MarkdownTable> }}>{previewContent}</Markdown></div>;
   }
   if (kind === "html") {
     return <iframe title={file.name || "HTML preview"} srcDoc={previewContent} sandbox="" referrerPolicy="no-referrer" style={{ width: "100%", minHeight: "75vh", border: "0.5px solid rgba(29, 29, 31,0.06)" }} />;

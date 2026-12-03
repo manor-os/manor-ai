@@ -13,7 +13,7 @@ import ResidentMaintenanceDraftPanel from "../components/webchat/ResidentMainten
 import { createPublicChatRequestFence } from "../lib/publicChatRequestFence";
 import { useResidentWebchat } from "../lib/useResidentWebchat";
 import { useResidentMaintenanceDrafts } from "../lib/useResidentMaintenanceDrafts";
-import { api, ApiError } from "../lib/api";
+import { api, ApiError, isTwoFactorChallenge } from "../lib/api";
 import { tForLocale } from "../lib/i18n";
 import { useChatVoiceInput } from "../lib/useChatVoiceInput";
 import {
@@ -788,6 +788,10 @@ export default function PublicChat() {
     setCustomerAuthLoading(true);
     try {
       const result = await api.auth.verifyEmail(customerPendingEmail, customerVerificationCode);
+      if (isTwoFactorChallenge(result)) {
+        setCustomerAuthError(customerText("page.public_chat.customer_2fa_not_supported"));
+        return;
+      }
       await finishCustomerAuth(result.access_token);
     } catch (err) {
       setCustomerAuthError(publicAuthErrorMessage(err));
@@ -808,15 +812,13 @@ export default function PublicChat() {
         setCustomerGoogleLoading(false);
         return;
       }
-      const redirectUri = encodeURIComponent(window.location.origin + "/oauth/callback");
-      const scope = encodeURIComponent("openid email profile");
-      const state = crypto.randomUUID();
+      const started = await api.auth.startGoogleOAuth(window.location.origin + "/oauth/callback");
       const nextPath = `${window.location.pathname}${window.location.search}`;
-      sessionStorage.setItem("oauth_state", state);
+      sessionStorage.setItem("oauth_state", started.state);
       sessionStorage.setItem("oauth_next", nextPath);
       sessionStorage.setItem("oauth_public_chat_token", token);
       sessionStorage.setItem(`manor_public_chat_autostart:${token}`, "1");
-      window.location.href = `https://accounts.google.com/o/oauth2/v2/auth?client_id=${encodeURIComponent(clientId)}&redirect_uri=${redirectUri}&response_type=code&scope=${scope}&access_type=offline&prompt=consent&state=${state}`;
+      window.location.href = started.authorization_url;
     } catch {
       setCustomerAuthError(customerText("page.login.could_not_start_google_sign_in_please_check_the"));
       setCustomerGoogleLoading(false);

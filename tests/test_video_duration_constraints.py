@@ -26,7 +26,7 @@ def test_video_tool_schema_exposes_duration_choices():
 
     props = GENERATE_VIDEO_SCHEMA["function"]["parameters"]["properties"]
     duration = GENERATE_VIDEO_SCHEMA["function"]["parameters"]["properties"]["duration"]
-    assert duration["minimum"] == 4
+    assert duration["minimum"] == 3  # Gemini Omni's declared floor
     assert duration["maximum"] == 30
     assert duration["default"] == 5
     assert "audio_reference_url" in props
@@ -43,7 +43,7 @@ def test_generate_file_schema_exposes_video_parameter_choices():
     from packages.core.ai.tools.generate_file_tool import GENERATE_FILE_SCHEMA
 
     props = GENERATE_FILE_SCHEMA["function"]["parameters"]["properties"]
-    assert props["duration"]["enum"] == list(range(4, 31))
+    assert props["duration"]["enum"] == list(range(3, 31))
     assert props["params"]["properties"]["duration"]["enum"] == props["duration"]["enum"]
     assert "Single clip seconds" in props["duration"]["description"]
     assert "videos/mp4" in GENERATE_FILE_SCHEMA["function"]["description"]
@@ -71,6 +71,21 @@ def test_seedance_25_catalog_limits_and_duration_normalization():
     assert caps["generation_schema"]["duration"]["text_to_video"]["maximum"] == 30
     assert normalize_video_duration(30, "bytedance/seedance-2.5") == 30
     assert normalize_video_duration(30, "bytedance/seedance-2.0") == 15
+
+
+def test_a_length_the_selected_model_declares_is_never_refused_by_the_tools():
+    # Gemini Omni declares 3-10 s; plan_video_segments plans 3 s takes from that,
+    # so neither tool schema nor the clamp may refuse or stretch them.
+    from packages.core.ai.tools.extended_tools import GENERATE_VIDEO_SCHEMA
+    from packages.core.ai.tools.generate_file.schema import VIDEO_DURATION_CHOICES
+    from packages.core.tasks.media_tasks import normalize_video_duration
+
+    assert GENERATE_VIDEO_SCHEMA["function"]["parameters"]["properties"]["duration"]["minimum"] == 3
+    assert 3 in VIDEO_DURATION_CHOICES
+    assert normalize_video_duration(3, "google/gemini-omni-1.2-flash") == 3
+    # Models without that range, or no known model, keep the 4 s floor.
+    assert normalize_video_duration(3, "bytedance/seedance-2.0") == 4
+    assert normalize_video_duration(3) == 4
 
 
 def test_seedance_25_snapshot_keeps_all_allowed_references():
@@ -213,28 +228,118 @@ async def test_video_download_reuses_existing_knowledge_document_for_same_fs_pat
         settings.DEPLOYMENT_MODE = old_mode
 
 
+@pytest.mark.parametrize("requested, fitted", [
+    (12, 10),        # prod 2026-11-19: a 12 s take on a 3-10 s model failed the whole run three times
+    ("12s", 10),
+    (4.5, 5),        # a fraction rounds up, so the take still covers its cuts
+    (2, 3),
+    (7, 7),          # a length the model accepts is sent unchanged
+    (None, None),
+])
+def test_video_duration_is_fitted_to_the_selected_model_not_refused(requested, fitted):
+    from packages.core.ai.tools.extended_tools import _fit_video_duration
+
+    duration, supported = _fit_video_duration(
+        "google/gemini-omni-1.2-flash", "image_to_video", requested, tool_min=4, tool_max=15,
+    )
+    assert duration == fitted
+    assert (min(supported), max(supported)) == (3, 10)
+
+
 @pytest.mark.asyncio
-async def test_video_handler_rejects_long_single_clip_duration(monkeypatch):
+async def test_video_handler_fits_a_too_long_clip_instead_of_failing(monkeypatch):
     from packages.core.ai.tools import extended_tools
 
     async def fake_resolve_video_model(_user_id, _entity_id):
-        return "bytedance/seedance-2.0"
+        return "google/gemini-omni-1.2-flash"
+
+    from packages.core.tasks import media_tasks
+
+    sent = {}
+    normalize = media_tasks.normalize_video_duration
+
+    def record(value, model=None):
+        sent["duration"] = normalize(value, model)
+        return sent["duration"]
 
     monkeypatch.setattr(extended_tools, "_resolve_user_video_model", fake_resolve_video_model)
+    monkeypatch.setattr(media_tasks, "normalize_video_duration", record)
 
-    result = json.loads(
-        await extended_tools._generate_video_handler(
-            entity_id="entity",
-            user_id="user",
-            prompt="Create a 30s robot battle video.",
-            duration=30,
-        )
-    )
+    result = json.loads(await extended_tools._generate_video_handler(
+        entity_id="entity",
+        user_id="user",
+        prompt="Slow push-in on the vocalist.",
+        first_frame_url="https://example.com/shot22.png",
+        duration=12,
+    ))
 
-    assert result["status"] == "failed"
-    assert "supports only 4-15s clips" in result["error"]
-    assert "Segment the total runtime" in result["error"]
-    assert "Do not start a shortened clip" in result["error"]
+    # The clip goes on at the longest length the model makes; no duration refusal.
+    assert sent["duration"] == 10
+    assert "duration" not in str(result.get("error") or "")
+
+
+@pytest.mark.asyncio
+async def test_a_video_call_refused_before_its_job_changed_nothing(monkeypatch):
+    # Prod 2026-11-19: a refused generate_video counted as an unconfirmed effect, so
+    # the failed step asked the customer to verify an external service.
+    from packages.core.ai.runtime.receipts import runtime_tool_effect_state
+    from packages.core.ai.tools import extended_tools
+
+    async def fake_resolve_video_model(_user_id, _entity_id):
+        return "atlascloud/wan-2.2-turbo-spicy"
+
+    async def own_key(*_args, **_kwargs):
+        return "atlas-user-key", "", True
+
+    monkeypatch.setattr(extended_tools, "_resolve_user_video_model", fake_resolve_video_model)
+    monkeypatch.setattr(extended_tools, "_resolve_user_media_credentials", own_key)
+    args = {"prompt": "A cat dancing in a sunny room.", "duration": 5, "generate_audio": False}
+    refused = await extended_tools._generate_video_handler(entity_id="entity", user_id="user", **args)
+
+    assert json.loads(refused)["status"] == "failed"
+    assert runtime_tool_effect_state("generate_video", args, refused).value == "none"
+
+    # Past the first write the same failure proves nothing.
+    started = {"started": False}
+    token = extended_tools._VIDEO_JOB_STARTED.set(started)
+    try:
+        extended_tools._mark_video_job_started()
+    finally:
+        extended_tools._VIDEO_JOB_STARTED.reset(token)
+    assert started["started"] is True
+    plain = json.dumps({"kind": "video", "status": "failed", "error": "provider rejected"})
+    assert runtime_tool_effect_state("generate_video", args, plain).value == "unconfirmed"
+
+
+@pytest.mark.asyncio
+async def test_a_workflow_step_plans_with_the_selected_video_models_limits(monkeypatch):
+    # A planner (a storyboard, a shot list) sizes takes before any video exists,
+    # so it reads the selected model's lengths instead of guessing them.
+    from packages.core.ai.tools import extended_tools
+    from packages.core.ai.workflow_runner import WorkflowRunner
+    from packages.core.models.workflow import WorkflowRun
+
+    async def selected(*_args, **_kwargs):
+        return "google/gemini-omni-1.2-flash"
+
+    async def same_user(user_id, _entity_id, _task_id=None):
+        return user_id
+
+    monkeypatch.setattr(extended_tools, "_resolve_user_video_model", selected)
+    monkeypatch.setattr(extended_tools, "_resolve_media_task_user_id", same_user)
+    step = {"id": "plan_shots", "type": "transform", "config": {
+        "markdown": "Longest take: {{_media_limits.video.image_to_video.max_seconds}} s"}}
+    run = WorkflowRun(id="run", workflow_id="wf", entity_id="entity", started_by="user",
+                      variables={}, step_results={})
+
+    result = await WorkflowRunner()._execute_step(step, run, None)
+
+    assert result["status"] == "completed"
+    assert "Longest take: 10 s" in json.dumps(result["output"])
+    # A step that does not name it never pays for the lookup.
+    monkeypatch.setattr(extended_tools, "_resolve_user_video_model", None)
+    plain = {"id": "other", "type": "transform", "config": {"markdown": "No limits here"}}
+    assert (await WorkflowRunner()._execute_step(plain, run, None))["status"] == "completed"
 
 
 @pytest.mark.asyncio
@@ -1665,9 +1770,18 @@ def test_the_handler_downgrades_before_it_validates():
 
     from packages.core.ai.tools import extended_tools
 
-    source = inspect.getsource(extended_tools._generate_video_handler)
+    source = inspect.getsource(extended_tools._start_video_job)
     downgrade_at = source.find("_video_native_audio_downgrade_warning(")
     validate_at = source.find("_video_capability_error(")
     assert downgrade_at != -1, "the handler no longer consults the downgrade"
     assert validate_at != -1
     assert downgrade_at < validate_at
+
+
+def test_a_model_that_renders_720p_is_never_asked_for_1080p():
+    # Gemini Omni returns 720 x 1280 for a 1080p request and was held at the 1080p price.
+    from packages.core.tasks.media_tasks import normalize_video_resolution
+
+    assert normalize_video_resolution("google/gemini-omni-1.2-flash", "1080p") == "720p"
+    assert normalize_video_resolution("bytedance/seedance-2.0", "1080p") == "1080p"
+    assert normalize_video_resolution(None, "1080p") == "1080p"

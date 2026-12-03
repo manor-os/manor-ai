@@ -8,7 +8,6 @@ from httpx import AsyncClient
 
 from packages.core.ai.runtime.integration_skill_registry import (
     AUXILIARY_INTEGRATION_SKILL_ROUTES,
-    integration_skill_route_for_message,
 )
 from packages.core.services.builtin_plugin_service import (
     BUILTIN_PLUGINS,
@@ -100,12 +99,9 @@ def test_remotion_plugin_declares_render_capable_sandbox_resources() -> None:
     )
 
 
-def test_explicit_remotion_requests_route_to_the_plugin_entry_skill() -> None:
-    route = integration_skill_route_for_message(
-        "Use @remotion to create an animated React video"
-    )
+def test_remotion_auxiliary_route_points_to_the_plugin_entry_skill() -> None:
+    route = AUXILIARY_INTEGRATION_SKILL_ROUTES["remotion"]
 
-    assert route is AUXILIARY_INTEGRATION_SKILL_ROUTES["remotion"]
     assert route.child_skill == "remotion-best-practices"
     assert route.parent_skill is None
     assert route.status == "auxiliary"

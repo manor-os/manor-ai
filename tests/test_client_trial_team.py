@@ -374,12 +374,13 @@ async def test_managers_list_the_trials_they_can_open(client, db_session):
     assert listed.status_code == 200, listed.text
     [item] = listed.json()
     customer = (await db_session.get(Workspace, target)).entity_id
-    assert {k: v for k, v in item.items() if k != "accepted_at"} == {
+    assert {k: v for k, v in item.items() if k not in ("accepted_at", "auto_sync")} == {
         "delivery_id": delivery["id"], "client_id": cid, "client_name": "Customer", "customer_name": "recipient",
         "title": "Private marketing", "phase": "trial", "access": "trial", "target_workspace_id": target,
         "target_entity_id": customer,
     }
     assert item["accepted_at"] is not None
+    assert item["auto_sync"]["enabled"] is False
     refused = await client.get(path, headers=member)
     assert refused.status_code == 403 and refused.json()["detail"]["code"] == "client_trial_manager_required"
     await decide(client, rh, target, "remove")

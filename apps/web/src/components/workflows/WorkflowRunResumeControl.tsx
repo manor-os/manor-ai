@@ -1,8 +1,8 @@
-import { useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRef, useState, type ReactNode } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { api, translateApiError } from "../../lib/api";
 import { t } from "../../lib/i18n";
-import { integrationCatalogQueryOptions } from "../../lib/integrationCatalog";
+import { useIntegrationReady } from "../../lib/integrationCatalog";
 import IntegrationConnectRow from "../integrations/IntegrationConnectRow";
 import Button from "../ui/Button";
 import Modal from "../ui/Modal";
@@ -19,7 +19,7 @@ const RESUMED_RUN_QUERY_KEYS = ["workflow-run", "workflow-runs", "workspace-work
  * A run waiting for an integration (``action.connection_provider``) is
  * answered by connecting it over this page; the run then continues from its
  * step. */
-export default function WorkflowRunResumeControl({ runId, action: waitAction, disabled, onResumed, label, variant = "outline" }: {
+export default function WorkflowRunResumeControl({ runId, action: waitAction, disabled, onResumed, label, variant = "outline", trigger, title }: {
   runId: string;
   action?: WorkflowRunAction | null;
   disabled?: boolean;
@@ -27,6 +27,10 @@ export default function WorkflowRunResumeControl({ runId, action: waitAction, di
   label?: string;
   variant?: "outline" | "primary";
   onResumed?: (run: WorkflowHistoryRun) => void;
+  /** What opens the review instead of the default button, such as a whole list row. */
+  trigger?: (open: () => void, busy: boolean) => ReactNode;
+  /** The dialog's heading when the opener already says what is asked. */
+  title?: string;
 }) {
   const queryClient = useQueryClient();
   const [open, setOpen] = useState(false);
@@ -37,8 +41,7 @@ export default function WorkflowRunResumeControl({ runId, action: waitAction, di
 
   const connectionProvider = String(waitAction?.connection_provider || "");
   const connectionLabel = String(waitAction?.connection_label || connectionProvider);
-  const catalog = useQuery(integrationCatalogQueryOptions(Boolean(connectionProvider)));
-  const connectionReady = Boolean(catalog.data?.find((server) => server.server_key === connectionProvider)?.agent_can_use);
+  const connectionReady = useIntegrationReady(connectionProvider);
   const continueRun = async () => {
     if (busyRef.current) return;
     busyRef.current = true;
@@ -151,6 +154,8 @@ export default function WorkflowRunResumeControl({ runId, action: waitAction, di
         resumed = await api.workflows.resumeRun(waitingRunId, variables, action.step_id);
         if (waitingRunId !== detail.id) resumed = await api.workflows.getRun(detail.id);
       }
+      // A change asked at the review of a run on an older Workflow is made by its next version.
+      if (resumed?.superseded_by_run_id) resumed = await api.workflows.getRun(resumed.superseded_by_run_id);
       for (const key of ["workflow-run", "workflow-runs", "workspace-workflow-runs", "workflow-run-history-detail", "workflow-run-history-family", "workflow-run-history-control", "workflow-run-review", "workspace-chat-workflow-run-family", "workspace-chat", "workspace-chat-messages", "chat-messages", "workspace-app-data", "workspace-app-data-contexts", "workspace-app-section", "workspace-app-recent-run"]) {
         void queryClient.invalidateQueries({ queryKey: [key] });
       }
@@ -163,11 +168,13 @@ export default function WorkflowRunResumeControl({ runId, action: waitAction, di
   };
 
   return <>
-    <Button size="sm" variant={variant} disabled={disabled || busy} onClick={() => void openReview()}>{label || t("component.workflow_review.open_request")}</Button>
+    {trigger
+      ? trigger(() => void openReview(), busy)
+      : <Button size="sm" variant={variant} disabled={disabled || busy} onClick={() => void openReview()}>{label || t("component.workflow_review.open_request")}</Button>}
     <Modal
       open={open}
       onClose={() => { if (!busy) setOpen(false); }}
-      title={detail?.resume_action?.kind === "workflow_approval" ? t("component.workflow_review.dialog_title") : t("component.workflow_review.response_title")}
+      title={title || (detail?.resume_action?.kind === "workflow_approval" ? t("component.workflow_review.dialog_title") : t("component.workflow_review.response_title"))}
       maxWidth={workflowReviewHasFrames(detail?.resume_action?.review) ? WORKFLOW_REVIEW_FRAMES_DIALOG_WIDTH : "760px"}
       className="workflow-response-dialog"
     >

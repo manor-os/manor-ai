@@ -35,7 +35,8 @@ from packages.core.revisions import (
     AGENT_INITIATIVE_CONTENT_REVISION_FIELDS,
     assert_revision,
     bump_revision,
-    content_patch_for,
+    content_change_for,
+    record_created,
 )
 from packages.core.services.reusable_resource_locks import (
     lock_reusable_resource_lifecycle,
@@ -468,11 +469,14 @@ async def prepare_workspace_initiatives_for_driver_teardown(
     for initiative in initiatives:
         if initiative.status not in ACTIVE_DRIVER_STATUSES:
             continue
+        previous_status = initiative.status
         initiative.status = "needs_setup"
         await bump_revision(
             db,
             initiative,
             patch={"status": "needs_setup"},
+            before={"status": previous_status},
+            summary=f"Paused the initiative “{initiative.name}” because its Workspace was deleted",
             changed_by_kind="system",
             causation_id=workspace_id,
         )
@@ -542,6 +546,7 @@ async def create_initiative(
     db.add(initiative)
     db.add(AgentInitiativeState(initiative_id=initiative.id, version=1))
     await db.flush()
+    await record_created(db, initiative, summary=f"Created the initiative “{initiative.name}”")
     await _sync_driver(db, initiative, subscription)
     await db.refresh(initiative)
     return initiative
@@ -787,7 +792,7 @@ async def update_initiative(
             delivery=DeliveryPolicy.model_validate(updates["delivery_policy"]),
             bind_personal=True,
         )
-    content_patch = content_patch_for(
+    content_before, content_patch = content_change_for(
         initiative,
         updates,
         AGENT_INITIATIVE_CONTENT_REVISION_FIELDS,
@@ -800,6 +805,8 @@ async def update_initiative(
             db,
             initiative,
             patch=content_patch,
+            before=content_before,
+            summary=f"Changed the initiative “{initiative.name}”",
             changed_by_kind="user",
             changed_by_id=user_id,
         )
@@ -878,11 +885,20 @@ async def _set_status(
     )
     await assert_revision(initiative, expected_revision)
     if initiative.status != status:
+        previous_status = initiative.status
         initiative.status = status
+        # Deleting is a soft delete: the row stays with status "deleted".
+        deleting = status == "deleted"
         await bump_revision(
             db,
             initiative,
             patch={"status": status},
+            before={"status": previous_status},
+            operation="delete" if deleting else "update",
+            summary=(
+                f"Deleted the initiative “{initiative.name}”" if deleting
+                else f"Set the initiative “{initiative.name}” to {status.replace('_', ' ')}"
+            ),
             changed_by_kind="user",
             changed_by_id=user_id,
         )

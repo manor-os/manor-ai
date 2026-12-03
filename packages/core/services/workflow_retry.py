@@ -15,6 +15,72 @@ def completed(result: dict | None) -> bool:
     return bool(result and (result.get("status") == "completed" or result.get("continued") is True))
 
 
+# Where a step sits in the graph and what it is called; not what it does.
+_PLACEMENT_STEP_KEYS = frozenset({"name", "description", "position", "next", "true_next", "false_next"})
+_PLACEMENT_CONFIG_KEYS = frozenset({"error_next", "default_next"})
+# A start step's result is the inputs the run was given; changing what it
+# declares does not change them, and running it again would redo the whole run.
+_INPUT_STEP_TYPES = frozenset({"trigger", "webhook"})
+
+
+def receipt_reusable(produced_by: dict | None, step: dict | None) -> bool:
+    """Whether a result made by ``produced_by`` can stand in for ``step``'s.
+
+    A step edited since its result was made (a Workflow edit, a Blueprint
+    upgrade, an undo) runs again rather than handing its old output to steps
+    written for the new one. With no frozen definition to compare against (a
+    legacy attempt), the result is reused as before. Callers still keep the
+    result of a step that already acted outside Manor rather than repeat it.
+    """
+    if produced_by is None or step is None or step.get("type") in _INPUT_STEP_TYPES:
+        return True
+    from packages.core.services.viewer_language import without_i18n
+
+    def work(value: dict) -> dict:
+        result = {key: item for key, item in without_i18n(value).items() if key not in _PLACEMENT_STEP_KEYS}
+        if isinstance(result.get("config"), dict):
+            result["config"] = {
+                key: item for key, item in result["config"].items() if key not in _PLACEMENT_CONFIG_KEYS
+            }
+        return result
+
+    return work(produced_by) == work(step)
+
+
+def error_route_step_ids(steps: list[dict], step: dict) -> set[str]:
+    """Every step reachable from ``step``'s ``config.error_next`` route."""
+    by_id = {str(item.get("id")): item for item in steps if isinstance(item, dict) and item.get("id")}
+    pending = [str(target) for target in ((step.get("config") or {}).get("error_next") or [])]
+    reached: set[str] = set()
+    while pending:
+        current = pending.pop()
+        if current in reached or current not in by_id:
+            continue
+        reached.add(current)
+        node = by_id[current]
+        for key in ("next", "true_next", "false_next"):
+            pending.extend(str(target) for target in node.get(key) or [])
+        pending.extend(str(target) for target in ((node.get("config") or {}).get("error_next") or []))
+    return reached
+
+
+def handled_subworkflow_failure_step_id(steps: list[dict], run) -> str | None:
+    """The sub-workflow step whose failed child this run routed through its error
+    route (a hold) and stopped on. Retrying that child, not this run's stop, is
+    what can recover it."""
+    stopped_at = str(getattr(run, "current_step_id", "") or "")
+    results = getattr(run, "step_results", None) or {}
+    for step in steps:
+        if not isinstance(step, dict) or step.get("type") != "subworkflow":
+            continue
+        result = results.get(str(step.get("id")))
+        if (isinstance(result, dict) and result.get("status") in {"failed", "cancelled"}
+                and result.get("continued") is True and str(result.get("subrun_id") or "").strip()
+                and stopped_at in error_route_step_ids(steps, step)):
+            return str(step["id"])
+    return None
+
+
 def graph_edges(steps: list[dict], results: dict | None = None, *, strict: bool = False) -> dict[str, list[str]]:
     from packages.core.services.workflow_service import _declared_step_targets, _selected_step_targets
 

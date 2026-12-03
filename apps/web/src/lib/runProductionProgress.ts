@@ -8,7 +8,8 @@
 
 export type StepState = { id: string; status: string };
 export type StageState = "done" | "active" | "failed" | "stopped" | "pending";
-export type ProductionStage = { label: string; steps: string[]; counts_units: boolean; weight: number };
+/** ``reused``: a revision keeps this stage's result (its reused_when held), so it is done from the start. */
+export type ProductionStage = { label: string; steps: string[]; counts_units: boolean; weight: number; reused?: boolean };
 
 /** The share an active stage with no units of its own counts once one of its steps has finished. */
 const ACTIVE_SHARE = 0.4;
@@ -23,14 +24,22 @@ export function stageStates(stages: ProductionStage[], steps: StepState[], curre
   const reached = stages.map((stage) => stage.steps.includes(currentStepId || "")
     || stageStatuses(stage, steps).some((value) => value !== "pending"));
   const finished = status === "completed";
+  // "pending" is a step not started yet: only one at work makes its stage active.
+  // A stage a revision keeps is done, also while one of its routing steps runs again.
+  // A run pauses only at its current step: a "paused" another step still shows is
+  // from before a revision sent the run back.
+  const working = (stage: ProductionStage) => !stage.reused && (stage.steps.includes(currentStepId || "")
+    || stageStatuses(stage, steps).some((value) => value === "running"));
+  const at = stages.findIndex(working);
   const states: StageState[] = stages.map((stage, index) => {
     const statuses = stageStatuses(stage, steps);
     if (statuses.includes("failed")) return "failed";
-    if (finished) return "done";
-    // "pending" is a step not started yet: only one at work makes its stage active.
-    if (stage.steps.includes(currentStepId || "") || statuses.some((value) => value === "running" || value === "paused")) return "active";
-    // A stage the run went past (or around) is behind it.
-    if (reached.slice(index + 1).some(Boolean)) return "done";
+    if (finished || stage.reused) return "done";
+    if (working(stage)) return "active";
+    // A stage the run went past (or around) is behind it. A step of a later stage
+    // that ran early (lyrics written before the storyboard review) does not put
+    // the stages before it behind the run while it still works in an earlier one.
+    if ((at < 0 || index < at) && reached.slice(index + 1).some(Boolean)) return "done";
     return statuses.length > 0 && statuses.every((value) => value === "completed" || value === "skipped") ? "done" : "pending";
   });
   // A run that failed or was cancelled at a step no stage lists (a stop after

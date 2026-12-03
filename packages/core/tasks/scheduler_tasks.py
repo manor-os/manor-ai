@@ -34,6 +34,10 @@ from packages.core.constants.execution import (
 )
 from packages.core.constants.task import TaskStatus
 from packages.core.ai.llm_client import CreditExhaustedError
+from packages.core.services.scheduled_job_delivery import (
+    scheduled_job_delivery_mode,
+    scheduled_job_delivery_note,
+)
 from packages.core.services.workspace_autonomy import (
     WorkspaceAutonomyState,
     scheduled_job_is_independent,
@@ -46,11 +50,7 @@ from packages.core.tasks._runtime import run_in_worker as _run_async
 
 logger = logging.getLogger(__name__)
 
-_CHAT_DELIVERY_NOTE = (
-    "The platform posts your final reply to this Workspace's chat, which is how this "
-    "result reaches its people. Write the reply for them; do not send it another way "
-    "or mention its delivery."
-)
+_CHAT_DELIVERY_NOTE = scheduled_job_delivery_note("workspace_chat")
 
 
 INTERVAL_SCHEDULE_KINDS = ("every", "interval")
@@ -3008,9 +3008,16 @@ async def _dispatch_job(
 
     async def _mark_run_error(reason: str) -> None:
         """Surface a misconfiguration as a failed run instead of leaving
-        the row stuck in 'running' forever."""
+        the row stuck in 'running' forever. No retry can clear one, so it
+        stops the automation and goes to its owner."""
+        from packages.core.services.automation_failure_owner import (
+            FAILURE_OWNER_KEY,
+            FailureOwner,
+        )
+
         run.status = "error"
         run.error = reason
+        run.result = {**(run.result or {}), FAILURE_OWNER_KEY: FailureOwner.CUSTOMER.value}
         run.completed_at = datetime.now(timezone.utc)
         if run.started_at:
             run.duration_ms = (run.completed_at - run.started_at).total_seconds() * 1000
@@ -3288,17 +3295,16 @@ async def _dispatch_job(
         name=job.name,
     ).prompt
 
-    from packages.core.services.scheduler_service import scheduled_job_delivery_mode
-
     if (
         prompt
         and initiative_admission is None
         and exec_type in {"agent", "orchestrator_prompt"}
-        and scheduled_job_delivery_mode(job) == "workspace_chat"
     ):
         # Asked to report and to confirm side effects, an Agent told the chat
         # that its own delivery "could not be confirmed".
-        prompt = f"{prompt}\n\n{_CHAT_DELIVERY_NOTE}"
+        delivery_note = scheduled_job_delivery_note(scheduled_job_delivery_mode(job))
+        if delivery_note:
+            prompt = f"{prompt}\n\n{delivery_note}"
 
     # ── Dispatch based on execution_type ──
     prepared_dispatch: PreparedScheduledDispatch | None = None
@@ -3313,6 +3319,14 @@ async def _dispatch_job(
                 "exec_type='workflow' but no workflow_id in execution_target"
             )
             return
+        if workspace_id and not human_requested:
+            from packages.core.services.workspace_connection_status import scheduled_workflow_waits_for
+
+            # The work waits for a connection the App already asks for; a
+            # person who runs it themselves is told so by the run.
+            if await scheduled_workflow_waits_for(db, workspace=workspace, workflow_id=workflow_id):
+                await _mark_run_skipped("waiting_for_connection")
+                return
         trigger_data = dict(target)
         if preapproved:
             # A person's confirmed answer for this run's own waits, read once by the matching wait.
@@ -3763,10 +3777,9 @@ async def _dispatch_agent_task(
             "attempted through an available tool and the final answer must "
             "state whether it succeeded."
         )
-        from packages.core.services.scheduler_service import scheduled_job_delivery_mode
-
-        if scheduled_job_delivery_mode(job) == "workspace_chat":
-            done_when += " " + _CHAT_DELIVERY_NOTE
+        delivery_note = scheduled_job_delivery_note(scheduled_job_delivery_mode(job))
+        if delivery_note:
+            done_when += " " + delivery_note
     deliverable = str(target.get("deliverable") or "").strip()
     if initiative_admission is not None:
         deliverable = (

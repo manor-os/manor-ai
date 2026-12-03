@@ -26,7 +26,7 @@ import {
 } from "../lib/api";
 import { invalidateAgentInitiativeQueries } from "../lib/agentInitiativeInvalidation";
 import { invalidateKnowledgeQueries } from "../lib/knowledgeInvalidation";
-import { displayReadInterval, setupReadInterval } from "../lib/readRefreshPolicy";
+import { busyReadRetry, busyReadRetryDelay, displayReadInterval, setupReadInterval } from "../lib/readRefreshPolicy";
 import { WORKSPACE_CHAT_PAGE_SIZE, workspaceChatMessagesQuery } from "../lib/workspaceChatMessages";
 import { isPageVisible, usePageVisible } from "../lib/usePageVisible";
 import { uploadPendingInputFiles } from "../lib/pendingInputUploads";
@@ -113,12 +113,16 @@ import BlueprintGuideDialog, { workspaceUsageGuide } from "./blueprints/Blueprin
 import WorkspaceStatsQuickAccess from "./workspaces/WorkspaceStatsQuickAccess";
 import WorkspaceLedgerConfigurationDialog from "./workspaces/WorkspaceLedgerConfigurationDialog";
 import ChatActionCard, { ApprovalSummary } from "./ui/ChatActionCard";
+import ApprovalDecisionCard, { type ApprovalHITLRequest } from "./approvals/ApprovalDecisionCard";
 import { CardReplyContext } from "./ui/cardReplyContext";
-import { isErrorHitlCard } from "../lib/approvalCopy";
+import { isErrorHitlCard, structuredApprovalCopy } from "../lib/approvalCopy";
 import { PendingActionKind } from "../lib/pendingActionKinds";
 import ToolCallList from "./ui/ToolCallList";
 import LoadingSpinner from "./ui/LoadingSpinner";
 import Button from "./ui/Button";
+import { isTikTokPublishApproval, openTikTokPublishReview } from "./workflows/TikTokPublishReview";
+import TikTokPostSummary from "./workflows/TikTokPostSummary";
+import RecommendedOptions from "./ui/RecommendedOptions";
 import AnchoredPopover from "./ui/AnchoredPopover";
 import ConfirmDialog from "./ui/ConfirmDialog";
 import Input from "./ui/Input";
@@ -154,8 +158,11 @@ import {
   foldWorkflowRunRows,
   hasOwnBubble,
   WORKFLOW_WAIT_ACTION_KINDS,
+  workflowRunRowRevisable,
   type WorkflowRunRow,
+  type WorkflowRunRowRevisableRun,
 } from "../lib/workspaceWorkflowRunRows";
+import { workspaceAppRunEntryKey } from "../lib/workspaceAppRunEntry";
 import {
   workflowRunStatusPresentation,
   type WorkflowRunAction,
@@ -179,7 +186,7 @@ import {
   IconWarning,
 } from "./icons";
 import {
-  formatRuntimeQueueStatus,
+  runtimeWaitPresentation,
   formatByokProviderErrorMessage,
   formatFilePermissionErrorMessage,
   isRedundantApprovalResolutionReceipt,
@@ -1439,6 +1446,8 @@ export default function WorkspaceChat({
     useState<WorkspaceAutonomyGoalEditor | null>(null);
   const [autonomyGoalToDelete, setAutonomyGoalToDelete] =
     useState<WorkspaceAutonomyGoal | null>(null);
+  // Goals are shown only in the Start/Pause panel: they are read once it is first opened.
+  const [autonomyGoalsWanted, setAutonomyGoalsWanted] = useState(false);
   const workspaceLifecycleTriggerRef = useRef<HTMLButtonElement>(null);
   const autonomyGoalAddButtonRef = useRef<HTMLButtonElement>(null);
   const autonomyGoalEditButtonRefs = useRef(new Map<string, HTMLButtonElement>());
@@ -1458,6 +1467,8 @@ export default function WorkspaceChat({
   const toast = useToastStore();
   const navigate = useNavigate();
   const location = useLocation();
+  // Create sends the person here, to the Workspace's own conversation, the moment it exists.
+  const justCreated = new URLSearchParams(location.search).get("created") === "1";
   const attentionTargetKey = new URLSearchParams(location.search).get("attention") || "";
   // A link to one App entry (?app_action=<key>, e.g. from the mobile App) opens the App on it.
   const appActionTarget = new URLSearchParams(location.search).get("app_action") || "";
@@ -1659,11 +1670,8 @@ export default function WorkspaceChat({
   const streaming = Boolean(currentSession?.streaming);
   const localMsgs = (currentSession?.messages || []) as WorkspaceLocalMsg[];
   const conversationId = currentSession?.convId;
-  const runtimeQueueStatus = currentSession?.runtimeQueue
-    ? formatRuntimeQueueStatus(currentSession.runtimeQueue)
-    : currentSession?.runtimeStatus === "queued"
-      ? t("component.chat_runtime_queue.waiting")
-      : undefined;
+  const runtimeWait = runtimeWaitPresentation(currentSession);
+  const runtimeQueueStatus = runtimeWait.status;
   const runtimeHumanInput =
     currentSession?.runtimeHumanInput && !currentSession.runtimeHumanInput.answered
       ? currentSession.runtimeHumanInput
@@ -1778,7 +1786,9 @@ export default function WorkspaceChat({
     // Chat alone still reads it, after its messages, to know whether there is an App to offer.
     enabled: visible && Boolean(workspaceId && !appPreviewDraftId && !threadRef && !isTaskSession && ((appPaneWanted && !outputOpen) || !workspaceMessagesQuery.isPending)),
     refetchInterval: (query) => appPaneWanted && !outputOpen ? displayReadInterval(query.state, 300_000) : false,
-    retry: false,
+    // A busy server is asked again shortly; anything else waits for the next refresh or a click.
+    retry: busyReadRetry,
+    retryDelay: busyReadRetryDelay,
     refetchOnWindowFocus: "always",
     refetchIntervalInBackground: false,
   });
@@ -1786,7 +1796,8 @@ export default function WorkspaceChat({
     queryKey: ["workspace-app-view", workspaceId, "draft", appPreviewDraftId],
     queryFn: ({ signal }) => api.workspaces.appView(workspaceId, { includeCatalog: false, draftId: appPreviewDraftId, signal }),
     enabled: visible && Boolean(workspaceId && appPreviewDraftId && appPaneWanted && !outputOpen && !threadRef && !isTaskSession),
-    retry: false,
+    retry: busyReadRetry,
+    retryDelay: busyReadRetryDelay,
     // Noticing soon that its review card was answered returns the pane to the saved page.
     refetchInterval: (query) => displayReadInterval(query.state, 15_000),
     refetchOnWindowFocus: "always",
@@ -1810,6 +1821,25 @@ export default function WorkspaceChat({
   const appOpen = appPaneWanted && (appViewEmpty === false || (appViewEmpty === null && (appExpected || shownAppViewQuery.isError)));
   const appDisplayMode = appPaneWanted && !appOpen ? "chat" : savedAppDisplay;
   const appSwitchVisible = appViewEmpty === false || appOpen || shownAppViewQuery.isError;
+  // A run row opens its run in the App entry that made it (its revise box is there).
+  const appActions = appViewQuery.data?.actions;
+  const appRunEntryKey = useCallback((row: WorkflowRunRow) => (
+    appActions?.length && !threadRef && !isTaskSession
+      ? workspaceAppRunEntryKey(appActions, {
+        binding_id: row.latest.meta?.workflow_binding_id,
+        workflow_id: row.workflowId,
+      })
+      : null
+  ), [appActions, threadRef, isTaskSession]);
+  const openRunInApp = useCallback((actionKey: string, runId: string) => {
+    setAppUsed(true);
+    setOutputOpen(false);
+    // The chat that asked stays beside the App.
+    if (!appOpen || appDisplayMode === "chat") changeAppDisplay("split");
+    navigate(`${location.pathname}${location.search}${location.hash}`, {
+      state: { ...location.state, workspaceApp: { workspaceId, actionKey, runId } },
+    });
+  }, [appDisplayMode, appOpen, changeAppDisplay, location.hash, location.pathname, location.search, location.state, navigate, workspaceId]);
   // Start secondary reads after the visible Chat/App requests settle. Errors
   // also release this gate so a failed panel cannot block the remaining UI.
   const supportingQueriesEnabled = !workspaceMessagesQuery.isPending
@@ -1843,6 +1873,15 @@ export default function WorkspaceChat({
       })),
     [workflowEntrypoints, workspaceId, workspaceName],
   );
+  // Flows an agent starts with material it prepared stay off the empty chat's starters.
+  const workflowStarterOptions = useMemo<WorkflowInvokeItem[]>(() => {
+    const listed = new Set(
+      workflowEntrypoints
+        .filter((entrypoint: WorkspaceChatEntrypoint) => entrypoint.starter !== false)
+        .map((entrypoint: WorkspaceChatEntrypoint) => entrypoint.binding_id),
+    );
+    return workflowInvokeOptions.filter((workflow) => listed.has(workflow.bindingId));
+  }, [workflowEntrypoints, workflowInvokeOptions]);
   const canToggleWorkspace = Boolean(
     workspace
       && (workspace.status === "active" || workspace.status === "paused")
@@ -1867,7 +1906,7 @@ export default function WorkspaceChat({
   const workspaceAutonomyGoalsQuery = useQuery({
     queryKey: ["workspace-goals", workspaceId, "active"],
     queryFn: () => api.goals.list({ workspace_id: workspaceId, status: "active", limit: 20 }),
-    enabled: Boolean(canToggleWorkspace && supportingQueriesEnabled),
+    enabled: Boolean(canToggleWorkspace && supportingQueriesEnabled && autonomyGoalsWanted),
     staleTime: 30_000,
   });
   const workspaceAutonomyGoals = (
@@ -1877,6 +1916,7 @@ export default function WorkspaceChat({
   useEffect(() => {
     setAutonomyGoalEditor(null);
     setAutonomyGoalToDelete(null);
+    setAutonomyGoalsWanted(false);
     autonomyGoalEditorOriginRef.current = null;
   }, [workspaceId]);
 
@@ -3469,7 +3509,7 @@ export default function WorkspaceChat({
     void queryClient.invalidateQueries({ queryKey: ["workspace-chat", workspaceId] });
   }, [queryClient, workspaceId]);
   const handleHitlAction = useCallback(
-    async (hitlId: string, action: string) => {
+    async (hitlId: string, action: string, review?: unknown) => {
       if (!hitlId || streamingRef.current) return;
       resumeAutoFollow();
       const now = new Date().toISOString();
@@ -3488,7 +3528,11 @@ export default function WorkspaceChat({
         await startStream(
           () =>
             api.chat.stream(
-              JSON.stringify({ hitl_id: hitlId, action }),
+              JSON.stringify({
+                hitl_id: hitlId,
+                action,
+                ...(review !== undefined ? { payload: { review } } : {}),
+              }),
               wsConversationId || undefined,
               { workspaceId, workspaceContext: true, threadRef },
             ),
@@ -4802,7 +4846,9 @@ export default function WorkspaceChat({
                 width={360}
                 openOnHover
                 onOpenChange={(open) => {
-                  if (open && workspaceAutonomyGoalsQuery.data !== undefined) {
+                  if (!open) return;
+                  setAutonomyGoalsWanted(true);
+                  if (workspaceAutonomyGoalsQuery.data !== undefined) {
                     void workspaceAutonomyGoalsQuery.refetch();
                   }
                 }}
@@ -5111,13 +5157,27 @@ export default function WorkspaceChat({
             {!isTaskSession ? (
               <div className="chat-empty-welcome workspace-chat-welcome">
                 {workspace && <WorkspaceIconTile workspace={workspace} size={56} iconSize={26} style={{ borderRadius: 16 }} />}
-                <h1 className="chat-empty-welcome-title">{workspace?.description?.split(/(?<=[.!?。！？])\s*/)[0] || workspaceName || workspace?.name}</h1>
-                <p className="workspace-chat-empty-copy">
-                  {t(isSimple ? "component.chat_input_footer.simple_placeholder" : "component.workspace_chat.empty_copy")}
-                </p>
-                {!isSimple && workflowInvokeOptions.length > 0 && (
+                {/* Arriving from Create: say it is made and where its work will happen. */}
+                {justCreated ? (
+                  <>
+                    <h1 className="chat-empty-welcome-title">
+                      {t(autonomousRunning ? "component.workspace_chat.created_title_running" : "component.workspace_chat.created_title")}
+                    </h1>
+                    <p className="workspace-chat-empty-copy">
+                      {t("component.workspace_chat.created_copy", { name: workspaceName || workspace?.name || "" })}
+                    </p>
+                  </>
+                ) : (
+                  <>
+                    <h1 className="chat-empty-welcome-title">{workspace?.description?.split(/(?<=[.!?。！？])\s*/)[0] || workspaceName || workspace?.name}</h1>
+                    <p className="workspace-chat-empty-copy">
+                      {t(isSimple ? "component.chat_input_footer.simple_placeholder" : "component.workspace_chat.empty_copy")}
+                    </p>
+                  </>
+                )}
+                {!isSimple && workflowStarterOptions.length > 0 && (
                   <div className="manor-welcome-chips">
-                    {workflowInvokeOptions.slice(0, 4).map((workflow) => (
+                    {workflowStarterOptions.slice(0, 4).map((workflow) => (
                       <button
                         key={workflow.bindingId}
                         type="button"
@@ -5206,6 +5266,8 @@ export default function WorkspaceChat({
                 anchorOwnsBubble={hasOwnBubble(item.msg)}
                 row={item.row}
                 workspaceId={workspaceId}
+                appEntryKey={appRunEntryKey(item.row)}
+                onRequestChanges={openRunInApp}
               />
             );
           }
@@ -5463,6 +5525,8 @@ export default function WorkspaceChat({
                       minimal
                       part="process"
                       queueStatus={messageQueueStatus}
+                          queueActivity={messageQueueStatus ? runtimeWait.activity : undefined}
+                          queueFeed={messageQueueStatus ? runtimeWait.feed : undefined}
                       subAgentRuns={delegatedRuns}
                       sourceMessageId={msg.id || ""}
                       pendingActionKind={assistantPendingActionKindForMessage(msg)}
@@ -5500,6 +5564,8 @@ export default function WorkspaceChat({
                       part="content"
                       collapseLongFinal
                       queueStatus={messageQueueStatus}
+                          queueActivity={messageQueueStatus ? runtimeWait.activity : undefined}
+                          queueFeed={messageQueueStatus ? runtimeWait.feed : undefined}
                       subAgentRuns={delegatedRuns}
                       onResponseSurfaceSubmit={handleResponseSurfaceSubmit}
                       sourceMessageId={msg.id || ""}
@@ -5929,8 +5995,9 @@ export default function WorkspaceChat({
                       // Chat alone reads the view only to offer the switch; its sections wait until it is opened.
                       view={appOpen || appUsed ? shownAppViewQuery.data : undefined}
                       contextTitle={workspaceName || workspace?.name}
-                      loading={shownAppViewQuery.isLoading}
-                      error={shownAppViewQuery.isError}
+                      loading={!shownAppViewQuery.data && shownAppViewQuery.isFetching}
+                      // The latest read's failure, kept while a busy server is asked again.
+                      error={shownAppViewQuery.error ?? shownAppViewQuery.failureReason}
                       busy={streaming || remoteRunInFlight}
                       canStart={Boolean(shownAppViewQuery.data?.can_start) && !composerDisabled}
                       readOnlyNote={showSimulationRuntime ? t("component.workspace_simulation.app_after_promote") : undefined}
@@ -6070,7 +6137,7 @@ export function WsMessageRow({
   ) => void;
   /** Answer a tool-call HITL card — a different path from `onResolve`; see
    *  `handleHitlAction`. */
-  onHitlAction?: (hitlId: string, action: string) => void;
+  onHitlAction?: (hitlId: string, action: string, review?: unknown) => void;
   /** A parked run's approval was decided on its own endpoint; refresh. */
   onHitlSettled?: () => void;
   streaming?: boolean;
@@ -6579,14 +6646,9 @@ export function WsMessageRow({
           )}
 
 
-          {/* Tool-call HITL cards. Unlike FloatingChat/EmbeddedChat — which
-              park the buttons in a sticky <ApprovalActionBar> because their
-              panel can scroll the card out of reach — workspace chat renders
-              a self-contained card with its buttons inline. It has no such
-              bar, and every other actionable card here (`pending_action`,
-              just below) is already inline; a second, floating affordance for
-              one card type would contradict the surface's own idiom and put
-              two different Approve buttons on screen at once. */}
+          {/* Tool-call HITL cards, decided in this bubble like every other
+              actionable card here (`pending_action`, just below). An open
+              approval uses the decision card every chat surface shares. */}
           {batchLead && onBatchDecision && onBatchReviewEach && (
             <PendingBatchQuestion
               group={batchLead}
@@ -6597,13 +6659,40 @@ export function WsMessageRow({
           )}
           {hitlCards.length > 0 && (
             <div className="chat-hitl-cards">
-              {hitlCards.map((hitl) => (
+              {hitlCards.map((hitl) => {
+                const decideHitl = (choice: string, review?: unknown) =>
+                  hitl.runtime_run_id
+                    ? decideRuntimeApproval(
+                        String(hitl.runtime_run_id),
+                        String(hitl.id),
+                        parkedApprovalDecision(choice),
+                      ).finally(() => onHitlSettled?.())
+                    : onHitlAction?.(String(hitl.id), choice, review);
+                // An open approval is decided with the card every chat
+                // surface uses; a typed card keeps its own words.
+                const opensDecisionCard = hitl.type === "approval"
+                  && !hitlResolved(hitl) && !structuredApprovalCopy(hitl.payload);
+                return opensDecisionCard ? (
+                <div
+                  key={String(hitl.id)}
+                  data-workspace-attention-key={attentionKeys?.[String(hitl.id)]}
+                  className="chat-hitl-card chat-hitl-card--approval"
+                >
+                  <ApprovalDecisionCard
+                    hitl={hitl as ApprovalHITLRequest}
+                    disabled={Boolean(streaming)}
+                    onResolve={(_id, choice, review) => decideHitl(choice, review)}
+                  />
+                </div>
+                ) : (
                 <div
                   key={String(hitl.id)}
                   data-workspace-attention-key={attentionKeys?.[String(hitl.id)]}
                   className={`chat-hitl-card ${hitl.type === "approval" ? "chat-hitl-card--approval" : ""}`}
                 >
-                  {hitl.type === "approval" ? (
+                  {hitl.type === "approval" && isTikTokPublishApproval(hitl) && hitl.review ? (
+                    <TikTokPostSummary review={hitl.review} argsPreview={hitl.args_preview} />
+                  ) : hitl.type === "approval" ? (
                     <ApprovalSummary
                       prompt={hitl.prompt}
                       action={hitl.action}
@@ -6617,11 +6706,30 @@ export function WsMessageRow({
                       operation={hitl.operation}
                       hitlType={hitl.hitl_type}
                       payload={hitl.payload}
+                      review={hitl.review}
                     />
                   ) : (
                     <p className="chat-hitl-prompt">{hitl.prompt}</p>
                   )}
-                  <ChatActionCard
+                  {/* A TikTok post is approved only with its review form;
+                      a bare Approve stays pending and posts nothing. */}
+                  {!hitlResolved(hitl) && !hitl.runtime_run_id && isTikTokPublishApproval(hitl) ? (
+                    <RecommendedOptions
+                      question={{ recommendation: hitl.recommendation }}
+                      options={["approve", "reject"]}
+                      labelFor={(option) => t(option === "reject"
+                        ? "component.approval_action_bar.reject"
+                        : "component.approval_action_bar.review_and_approve")}
+                      disabled={Boolean(streaming)}
+                      onChoose={(option) => option === "reject"
+                        ? onHitlAction?.(String(hitl.id), "reject")
+                        : openTikTokPublishReview(String(hitl.id), {
+                          disabled: Boolean(streaming),
+                          onApprove: (review) => onHitlAction?.(String(hitl.id), "approve", review),
+                          onReject: () => onHitlAction?.(String(hitl.id), "reject"),
+                        })}
+                    />
+                  ) : <ChatActionCard
                     workspaceId={workspaceId}
                     action={{
                       kind:
@@ -6644,18 +6752,11 @@ export function WsMessageRow({
                     }
                     currentUserName={currentUserName}
                     disabled={Boolean(streaming) || hitlResolved(hitl)}
-                    onResolve={(choice) =>
-                      hitl.runtime_run_id
-                        ? decideRuntimeApproval(
-                            String(hitl.runtime_run_id),
-                            String(hitl.id),
-                            parkedApprovalDecision(choice),
-                          ).finally(() => onHitlSettled?.())
-                        : onHitlAction?.(String(hitl.id), choice)
-                    }
-                  />
+                    onResolve={(choice) => decideHitl(choice)}
+                  />}
                 </div>
-              ))}
+                );
+              })}
             </div>
           )}
 
@@ -6940,21 +7041,28 @@ function workflowRunRowText(row: WorkflowRunRow): string {
   return `${title} · ${label}${recovered}`;
 }
 
-/** One Workflow run: an event row with no buttons, updated in place. What it
- *  needs from someone is a bubble with options on the wait's own message; the
- *  run page ("View") holds pause, stop, retry and the full step history. */
+/** One Workflow run: an event row, updated in place. What it needs from
+ *  someone is a bubble with options on the wait's own message; the run page
+ *  ("View") holds pause, stop, retry and the full step history. A finished
+ *  result its Flow can revise offers "Request changes", which opens the run in
+ *  its App entry, where its revise box is. */
 function WsWorkflowRunLine({
   markerId,
   anchorId,
   anchorOwnsBubble,
   row,
   workspaceId,
+  appEntryKey,
+  onRequestChanges,
 }: {
   markerId: string;
   anchorId: string;
   anchorOwnsBubble: boolean;
   row: WorkflowRunRow;
   workspaceId: string;
+  /** The App entry this run opens in, when the App has one. */
+  appEntryKey?: string | null;
+  onRequestChanges?: (actionKey: string, runId: string) => void;
 }) {
   const location = useLocation();
   const flows = usePreviewFeatureAccess("flows");
@@ -6963,6 +7071,20 @@ function WsWorkflowRunLine({
   const href = flows.enabled && row.state !== "completed"
     ? workflowRunPath(row.workflowId, row.runId, workspaceId)
     : "";
+  // Only a finished run that opens in an App entry reads its summary, which
+  // says whether its Flow revises results and whether this viewer may.
+  const entryKey = row.state === "completed" && onRequestChanges ? appEntryKey || "" : "";
+  const runSummary = useQuery({
+    queryKey: ["workspace-app-run", row.runId],
+    queryFn: ({ signal }) => api.workflows.getRun(
+      row.runId, false, AbortSignal.any([signal, AbortSignal.timeout(15_000)]),
+    ) as Promise<WorkflowRunRowRevisableRun>,
+    enabled: Boolean(entryKey),
+    staleTime: 60_000,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  const revisable = Boolean(entryKey) && workflowRunRowRevisable(row, runSummary.data);
   const returnTo = `${location.pathname}${location.search}#workspace-chat-message-${anchorId}`;
   return (
     <div
@@ -6984,6 +7106,15 @@ function WsWorkflowRunLine({
           >
             {t("component.workspace_chat.workflow_view_run")}
           </Link>
+        )}
+        {revisable && (
+          <button
+            type="button"
+            className="ws-activity-line-link"
+            onClick={() => onRequestChanges?.(entryKey, row.runId)}
+          >
+            {t("component.workspace_chat.workflow_request_changes")}
+          </button>
         )}
         <span className="ws-activity-line-time mono">
           {formatChatTime(row.updatedAt)}
@@ -7044,7 +7175,14 @@ function WsActivityLine({
   const lifecycleAction: WorkspaceLifecycleAction = msg.meta?.workspace_lifecycle_action === "pause"
     ? "pause"
     : "start";
-  const tone: EventTone = failed || msg.message_kind === "goal_alert"
+  // A Workspace server's release outcome: live is done; waiting for an account or not live needs a look.
+  const serverOutcome = msg.meta?.workspace_server_outcome as { released?: number; hosted?: boolean } | undefined;
+  const rawServerUrl = msg.meta?.workspace_server_url;
+  // Only an http(s) address Manor posted becomes a link.
+  const serverUrl = typeof rawServerUrl === "string" && /^https?:\/\//.test(rawServerUrl) ? rawServerUrl : null;
+  const tone: EventTone = serverOutcome
+    ? (serverOutcome.released || serverOutcome.hosted ? "done" : "attention")
+    : failed || msg.message_kind === "goal_alert"
     ? "attention"
     : msg.message_kind === "workflow_activity"
       ? workflowActivityEventTone(msg)
@@ -7143,7 +7281,15 @@ function WsActivityLine({
             undefined
           }
         >
-          {visibleText}
+          {serverUrl && !activelyStreaming && visibleText.includes(serverUrl) ? (
+            <>
+              {visibleText.slice(0, visibleText.indexOf(serverUrl))}
+              <a href={serverUrl} target="_blank" rel="noopener noreferrer" className="ws-activity-line-link">
+                {serverUrl}
+              </a>
+              {visibleText.slice(visibleText.indexOf(serverUrl) + serverUrl.length)}
+            </>
+          ) : visibleText}
           {activelyStreaming && (
             <span className="chat-streaming-cursor" aria-hidden="true" />
           )}

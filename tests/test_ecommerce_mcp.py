@@ -88,6 +88,14 @@ def http(monkeypatch):
         sq,
     ):
         monkeypatch.setattr(mod.httpx, "AsyncClient", _FakeClient)
+    # WooCommerce reaches the store through the public-address guard; the fake
+    # client never connects, so the example hosts only need to resolve as public.
+    from packages.core.services import dashboard_http
+
+    async def public_host(_hostname, _port=443):
+        return ("93.184.216.34",)
+
+    monkeypatch.setattr(dashboard_http, "_resolve_public_host", public_host)
     return _FakeClient
 
 

@@ -634,7 +634,8 @@ async def room_audience_fingerprint(db: AsyncSession, room_id: str) -> tuple[str
     if not members:
         return "", None
     snapshot = [(member_id, user_id, visible_from.isoformat()) for member_id, user_id, visible_from in members]
-    digest = hashlib.sha256(json.dumps(snapshot, separators=(",", ":")).encode()).hexdigest()
+    # Old transcripts and parked checkpoints may contain human-only history.
+    digest = hashlib.sha256(b"addressed-to-ai:v1|" + json.dumps(snapshot, separators=(",", ":")).encode()).hexdigest()
     return digest, max(visible_from for _, _, visible_from in members)
 
 
@@ -692,6 +693,7 @@ async def _admit_run(db: AsyncSession, run: ChatRoomAgentRun) -> tuple[RoomAgent
     if source.reply_to_message_id:
         replied = (await db.execute(select(ChatRoomMessage).where(
             ChatRoomMessage.id == source.reply_to_message_id,
+            ChatRoomMessage.ai_context_allowed.is_(True),
             ChatRoomMessage.room_id == room.id,
             ChatRoomMessage.created_at >= common_visible_from,
             ChatRoomMessage.created_at <= source.created_at,
@@ -783,6 +785,7 @@ async def _admit_run(db: AsyncSession, run: ChatRoomAgentRun) -> tuple[RoomAgent
             ChatRoomMessage.created_at >= common_visible_from,
             ChatRoomMessage.created_at <= source.created_at,
             ChatRoomMessage.id != source.id,
+            ChatRoomMessage.ai_context_allowed.is_(True),
             ChatRoomMessage.deleted_at.is_(None),
         )
         .order_by(ChatRoomMessage.created_at.desc(), ChatRoomMessage.id.desc())
@@ -914,6 +917,7 @@ def _room_external_rows(db: AsyncSession, turn: RoomAgentTurn) -> ExternalRows:
             .where(
                 ChatRoomMessage.room_id == turn.room_id,
                 ChatRoomMessage.created_at > started_at,
+                ChatRoomMessage.ai_context_allowed.is_(True),
                 ChatRoomMessage.created_at <= source_at,
                 ChatRoomMessage.deleted_at.is_(None),
             )
@@ -1628,7 +1632,7 @@ async def execute_room_agent_run(run_id: str) -> None:
                 sender_agent_name=turn.agent_name,
                 sender_agent_avatar_url=turn.agent_avatar_url,
                 reply_to_message_id=turn.source_message_id,
-                agent_run_status="succeeded", content=content,
+                agent_run_status="succeeded", content=content, ai_context_allowed=True,
                 mentioned_user_ids=[], created_at=now,
             )
             db.add(reply)

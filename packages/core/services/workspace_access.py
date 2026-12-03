@@ -7,6 +7,7 @@ place.
 from __future__ import annotations
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 from typing import Any
 
 from sqlalchemy import and_, exists, func, or_, select, update
@@ -74,6 +75,47 @@ def workspace_access_mode(workspace: Workspace) -> str:
     if mode in WORKSPACE_ACCESS_MODES:
         return mode
     return WORKSPACE_ACCESS_MODE_MEMBERS_ONLY
+
+
+async def _live_workspace(db: AsyncSession, workspace_id: str) -> tuple[str, Any] | None:
+    """A live Workspace's entity and stored access mode, or None when deleted or unknown.
+
+    Read, artifact-write and administration checks all start from it; within
+    one admitted request it is read once (``admitted_request_memo``).
+    """
+    from packages.core.services.actor_authorization import admitted_request_memo
+
+    memo = admitted_request_memo(db)
+    memo_key = ("live_workspace", workspace_id)
+    if memo is not None and memo_key in memo:
+        return memo[memo_key]
+    row = (
+        await db.execute(
+            select(Workspace.entity_id, Workspace.settings[WORKSPACE_ACCESS_MODE_KEY])
+            .where(Workspace.id == workspace_id, Workspace.deleted_at.is_(None))
+            .limit(1)
+        )
+    ).first()
+    live = (str(row[0]), row[1]) if row is not None else None
+    if memo is not None:
+        memo[memo_key] = live
+    return live
+
+
+async def workspace_in_entity(db: AsyncSession, *, workspace_id: str, entity_id: str) -> bool:
+    """Whether a live Workspace belongs to this company."""
+    found = (
+        await db.execute(
+            select(Workspace.id)
+            .where(
+                Workspace.id == workspace_id,
+                Workspace.entity_id == entity_id,
+                Workspace.deleted_at.is_(None),
+            )
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    return found is not None
 
 
 def settings_with_default_workspace_access(settings: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -298,18 +340,10 @@ async def user_can_write_workspace_artifacts(
     user_id: str | None,
     entity_role: str | None = None,
 ) -> bool:
-    entity_id = (
-        await db.execute(
-            select(Workspace.entity_id)
-            .where(
-                Workspace.id == workspace_id,
-                Workspace.deleted_at.is_(None),
-            )
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    if not entity_id:
+    live = await _live_workspace(db, workspace_id)
+    if live is None:
         return False
+    entity_id = live[0]
     resolved_role, _ = await resolve_workspace_read_access(
         db,
         entity_id=str(entity_id),
@@ -345,18 +379,10 @@ async def user_can_manage_workspace(
     or otherwise change Workspace-level settings.  The existence check keeps
     this helper fail-closed for deleted or unknown ids even for entity admins.
     """
-    entity_id = (
-        await db.execute(
-            select(Workspace.entity_id)
-            .where(
-                Workspace.id == workspace_id,
-                Workspace.deleted_at.is_(None),
-            )
-            .limit(1)
-        )
-    ).scalar_one_or_none()
-    if not entity_id:
+    live = await _live_workspace(db, workspace_id)
+    if live is None:
         return False
+    entity_id = live[0]
     resolved_role, _ = await resolve_workspace_read_access(
         db,
         entity_id=str(entity_id),
@@ -579,23 +605,15 @@ async def user_can_read_workspace_id(
     can_read_entity_workspaces: bool | None = None,
     can_read_all_workspaces: bool | None = None,
 ) -> bool:
-    workspace = (
-        await db.execute(
-            select(Workspace)
-            .where(
-                Workspace.id == workspace_id,
-                Workspace.entity_id == entity_id,
-                Workspace.deleted_at.is_(None),
-            )
-            .limit(1)
-            .execution_options(populate_existing=True)
-        )
-    ).scalar_one_or_none()
-    if not workspace:
+    live = await _live_workspace(db, workspace_id)
+    if live is None or live[0] != entity_id:
         return False
     return await user_can_read_workspace_by_identity(
         db,
-        workspace=workspace,
+        workspace=SimpleNamespace(
+            id=workspace_id, entity_id=entity_id, deleted_at=None,
+            settings={WORKSPACE_ACCESS_MODE_KEY: live[1]},
+        ),
         entity_id=entity_id,
         user_id=user_id,
         role=role,

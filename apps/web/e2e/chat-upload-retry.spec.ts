@@ -41,3 +41,20 @@ test("decode failure leaves the draft and attachment available for retry", async
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(page.getByRole("textbox")).toHaveText("");
 });
+
+test("files over the server's message limit are refused in the composer before any upload", async ({ page }) => {
+  await page.goto("/e2e/fixtures/chat-upload-retry.html?composer");
+  await page.getByRole("button", { name: "Remove broken.heic", exact: true }).click();
+  await page.locator('input[type="file"]').setInputFiles([
+    { name: "clip.mp4", mimeType: "video/mp4", buffer: Buffer.alloc(2 * 1024 * 1024) },
+    { name: "notes.txt", mimeType: "text/plain", buffer: Buffer.from("small enough") },
+  ]);
+  await expect(page.getByRole("alert")).toHaveText(
+    "附件超过单条消息 1 MB 的上限。更大的文件请先上传到知识库，再在聊天中引用。",
+  );
+  await expect(page.getByText("notes.txt", { exact: true })).toBeVisible();
+  await expect(page.getByText("clip.mp4", { exact: true })).toHaveCount(0);
+  await expect(page.getByTestId("upload-receipt")).toHaveText("等待点击重试");
+  await page.getByRole("button", { name: "发送", exact: true }).click();
+  await expect(page.getByTestId("upload-receipt")).toContainText("收到 1 个文件；notes.txt");
+});

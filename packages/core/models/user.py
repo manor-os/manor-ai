@@ -148,6 +148,8 @@ class OAuthAccount(Base, TimestampMixin):
     user_id: Mapped[str] = mapped_column(String(26), nullable=False)
     provider: Mapped[str] = mapped_column(String(50), nullable=False)
     provider_user_id: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Never inferred from email or a legacy OAuth link.
+    mfa_confirmed_subject: Mapped[Optional[str]] = mapped_column(String(255))
     access_token: Mapped[Optional[str]] = mapped_column(String)
     refresh_token: Mapped[Optional[str]] = mapped_column(String)
     # New writes use CredentialService and leave the two legacy plaintext
@@ -159,3 +161,5 @@ class OAuthAccount(Base, TimestampMixin):
     )
     token_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     profile: Mapped[dict] = mapped_column(JSONB, server_default="{}")
+
+

@@ -38,6 +38,7 @@ async def project_bytes_into_knowledge(
     conversation_id: str | None = None,
     user_id: str | None = None,
     transaction_factory: Any | None = None,
+    replace_existing: bool = False,
 ) -> KnowledgeFileRecord:
     if transaction_factory is None:
         from packages.core.ai.runtime.file_actions import RuntimeFileProjectionTransactionFactory
@@ -51,7 +52,7 @@ async def project_bytes_into_knowledge(
             expected_content_sha256=content_sha256,
             expected_size=len(content_bytes),
             allow_empty=False,
-            require_missing=True,
+            require_missing=not replace_existing,
         )
         sync = await transaction.project_file(
             abs_path=target,

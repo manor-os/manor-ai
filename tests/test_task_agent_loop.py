@@ -182,12 +182,16 @@ def _install_host(monkeypatch, db_session, selection, *, conversation_hook=None)
 
     monkeypatch.setattr(worker, "runtime_specialize_delegate_to_agent", specialize)
     loop_calls: list[dict] = []
+    loop_scopes: list = []
     tool_runs: list[tuple[str, dict]] = []
     extra_tools: dict = {}
 
     async def real_loop(**kwargs):
+        from packages.core.execution_scope import current_scope
+
         assert "tool_executor" not in kwargs, "the registry runs the real tools"
         loop_calls.append(kwargs)
+        loop_scopes.append(current_scope())
         handlers = kwargs["dynamic_tool_handlers"]
 
         async def executor(name, args):
@@ -242,7 +246,7 @@ def _install_host(monkeypatch, db_session, selection, *, conversation_hook=None)
 
     monkeypatch.setattr(worker, "runtime_execute_agentic_loop", real_loop)
     return SimpleNamespace(
-        context=context, loop_calls=loop_calls, tool_runs=tool_runs, extra_tools=extra_tools,
+        context=context, loop_calls=loop_calls, loop_scopes=loop_scopes, tool_runs=tool_runs, extra_tools=extra_tools,
         conversation_id=conversation_id, session_factory=session_factory,
     )
 
@@ -507,6 +511,10 @@ async def test_plan_work_and_complete_task_finishes_the_task(db_session, monkeyp
 
     assert outcome == {"status": "completed", "task_id": task.id}
     assert len(seen) == 3
+    # The wake's work is attributed to its Task, never to a run or step.
+    (scope,) = host.loop_scopes
+    assert (scope.task_id, scope.workspace_id) == (task.id, task.workspace_id)
+    assert (scope.workflow_run_id, scope.step_id) == (None, None)
     task = await _fresh(db_session, Task, task.id)
     run = await _fresh(db_session, TaskCoordinatorRun, run.id)
     assert task.status == "completed"
@@ -759,6 +767,69 @@ async def test_a_declared_result_schema_is_enforced_and_becomes_the_task_result(
     settled = _task_terminal_result(task)
     assert settled["initiative_decision"] == decision
     assert host.context.await_args.kwargs["blocked_tool_names"] == ["notify_user"]
+
+
+@pytest.mark.asyncio
+async def test_the_expected_output_schema_is_the_result_the_run_hands_back(db_session, monkeypatch):
+    """2026-11-16 prod: a Strategist Task's Expected output asked for fields the
+    run had no way to return (summary refuses JSON, no result offered), so the
+    run reported its own delivery as an unmet criterion."""
+    task, run, selection, event_id, generation = await _agent_loop_run(db_session, monkeypatch)
+    task = await _fresh(db_session, Task, task.id)
+    task.expected_output = {
+        "type": "object",
+        "required": ["document_id", "tagline"],
+        "properties": {"document_id": {"type": "string"}, "tagline": {"type": "string"}},
+        # The Strategist appends its deliverables list; it is not schema.
+        "deliverables": [{"kind": "file", "title": "Submission pack"}],
+    }
+    await db_session.commit()
+    _install_host(monkeypatch, db_session, selection)
+    pack = {"document_id": "01DOC", "tagline": "Workspaces that run themselves"}
+
+    def corrected(messages, tools):
+        error = json.loads(messages[-1]["content"])
+        assert error["error"] == "expected_result" and "Expected output" in error["message"]
+        complete = next(tool for tool in tools if tool["function"]["name"] == "complete_task")
+        advertised = complete["function"]["parameters"]["properties"]["result"]
+        assert advertised["required"] == ["document_id", "tagline"] and "deliverables" not in advertised
+        return "", [_call("done", "complete_task", {**COMPLETE_ARGS, "result": pack})]
+
+    seen = _model(monkeypatch, [
+        # As in prod: the fields went into a file and the summary, none as result.
+        ("", [_call("bad", "complete_task", COMPLETE_ARGS)]),
+        corrected,
+    ])
+    outcome = await worker.run_task_agent_loop_once(
+        event_id=event_id, task_id=task.id, wake_generation=generation,
+    )
+
+    assert outcome == {"status": "completed", "task_id": task.id} and len(seen) == 2
+    task = await _fresh(db_session, Task, task.id)
+    assert task.actual_output["result"] == pack
+    assert task.actual_output["response"] == COMPLETE_ARGS["summary"]
+
+
+@pytest.mark.asyncio
+async def test_a_run_that_cannot_match_its_expected_output_still_completes(db_session, monkeypatch):
+    # The Expected output is not a settlement contract: after bounded
+    # refusals the run completes without it instead of being trapped.
+    task, run, selection, event_id, generation = await _agent_loop_run(db_session, monkeypatch)
+    task = await _fresh(db_session, Task, task.id)
+    task.expected_output = {
+        "type": "object", "required": ["document_id"], "properties": {"document_id": {"type": "string"}},
+    }
+    await db_session.commit()
+    _install_host(monkeypatch, db_session, selection)
+    seen = _model(monkeypatch, [("", [_call(f"c{n}", "complete_task", COMPLETE_ARGS)]) for n in range(3)])
+
+    outcome = await worker.run_task_agent_loop_once(
+        event_id=event_id, task_id=task.id, wake_generation=generation,
+    )
+
+    assert outcome["status"] == "completed" and len(seen) == worker._EXPECTED_RESULT_REFUSALS + 1
+    task = await _fresh(db_session, Task, task.id)
+    assert task.actual_output["result"]["summary"] == COMPLETE_ARGS["summary"]
 
 
 @pytest.mark.asyncio
@@ -1863,6 +1934,21 @@ def test_malformed_submission_lists_get_a_preflight_message(field, value):
     assert error == f"{field} must be a list"
 
 
+@pytest.mark.parametrize("summary,refused", [
+    ('{\n  "verified_facts": [{"subject": "fish", "confirmed": true}]\n}', "plain sentences"),
+    ("Stock is low.\n\n### source_evidence｜依据\n- 8 kg left", "source_evidence"),
+    ("Saved.\nnext_check：the lunch lead fills it in", "next_check"),
+    ("午市措施\n\n一、evidence｜证据出处\n• 评价原文\n\n三、root_cause_assessment｜根因判断", "evidence, root_cause_assessment"),
+    ("[Plan](/viewer/1) is ready. Message chen_dz888 on WeChat at 18:30.", None),
+])
+def test_a_summary_written_for_software_is_sent_back(summary, refused):
+    submission, error = worker._parse_submission({**COMPLETE_ARGS, "summary": summary})
+    if refused:
+        assert submission is None and refused in error
+    else:
+        assert error is None
+
+
 @pytest.mark.asyncio
 async def test_malformed_submission_is_corrected_in_the_loop(db_session, monkeypatch):
     task, run, selection, event_id, generation = await _agent_loop_run(db_session, monkeypatch)
@@ -1893,6 +1979,18 @@ async def test_malformed_submission_is_corrected_in_the_loop(db_session, monkeyp
 def test_cap_submission_tolerates_malformed_input(submission):
     capped = worker.cap_submission(submission)
     assert capped["deliverables"] == [] and capped["acceptance"] == []
+
+
+def test_findings_to_follow_up_are_kept_bounded():
+    capped = worker.cap_submission({"summary": "s", "follow_up": [
+        {"what": "Three subscribers asked to cancel after the price email; propose a reply.", "urgent": True,
+         "about": "thread-" + "9" * 200},
+        {"what": "  "}, "x", *({"what": f"note {n}", "urgent": "yes"} for n in range(10)),
+    ]})
+    assert capped["follow_up"][0]["urgent"] is True
+    assert len(capped["follow_up"][0]["about"]) <= 80 and "about" not in capped["follow_up"][1]
+    assert len(capped["follow_up"]) == 5 and all(item["urgent"] is False for item in capped["follow_up"][1:])
+    assert "follow_up" not in worker.cap_submission({"summary": "s", "follow_up": []})
 
 
 @pytest.mark.asyncio
@@ -2091,7 +2189,10 @@ async def test_resource_wait_past_its_deadline_blocks_instead_of_parking(db_sess
     )
     assert outcome == {"status": "blocked", "task_id": task.id, "code": "agent_loop_resource_wait_expired"}
     failure = (await _fresh(db_session, TaskCoordinatorRun, run.id)).checkpoint["coordinator_outcome"]
-    assert "sandbox_capacity" in failure["message"] and "approval" not in failure["message"]
+    # The platform's to recover: the customer reads a plain line, the cause is kept for staff.
+    cause = failure["details"]["platform_reason"]
+    assert failure["details"]["blocked_by"] == "system"
+    assert "sandbox_capacity" in cause and "approval" not in cause and "sandbox_capacity" not in failure["message"]
     assert failure["details"]["deadline_at"] == expired
 
 
@@ -2231,6 +2332,8 @@ def _completion(*, deliverables=(), acceptance=None, outcome="completed", **extr
         "summary": "Recorded the launch note.",
         "deliverables": list(deliverables),
         "acceptance": acceptance if acceptance is not None else [_accept("The note names the launch date.")],
+        # These blocks wait on something only a person can supply.
+        **({"blocked_on": "person"} if outcome == "blocked" else {}),
         **extra,
     }
 
@@ -2454,6 +2557,110 @@ async def test_nothing_delivered_is_not_a_delivery_and_blocks_on_what_is_needed(
     [(event, _status)] = spies.events
     assert event["event_type"] == "task.failed" and event["payload"]["issue"] == reason
     assert "acceptance_exceptions" not in event["payload"]
+
+
+@pytest.mark.asyncio
+async def test_out_of_role_block_is_sent_back_to_delegate_then_to_do_it_itself(db_session, monkeypatch):
+    # Live 2026-11-19: a read-only records Agent owned a LinkedIn review and
+    # blocked "reassign me". After delegating, the other Workspace agent declined
+    # too and the Task blocked again asking for an agent that does not exist.
+    task, run, selection, event_id, generation = await _agent_loop_run(db_session, monkeypatch)
+    host = _install_host(monkeypatch, db_session, selection)
+    unmet = [_accept("The note names the launch date.", met=False)]
+    out_of_role = _completion(
+        outcome="blocked", acceptance=unmet, blocked_on="other_role",
+        blocked_reason="LinkedIn research is outside my records role; reassign it.",
+        summary="Nothing was reviewed.",
+    )
+
+    def sent_to_delegate(messages, _tools):
+        error = _tool_error(messages)
+        assert error["error"] == "out_of_role_not_delegated"
+        assert "delegate_to_agent" in error["message"]
+        return "", [_call("again", "complete_task", out_of_role)]
+
+    def sent_to_do_it(messages, _tools):
+        # Nobody else took it: the owner does the work, stopping only for a
+        # capability it cannot acquire or a person.
+        error = _tool_error(messages)
+        assert error["error"] == "out_of_role_do_it_yourself"
+        assert "blocked_on=capability" in error["message"] and "blocked_on=person" in error["message"]
+        # Each send-back is shown once: a third out-of-role report is accepted
+        # rather than looping.
+        return "", [_call("last", "complete_task", out_of_role)]
+
+    seen = _model(monkeypatch, [
+        ("", [_call("early", "complete_task", out_of_role)]), sent_to_delegate, sent_to_do_it,
+    ])
+    outcome = await worker.run_task_agent_loop_once(
+        event_id=event_id, task_id=task.id, wake_generation=generation,
+    )
+
+    assert outcome == {"status": "blocked", "task_id": task.id, "code": "agent_loop_reported_blocked"}
+    assert len(seen) == 3
+    prompt = host.loop_calls[0]["system_prompt"]
+    assert "outside that role" in prompt and "do it yourself" in prompt
+    task = await _fresh(db_session, Task, task.id)
+    assert task.status == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_a_technical_stop_is_left_to_the_platform_not_put_to_a_person(db_session, monkeypatch):
+    """2026-11-11 prod: the agent blocked on a full sandbox disk; nothing marked
+    it technical, so only the next day's Strategist review retried it."""
+    from packages.core.services.task_platform_block import TASK_SYSTEM_BLOCK_MESSAGE
+
+    task, run, selection, event_id, generation = await _agent_loop_run(db_session, monkeypatch)
+    host = _install_host(monkeypatch, db_session, selection)
+    spies = _terminal_spies(monkeypatch, host)
+    reason = "The sandbox ran out of disk space before the clone finished."
+    blocked = {"outcome": "blocked", "acceptance": [_accept("The README heading is reported.", met=False)],
+               "blocked_reason": reason, "summary": "The repository could not be cloned."}
+
+    def asked_who(messages, _tools):
+        assert "blocked_on is required" in _tool_error(messages)["message"]
+        return "", [_call("blocked", "complete_task", _completion(**{**blocked, "blocked_on": "system"}))]
+
+    seen = _model(monkeypatch, [
+        ("", [_call("missing", "complete_task", {k: v for k, v in _completion(**blocked).items() if k != "blocked_on"})]),
+        asked_who,
+    ])
+    outcome = await worker.run_task_agent_loop_once(
+        event_id=event_id, task_id=task.id, wake_generation=generation,
+    )
+
+    assert outcome == {"status": "blocked", "task_id": task.id, "code": "agent_loop_system_blocked"}
+    assert len(seen) == 2
+    log = (await db_session.execute(select(TaskLog).where(
+        TaskLog.task_id == task.id, TaskLog.log_type == "ai_execution_failed",
+    ))).scalar_one()
+    details = log.meta["coordinator_outcome"]["details"]
+    # Platform recovery retries it; the customer reads no technical detail.
+    assert (details["blocked_by"], details["platform_reason"]) == ("system", reason)
+    [(event, _status)] = spies.events
+    assert event["payload"]["issue"] == TASK_SYSTEM_BLOCK_MESSAGE
+
+
+@pytest.mark.asyncio
+async def test_a_technical_stop_is_told_in_the_language_the_task_was_asked_in(db_session, monkeypatch):
+    """Staging 2026-11-28: a Task asked for in Chinese stopped with an English notice."""
+    from packages.core.i18n import t
+
+    task, run, selection, event_id, generation = await _agent_loop_run(db_session, monkeypatch)
+    task.details = {**(task.details or {}), "request_locale": "zh"}
+    await db_session.commit()
+    host = _install_host(monkeypatch, db_session, selection)
+    spies = _terminal_spies(monkeypatch, host)
+    _model(monkeypatch, [("", [_call("blocked", "complete_task", _completion(
+        outcome="blocked", acceptance=[_accept("The README heading is reported.", met=False)],
+        blocked_reason="The sandbox ran out of disk space.", blocked_on="system",
+        summary="The repository could not be cloned.",
+    ))])])
+
+    await worker.run_task_agent_loop_once(event_id=event_id, task_id=task.id, wake_generation=generation)
+
+    [(event, _status)] = spies.events
+    assert event["payload"]["issue"] == t("task.block.system", "zh")
 
 
 @pytest.mark.asyncio
@@ -5047,3 +5254,33 @@ async def test_job_wait_caps_ids_at_50_and_says_which_were_dropped(db_session, m
     await _finish_video(job.id, task.entity_id)
     done, _row = await _deliver(db_session, task.id)
     assert done["status"] == "completed"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proactivity,announced", [("low", False), ("default", True)])
+async def test_work_manor_started_itself_is_not_announced_after_asking_for_quiet(
+    db_session, monkeypatch, proactivity, announced,
+):
+    from packages.core.models.workspace import Workspace
+    from packages.core.workspace_chat import notifiers
+
+    entity_id = generate_ulid()
+    workspace = Workspace(
+        id=generate_ulid(), entity_id=entity_id, name="Shop", status="active",
+        settings={"strategist": {"proactivity": proactivity}},
+    )
+    task = Task(
+        id=generate_ulid(), entity_id=entity_id, workspace_id=workspace.id, title="Check the fish supply",
+        status="completed", details={"strategist_review_id": "review-1"},
+    )
+    db_session.add_all([workspace, task])
+    await db_session.flush()
+    posted = AsyncMock()
+    monkeypatch.setattr(notifiers, "notify_task_completed", posted)
+
+    await worker._terminal_side_effects(
+        db_session, task, agent_id=None, started_at=None, files=[],
+        comment={"summary": "Fish is back tomorrow."}, failure=None,
+    )
+
+    assert posted.called is announced

@@ -28,10 +28,8 @@ import Chip from "../components/ui/Chip";
 import { CardGridSkeleton, ListRowsSkeleton } from "../components/ui/Skeleton";
 import WorkspaceIconTile, { getWorkspacePresentation } from "../components/ui/WorkspaceIcon";
 import {
-  IconAgent,
   IconBuilding,
   IconChat,
-  IconChecklist,
   IconDocument,
   IconEdit,
   IconInfo,
@@ -39,9 +37,9 @@ import {
   IconPlus,
   IconTrash,
   IconUpload,
-  IconWorkspace,
 } from "../components/icons";
 import { t } from "../lib/i18n";
+import { installRehearsalText } from "../lib/rehearsalError";
 import { formatDate } from "../lib/format";
 import {
   formatBlueprintVariableValue,
@@ -66,94 +64,6 @@ const emptyForm: WorkspaceForm = { name: "", description: "", category: "" };
 const WORKSPACE_VIEW_KEYS: WorkspaceView[] = [
   "workspaces",
 ];
-const WORKSPACE_INTRO_MOTION_URL = "/assets/workspace/workspace-intro-original.mp4";
-const WORKSPACE_INTRO_DARK_MOTION_URL = "/assets/workspace/workspace-intro-dark.mp4";
-const WORKSPACE_INTRO_PLAYBACK_RATE = 0.65;
-
-function currentWorkspaceIntroMotionUrl() {
-  if (typeof document === "undefined") return WORKSPACE_INTRO_MOTION_URL;
-  return document.documentElement.dataset.theme === "dark"
-    ? WORKSPACE_INTRO_DARK_MOTION_URL
-    : WORKSPACE_INTRO_MOTION_URL;
-}
-
-function WorkspaceIntroPanel() {
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const [motionUrl, setMotionUrl] = useState(currentWorkspaceIntroMotionUrl);
-  const points = [
-    { label: t("page.workspaces.intro_point_context"), Icon: IconDocument },
-    { label: t("page.workspaces.intro_point_agents"), Icon: IconAgent },
-    { label: t("page.workspaces.intro_point_review"), Icon: IconChecklist },
-  ];
-
-  useEffect(() => {
-    if (typeof document === "undefined") return undefined;
-
-    const syncMotionUrl = () => setMotionUrl(currentWorkspaceIntroMotionUrl());
-    const observer = new MutationObserver(syncMotionUrl);
-    observer.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["data-theme"],
-    });
-    syncMotionUrl();
-
-    return () => observer.disconnect();
-  }, []);
-
-  useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return;
-
-    const applyPlaybackRate = () => {
-      video.playbackRate = WORKSPACE_INTRO_PLAYBACK_RATE;
-    };
-
-    applyPlaybackRate();
-    video.loop = true;
-    video.addEventListener("loadedmetadata", applyPlaybackRate);
-
-    return () => {
-      video.removeEventListener("loadedmetadata", applyPlaybackRate);
-    };
-  }, [motionUrl]);
-
-  return (
-    <section className="workspace-intro-panel">
-      <div className="workspace-intro-copy">
-        <div className="workspace-intro-kicker">
-          <IconWorkspace size={14} />
-          {t("page.workspaces.intro_kicker")}
-        </div>
-        <h2 className="workspace-intro-title">{t("page.workspaces.intro_title")}</h2>
-        <p className="workspace-intro-description">{t("page.workspaces.intro_description")}</p>
-        <div className="workspace-intro-points">
-          {points.map(({ label, Icon }) => (
-            <span key={label} className="workspace-intro-point">
-              <Icon size={13} />
-              {label}
-            </span>
-          ))}
-        </div>
-      </div>
-      <div className="workspace-intro-visual" aria-hidden="true">
-        <video
-          key={motionUrl}
-          ref={videoRef}
-          className="workspace-intro-video"
-          autoPlay
-          muted
-          loop
-          playsInline
-          preload="auto"
-          disablePictureInPicture
-          controls={false}
-        >
-          <source src={motionUrl} type="video/mp4" />
-        </video>
-      </div>
-    </section>
-  );
-}
 
 function creatorInitial(workspace: Workspace): string {
   const source = workspace.created_by_name || workspace.created_by_email || "";
@@ -465,8 +375,9 @@ function ImportWorkspaceDialog({
       onImported(result.workspace_id);
       onClose();
     } catch (err: any) {
-      setError(err?.message || t("page.workspaces.import_failed"));
-      toast.error(t("page.workspaces.import_failed"), err?.message);
+      const message = installRehearsalText(err) || err?.message;
+      setError(message || t("page.workspaces.import_failed"));
+      toast.error(t("page.workspaces.import_failed"), message);
     } finally {
       setImporting(false);
     }
@@ -918,7 +829,7 @@ export default function Workspaces() {
 
       {/* Scrollable content */}
       <div style={{ flex: 1, overflowY: "auto", padding: "0 0 24px" }}>
-        {!isLoading && allWs.length === 0 && <WorkspaceIntroPanel />}
+        {/* The marketplace is a cloud place, and so are its starters. */}
 
         {/* One icon per Workspace, like apps on a home screen: the tile opens its
             conversation, everything else lives in the ⋯ menu. */}

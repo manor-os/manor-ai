@@ -27,6 +27,8 @@ from sandbox.models import (
     ExecutionResponseAck,
     ExecutionResponseRequest,
     ExecutionStatusResponse,
+    ExtendExecutionRequest,
+    ExtendExecutionResponse,
     FileReadBase64Request,
     FileReadBase64Response,
     FileReadRequest,
@@ -142,6 +144,7 @@ async def create_sandbox_from_files(req: CreateFromFilesRequest):
         config_overrides=req.config_overrides,
         auto_install=req.auto_install,
         idempotency_key=req.idempotency_key,
+        channels=req.channels,
     )
     logger.info(
         "sandbox/create-from-files: ok sandbox_id=%s container=%s status=%s skill=%s elapsed=%.2fs",
@@ -413,6 +416,22 @@ async def cancel_execution(sandbox_id: str, execution_id: str):
         execution_id=execution_id,
         cancelled=cancelled,
     )
+
+
+@router.post(
+    "/sandbox/{sandbox_id}/executions/{execution_id}/extend",
+    response_model=ExtendExecutionResponse,
+    tags=["exec"],
+)
+async def extend_execution(sandbox_id: str, execution_id: str, req: ExtendExecutionRequest):
+    """Renew a running started command's timeout: it now ends ``timeout`` seconds from now.
+
+    A started command is bounded by how long it may run without its caller
+    renewing it (at most the sandbox's ``exec_timeout`` per renewal), not by a
+    total. 404 when no started command with this id is running.
+    """
+    left = await _get_runner().extend_execution(sandbox_id, execution_id, req.timeout)
+    return ExtendExecutionResponse(sandbox_id=sandbox_id, execution_id=execution_id, timeout_seconds=left)
 
 
 @router.post(

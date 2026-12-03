@@ -639,7 +639,7 @@ export default function Agents({ embedded = false }: { embedded?: boolean } = {}
                 }}
               >
                 <AgentAvatar name={agent.name} avatarUrl={agent.avatar_url} seed={agentAvatarSeed(agent)} size={26} />
-                <span>{agent.name}</span>
+                <span title={agent.name}>{agent.name}</span>
               </button>
             ))}
           </nav>

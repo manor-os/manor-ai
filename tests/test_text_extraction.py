@@ -136,6 +136,18 @@ async def test_extract_pdf_uses_ocr_when_native_text_is_blank(tmp_file, monkeypa
     assert seen == {"path": path, "page_count": 3}
 
 
+async def test_extract_pdf_skips_ocr_when_the_caller_turns_it_off(tmp_file, monkeypatch):
+    path = tmp_file(b"%PDF-image-only", ".pdf")
+    monkeypatch.setattr(text_extraction, "_extract_pdf_native", lambda _path, **_kwargs: ("\n\n", 3))
+
+    def unexpected_ocr(_path, _page_count):
+        raise AssertionError("OCR must not run when the caller turned it off")
+
+    monkeypatch.setattr(text_extraction, "_ocr_pdf_sync", unexpected_ocr)
+
+    assert (await extract_text(path, ocr=False)).strip() == ""
+
+
 async def test_extract_pdf_preserves_native_result_when_ocr_is_unavailable(tmp_file, monkeypatch):
     path = tmp_file(b"%PDF-image-only", ".pdf")
     monkeypatch.setattr(text_extraction, "_extract_pdf_native", lambda _path, **_kwargs: ("\n\n", 3))

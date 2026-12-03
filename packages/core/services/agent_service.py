@@ -18,7 +18,11 @@ from packages.core.models.workspace import (
     ToolDefinition,
     Workspace,
 )
-from packages.core.services.agent_runtime_config import normalize_agent_runtime_config
+from packages.core.services.agent_runtime_config import (
+    AgentModelMode,
+    agent_runtime_config,
+    normalize_agent_runtime_config,
+)
 from packages.core.services.reusable_resource_locks import (
     RESOURCE_AGENT,
     lock_reusable_resource_lifecycle,
@@ -28,6 +32,144 @@ from packages.core.services.reusable_resource_locks import (
 
 class AgentHasActiveWorkspaceMappingsError(ValueError):
     """Raised when deleting an Agent would strand active Workspace mappings."""
+
+
+class AgentModelUnavailableError(ValueError):
+    """Raised when an Agent is fixed to a model its team cannot run."""
+
+
+async def agent_model_problem(
+    db: AsyncSession,
+    entity_id: str | None,
+    config: dict | None,
+    *,
+    previous_config: dict | None = None,
+) -> str | None:
+    """Why the model ``config`` fixes cannot run for this team, or None.
+
+    A fixed model must be one the model picker offers (enabled and billable)
+    or one the team's own key serves. The model an Agent already has is kept
+    as is, so editing anything else never fails on a model retired later.
+    """
+    from packages.core.services.agent_runtime_config import agent_engine_problem
+
+    # The run method and its model must go together, whatever was set before.
+    mismatch = agent_engine_problem(config)
+    if mismatch:
+        return mismatch
+    runtime = agent_runtime_config(config)
+    model = runtime.model
+    if runtime.model_mode is not AgentModelMode.FIXED or not model:
+        return None
+    if previous_config is not None and agent_runtime_config(previous_config).model == model:
+        return None
+    from packages.core.services.model_settings import effective_catalog, get_model_settings_cached
+
+    offered = effective_catalog(await get_model_settings_cached(db)).get("primary", [])
+    if any(str(item.get("id") or "") == model for item in offered):
+        return None
+    if entity_id:
+        from packages.core.constants.models import byok_custom_model_is_bound, byok_provider_key_serves
+        from packages.core.models.user import Entity
+        from packages.core.services.model_resolver import byok_allowed_for_plan, load_entity_owner_preferences
+
+        entity = await db.get(Entity, entity_id)
+        if entity is not None and byok_allowed_for_plan(getattr(entity, "plan_id", None)):
+            for settings in (entity.settings, await load_entity_owner_preferences(db, entity_id)):
+                if byok_custom_model_is_bound("primary", model, settings) or byok_provider_key_serves(
+                    "primary", model, settings,
+                ):
+                    return None
+    return (
+        f"Model {model} is not available to this team. Choose a model from the model list, "
+        "or save your own API key for its provider first."
+    )
+
+
+async def require_agent_model_available(
+    db: AsyncSession,
+    entity_id: str | None,
+    config: dict | None,
+    *,
+    previous_config: dict | None = None,
+) -> None:
+    problem = await agent_model_problem(db, entity_id, config, previous_config=previous_config)
+    if problem:
+        raise AgentModelUnavailableError(problem)
+
+
+AGENT_MODEL_INHERIT = "inherit"
+
+
+class AgentModelChangeError(ValueError):
+    """A Workspace change asked for an Agent model it may not set."""
+
+
+async def set_mapped_agent_model(
+    db: AsyncSession,
+    entity_id: str,
+    agent_id: str,
+    raw_model: object,
+    *,
+    requester_user_id: str | None,
+    created_here: bool,
+) -> bool:
+    """Fix a Workspace-mapped Agent to ``raw_model`` (or ``inherit``); True when it changed.
+
+    The model is the Agent's own setting, shared by every Workspace that uses
+    it, so changing an Agent the same change did not create needs the edit
+    permission its Agent page needs. An unchanged model needs nothing.
+    """
+    from packages.core.models.permission import Capability, ResourceType
+    from packages.core.services.resource_access import ResourceDescriptor, user_can_access_resource
+
+    model = str(raw_model or "").strip()
+    if model == AGENT_MODEL_INHERIT:
+        model = ""
+    agent = await get_agent(db, agent_id)
+    if agent is None or agent.entity_id != entity_id:
+        raise AgentModelChangeError(f"Agent {agent_id!r} is not available to set a model on")
+    if (agent_runtime_config(agent.config).model or "") == model:
+        return False
+    if not created_here and not await user_can_access_resource(
+        db,
+        descriptor=ResourceDescriptor.from_row(agent, ResourceType.AGENT),
+        entity_id=entity_id,
+        user_id=requester_user_id,
+        capability=Capability.EDIT,
+    ):
+        raise AgentModelChangeError(f"You cannot change the model of Agent {agent.name!r}")
+    config = dict(agent.config or {})
+    if model:
+        config["model_mode"] = AgentModelMode.FIXED.value
+        config["model"] = model
+    else:
+        config["model_mode"] = AgentModelMode.INHERIT.value
+        config.pop("model", None)
+    try:
+        await update_agent(db, agent.id, entity_id, config=config)
+    except AgentModelUnavailableError as exc:
+        raise AgentModelChangeError(str(exc)) from exc
+    return True
+
+
+async def runnable_agent_config(
+    db: AsyncSession,
+    entity_id: str | None,
+    config: dict | None,
+    *,
+    previous_config: dict | None = None,
+) -> dict:
+    """``config`` normalized, with a model this team cannot run reset to inherit.
+
+    For copies made on another team's behalf (Blueprint installs and upgrades,
+    marketplace installs): the Agent still installs and runs on the team model.
+    """
+    normalized = normalize_agent_runtime_config(config)
+    if await agent_model_problem(db, entity_id, normalized, previous_config=previous_config):
+        normalized["model_mode"] = AgentModelMode.INHERIT.value
+        normalized.pop("model", None)
+    return normalized
 
 
 @dataclass(frozen=True)
@@ -133,6 +275,7 @@ async def create_agent(
     workspace_id: str | None = None,
     visibility: str | None = None,
 ) -> Agent:
+    await require_agent_model_available(db, entity_id, config)
     agent = Agent(
         id=generate_ulid(),
         entity_id=entity_id,
@@ -152,6 +295,9 @@ async def create_agent(
     )
     db.add(agent)
     await db.flush()
+    from packages.core.revisions import record_created
+
+    await record_created(db, agent, summary=f"Created the agent “{agent.name}”")
     return agent
 
 
@@ -165,16 +311,27 @@ async def update_agent(db: AsyncSession, agent_id: str, entity_id: str, **fields
     from packages.core.revisions import (
         AGENT_CONTENT_REVISION_FIELDS,
         bump_revision,
-        content_patch_for,
+        content_change_for,
     )
-    content_patch = content_patch_for(agent, fields, AGENT_CONTENT_REVISION_FIELDS)
+    if fields.get("config") is not None:
+        await require_agent_model_available(
+            db, entity_id, fields["config"], previous_config=agent.config,
+        )
+        # Compare and log what is stored, not how the caller spelled it.
+        fields["config"] = normalize_agent_runtime_config(fields["config"])
+    content_before, content_patch = content_change_for(agent, fields, AGENT_CONTENT_REVISION_FIELDS)
+    if "config" in content_patch and normalize_agent_runtime_config(agent.config) == content_patch["config"]:
+        # A config stored before it was normalized says the same thing.
+        content_before.pop("config")
+        content_patch.pop("config")
     for k, v in fields.items():
         if hasattr(agent, k) and v is not None:
-            if k == "config":
-                v = normalize_agent_runtime_config(v)
             setattr(agent, k, v)
     if content_patch:
-        await bump_revision(db, agent, patch=content_patch)
+        await bump_revision(
+            db, agent, patch=content_patch, before=content_before,
+            summary=f"Changed the agent “{agent.name}”",
+        )
     await db.flush()
     # Invalidate cache
     await cache.delete(f"agent:{agent_id}")
@@ -209,6 +366,13 @@ async def delete_agent(db: AsyncSession, agent_id: str, entity_id: str) -> bool:
             "mappings before deleting or unsubscribing."
         )
     agent.deleted_at = datetime.now(timezone.utc)
+    from packages.core.revisions import bump_revision
+
+    # Soft delete: the row stays, so its revision moves like any edit.
+    await bump_revision(
+        db, agent, patch={"deleted_at": agent.deleted_at.isoformat()}, before={"deleted_at": None},
+        operation="delete", summary=f"Deleted the agent “{agent.name}”",
+    )
     await db.flush()
     # Invalidate cache
     await cache.delete(f"agent:{agent_id}")
@@ -374,6 +538,11 @@ async def _sync_agent_mcp_bindings_for_tool_names(
 
 async def bind_tools(db: AsyncSession, agent_id: str, tool_ids: list[str]) -> int:
     """Bind tools to an agent. Returns count of new bindings."""
+    if not tool_ids:
+        return 0
+    from packages.core.services.agent_access_log import agent_access, note_agent_access_difference
+
+    access_before = await agent_access(db, agent_id)
     count = 0
     touched_tool_names: list[str] = []
     for tid in tool_ids:
@@ -399,12 +568,17 @@ async def bind_tools(db: AsyncSession, agent_id: str, tool_ids: list[str]) -> in
         agent_id=agent_id,
         tool_names=touched_tool_names,
     )
-    await db.flush()
+    await note_agent_access_difference(db, agent_id, access_before)
     return count
 
 
 async def unbind_tools(db: AsyncSession, agent_id: str, tool_ids: list[str]) -> int:
     """Unbind tools from an agent."""
+    if not tool_ids:
+        return 0
+    from packages.core.services.agent_access_log import agent_access, note_agent_access_difference
+
+    access_before = await agent_access(db, agent_id)
     count = 0
     touched_tool_names: list[str] = []
     for tid in tool_ids:
@@ -431,7 +605,7 @@ async def unbind_tools(db: AsyncSession, agent_id: str, tool_ids: list[str]) -> 
         agent_id=agent_id,
         tool_names=touched_tool_names,
     )
-    await db.flush()
+    await note_agent_access_difference(db, agent_id, access_before)
     return count
 
 
@@ -567,10 +741,11 @@ async def update_agent_mcp_action_refs(
         )
     )).scalars().all())
     binding_by_server_id = {binding.mcp_server_id: binding for binding in bindings}
-    changed = 0
+    changed_ids: set[str] = set()
     for server_key, requested_actions in requested_by_server.items():
         server = servers_by_key[server_key]
         binding = binding_by_server_id.get(server.id)
+        changed: set[str] = set()
         if bind:
             if binding is None:
                 binding = AgentMCPBinding(
@@ -582,7 +757,7 @@ async def update_agent_mcp_action_refs(
                 )
                 db.add(binding)
                 binding_by_server_id[server.id] = binding
-                changed += len(requested_actions)
+                changed = requested_actions
             elif binding.allowed_tools is None and binding.status == "active":
                 pass
             else:
@@ -591,7 +766,8 @@ async def update_agent_mcp_action_refs(
                     for action in (binding.allowed_tools or [])
                     if str(action).strip()
                 }
-                changed += len(requested_actions - current)
+                usable = current if binding.status == "active" else set()
+                changed = (current | requested_actions) - usable
                 binding.allowed_tools = sorted(current | requested_actions)
                 binding.status = "active"
         elif binding is not None and binding.status == "active":
@@ -604,7 +780,7 @@ async def update_agent_mcp_action_refs(
                     if str(action).strip()
                 }
             )
-            changed += len(current & requested_actions)
+            changed = current & requested_actions
             remaining = current - requested_actions
             binding.allowed_tools = sorted(remaining)
             binding.status = "active" if remaining else "inactive"
@@ -620,8 +796,13 @@ async def update_agent_mcp_action_refs(
                     else []
                 ),
             )
+        changed_ids |= {AgentMCPActionToolIdFactory.create(server_key, action) for action in changed}
     await db.flush()
-    return changed
+    from packages.core.services.agent_access_log import note_agent_access
+
+    # Which connected app actions the agent may use is its behavior.
+    await note_agent_access(db, agent_id, "mcp_actions", **{"bound" if bind else "unbound": changed_ids})
+    return len(changed_ids)
 
 
 # ── Tool definitions ──

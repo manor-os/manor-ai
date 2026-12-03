@@ -183,6 +183,22 @@ also changes the source hash and requires a new `review` before `render`.
 After every write or patch, inspect `missing_project_contract`; fix every listed
 item before calling `review`.
 
+To judge motion rather than a few moments, call `review` with `dense: true`: it
+samples the whole video every 0.5 s and returns time-labelled contact sheets
+(`snapshots/manor-review/dense-01.jpg`, `dense-02.jpg`, ...) with a `motion`
+report (the share of the video whose picture changes and every still stretch of
+2 s or more). Open every sheet; check the frames either side of each cut and
+fix each still stretch the report lists.
+
+To make a new version of a finished video, `start` the new project with
+`copy_from` set to the earlier version's project: its source and assets are
+copied in, so the earlier version keeps its own files. Review the new version
+with `dense: true` and `compare_to` set to the earlier project:
+`changes_from_previous` then lists the seconds whose picture differs from the
+earlier version (outlined in red on the sheets), the source files that differ
+and the audio tracks added, removed or changed. Every change it lists should be
+one you meant to make; put back what you did not.
+
 ### Strict review rules
 
 Review fails on every **error and warning** (only info passes). Each failing
@@ -200,10 +216,15 @@ and often `manor_hint`; apply those. Write the source so these never fire:
 - `overlapping_clips_same_track`: clips on one track must not overlap in time.
 - `invalid_parent_traversal_in_asset_path`: no `../` in any `src`, `href` or
   CSS `url()`, also inside `compositions/`; paths are root-relative (`assets/…`).
-- `gsap_exit_missing_hard_kill` / `scene_layer_missing_visibility_kill`: after a
-  fade-out add `tl.set(<sel>, {visibility: "hidden"}, <end>)`; never tween
-  `visibility`/`display` on a `.clip` itself (`gsap_animates_clip_element`) —
-  animate an inner wrapper.
+- `gsap_exit_missing_hard_kill`: end each exit with a hard kill at the clip
+  boundary that sets the property you faded, e.g. `tl.set(<sel>, {opacity: 0},
+  <end>)` after an opacity fade. Do not use `{visibility: "hidden"}` hard kills:
+  the renderer seeks frames out of order, and a stale visibility kill can blank a
+  whole later scene in the final MP4 while the review frames still look right.
+  `scene_layer_missing_visibility_kill` only checks elements whose id is `scene`
+  plus digits (`scene1`), so give scene layers other ids (`scene-1`, `s-intro`).
+  Never tween `visibility`/`display` on a `.clip` itself
+  (`gsap_animates_clip_element`) — animate an inner wrapper.
 - `gsap_timeline_set_initial_hide`: author initial hidden states in CSS or
   `gsap.set()`, not `tl.set(..., 0)`.
 - Fonts: `font_family_without_font_face` and `google_fonts_import` fail. Declare

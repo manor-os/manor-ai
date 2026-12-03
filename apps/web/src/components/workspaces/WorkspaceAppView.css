@@ -28,7 +28,7 @@
   color: var(--text-default);
   font: inherit;
   font-size: 12px;
-  font-weight: 650;
+  font-weight: 600;
   cursor: pointer;
 }
 
@@ -53,22 +53,24 @@
   margin-bottom: 10px;
   color: var(--text-muted);
   font-size: 11px;
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: normal;
 }
+/* A page title like every other page's: 22px, 600 (UI_DESIGN_SYSTEM §4). */
 .workspace-app-view__intro h2 {
   margin: 0;
   color: var(--text-strong);
-  font-size: clamp(22px, 5.2cqi, 30px);
-  font-weight: 720;
-  letter-spacing: -.04em;
-  line-height: 1.2;
+  font-size: 22px;
+  font-weight: 600;
+  letter-spacing: -.014em;
+  line-height: 1.25;
   overflow-wrap: break-word;
   text-wrap: balance;
 }
+/* One line, as wide as the page allows: cut at 46ch it read "three sto…" beside empty space. */
 .workspace-app-view__intro p {
-  max-width: 46ch;
-  margin: 11px 0 0;
+  max-width: 100%;
+  margin: 6px 0 0;
   color: var(--text-muted);
   font-size: 13px;
   line-height: 1.6;
@@ -99,6 +101,19 @@
   cursor: pointer;
   transition: background .2s ease;
   animation: workspace-app-reveal .55s .06s both;
+}
+/* Without a picture the main entry is one row (its name and line, Start at the end), not a
+   large card that is two-thirds empty. */
+.workspace-app-view__hero:not(.workspace-app-view__hero--image) {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  padding: 16px 18px;
+}
+.workspace-app-view__hero:not(.workspace-app-view__hero--image) .workspace-app-view__hero-content { flex: 1; max-width: none; }
+.workspace-app-view__hero:not(.workspace-app-view__hero--image) .workspace-app-view__hero-start { flex: none; }
+@container workspace-app (max-width: 420px) {
+  .workspace-app-view__hero:not(.workspace-app-view__hero--image) { flex-direction: column; align-items: flex-start; }
 }
 .workspace-app-view__hero:hover:not(:disabled) { background: var(--app-card-fill-hover); }
 .workspace-app-view__hero:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -141,15 +156,15 @@
 .workspace-app-view__hero-art span:nth-child(1) { inset: 0; }
 .workspace-app-view__hero-art span:nth-child(2) { inset: 36px; animation-duration: 24s; animation-direction: reverse; }
 .workspace-app-view__hero-art span:nth-child(3) { inset: 72px; animation-duration: 15s; }
-.workspace-app-view__hero-content { display: grid; gap: 6px; min-width: 0; max-width: 46ch; }
-.workspace-app-view__hero-kicker { color: var(--text-muted); font-size: 11px; font-weight: 500; letter-spacing: normal; }
+.workspace-app-view__hero-content { display: grid; gap: 4px; min-width: 0; max-width: 46ch; }
 .workspace-app-view__hero-content strong {
-  font-size: clamp(20px, 5cqi, 24px);
-  font-weight: 650;
-  line-height: 1.2;
-  letter-spacing: -.025em;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.3;
+  letter-spacing: -.014em;
   overflow-wrap: break-word;
 }
+.workspace-app-view__hero--image .workspace-app-view__hero-content strong { font-size: clamp(20px, 5cqi, 24px); }
 .workspace-app-view__hero-description {
   display: -webkit-box;
   overflow: hidden;
@@ -161,11 +176,12 @@
   -webkit-line-clamp: 3;
 }
 .workspace-app-view__hero-content .workspace-app-view__hero-unavailable { color: var(--app-status-attention); font-size: 12px; }
+/* The page's one primary action, in the App's accent (the platform's own without one). */
 .workspace-app-view__hero-start {
   display: inline-flex; align-items: center; gap: 4px; padding: 7px 16px; border-radius: 999px;
-  background: var(--text-strong); color: var(--surface-panel); font-size: 13px; font-weight: 600;
+  background: var(--accent); color: var(--on-accent, #fff); font-size: 13px; font-weight: 600;
 }
-.workspace-app-view__hero--image :is(.workspace-app-view__hero-kicker, .workspace-app-view__hero-description) { color: rgb(255 255 255 / 80%); }
+.workspace-app-view__hero--image .workspace-app-view__hero-description { color: rgb(255 255 255 / 80%); }
 .workspace-app-view__hero--image .workspace-app-view__hero-start { background: white; color: #1d1d1f; }
 .workspace-app-view__action-icon {
   display: grid;
@@ -226,7 +242,7 @@
   box-shadow: var(--shadow-sm);
   font: inherit;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
   text-align: left;
   cursor: pointer;
 }
@@ -248,7 +264,7 @@
 .workspace-app-automation__steps ol { display: grid; gap: 0; margin: 0; padding: 0; list-style: none; }
 .workspace-app-automation__steps li { display: flex; align-items: flex-start; gap: 10px; padding: 9px 0; color: var(--text-default); font-size: 12px; line-height: 1.45; overflow-wrap: anywhere; }
 .workspace-app-automation__steps li + li { border-top: 1px solid color-mix(in srgb, var(--text-faint) 18%, transparent); }
-.workspace-app-automation__steps li > span { display: inline-grid; flex: 0 0 21px; place-items: center; width: 21px; height: 21px; border-radius: 50%; background: var(--surface-muted); color: var(--text-muted); font-size: 10px; font-weight: 700; }
+.workspace-app-automation__steps li > span { display: inline-grid; flex: 0 0 21px; place-items: center; width: 21px; height: 21px; border-radius: 50%; background: var(--surface-muted); color: var(--text-muted); font-size: 10px; font-weight: 600; }
 .workspace-app-automation__instructions summary { color: var(--text-default); font-size: 12px; cursor: pointer; }
 .workspace-app-automation__instructions p { margin-top: 9px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .workspace-app-automation__actions { justify-content: space-between; }
@@ -262,16 +278,17 @@
 .workspace-app-data + .workspace-app-view__section { margin-top: 28px; }
 .workspace-app-view__section-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  gap: 2px 12px;
   margin-bottom: 10px;
 }
 .workspace-app-view__section-head h3 {
   margin: 0;
   flex: 0 0 auto;
   font-size: 12px;
-  font-weight: 700;
+  font-weight: 600;
   letter-spacing: normal;
   color: var(--text-strong);
 }
@@ -339,14 +356,14 @@
 }
 .workspace-app-view__action-icon { width: 20px; height: 20px; }
 .workspace-app-view__action-copy { display: grid; flex: 1; min-width: 0; gap: 3px; }
-.workspace-app-view__action-kind { color: var(--text-muted); font-size: 10px; font-weight: 700; letter-spacing: normal; }
-.workspace-app-view__action-copy strong { color: var(--text-strong); font-size: 13px; font-weight: 680; line-height: 1.35; overflow-wrap: anywhere; }
+.workspace-app-view__action-kind { color: var(--text-muted); font-size: 10px; font-weight: 600; letter-spacing: normal; }
+.workspace-app-view__action-copy strong { color: var(--text-strong); font-size: 13px; font-weight: 600; line-height: 1.35; overflow-wrap: anywhere; }
 .workspace-app-view__action-copy small { color: var(--text-muted); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .workspace-app-view__action > svg { flex: 0 0 auto; align-self: center; }
 .workspace-app-view__action:disabled,
 .workspace-app-view__hero:disabled { opacity: .55; cursor: not-allowed; }
 .workspace-app-view__scheduled { display: grid; gap: 12px; margin-top: 22px; padding: 17px; border-radius: var(--radius-panel); background: var(--surface-muted); }
-.workspace-app-view__scheduled h4 { margin: 0; color: var(--text-strong); font-size: 12px; font-weight: 700; }
+.workspace-app-view__scheduled h4 { margin: 0; color: var(--text-strong); font-size: 12px; font-weight: 600; }
 .workspace-app-view__scheduled-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
 
 .workspace-app-view__edit {
@@ -387,6 +404,19 @@
   font-size: 12px;
 }
 .workspace-app-view__draft p { flex: 1; margin: 0; }
+/* A refresh that failed: the page shown is the last one loaded. */
+.workspace-app-view__stale {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 18px;
+  padding: 6px 8px 6px 14px;
+  border-radius: calc(12px * var(--app-radius-scale, 1));
+  background: var(--surface-muted);
+  color: var(--text-muted);
+  font-size: 12px;
+}
+.workspace-app-view__stale p { flex: 1; margin: 0; }
 
 /* An entry grows with the App: a narrow column on a small pane, a wide page on a wide one. */
 .workspace-app-flow { display: grid; align-content: start; gap: 16px; width: 100%; max-width: clamp(580px, 82cqi, 1120px); margin: 0 auto; }
@@ -413,9 +443,9 @@
   display: grid; place-items: center; width: 44px; height: 44px; border-radius: calc(12px * var(--app-radius-scale, 1));
   background: var(--app-card-fill, var(--surface-muted)); color: var(--text-strong);
 }
-.workspace-app-flow h2 { margin: 0; color: var(--text-strong); font-size: clamp(22px, 2.2vw, 28px); font-weight: 650; line-height: 1.2; letter-spacing: -.025em; overflow-wrap: break-word; }
+.workspace-app-flow h2 { margin: 0; color: var(--text-strong); font-size: clamp(22px, 2.2vw, 28px); font-weight: 600; line-height: 1.2; letter-spacing: -.025em; overflow-wrap: break-word; }
 .workspace-app-flow__intro { grid-column: 1 / -1; max-width: 62ch; margin: 0; color: var(--text-muted); font-size: 14px; line-height: 1.6; }
-.workspace-app-flow__steps { display: flex; gap: 8px; margin: 12px 0; color: var(--text-faint); font-size: 11px; font-weight: 650; }
+.workspace-app-flow__steps { display: flex; gap: 8px; margin: 12px 0; color: var(--text-faint); font-size: 11px; font-weight: 600; }
 .workspace-app-flow__steps span { flex: 1; padding: 9px 6px; text-align: center; border-radius: var(--radius-control); background: var(--surface-muted); }
 .workspace-app-flow__steps .is-current { background: var(--surface-panel); box-shadow: var(--shadow-sm); color: var(--text-strong); }
 .workspace-app-flow__steps .is-complete { color: var(--text-default); }
@@ -425,8 +455,13 @@
 .workspace-app-flow__running-heading { display: flex; align-items: center; gap: 11px; }
 /* A run waiting on the person reads first: a warm tint, a larger heading and a marker. */
 .workspace-app-flow__panel--attention { background: color-mix(in srgb, var(--app-status-attention) 13%, var(--glass-card)); }
-.workspace-app-flow__panel--attention h3 { display: flex; align-items: center; gap: 12px; color: var(--app-status-attention); font-size: 28px; font-weight: 650; letter-spacing: -.03em; }
+.workspace-app-flow__panel--attention h3 { display: flex; align-items: center; gap: 12px; color: var(--app-status-attention); font-size: 28px; font-weight: 600; letter-spacing: -.03em; }
 .workspace-app-flow__panel--attention .workspace-app-flow__kicker { color: var(--app-status-attention); }
+/* What a finished run asks of the person, and the button that answers it, above what it made. */
+.workspace-app-flow__attention { display: grid; gap: 10px; min-width: 0; }
+.workspace-app-flow__panel .workspace-app-flow__attention-problem { color: var(--text-strong); font-size: 16px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.workspace-app-flow__panel .workspace-app-flow__attention-change { color: var(--text-default); font-size: 14px; line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; }
+.workspace-app-flow__attention-change strong { color: var(--text-strong); font-weight: 650; }
 .workspace-app-flow__attention-dot { flex: 0 0 12px; width: 12px; height: 12px; border-radius: 50%; background: var(--app-status-attention); box-shadow: 0 0 0 5px color-mix(in srgb, var(--app-status-attention) 22%, transparent); }
 .workspace-app-flow__running-indicator { position: relative; display: inline-block; flex: 0 0 12px; width: 12px; height: 12px; border-radius: 50%; background: var(--text-default); }
 .workspace-app-flow__running-indicator::after { content: ""; position: absolute; inset: -5px; border: 1px solid var(--text-muted); border-radius: 50%; animation: workspace-app-running-pulse 2.2s ease-out infinite; }
@@ -437,7 +472,7 @@
 .workspace-app-flow__run-progress-count { flex: 0 0 auto; color: var(--text-muted); font: 11px/1 var(--font-mono, monospace); font-variant-numeric: tabular-nums; }
 .workspace-app-flow__panel h4 { margin: 0 0 9px; color: var(--text-strong); font-size: 12px; }
 .workspace-app-flow__panel p { margin: 0; color: var(--text-muted); font-size: 12px; line-height: 1.55; }
-.workspace-app-flow__kicker { color: var(--text-muted); font-size: 11px; font-weight: 700; letter-spacing: normal; text-transform: none; }
+.workspace-app-flow__kicker { color: var(--text-muted); font-size: 11px; font-weight: 600; letter-spacing: normal; text-transform: none; }
 .workspace-app-flow__buttons { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 9px; margin-top: 4px; }
 .workspace-app-flow__result-actions { justify-content: flex-start; }
 .workspace-app-flow__result-actions .workspace-app-flow__details { margin-left: auto; }
@@ -468,14 +503,14 @@
 .workspace-app-flow__fields { margin-top: 10px; }
 .workspace-app-flow__timeline { display: grid; gap: 8px; margin: 0; padding: 0; list-style: none; }
 .workspace-app-flow__timeline li { display: flex; align-items: center; gap: 10px; min-width: 0; color: var(--text-default); font-size: 12px; }
-.workspace-app-flow__timeline-mark { display: inline-flex; flex: 0 0 25px; align-items: center; justify-content: center; width: 25px; height: 25px; border-radius: 50%; background: var(--surface-muted); color: var(--text-muted); font-size: 10px; font-weight: 700; }
+.workspace-app-flow__timeline-mark { display: inline-flex; flex: 0 0 25px; align-items: center; justify-content: center; width: 25px; height: 25px; border-radius: 50%; background: var(--surface-muted); color: var(--text-muted); font-size: 10px; font-weight: 600; }
 .workspace-app-flow__timeline li.is-completed .workspace-app-flow__timeline-mark { background: var(--accent); color: var(--on-accent, white); }
 .workspace-app-flow__timeline li.is-check-no .workspace-app-flow__timeline-mark { background: var(--surface-panel); color: var(--app-status-attention); box-shadow: inset 0 0 0 1px var(--app-status-attention); }
 .workspace-app-flow__timeline li.is-check-no small { color: var(--app-status-attention); }
 .workspace-app-flow__timeline li.is-running .workspace-app-flow__timeline-mark, .workspace-app-flow__timeline li.is-paused .workspace-app-flow__timeline-mark { background: var(--surface-panel); color: var(--text-strong); box-shadow: inset 0 0 0 1px var(--text-muted); }
 .workspace-app-flow__timeline li.is-running .workspace-app-flow__timeline-mark { position: relative; }
 .workspace-app-flow__timeline li.is-running .workspace-app-flow__timeline-mark::after { content: ""; position: absolute; inset: -4px; border: 1px solid var(--text-muted); border-radius: 50%; animation: workspace-app-running-pulse 2.2s ease-out infinite; }
-.workspace-app-flow__timeline li.is-running > span:nth-child(2) { color: var(--text-strong); font-weight: 650; }
+.workspace-app-flow__timeline li.is-running > span:nth-child(2) { color: var(--text-strong); font-weight: 600; }
 .workspace-app-flow__timeline li > span:nth-child(2) { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .workspace-app-flow__timeline small { color: var(--text-muted); font-size: 11px; }
 .workspace-app-flow__timeline li:has(> .workspace-app-flow__activity) { flex-wrap: wrap; }
@@ -516,7 +551,7 @@
 .workspace-app-flow__files a { display: flex; align-items: center; gap: 10px; min-height: 60px; padding: 9px 11px; border-radius: var(--radius-control); background: var(--surface-panel); color: var(--text-default); text-decoration: none; box-shadow: var(--shadow-sm); }
 .workspace-app-flow__file-icon { display: inline-grid; flex: 0 0 34px; place-items: center; width: 34px; height: 34px; border-radius: calc(9px * var(--app-radius-scale, 1)); background: var(--surface-muted); color: var(--text-default); }
 .workspace-app-flow__file-copy { display: grid; flex: 1; gap: 2px; min-width: 0; }
-.workspace-app-flow__file-copy strong { overflow-wrap: anywhere; color: var(--text-strong); font-size: 12px; font-weight: 650; line-height: 1.35; }
+.workspace-app-flow__file-copy strong { overflow-wrap: anywhere; color: var(--text-strong); font-size: 12px; font-weight: 600; line-height: 1.35; }
 .workspace-app-flow__file-copy small { color: var(--text-muted); font: 600 10px/1.2 var(--font-mono, monospace); letter-spacing: normal; }
 .workspace-app-flow__file-arrow { flex: 0 0 auto; color: var(--text-faint); }
 .workspace-app-flow__files-toggle { display: inline-flex; align-items: center; gap: 5px; min-height: 36px; margin-top: 4px; padding: 8px 1px; border: 0; background: transparent; color: var(--text-muted); font: inherit; font-size: 11px; font-weight: 600; cursor: pointer; }
@@ -535,12 +570,16 @@
 .workspace-app-setup__selected { display: flex; flex-wrap: wrap; gap: 6px; }
 .workspace-app-setup__selected span { display: inline-flex; align-items: center; gap: 7px; max-width: 100%; padding: 7px 10px; border-radius: var(--radius-control); background: var(--surface-muted); color: var(--text-default); font-size: 12px; overflow-wrap: anywhere; }
 .workspace-app-setup__selected button { border: 0; background: none; color: var(--text-muted); font-size: 16px; line-height: 1; cursor: pointer; }
-.workspace-app-setup__answer { display: grid; gap: 8px; color: var(--text-strong); font-size: 12px; font-weight: 650; }
+.workspace-app-setup__answer { display: grid; gap: 8px; color: var(--text-strong); font-size: 12px; font-weight: 600; }
 .workspace-app-setup__answer textarea { width: 100%; resize: vertical; font: inherit; font-weight: 400; }
 .workspace-app-setup__details { color: var(--text-muted); font-size: 12px; }
 .workspace-app-setup__details summary { cursor: pointer; }
 .workspace-app-setup__details p { margin-top: 8px; }
-.workspace-app-flow__request { display: grid; gap: 10px; color: var(--text-strong); font-size: 13px; font-weight: 650; }
+.workspace-app-flow__request { display: grid; gap: 10px; color: var(--text-strong); font-size: 13px; font-weight: 600; }
+/* Every question of a one-page form, one under another. */
+.workspace-app-flow__questions { display: grid; gap: 22px; }
+.workspace-app-flow__hint,
+.workflow-starter-input-field .workspace-app-flow__hint { margin-top: -4px; color: var(--text-muted); font-size: 12.5px; font-weight: 400; line-height: 1.45; }
 .workspace-app-flow__request textarea { width: 100%; resize: vertical; min-height: 120px; font: inherit; font-weight: 400; }
 .workspace-app-flow__reply { max-height: 500px; overflow: auto; color: var(--text-default); font-size: 13px; line-height: 1.6; }
 .workspace-app-flow__reply :first-child { margin-top: 0; }
@@ -597,9 +636,6 @@ html[data-theme="dark"] {
   --radius-card: calc(14px * var(--app-radius-scale, 1));
   --radius-control: calc(10px * var(--app-radius-scale, 1));
 }
-.workspace-app-view[data-app-surface="tinted"] {
-  background-image: linear-gradient(var(--app-surface-tint, transparent), var(--app-surface-tint, transparent));
-}
 /* A deep App is dark in either appearance: the dark tokens, scoped to the App. */
 .workspace-app-view[data-app-surface="deep"] {
   color-scheme: dark;
@@ -639,7 +675,8 @@ html[data-theme="dark"] {
 }
 /* The list layout drops section top margins; data sections keep their spacing. */
 .workspace-app-view--list .workspace-app-section { margin-block: 27px; }
-.workspace-app-section__detail { min-width: 0; color: var(--text-faint); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* Beside its title when both fit, on a line of its own when they do not: never cut to "Next r…". */
+.workspace-app-section__detail { flex: 0 0 auto; max-width: 100%; min-width: 0; color: var(--text-faint); font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .workspace-app-section__note { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 0; padding: 12px 14px; border-radius: calc(12px * var(--app-radius-scale, 1)); background: var(--surface-muted); color: var(--text-muted); font-size: 12px; }
 .workspace-app-section__skeleton { display: grid; gap: 8px; }
 .workspace-app-section__skeleton span { height: 44px; border-radius: calc(12px * var(--app-radius-scale, 1)); background: linear-gradient(90deg, var(--surface-muted), color-mix(in srgb, var(--text-faint) 12%, var(--surface-muted)), var(--surface-muted)); background-size: 200% 100%; animation: workspace-app-shimmer 1.2s linear infinite; }
@@ -814,7 +851,7 @@ button.workspace-app-gallery__card:hover { box-shadow: var(--shadow-md); transfo
 .workspace-app-metric-detail__value { color: var(--text-strong); font-family: var(--font-mono); font-size: 20px; font-variant-numeric: tabular-nums; }
 .workspace-app-metric-detail { display: grid; gap: 22px; }
 .workspace-app-metric-detail section { display: grid; gap: 8px; }
-.workspace-app-metric-detail h4 { margin: 0; color: var(--text-strong); font-size: 12px; font-weight: 700; letter-spacing: normal; }
+.workspace-app-metric-detail h4 { margin: 0; color: var(--text-strong); font-size: 12px; font-weight: 600; letter-spacing: normal; }
 .workspace-app-metric-detail p { margin: 0; font-size: 12.5px; line-height: 1.55; overflow-wrap: anywhere; }
 .workspace-app-metric-detail__muted { color: var(--text-muted); }
 .workspace-app-metric-detail__goal-title { color: var(--text-strong); font-weight: 600; }
@@ -831,7 +868,7 @@ button.workspace-app-gallery__card:hover { box-shadow: var(--shadow-md); transfo
 .workspace-app-metric-detail__refs { display: flex; flex-wrap: wrap; gap: 6px; }
 .workspace-app-metric-detail__refs a { display: inline-block; padding: 3px 8px; border-radius: calc(8px * var(--app-radius-scale, 1)); background: var(--chip-neutral-bg); color: var(--chip-neutral-fg); font-size: 11.5px; text-decoration: none; }
 .workspace-app-metric-detail__record { display: grid; gap: 6px; }
-.workspace-app-metric-detail__record label { color: var(--text-strong); font-size: 12px; font-weight: 700; }
+.workspace-app-metric-detail__record label { color: var(--text-strong); font-size: 12px; font-weight: 600; }
 .workspace-app-metric-detail__record > div { display: flex; gap: 8px; }
 .workspace-app-metric-detail__record [role="alert"] { color: var(--app-status-failed); }
 
@@ -878,13 +915,11 @@ button.workspace-app-gallery__card:hover { box-shadow: var(--shadow-md); transfo
    groups: a quiet canvas, white grouped surfaces, a short title above each
    module, rows with a 30px icon tile, one line of detail and a hairline that
    starts after the icon. No borders, no card shadows; hierarchy from type. */
-/* The App shares the chat's canvas, so the two panes read as one surface. */
-.workspace-app-view { background: var(--surface-panel); }
 /* A module before the main action keeps the same rhythm as modules after it. */
 .workspace-app-view__section + :is(.workspace-app-view__hero, .workspace-app-view__cover, .workspace-app-view__empty) { margin-top: 30px; }
 .workspace-app-view__section { margin-top: 30px; }
 .workspace-app-view__section-head { margin: 0 4px 10px; }
-.workspace-app-view__section-head h3 { font-size: 15px; font-weight: 700; letter-spacing: -.01em; }
+.workspace-app-view__section-head h3 { font-size: 15px; font-weight: 600; letter-spacing: -.01em; }
 .workspace-app-view__section-head .workspace-app-section__detail,
 .workspace-app-view__section-head .workspace-app-section__more { font-size: 13px; }
 
@@ -907,6 +942,11 @@ button.workspace-app-gallery__card:hover { box-shadow: var(--shadow-md); transfo
 .workspace-app-group__text { display: grid; flex: 1 1 0; min-width: 0; gap: 2px; }
 .workspace-app-group__text strong { overflow: hidden; color: var(--text-strong); font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
 .workspace-app-group__text small { overflow: hidden; color: var(--text-muted); font-size: 12px; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-attention-context { display: grid; min-width: 0; gap: 2px; }
+.workspace-attention-context > strong { overflow: hidden; color: var(--text-strong); font-size: 14px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-attention-context > small { display: flex; min-width: 0; column-gap: 3px; color: var(--text-muted); font-size: 12px; white-space: nowrap; }
+.workspace-attention-context__action { overflow: hidden; min-width: 0; text-overflow: ellipsis; white-space: nowrap; }
+.workspace-attention-context time { flex: none; font-variant-numeric: tabular-nums; }
 .workspace-app-group__row > button { flex: none; }
 
 /* Entries: every layout lists them the same way; layout only shapes the top. */
@@ -986,7 +1026,7 @@ button.workspace-app-gallery__card:hover { box-shadow: var(--shadow-md); transfo
 /* ① One tinted card for everything that needs the person. */
 .workspace-app-notices { padding: 4px 0 8px; border-radius: calc(16px * var(--app-radius-scale, 1)); background: var(--app-queue-bg); }
 .workspace-app-notices__head { display: flex; align-items: center; gap: 8px; padding: 10px 14px 4px; color: var(--app-status-attention); }
-.workspace-app-notices__head h3 { flex: 1; margin: 0; color: var(--text-strong); font-size: 14px; font-weight: 700; }
+.workspace-app-notices__head h3 { flex: 1; margin: 0; color: var(--text-strong); font-size: 14px; font-weight: 600; }
 .workspace-app-notices__list { margin: 0; padding: 0; list-style: none; }
 .workspace-app-notices__list > li { position: relative; }
 .workspace-app-notices__list > li + li::before { content: ""; position: absolute; top: 0; right: 14px; left: 56px; height: 1px; background: color-mix(in srgb, var(--app-status-attention) 18%, transparent); }
@@ -1006,23 +1046,24 @@ button.workspace-app-gallery__card:hover { box-shadow: var(--shadow-md); transfo
 .workspace-app-notices__previews { display: flex; flex: none; gap: 4px; }
 .workspace-app-notices__preview { position: relative; width: 28px; height: 44px; overflow: hidden; border-radius: calc(6px * var(--app-radius-scale, 1)); background: var(--surface-muted); }
 .workspace-app-notices__actions { display: inline-flex; flex: none; gap: 6px; }
+@container (max-width: 420px) {
+  .workspace-app-notices__row > button { align-items: flex-start; }
+  .workspace-app-notices__row .workspace-attention-context > small { font-size: 11.5px; }
+  .workspace-app-notices__row .workspace-attention-context[data-attention-time-source="request"] .workspace-attention-context__time-prefix { display: none; }
+  .workspace-app-notices__open { font-size: 0; }
+  .workspace-app-notices__open svg { width: 14px; height: 14px; }
+}
 @container (max-width: 420px) { .workspace-app-notices__row--review { flex-wrap: wrap; } .workspace-app-notices__actions { padding: 0 0 8px 14px; } }
 
-/* ② Functions: the main one, then the rest as tiles with a glyph at the top
-   and a name at the bottom, then what runs on a schedule. Two columns; a last
-   tile left alone fills its row. */
-.workspace-app-view__grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; margin-top: 10px; }
-@container workspace-app (min-width: 560px) { .workspace-app-view__grid { grid-template-columns: repeat(3, minmax(0, 1fr)); } }
+/* ② Functions: the main one, then the rest as rows of a glyph and a name that
+   share the width between them, then what runs on a schedule. Two tiles in a
+   three-column grid left a third of the row empty. */
+.workspace-app-view__grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 10px; margin-top: 10px; }
 .workspace-app-zone--functions > .workspace-app-view__grid:first-child { margin-top: 0; }
 .workspace-app-view__tile {
-  display: flex; flex-direction: column; align-items: flex-start; justify-content: space-between; min-width: 0; min-height: 84px; gap: 14px; padding: 14px;
-  border: 0; border-radius: calc(18px * var(--app-radius-scale, 1)); background: var(--app-card-fill); box-shadow: none;
+  display: flex; flex-direction: row; align-items: center; justify-content: flex-start; min-width: 0; min-height: 52px; gap: 12px; padding: 12px 14px;
+  border: 0; border-radius: calc(16px * var(--app-radius-scale, 1)); background: var(--app-card-fill); box-shadow: none;
   color: var(--text-strong); font: inherit; text-align: left; cursor: pointer; transition: background .2s ease;
-}
-.workspace-app-view__tile:last-child:nth-child(odd) { grid-column: 1 / -1; flex-direction: row; align-items: center; justify-content: flex-start; min-height: 0; }
-@container workspace-app (min-width: 560px) {
-  .workspace-app-view__tile:last-child:nth-child(odd) { grid-column: auto; flex-direction: column; align-items: flex-start; justify-content: space-between; min-height: 84px; }
-  .workspace-app-view__tile:last-child:nth-child(3n+1) { grid-column: 1 / -1; flex-direction: row; align-items: center; justify-content: flex-start; min-height: 0; }
 }
 .workspace-app-view__tile:hover:not(:disabled) { background: var(--app-card-fill-hover); }
 .workspace-app-view__tile:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
@@ -1163,4 +1204,167 @@ button.workspace-app-gallery__card:hover { box-shadow: var(--shadow-md); transfo
   .workspace-app-data__gallery-tile[data-making],
   .workspace-app-data__gallery-tile[data-making]::after,
   .workspace-app-data__making-dot { animation: none; }
+}
+
+/* ── One palette on every App page, whatever its layout or theme surface (palette B, 2026-11-24,
+   first on the feature page, then the cover and list layouts): every surface is a platform neutral, so the
+   page is the shell's own colour and no two tints meet. The shop's colour marks only what to act
+   on and what was measured: the main action, attention marks and the numbers. Bakery App
+   2026-11-23: a cool grey shell around an accent-tinted canvas, a mustard queue card and tinted
+   tiles inside white cards read as clashing. A deep App keeps its own dark tokens. ── */
+.workspace-app-view {
+  --app-card-fill: var(--surface-panel);
+  --app-card-fill-hover: color-mix(in srgb, var(--text-strong) 4%, var(--surface-panel));
+  --app-card-shadow: var(--shadow-sm), 0 1px 3px rgb(0 0 0 / 4%);
+  --app-queue-bg: var(--surface-panel);
+  --app-status-attention: var(--app-accent-strong, var(--accent));
+  /* Every word on an App is read by the person it serves; the shell's faint grey (placeholders only)
+     reads 3.3:1 on its white cards. Screenshot check, bakery App 2026-11-24. */
+  --text-faint: var(--text-muted);
+  background: var(--surface-app);
+}
+
+/* ── The feature page: a brand cover, the platform's canvas, white cards (direction B, 2026-11-20).
+   The shop is seen first; what to do first is on its cover; everything read sits in cards. ── */
+
+.workspace-app-view__banner {
+  position: relative;
+  isolation: isolate;
+  overflow: hidden;
+  display: flex;
+  align-items: flex-end;
+  min-height: 248px;
+  margin: 0 0 22px;
+  padding: 28px;
+  box-sizing: border-box;
+  border-radius: calc(26px * var(--app-radius-scale, 1));
+  background: color-mix(in srgb, var(--accent) 84%, #000);
+  color: #fff;
+  animation: workspace-app-reveal .45s both;
+}
+/* A picture lies under a dark wash so the words on it stay readable. */
+.workspace-app-view__banner--image { background: #1d1d1f; }
+.workspace-app-view__banner--image::before {
+  content: "";
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  background: linear-gradient(180deg, rgb(0 0 0 / 4%) 20%, rgb(0 0 0 / 64%) 100%);
+}
+.workspace-app-view__banner .workspace-app-view__hero-art span { border-color: rgb(255 255 255 / 22%); }
+.workspace-app-view__banner-copy { position: relative; display: grid; gap: 8px; min-width: 0; max-width: 600px; }
+.workspace-app-view__banner-copy h2 {
+  margin: 0;
+  color: #fff;
+  font-size: 30px;
+  font-weight: 600;
+  letter-spacing: -.02em;
+  line-height: 1.2;
+  overflow-wrap: break-word;
+  text-wrap: balance;
+}
+.workspace-app-view__banner-copy p {
+  display: -webkit-box;
+  overflow: hidden;
+  margin: 0;
+  color: rgb(255 255 255 / 86%);
+  font-size: 15px;
+  line-height: 1.6;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.workspace-app-view__banner-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+.workspace-app-view__banner-primary,
+.workspace-app-view__banner-secondary {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 44px;
+  max-width: 100%;
+  padding: 0 20px;
+  border: 0;
+  border-radius: 999px;
+  font: inherit;
+  font-size: 14px;
+  cursor: pointer;
+  transition: background .2s ease;
+}
+.workspace-app-view__banner-primary { background: #fff; color: #1d1d1f; font-weight: 600; }
+.workspace-app-view__banner-primary:hover:not(:disabled) { background: rgb(255 255 255 / 88%); }
+.workspace-app-view__banner-secondary { background: rgb(255 255 255 / 16%); color: #fff; }
+.workspace-app-view__banner-secondary:hover:not(:disabled) { background: rgb(255 255 255 / 26%); }
+:is(.workspace-app-view__banner-primary, .workspace-app-view__banner-secondary):focus-visible { outline: 2px solid #fff; outline-offset: 2px; }
+:is(.workspace-app-view__banner-primary, .workspace-app-view__banner-secondary):disabled { opacity: .55; cursor: not-allowed; }
+.workspace-app-view__banner-note { color: rgb(255 255 255 / 86%); font-size: 12px; }
+@container workspace-app (max-width: 480px) {
+  .workspace-app-view__banner { min-height: 300px; padding: 20px; border-radius: calc(22px * var(--app-radius-scale, 1)); }
+  .workspace-app-view__banner-copy h2 { font-size: 26px; }
+  .workspace-app-view__banner-actions > * { flex: 1 1 100%; }
+}
+
+/* Tiles and the scheduled line are white on the warm canvas, lifted by a soft shadow. */
+.workspace-app-view :is(.workspace-app-view__hero:not(.workspace-app-view__hero--image), .workspace-app-view__tile, .workspace-app-view__automation) { box-shadow: var(--app-card-shadow); }
+/* What the page reads (data views, outputs, metrics) sits in white cards, not on hairlines. */
+.workspace-app-view--feature .workspace-app-zone--records { display: grid; gap: 18px; margin-top: 22px; border-top: 0; }
+.workspace-app-view--feature .workspace-app-zone--records > * {
+  margin-top: 0;
+  padding: 22px 24px;
+  border: 0;
+  border-radius: calc(24px * var(--app-radius-scale, 1));
+  background: var(--surface-panel);
+  box-shadow: var(--app-card-shadow);
+}
+.workspace-app-view--feature .workspace-app-zone--records > :first-child { margin-top: 0; }
+.workspace-app-view--feature .workspace-app-zone--records > :is(.workspace-app-data, .workspace-app-calendar) { padding-top: 22px; border-top: 0; }
+.workspace-app-view--feature .workspace-app-zone--records .workspace-app-view__section-head h3 { color: var(--text-strong); font-size: 15px; }
+/* A reading inside a card is part of that card: no fill of its own, its number in the shop's colour. */
+.workspace-app-view--feature .workspace-app-zone--records .workspace-app-metric { background: none; }
+.workspace-app-view--feature .workspace-app-zone--records .workspace-app-metric:hover { background: var(--app-card-fill-hover); }
+.workspace-app-view .workspace-app-metric__value { color: var(--app-accent-strong, var(--text-strong)); }
+/* What waits on the person is a white card like the rest, marked by the shop's colour. */
+.workspace-app-view :is(.workspace-app-queue, .workspace-app-notices) { box-shadow: var(--app-card-shadow); }
+/* On a picture the main action takes the shop's colour; on a colour band it stays white. */
+.workspace-app-view__banner--image .workspace-app-view__banner-primary { background: var(--accent); color: var(--on-accent, #fff); }
+.workspace-app-view__banner--image .workspace-app-view__banner-primary:hover:not(:disabled) { background: var(--accent-hover); }
+/* One cover per page: under the brand cover a calendar's own dark stage is a card heading. */
+.workspace-app-view--feature .workspace-app-calendar__heading { padding: 0 0 4px; border-radius: 0; background: none; color: var(--text-strong); }
+.workspace-app-view--feature .workspace-app-calendar__heading::before { display: none; }
+.workspace-app-view--feature .workspace-app-calendar__heading h3 { color: var(--text-strong); font-size: 20px; font-weight: 600; letter-spacing: -.014em; }
+.workspace-app-view--feature .workspace-app-calendar__heading :is(.workspace-app-calendar__context-fields, .workspace-app-calendar__timezone, .workspace-app-calendar__status-icon.is-neutral) { color: var(--text-muted); }
+.workspace-app-view--feature .workspace-app-calendar__heading :is(.workspace-app-calendar__context-fields time, .workspace-app-calendar__completion) { color: var(--text-strong); }
+.workspace-app-view--feature .workspace-app-calendar__plan-links .workspace-app-data__item { background: var(--app-card-fill-hover); }
+
+/* A page shown with sample records before it exists: nothing on it starts, but it looks as it will. */
+.workspace-app-view[data-sample] :is(button, a):disabled { opacity: 1; cursor: default; }
+
+/* ── A change's before and after (the page-change review card): each part the change touches is
+   outlined and carries the number the card lists it under; before dashed, after solid. ── */
+.workspace-app-view[data-mark-side] { --app-change-mark: var(--warning, #d99a35); }
+.workspace-app-view__mark { position: relative; display: flow-root; border-radius: var(--radius-card); }
+.workspace-app-view__mark > :is(.workspace-app-view__banner, .workspace-app-view__intro, .workspace-app-view__cover) { margin-bottom: 0; }
+.workspace-app-view__mark:has(> :is(.workspace-app-view__banner, .workspace-app-view__intro, .workspace-app-view__cover)) { margin-bottom: 18px; }
+.workspace-app-view[data-mark-side] :is(.workspace-app-view__mark, [data-mark]) {
+  position: relative;
+  outline: 2px solid var(--app-change-mark);
+  outline-offset: 3px;
+}
+.workspace-app-view[data-mark-side="before"] :is(.workspace-app-view__mark, [data-mark]) { outline-style: dashed; }
+.workspace-app-view__mark-badge {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 3;
+  min-width: 20px;
+  height: 20px;
+  padding: 0 5px;
+  box-sizing: border-box;
+  border-radius: 10px;
+  background: var(--app-change-mark);
+  color: #1d1d1f;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 20px;
+  text-align: center;
+  pointer-events: none;
 }

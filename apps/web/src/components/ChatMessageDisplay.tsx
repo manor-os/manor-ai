@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { api, resolveDisplayMediaUrl } from "../lib/api";
+import { useDocumentThumbnail } from "./ui/useDocumentThumbnail";
+import { useSeenNearViewport } from "../lib/useElementVisible";
 import type { ChatMessage } from "../lib/chatStream";
 import { getLocale, t } from "../lib/i18n";
 import type { Document } from "../lib/types";
@@ -14,12 +16,26 @@ import {
 } from "../lib/fileReferences";
 import InlineFileReferenceCard from "./InlineFileReferenceCard";
 import GeneratedResultFiles from "./GeneratedResultFiles";
+import { ProjectCards } from "./ProjectCard";
 import { PublishedSiteCards } from "./PublishedSiteCard";
+import { RepositoryCards } from "./RepositoryCard";
 import {
   isSiteAttachment,
   publishedSitesFromAttachments,
   type PublishedSiteAttachment,
 } from "../lib/publishedSites";
+import {
+  isRepositoryAttachment,
+  repositoryFromAttachment,
+  type RepositoryAttachment,
+} from "../lib/repositoryAttachments";
+import {
+  groupByProject,
+  projectFileChange,
+  projectRefFromAttachment,
+  type ProjectFileChange,
+  type ProjectRef,
+} from "../lib/projectAttachments";
 import { partitionGeneratedResultFiles, prioritizeGeneratedResultFiles } from "../lib/resultFiles";
 import {
   displayContentForAssistantMessage,
@@ -50,6 +66,11 @@ export type ChatMessageDisplayReference = {
   fsPath?: string;
   isOutput?: boolean;
   file?: File;
+  /** The code project the file belongs to: its files are shown as one project card. */
+  project?: ProjectRef;
+  change?: ProjectFileChange;
+  /** Not a file: work that came back as a pull request, shown as a repository card. */
+  repository?: RepositoryAttachment;
 };
 
 export type ParsedUserMessageDisplay = {
@@ -278,6 +299,9 @@ function pushReference(
     openUrl: ref.openUrl,
     fsPath: ref.fsPath,
     file: ref.file,
+    project: ref.project,
+    change: ref.change,
+    repository: ref.repository,
   };
   if (
     references.some((item) => item.key === key)
@@ -337,6 +361,17 @@ export function chatMessageReferencesFromAttachments(
     if (!value || typeof value !== "object" || Array.isArray(value)) continue;
     // A published website is shown as a site card, never as a file.
     if (isSiteAttachment(value)) continue;
+    // Work that came back as a pull request rides along as a reference of its
+    // own kind, so every chat surface that draws the strip draws its card.
+    const repository = repositoryFromAttachment(value);
+    if (repository) {
+      const key = `repository:${repository.repo}@${repository.branch}`;
+      if (!references.some((item) => item.key === key)) {
+        references.push({ key, name: repository.repo, kind: "file", repository });
+      }
+      continue;
+    }
+    if (isRepositoryAttachment(value)) continue;
     const attachment = value as Record<string, unknown>;
     const ref = normalizeFileRef(attachment);
     pushReference(references, {
@@ -351,13 +386,11 @@ export function chatMessageReferencesFromAttachments(
       openUrl: ref.open_url,
       fsPath: ref.fs_path,
       file: typeof File !== "undefined" && attachment.file instanceof File ? attachment.file : undefined,
+      project: projectRefFromAttachment(attachment),
+      change: projectFileChange(attachment),
     });
   }
   return references;
-}
-
-function documentReferenceKind(doc: Document): ChatMessageDisplayReference["kind"] {
-  return inferReferenceKind(doc.name, doc.mime_type || undefined, doc.file_type || undefined);
 }
 
 const REFERENCE_DOCUMENT_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -573,13 +606,18 @@ function computeUserMessageDisplay(
       ? cleanContent
       : options.renderedContent;
 
-  const visibleReferences = filterChatMessageReferencesAlreadyLinked(
+  const unlinkedReferences = filterChatMessageReferencesAlreadyLinked(
     renderedChatMessageMarkdownForFileDedupe(
       msg,
       renderedContent,
       Boolean(options.streaming),
     ),
     references,
+  );
+  // A project card says what the reply changed in the project, so a file the
+  // text also links stays on it.
+  const visibleReferences = references.filter(
+    (ref) => ref.project || ref.repository || unlinkedReferences.includes(ref),
   );
 
   if (attachmentLineCount > 0 && !(msg.attachments || []).length) {
@@ -609,91 +647,29 @@ function referenceBadge(ref: ChatMessageDisplayReference) {
   return (ref.fileType || extensionFromName(ref.name) || "FILE").toUpperCase().slice(0, 4);
 }
 
-function revokeObjectUrl(url: string) {
-  if (url.startsWith("blob:")) URL.revokeObjectURL(url);
-}
-
 function ChatMessageReferenceThumb({ refItem }: { refItem: ChatMessageDisplayReference }) {
-  const [thumbUrl, setThumbUrl] = useState<string>("");
-
+  const documentId = generatedFileDocumentId(refItem);
+  const visual = refItem.kind === "image" || refItem.kind === "video";
+  // A history holds many files: each picture is fetched once its badge comes near the screen.
+  const { ref: badgeRef, seen } = useSeenNearViewport<HTMLSpanElement>();
+  const thumbnail = useDocumentThumbnail(documentId, refItem.mimeType === "image/svg+xml" || /\.svg$/i.test(refItem.name) ? "preview.svg" : refItem.kind === "video" ? "preview.mp4" : "preview.jpg", { enabled: visual && seen });
+  const [external, setExternal] = useState<{ key: string; url: string } | null>(null);
+  const direct = refItem.previewUrl || refItem.url || "";
   useEffect(() => {
-    let cancelled = false;
-    let revokeThumb = () => {};
-    setThumbUrl("");
-    if (refItem.kind !== "image" && refItem.kind !== "video") {
-      return () => {};
-    }
-
-    const loadDocumentThumb = async (doc: { id: string }, kind = refItem.kind) => {
-      const url =
-        kind === "video"
-          ? await api.documents.videoThumbnail(doc.id, { cache: true })
-          : await api.documents.imageThumbnail(doc.id, { cache: true });
-      return { url, revoke: () => revokeObjectUrl(url) };
-    };
-
-    const loadThumb = async () => {
-      if (refItem.kind === "image" && refItem.previewUrl) {
-        return { url: refItem.previewUrl, revoke: () => {} };
-      }
-      if (refItem.document_id) {
-        try {
-          return await loadDocumentThumb({ id: refItem.document_id });
-        } catch {
-          // Try URL/name fallback below.
-        }
-      }
-      if (refItem.kind === "image" && refItem.url) {
-        try {
-          return await resolveDisplayMediaUrl(refItem.url);
-        } catch {
-          // Try document lookup below.
-        }
-      }
-      const doc = await resolveChatMessageReferenceDocument(refItem);
-      if (doc) {
-        const kind = documentReferenceKind(doc);
-        if (kind === "image" || kind === "video") {
-          return loadDocumentThumb(doc, kind);
-        }
-      }
-      return null;
-    };
-
-    loadThumb()
-      .then((resolved) => {
-        if (!resolved) return;
-        if (cancelled) {
-          resolved.revoke();
-          return;
-        }
-        revokeThumb = resolved.revoke;
-        setThumbUrl(resolved.url);
-      })
-      .catch(() => {
-        if (!cancelled) setThumbUrl("");
-      });
-    return () => {
-      cancelled = true;
-      revokeThumb();
-    };
-  }, [refItem.document_id, refItem.kind, refItem.url, refItem.previewUrl]);
-
-  if (thumbUrl) {
-    return (
-      <img
-        className="chat-message-reference-thumb-img"
-        src={thumbUrl}
-        alt={t("component.chat_message.reference_thumbnail")}
-      />
-    );
-  }
-
-  return (
-    <span className={`chat-message-reference-thumb chat-message-reference-thumb--${refItem.kind}`}>
-      {referenceBadge(refItem)}
-    </span>
-  );
+    if (documentId || refItem.kind !== "image" || !direct || !seen) return;
+    let active = true;
+    let revoke = () => {};
+    resolveDisplayMediaUrl(direct).then((resolved) => {
+      revoke = resolved.revoke;
+      if (active) setExternal({ key: direct, url: resolved.url });
+      else revoke();
+    }).catch(() => {});
+    return () => { active = false; revoke(); };
+  }, [documentId, refItem.kind, direct, seen]);
+  const src = documentId ? thumbnail.src : external?.key === direct ? external.url : null;
+  return src ? <img className="chat-message-reference-thumb-img" src={src}
+    alt={t("component.chat_message.reference_thumbnail")} loading="lazy" onError={thumbnail.onError} />
+    : <span ref={badgeRef} className={`chat-message-reference-thumb chat-message-reference-thumb--${refItem.kind}`}>{referenceBadge(refItem)}</span>;
 }
 
 export function ChatMessageReferenceStrip({
@@ -716,6 +692,24 @@ export function ChatMessageReferenceStrip({
     return <>
       <PublishedSiteCards sites={sites} />
       <ChatMessageReferenceStrip references={references} align={align}
+        onOpenReference={onOpenReference} inlineFileCards={inlineFileCards} returnTo={returnTo} />
+    </>;
+  }
+  const repositories = references.flatMap((ref) => (ref.repository ? [ref.repository] : []));
+  if (repositories.length) {
+    return <>
+      <RepositoryCards repositories={repositories} />
+      <ChatMessageReferenceStrip references={references.filter((ref) => !ref.repository)} align={align}
+        onOpenReference={onOpenReference} inlineFileCards={inlineFileCards} returnTo={returnTo} />
+    </>;
+  }
+  // The files of one code project are one card; the rest stay file cards.
+  const projects = groupByProject(references);
+  if (projects.length) {
+    const inProject = new Set(projects.flatMap((group) => group.files));
+    return <>
+      <ProjectCards projects={projects} returnTo={returnTo} />
+      <ChatMessageReferenceStrip references={references.filter((ref) => !inProject.has(ref))} align={align}
         onOpenReference={onOpenReference} inlineFileCards={inlineFileCards} returnTo={returnTo} />
     </>;
   }

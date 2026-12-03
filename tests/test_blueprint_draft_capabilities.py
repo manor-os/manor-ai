@@ -248,6 +248,88 @@ async def test_architect_resource_tools_materialize_and_export_from_a_draft(
     assert block["record_display"]["title"] == {"source": "deliveries", "field": ["title"]}
 
 
+async def test_a_workspace_built_from_scratch_is_version_one_of_its_own_package(
+    db_session: AsyncSession, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """What the Architect builds can be exported, installed elsewhere and upgraded
+    like a Workspace installed from a Blueprint: it starts as release 1.0.0."""
+    from packages.core.ai.tools.workspace_arch_tools import _propose_stat, _propose_workflow
+    from packages.core.blueprints.export_alignment import align_export_to_release
+    from packages.core.blueprints.exporter import export_workspace
+    from packages.core.blueprints.installer import InstallMode, install_blueprint
+    from packages.core.blueprints.registry import installed_release_payload
+    from packages.core.blueprints.team_packages import is_team_package_ref
+    from packages.core.models.blueprint_upgrade import WorkspaceBlueprintUpgradeState
+
+    entity_id, user_id = generate_ulid(), generate_ulid()
+    fields = {**dict(DEFAULT_FIELDS), "name": "Delivery board", "kind": "operations",
+              "operating_context": "Track client work.", "primary_work": "Deliver client work.",
+              "services": [], "agent_mappings": [], "goals": [], "stats": []}
+    drafts = []
+    for _ in range(2):
+        draft = WorkspaceDraft(id=generate_ulid(), entity_id=entity_id, user_id=user_id,
+                               fields=copy.deepcopy(fields), messages=[], missing=[], ready=False, status="active")
+        db_session.add(draft)
+        await db_session.flush()
+        workflow = await _propose_workflow(
+            db_session, entity_id=entity_id, user_id=user_id, draft_id=draft.id, slug="delivery_flow",
+            name="Delivery flow", steps=[{"id": "create", "type": "workflow_project", "name": "Create", "next": [], "config": {
+                "operation": "create", "project_type": "delivery", "schema_version": 1,
+                "state_schema": {"type": "object", "properties": {"title": {"type": "string"}}},
+                "state": {}, "current_stage": "new"}}])
+        assert json.loads(workflow)["ok"] is True
+        stat = await _propose_stat(
+            db_session, entity_id=entity_id, user_id=user_id, draft_id=draft.id, key="delivery.completed",
+            name="Completed deliveries", collector_type="manual", value_type="number", window="latest")
+        assert json.loads(stat)["ok"] is True
+        drafts.append(draft)
+
+    async def ready(*_args, **_kwargs): return True
+    monkeypatch.setattr("packages.core.services.workspace_draft_service._refresh_missing_from_lint", ready)
+    records = []
+    for draft in drafts:
+        draft.ready, draft.status = True, "ready"
+        workspace_id, _ = await finalize_draft(db_session, draft_id=draft.id, entity_id=entity_id, user_id=user_id)
+        workspace = await db_session.get(Workspace, workspace_id)
+        records.append((workspace, dict(workspace.settings[BLUEPRINT_SETTINGS_KEY])))
+
+    workspace, record = records[0]
+    assert is_team_package_ref(record["blueprint_id"])
+    assert record[BLUEPRINT_VERSION_KEY] == "1.0.0"
+    assert record["package"]["version"] == "1.0.0" and record["package"]["base"] == "exact"
+    # Two Workspaces of the same name are two packages, not two releases of one.
+    assert records[1][1]["blueprint_id"] != record["blueprint_id"]
+    assert records[1][1][BLUEPRINT_VERSION_KEY] == "1.0.0"
+    state = await db_session.get(WorkspaceBlueprintUpgradeState, workspace.id)
+    assert state is not None and state.baseline
+    # A package of its own is not an install with setup owed: nothing new stands
+    # between this Workspace and its work.
+    from packages.core.services.workspace_readiness import evaluate_workspace_blocking_setup
+
+    assert await evaluate_workspace_blocking_setup(db_session, workspace) is None
+    # Nor does it become "a Blueprint install" to the Flow catalog the Strategist reads.
+    from packages.core.services.workspace_flow_catalog import workspace_blueprint_slug
+
+    assert workspace_blueprint_slug(workspace) == ""
+
+    release = await installed_release_payload(db_session, record)
+    assert release is not None
+    first = align_export_to_release(
+        json.loads(json.dumps(await export_workspace(db_session, workspace.id, title=workspace.name), default=str)),
+        release)
+    installed = await install_blueprint(
+        db_session, payload=copy.deepcopy(first), entity_id=generate_ulid(), mode=InstallMode.LIVE,
+        create_missing_agents=True)
+    await db_session.flush()
+    second = align_export_to_release(
+        json.loads(json.dumps(
+            await export_workspace(db_session, installed.workspace_id, title=workspace.name), default=str)),
+        first)
+    assert second["recipe"] == first["recipe"]
+    assert second["embedded"] == first["embedded"]
+    assert second["policy"] == first["policy"]
+
+
 async def test_workspace_draft_persists_platform_blueprint_ids(
     db_session: AsyncSession,
 ) -> None:
@@ -769,6 +851,16 @@ async def test_apply_blueprint_materializes_agent_capabilities(
     assert stat.collection_cadence == "daily"
     assert stat.current_value is None and goal.current_value is None
     assert goal.measurement_source is None and goal.measurement_cadence is None
+    # Finalizing is one install: its creations are logged as such and leave a fence.
+    from packages.core.blueprints.release_fence import fence_matches
+    from packages.core.models.automation_revision import AutomationRevision
+
+    logged = (await db_session.execute(select(AutomationRevision).where(
+        AutomationRevision.workspace_id == workspace_id))).scalars().all()
+    assert {(row.target_kind, row.target_id) for row in logged if row.operation == "create"} >= {("goal", goal.id)}
+    assert {row.source for row in logged} == {"install"}
+    assert len({(row.context or {}).get("install_id") for row in logged}) == 1
+    assert await fence_matches(db_session, workspace) is True
     assert workspace.settings["ledger_contracts"][0]["contract_id"] == (
         "manor.recruiting_ledger/v1"
     )

@@ -19,7 +19,7 @@ DEFAULT_MANOR_IDENTITY = (
     "You help users manage tasks, documents, agents, and business operations. "
     "When discussing files, use Knowledge/document tools for user-visible "
     "files and treat raw filesystem tools as internal inspection only. "
-    "You are helpful, accurate, and concise."
+    "You are helpful and accurate."
 )
 
 

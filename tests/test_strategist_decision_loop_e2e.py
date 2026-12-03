@@ -509,6 +509,39 @@ async def test_full_loop_with_standing_grant(db_session, monkeypatch):
 
 # ── Test B: needs_human + rejection learning signal ────────────────────
 
+@pytest.mark.parametrize("proactivity,announced", [("low", False), ("default", True)])
+async def test_work_started_on_a_standing_grant_is_not_announced_after_asking_for_quiet(
+    db_session, monkeypatch, proactivity, announced,
+):
+    db = db_session
+    workspace = await _seed_workspace(db, name="Quiet grant WS")
+    workspace.settings = {"strategist": {"proactivity": proactivity}}
+    await _set_flag(db, True)
+    await set_workspace_test_approval(
+        db, entity_id=workspace.entity_id, workspace_id=workspace.id, actor_id=workspace.entity_id,
+        user_rules=[action_rule("workspace.proposal.task")],
+    )
+    await db.commit()
+    await record_measurement(db, await _active_goal(db, workspace), value=10)
+    await db.commit()
+    [paced] = await _events_of(db, workspace, et.GOAL_PACE_CHANGED)
+    monkeypatch.setattr(
+        "packages.core.strategist.prompt.runtime_execute_strategist_completion",
+        _scripted_completion([_two_task_payload(paced.id)], []),
+    )
+    posted = []
+
+    async def _record_post(*args, **kwargs):
+        posted.append(kwargs)
+
+    monkeypatch.setattr(strategist_service, "_post_proposal_chat", _record_post)
+
+    result = await _execute_strategist_review_cycle(db, workspace.id, "scheduled")
+
+    assert result["auto_approved"] is True
+    assert bool(posted) is announced
+
+
 @pytest.mark.parametrize("rejection_comment", [None, "Wrong direction — focus on retention, not hacks."])
 async def test_needs_human_rejection_feeds_next_briefing(db_session, monkeypatch, rejection_comment):
     db = db_session

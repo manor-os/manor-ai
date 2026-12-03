@@ -11,17 +11,23 @@ Usage:
 """
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import logging
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+from sqlalchemy import or_, select, text, update
+from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import set_committed_value
 
 from packages.core.database import get_db
-from packages.core.database_runtime import release_read_transaction
+from packages.core.database_runtime import (
+    DatabaseSession,
+    is_lock_not_available,
+    is_read_only_transaction,
+    release_read_transaction,
+)
 from packages.core.models.user import User
 from packages.core.permissions import (
     Permission,
@@ -116,6 +122,10 @@ async def _collaborator_live_grants(request: Request, db: AsyncSession, actor) -
     return cache[key]
 
 
+WORKSPACE_KEY_ENDED = "This access key's Workspace is gone or no longer yours to change"
+WORKSPACE_KEY_NOT_AVAILABLE = "This access key only reaches its own Workspace"
+
+
 async def get_current_user(
     request: Request,
     credentials: HTTPAuthorizationCredentials | None = Depends(security),
@@ -131,15 +141,22 @@ async def get_current_user(
     return await authenticate_token_claims(request, claims, db)
 
 
-async def authenticate_token_claims(request: Request, claims: dict, db: AsyncSession) -> User:
+async def authenticate_token_claims(
+    request: Request, claims: dict, db: AsyncSession, *, route_boundary: bool = True,
+) -> User:
     """Admit decoded access-token claims: revocation, account, membership, suspension.
 
     Shared by the REST bearer dependency and resource endpoints (e.g. ``/mcp``)
-    that decode their own audience-bound token first.
+    that decode their own audience-bound token first. ``route_boundary`` False
+    is for such an endpoint: it is not a REST route, and every REST call it
+    makes for the token is admitted here again with the boundary.
     """
     request.state.auth_claims = claims
     # The OAuth client (or ``pat:<id>`` access token) acting for the user; None for first-party sessions.
     request.state.auth_client = claims.get("azp") or None
+    # Every change this request writes records who asked (packages/core/change_origin).
+    from packages.core.change_origin import bind_request_origin
+    bind_request_origin(claims)
     from packages.core.services.auth_context import set_current_mfa_verified
     set_current_mfa_verified("mfa" in {
         str(method).strip().lower() for method in claims.get("amr", [])
@@ -222,6 +239,26 @@ async def authenticate_token_claims(request: Request, claims: dict, db: AsyncSes
         # Tasks this request writes are steered by the collaborator, and the
         # integrations it binds carry the collaborator's provenance.
         collaborator_request_acting(db, actor.entity_id, actor.user_id)
+    workspace_key = claims.get("ws")
+    if workspace_key:
+        # An access token made for one Workspace: only while its person can still
+        # change that Workspace, and only that Workspace's routes, by the same
+        # default-deny classification scoped collaborator sessions use.
+        if collaborator:
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
+        from packages.core.services.workspace_access import user_can_write_workspace_id
+
+        if not await user_can_write_workspace_id(
+            db, workspace_id=str(workspace_key), entity_id=actor.entity_id,
+            user_id=actor.user_id, role=actor.display_role,
+        ):
+            raise HTTPException(status.HTTP_401_UNAUTHORIZED, WORKSPACE_KEY_ENDED)
+        allowed = frozenset({str(workspace_key)})
+        user._collaborator_workspace_ids = allowed
+        if route_boundary:
+            await enforce_collaborator_route(
+                request, allowed, db, actor.entity_id, actor.user_id, refusal=WORKSPACE_KEY_NOT_AVAILABLE,
+            )
 
     # Check entity-level suspension (set by platform admin), read with the actor.
     from packages.core.constants.plans import is_cloud
@@ -418,6 +455,23 @@ def require_permission(permission: Permission):
         await release_read_transaction(db)
         return user
     return _check
+
+
+def request_mfa_authenticated(request: Request) -> bool:
+    """Whether the bearer token that authenticated this request carries ``amr: ["mfa"]``.
+
+    A route that mints a replacement token for the same session (company
+    switch, invite accept) passes this on, so switching never downgrades an
+    MFA-verified session (the same rule ``/auth/renew`` follows).
+    """
+    claims = getattr(request.state, "auth_claims", None) or {}
+    return "mfa" in {str(method).strip().lower() for method in claims.get("amr", []) or []}
+
+
+def request_from_mcp_client(request: Request) -> bool:
+    """Whether the caller is an agent on Manor's MCP tools (its token's ``act`` claim)."""
+    claims = getattr(request.state, "auth_claims", None) or {}
+    return str((claims.get("act") or {}).get("sub") or "").startswith("mcp:")
 
 
 # Convenience shortcuts

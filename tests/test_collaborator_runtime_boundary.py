@@ -126,6 +126,9 @@ async def _issuer_leaves(db, issuer_id, customer):
 # check or handler scoping that pins it to the Workspace.
 ADMITTED = {
     ("ai_edit_workflow", ""), ("align_subtitles", ""), ("analyze_audio", ""), ("answer_task_blocker", ""),
+    # Reads its recording through the ACL-checked media resolver under the run's Workspace scope, and writes
+    # its MP4 only into that Workspace's folder, as still_to_video does.
+    ("apply_demo_effects", ""),
     ("archive_file_collection", ""), ("browse_web", ""), ("build_narration_timeline", ""), ("call_tool", ""),
     ("cancel_scheduled_job", ""), ("cancel_workflow_run", ""), ("complete_task", ""),
     ("compose_creative_deck", ""), ("compose_creative_dub", ""), ("compose_creative_publication", ""),
@@ -150,24 +153,33 @@ ADMITTED = {
     ("record_youtube_publication", ""),
     ("render_frame_samples", ""),
     ("render_recording", ""), ("render_response_surface", ""), ("replace_file", ""), ("request_input", ""),
+    # _WORKFLOW_RUN_TOOLS checks the run's Workspace; the handler retains run control and revision checks.
+    ("revise_workflow_result", ""),
     ("resume_workflow_run", ""), ("retry_workflow_run", ""), ("run_scheduled_job_now", ""), ("sandbox_cancel", ""), ("sandbox_create", ""),
     ("sandbox_destroy", ""), ("sandbox_exec", ""), ("sandbox_read_file", ""), ("sandbox_save_result", ""),
     ("sandbox_status", ""), ("sandbox_write_file", ""), ("search_documents", ""), ("search_tasks", ""),
     ("search_tools", ""), ("start_workspace_flow", ""), ("still_to_video", ""),
     ("test_workflow", ""), ("test_workflow_node", ""), ("toggle_scheduled_job", ""), ("transcribe_video", ""),
-    ("update_goal_value", ""), ("update_task", ""), ("update_task_plan", ""), ("update_workflow", ""),
+    ("update_goal_value", ""),
+    # Same row check as toggle and cancel: only a Job of a Workspace the caller can write.
+    ("update_scheduled_job", ""),
+    ("update_task", ""), ("update_task_plan", ""), ("update_workflow", ""),
     ("validate_workflow", ""), ("verify_creative_studio", ""), ("video_edit", ""),
     ("visualize_workspace_ledgers", ""), ("wait_media_jobs", ""), ("weather_search", ""),
     ("web_event_search", ""), ("web_fetch", ""), ("web_search", ""), ("website_content", ""),
     ("workspace_add_knowledge_documents", ""), ("workspace_add_rule", ""),
-    ("workspace_create_knowledge_folder", ""), ("workspace_create_task", ""), ("workspace_list_knowledge", ""),
+    ("workspace_create_knowledge_folder", ""), ("workspace_create_task", ""),
+    # The Workspace's own database and service, read only, keyed on the run's Workspace.
+    ("workspace_data_read", ""), ("workspace_service_read", ""),
+    ("workspace_list_knowledge", ""),
     ("workspace_remove_knowledge_document", ""), ("workspace_request_strategist_review", ""),
     ("workspace_resolve_hitl", ""), ("workspace_search", ""), ("workspace_update_knowledge_policy", ""),
     ("workspace_update_task_runtime", ""),
     ("manor", "add_task_comment"), ("manor", "assign_task"), ("manor", "cancel_scheduled_job"),
     ("manor", "create_scheduled_job"), ("manor", "create_task"), ("manor", "delete_document"),
     ("manor", "add_assessed_metrics"), ("manor", "invoke_skill"), ("manor", "record_stat_assessment"), ("manor", "run_scheduled_job_now"),
-    ("manor", "toggle_scheduled_job"), ("manor", "update_goal_value"), ("manor", "update_task"),
+    ("manor", "toggle_scheduled_job"), ("manor", "update_goal_value"), ("manor", "update_scheduled_job"),
+    ("manor", "update_task"),
     ("sandbox", "cancel"), ("sandbox", "create"), ("sandbox", "destroy"), ("sandbox", "exec"),
     ("sandbox", "read_file"), ("sandbox", "save_result"), ("sandbox", "status"), ("sandbox", "write_file"),
     ("workspace_agent", "add_assessed_metrics"), ("workspace_agent", "add_knowledge_documents"),
@@ -193,6 +205,8 @@ ADMITTED = {
     ("workspace_agent", "update_goal_value"), ("workspace_agent", "update_knowledge_policy"),
     ("workspace_agent", "update_task_runtime"), ("workspace_agent", "visualize_ledgers"),
     ("workspace_agent", "list_attention"),
+    # Reads the trusted run Workspace's own schedules, goals and review cadence.
+    ("workspace_agent", "list_tracking"),
     ("workspace_operation", "apply_draft"), ("workspace_operation", "create_draft"),
     ("workspace_operation", "app_audience"),
     ("workspace_operation", "design_app"),
@@ -750,6 +764,40 @@ async def test_collaborator_workflows_call_only_their_workspace_workflows_and_ag
     assert customer_run.get("code") != refused
     assert customer_run["error"] == "subworkflow requires an explicit trigger or webhook entry node"
     assert (await executed(templated, started_by=r.id, variables={"target": company.id})).get("code") != refused
+
+
+@pytest.mark.asyncio
+async def test_collaborator_revisions_keep_run_references_and_live_grants_scoped(client, db_session):
+    from packages.core.models.workflow import WorkflowDefinition, WorkflowRun
+    from packages.core.services.runtime_authorization.collaborator import collaborator_call_refusal
+
+    p, r, customer, target, other = await _trial(client, db_session)
+    runs = []
+    for workspace_id in (target, other, None):
+        definition = WorkflowDefinition(
+            entity_id=customer, workspace_id=workspace_id, name="Result", steps=[], created_by=r.id,
+        )
+        db_session.add(definition)
+        await db_session.flush()
+        run = WorkflowRun(
+            entity_id=customer, workflow_id=definition.id, workspace_id=workspace_id,
+            started_by=r.id, status="completed", variables={}, step_results={},
+        )
+        db_session.add(run)
+        await db_session.flush()
+        runs.append(run.id)
+    await db_session.commit()
+    authorization = classify_runtime_tool("revise_workflow_result", {"run_id": runs[0]}).authorization
+    decision = await _authorize(db_session, p.id, customer, target, "revise_workflow_result", authorization)
+    assert decision.allowed and decision.collaborator_workspace_ids == frozenset({target})
+    for run_id in (*runs, "not-a-run", ""):
+        refusal = await collaborator_call_refusal(
+            db_session, decision=decision, entity_id=customer, workspace_id=target, user_id=p.id,
+            tool_name="revise_workflow_result", arguments={"run_id": run_id, "notes": "Shorten the ending"},
+        )
+        assert refusal == (None if run_id == runs[0] else "The call names a resource outside this Workspace.")
+    await _issuer_leaves(db_session, r.id, customer)
+    assert not (await _authorize(db_session, p.id, customer, target, "revise_workflow_result", authorization)).allowed
 
 
 @pytest.mark.asyncio

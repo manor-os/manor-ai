@@ -11,10 +11,6 @@ from typing import Literal, Optional
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
-from packages.core.ai.runtime.task_requirements import (
-    STRATEGIST_TASK_CAPABILITY_IDS,
-    normalize_task_runtime_capability_ids,
-)
 from packages.core.contracts.shapes import shape_names
 
 
@@ -177,9 +173,6 @@ class ProposedTask(BaseModel):
     delegate_service_keys: list[str] = Field(default_factory=list)
     """Other services the Planner is allowed to use for steps."""
 
-    required_skills: list[str] = Field(default_factory=list)
-    """Owner-bound Skill slugs that must run before the Task can complete."""
-
     depends_on_task_keys: list[str] = Field(default_factory=list)
     """Other task_key values in this proposal that must complete before
     this task starts. Use when this task needs a predecessor deliverable."""
@@ -199,13 +192,6 @@ class ProposedTask(BaseModel):
     default); each carries a validated contract shape so downstream steps know
     what artifact or value to expect."""
 
-    required_capabilities: list[str] = Field(default_factory=list)
-    """Runtime BusinessCapability ids this task expects the worker to have.
-
-    These are capability ids (for example ``workspace.search``), not tool
-    names. Tool expansion is handled later by the Manor Runtime Harness.
-    """
-
     external_action: Optional[ProposedExternalAction] = None
     """Exact one-use external action approved with this Proposal task."""
 
@@ -219,18 +205,6 @@ class ProposedTask(BaseModel):
     existing_task_id: Optional[str] = Field(default=None, max_length=64)
     """The existing Task this one repairs, retries, resumes, verifies or
     follows up, copied from the execution evidence; null for new work."""
-
-    @model_validator(mode="before")
-    @classmethod
-    def _coerce_capability_aliases(cls, data):
-        if not isinstance(data, dict) or "required_capabilities" in data:
-            return data
-        for key in ("business_capabilities", "runtime_capabilities", "capability_ids"):
-            if key in data:
-                out = dict(data)
-                out["required_capabilities"] = data.get(key)
-                return out
-        return data
 
     @field_validator("task_key", mode="before")
     @classmethod
@@ -246,14 +220,6 @@ class ProposedTask(BaseModel):
             return [s.strip() for s in v.split(",") if s.strip()]
         return list(v)
 
-    @field_validator("required_skills", mode="before")
-    @classmethod
-    def _coerce_required_skills(cls, v):
-        if v is None:
-            return []
-        values = v.split(",") if isinstance(v, str) else list(v)
-        return list(dict.fromkeys(str(value).strip() for value in values if str(value).strip()))
-
     @field_validator("depends_on_task_keys", mode="before")
     @classmethod
     def _coerce_dependency_keys(cls, v):
@@ -265,24 +231,17 @@ class ProposedTask(BaseModel):
             raw = list(v)
         return [key for key in (_normalize_task_key(item) for item in raw) if key]
 
-    @field_validator("required_capabilities", mode="before")
-    @classmethod
-    def _coerce_required_capabilities(cls, v):
-        return list(normalize_task_runtime_capability_ids(
-            v,
-            allowed_ids=STRATEGIST_TASK_CAPABILITY_IDS,
-            strict=True,
-        ))
+    @property
+    def required_capabilities(self) -> list[str]:
+        """Derived, never written by the model: the Task agent acquires what
+        it needs while it works; an external action marks external.social."""
+        return ["external.social"] if self.external_action is not None else []
 
     @model_validator(mode="after")
     def _validate_external_action(self):
         action = self.external_action
         if action is None:
             return self
-        if "external.social" not in self.required_capabilities:
-            raise ValueError(
-                "external_action requires the external.social runtime capability"
-            )
         if action.predecessor_task_key not in self.depends_on_task_keys:
             raise ValueError(
                 "external_action predecessor_task_key must be a task dependency"
@@ -567,6 +526,42 @@ class ExecutionReview(BaseModel):
     references: list[ExecutionReference] = Field(max_length=8)
 
 
+class ProposedReport(BaseModel):
+    """Something worth telling the people on this Workspace, with what shows it."""
+
+    body: str = Field(..., min_length=1, max_length=600)
+    #: What happens next: what Manor will do about it, or what the person can do.
+    next: str = Field(default="", max_length=300)
+    importance: Literal["fyi", "act_today"] = "fyi"
+    attention_item_ids: list[str] = Field(default_factory=list, max_length=10)
+    task_ids: list[str] = Field(default_factory=list, max_length=10)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _fit_to_limits(cls, value):
+        # A report is advisory: an overlong one is trimmed, never a failed review.
+        if not isinstance(value, dict):
+            return value
+        fitted = dict(value)
+        if isinstance(fitted.get("body"), str):
+            fitted["body"] = fitted["body"].strip()[:600]
+        if isinstance(fitted.get("next"), str):
+            fitted["next"] = fitted["next"].strip()[:300]
+        elif "next" in fitted:
+            fitted.pop("next")
+        if fitted.get("importance") not in ("fyi", "act_today"):
+            fitted.pop("importance", None)
+        for key in ("attention_item_ids", "task_ids"):
+            if isinstance(fitted.get(key), list):
+                fitted[key] = [str(item) for item in fitted[key]][:10]
+        return fitted
+
+    @property
+    def text(self) -> str:
+        """What people read: what happened, then what comes next."""
+        return f"{self.body}\n\n{self.next}" if self.next else self.body
+
+
 class Proposal(BaseModel):
     """Full Strategist output for one review cycle."""
 
@@ -590,6 +585,9 @@ class Proposal(BaseModel):
     execution_review: ExecutionReview | None = None
     """Required during generation with a current snapshot. Optional when reading
     historical proposals created before execution evidence was recorded."""
+
+    report: ProposedReport | None = None
+    """Told in Workspace chat when its references check out; nothing is asked."""
 
     retry_task_ids: list[str] = Field(default_factory=list, max_length=5)
     """Blocked Tasks the Strategist wants retried. A retry is an action on the

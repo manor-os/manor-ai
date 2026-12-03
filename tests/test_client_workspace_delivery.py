@@ -110,8 +110,12 @@ async def test_accept_is_idempotent_and_customer_owned_without_staff_or_marketpl
         .all()
     )
     assert (await client.get(f"/api/v1/workspaces/{target}", headers=ph)).status_code == 404
-    assert (await client.get(f"/api/v1/workspaces/{target}", headers=rh)).status_code == 200
-    assert (await client.get(f"/api/v1/workspaces/{source}", headers=ph)).status_code == 200
+    delivered = await client.get(f"/api/v1/workspaces/{target}", headers=rh)
+    assert delivered.status_code == 200
+    # The customer's Workspace names who delivered it (the app's "联系交付方"); the provider's own does not.
+    assert delivered.json()["delivery_contact"]["email"] == p.email
+    own = await client.get(f"/api/v1/workspaces/{source}", headers=ph)
+    assert own.status_code == 200 and own.json()["delivery_contact"] is None
     assert (await db_session.execute(select(func.count()).select_from(WorkspaceBlueprint))).scalar() == 0
     contact = (await db_session.execute(select(ClientContact).where(ClientContact.client_id == cid))).scalar_one()
     assert contact.user_id == r.id
@@ -513,7 +517,7 @@ async def test_client_delivery_migration_upgrades_legacy_membership_and_repeats(
             for model in (ClientContact, ClientWorkspaceDelivery):
                 columns = {column["name"]: column for column in inspect(connection).get_columns(model.__tablename__)}
                 later = (
-                    {"phase", "acceptance", "email_delivery", "content_release"}
+                    {"phase", "acceptance", "email_delivery", "content_release", "auto_sync"}
                     if model is ClientWorkspaceDelivery else {"locale"}
                 )
                 assert set(columns) == set(model.__table__.columns.keys()) - later

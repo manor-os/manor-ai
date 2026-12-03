@@ -183,6 +183,7 @@ async def test_strategist_fallback_cannot_reintroduce_a_disabled_connected_accou
         "_declined_human_requests", "_open_tasks",
     ):
         monkeypatch.setattr(context, name, AsyncMock(return_value=[]))
+    monkeypatch.setattr(context, "_watch_context", AsyncMock(return_value={}))
     monkeypatch.setattr(context, "_active_provider_keys", AsyncMock(return_value={"elevenlabs", "slack"}))
     monkeypatch.setattr(
         "packages.core.strategist.execution_snapshot.gather_execution_snapshot",
@@ -209,7 +210,7 @@ async def test_goal_collection_cannot_call_a_workspace_disabled_provider(monkeyp
     goal = SimpleNamespace(
         id="goal", entity_id="entity", workspace_id="workspace", status="active",
         measurement_source={"provider": "ElevenLabs"}, metric_key="metric", stat_id=None,
-        baseline_value=0, current_value=0, target_value=100, deadline=None, created_at=None,
+        baseline_value=0, current_value=0, target_value=100, deadline=None, created_at=None, period=None,
     )
     workspace = SimpleNamespace(status="active", heartbeat_enabled=True, deleted_at=None)
     db = SimpleNamespace(execute=AsyncMock(side_effect=[

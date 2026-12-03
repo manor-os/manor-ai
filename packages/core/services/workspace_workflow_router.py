@@ -16,7 +16,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.core.contracts.json_schema import SchemaContractValidatorFactory
 from packages.core.models.workflow import WorkflowBinding, WorkflowDefinition
-from packages.core.services.viewer_language import binding_name_for, binding_text_for, localized, without_i18n
+from packages.core.services.viewer_language import (
+    I18N_KEY,
+    binding_name_for,
+    binding_text_for,
+    localized,
+    without_i18n,
+)
 
 
 logger = logging.getLogger(__name__)
@@ -69,6 +75,9 @@ class WorkspaceChatEntrypoint:
     wait_bridge: bool
     # Rules across several inputs (at least one platform), checked before a run starts.
     input_rules: tuple[dict[str, Any], ...] = ()
+    # False keeps a Flow startable by agents and the % picker but off the empty chat's starter list,
+    # such as a Flow an agent starts with material it prepared.
+    starter: bool = True
 
     def public_dict(self) -> dict[str, Any]:
         return {
@@ -79,6 +88,7 @@ class WorkspaceChatEntrypoint:
             "placeholder": self.placeholder,
             "order": self.order,
             "intent_enabled": self.intent_enabled,
+            "starter": self.starter,
             "inputs": [dict(item) for item in self.run_inputs],
         }
 
@@ -151,6 +161,7 @@ def normalize_chat_entrypoint(
         intent.get("minimum_confidence"),
         _DEFAULT_MINIMUM_CONFIDENCE,
     )
+    entry_steps = _entry_steps(workflow, locale)
     return WorkspaceChatEntrypoint(
         binding_id=str(binding.id),
         workflow_id=str(workflow.id),
@@ -159,8 +170,8 @@ def normalize_chat_entrypoint(
         description=description,
         placeholder=str(raw.get("placeholder") or "").strip(),
         order=order,
-        run_inputs=workflow_run_inputs(workflow, locale=locale),
-        input_rules=workflow_run_input_rules(workflow, locale=locale),
+        run_inputs=_run_inputs(entry_steps, _mapping(getattr(workflow, "variables", None))),
+        input_rules=_input_rules(entry_steps),
         intent_enabled=bool(intent.get("enabled")),
         intent_description=str(intent.get("description") or description).strip(),
         intent_examples=_strings(intent.get("examples")),
@@ -178,6 +189,7 @@ def normalize_chat_entrypoint(
             ],
         },
         wait_bridge=bool(raw.get("wait_bridge", True)),
+        starter=raw.get("starter") is not False,
     )
 
 
@@ -234,19 +246,40 @@ def _run_input_prefill(value: Any) -> dict[str, Any] | None:
     }
 
 
-def _entry_steps(workflow: Any, locale: str | None) -> list[dict[str, Any]]:
-    """A Flow's entry nodes (trigger/webhook), in the viewer's language.
+# The parts of an entry node's config its run inputs and input rules read.
+_ENTRY_INPUT_CONFIG_KEYS = frozenset({
+    "input_schema", "input_rules", "run_input_prefill", "run_inputs", "inputs", I18N_KEY,
+})
 
-    Only these are translated: a translation never changes a node's ``type``,
-    and translating every node of every Flow on each list dominated the cost.
+
+def _entry_input_part(step: dict[str, Any]) -> dict[str, Any]:
+    """The node with only what its inputs read, overlays kept beside it.
+
+    An overlay translates only text its base still has, so dropping the rest
+    of the node drops its translations too and changes nothing kept.
+    """
+    part = {key: step[key] for key in ("type", I18N_KEY) if key in step}
+    config = step.get("config")
+    if isinstance(config, dict):
+        part["config"] = {key: value for key, value in config.items() if key in _ENTRY_INPUT_CONFIG_KEYS}
+    return part
+
+
+def _entry_steps(workflow: Any, locale: str | None) -> list[dict[str, Any]]:
+    """A Flow's entry nodes (trigger/webhook) as read for its inputs, in the viewer's language.
+
+    Each is a fresh copy holding only the config its inputs read: copying and
+    translating whole nodes (prompts, tool settings) of every Flow on each
+    list dominated the cost.
     """
     steps = getattr(workflow, "steps", None)
     if not isinstance(steps, list):
         return []
     return [
-        localized(step, locale) if locale else without_i18n(step)
+        localized(part, locale) if locale else without_i18n(part)
         for step in steps
         if isinstance(step, dict) and str(step.get("type") or "").lower() in {"trigger", "webhook"}
+        for part in (_entry_input_part(step),)
     ]
 
 
@@ -273,12 +306,17 @@ def workflow_run_input_rules(workflow: Any, *, locale: str | None = None) -> tup
     shown on every input the rule names. The form checks them before starting
     and the run is refused without them, so a run never starts only to fail on them.
     """
-    rules: list[dict[str, Any]] = []
-    for step in _entry_steps(workflow, locale):
-        for rule in _mapping(step.get("config")).get("input_rules") or []:
-            if isinstance(rule, dict) and rule:
-                rules.append(deepcopy(rule))
-    return tuple(rules)
+    return _input_rules(_entry_steps(workflow, locale))
+
+
+def _input_rules(entry_steps: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
+    # The entry steps are this call's own copy, so their rules are handed out as they are.
+    return tuple(
+        rule
+        for step in entry_steps
+        for rule in _mapping(step.get("config")).get("input_rules") or []
+        if isinstance(rule, dict) and rule
+    )
 
 
 def input_rule_fields(rule: Any) -> list[str]:
@@ -320,10 +358,14 @@ def workflow_run_inputs(workflow: Any, *, locale: str | None = None) -> tuple[di
 
     With the viewer's ``locale`` the labels, hints and defaults are theirs.
     """
-    variables = _mapping(getattr(workflow, "variables", None))
+    return _run_inputs(_entry_steps(workflow, locale), _mapping(getattr(workflow, "variables", None)))
+
+
+def _run_inputs(entry_steps: list[dict[str, Any]], variables: dict[str, Any]) -> tuple[dict[str, Any], ...]:
+    # The entry steps are this call's own copy, so schemas are handed out without copying.
     seen: set[str] = set()
     result: list[dict[str, Any]] = []
-    for step in _entry_steps(workflow, locale):
+    for step in entry_steps:
         config = _mapping(step.get("config"))
         # The run is validated against input_schema; the form reads each input's
         # schema, so its constraints travel with the input and the form refuses
@@ -375,11 +417,11 @@ def workflow_run_inputs(workflow: Any, *, locale: str | None = None) -> tuple[di
                 if step_label:
                     normalized["step_label"] = step_label
             if "schema" in row:
-                normalized["schema"] = deepcopy(row["schema"])
+                normalized["schema"] = row["schema"]
             elif raw_type == "integer":
                 normalized["schema"] = {"type": "integer"}
             if isinstance(declared.get(key), dict):
-                normalized["schema"] = {**normalized.get("schema", {}), **deepcopy(declared[key])}
+                normalized["schema"] = {**normalized.get("schema", {}), **declared[key]}
             prefill = (
                 _run_input_prefill(row.get("prefill"))
                 if "prefill" in row
@@ -1232,13 +1274,17 @@ async def list_global_chat_flow_entrypoints(
     user: Any,
     workspace_id: str | None = None,
     require_control: bool = True,
-) -> list[tuple[WorkspaceChatEntrypoint, WorkflowBinding, WorkflowDefinition, Any]]:
+) -> list[tuple[WorkspaceChatEntrypoint, WorkflowBinding, Any, Any]]:
     """Return Workspace-published Flows the current user may invoke from Chat.
 
     Global Chat has no implicit Workspace boundary, so every option carries its
     owning Workspace. Callers with an active Workspace pass ``workspace_id``;
     the query and launch lookup then fail closed to that exact Workspace. Every
     result is also filtered by the same read/control policy used at launch.
+
+    Each row is the entry point, its binding, its Flow (``id``, ``name``,
+    ``description``, ``variables`` and only its entry nodes as ``steps``) and
+    its Workspace (``id`` and ``name``).
     """
     from packages.core.models.workspace import Workspace
     from packages.core.services.workspace_access import (
@@ -1248,8 +1294,15 @@ async def list_global_chat_flow_entrypoints(
 
     if user is None or str(getattr(user, "entity_id", "") or "") != entity_id:
         return []
+    # Only the fields an entry point and its launch read: a Flow's entry nodes
+    # stand in for its step graph, and a Workspace is its id and name, so the
+    # list no longer decodes every Flow's graph and every Workspace's settings.
     query = (
-        select(WorkflowBinding, WorkflowDefinition, Workspace)
+        select(
+            WorkflowBinding, WorkflowDefinition.id, WorkflowDefinition.name,
+            WorkflowDefinition.description, WorkflowDefinition.variables, entry_steps_column(),
+            Workspace.id, Workspace.name,
+        )
         .join(WorkflowDefinition, WorkflowDefinition.id == WorkflowBinding.workflow_id)
         .join(Workspace, Workspace.id == WorkflowBinding.workspace_id)
         .where(
@@ -1264,15 +1317,17 @@ async def list_global_chat_flow_entrypoints(
     )
     if workspace_id:
         query = query.where(WorkflowBinding.workspace_id == workspace_id)
-    rows = (await db.execute(query)).all()
-    candidates = [
-        (entrypoint, binding, workflow, workspace)
-        for binding, workflow, workspace in rows
-        if (entrypoint := normalize_chat_entrypoint(binding, workflow)) is not None
+    rows = [
+        (
+            binding,
+            SimpleNamespace(**dict(zip(("id", "name", "description", "variables", "steps"), flow))),
+            SimpleNamespace(id=space_id, name=space_name),
+        )
+        for binding, *flow, space_id, space_name in (await db.execute(query)).all()
     ]
     # Many Flows share a Workspace: decide each Workspace once, by the same
-    # read and control policy the launch applies.
-    workspace_ids = {str(item[3].id) for item in candidates}
+    # read and control policy the launch applies, before projecting its Flows.
+    workspace_ids = {str(workspace.id) for _binding, _workflow, workspace in rows}
     allowed = await user_readable_workspace_ids(
         db,
         entity_id=entity_id,
@@ -1288,7 +1343,12 @@ async def list_global_chat_flow_entrypoints(
             user_id=user.id,
             role=user.role,
         )
-    visible = [item for item in candidates if str(item[3].id) in allowed]
+    visible = [
+        (entrypoint, binding, workflow, workspace)
+        for binding, workflow, workspace in rows
+        if str(workspace.id) in allowed
+        and (entrypoint := normalize_chat_entrypoint(binding, workflow)) is not None
+    ]
     return sorted(
         visible,
         key=lambda item: (
@@ -1307,7 +1367,7 @@ async def get_global_chat_flow_entrypoint(
     user: Any,
     binding_id: str,
     workspace_id: str | None = None,
-) -> tuple[WorkspaceChatEntrypoint, WorkflowBinding, WorkflowDefinition, Any] | None:
+) -> tuple[WorkspaceChatEntrypoint, WorkflowBinding, Any, Any] | None:
     rows = await list_global_chat_flow_entrypoints(
         db,
         entity_id=entity_id,

@@ -16,7 +16,7 @@ from packages.core.constants.attention import AttentionKind, AttentionUrgency
 from packages.core.constants.goals import GoalStatus
 from packages.core.constants.workspaces import LIVE_WORKSPACE_STATUSES
 from packages.core.models.goal import Goal
-from packages.core.models.scheduler import ScheduledJob
+from packages.core.models.scheduler import ScheduledJob, ScheduledJobRun
 from packages.core.models.workspace import Workspace
 
 
@@ -69,11 +69,19 @@ class SetupIncompleteWatcher:
 
 
 class AutomationPausedWatcher:
-    """An automation the scheduler paused after repeated failures."""
+    """An automation stopped by failures only its owner can fix.
+
+    A job someone turned off during a platform outage is not one: the
+    platform's failures never pause a job, and nothing is asked of them.
+    """
 
     key = "automation_paused"
 
     async def desired(self, db: AsyncSession, *, now: datetime) -> list[DesiredItem]:
+        from packages.core.services.automation_failure_owner import (
+            FailureOwner,
+            scheduled_run_failure_owner,
+        )
         from packages.core.services.scheduler_service import (
             SCHEDULED_JOB_AUTO_PAUSE_ERROR_THRESHOLD,
             is_agent_initiative_driver,
@@ -90,6 +98,14 @@ class AutomationPausedWatcher:
         for job in jobs:
             if is_agent_initiative_driver(job):
                 continue  # Initiative drivers back off; they are never paused.
+            newest = (await db.execute(
+                select(ScheduledJobRun)
+                .where(ScheduledJobRun.job_id == job.job_id)
+                .order_by(ScheduledJobRun.started_at.desc().nulls_last(), ScheduledJobRun.id.desc())
+                .limit(1)
+            )).scalar_one_or_none()
+            if newest is not None and scheduled_run_failure_owner(newest) is FailureOwner.PLATFORM:
+                continue
             items.append(DesiredItem(
                 entity_id=job.entity_id,
                 workspace_id=job.workspace_id,
@@ -97,8 +113,7 @@ class AutomationPausedWatcher:
                 subject_type="scheduled_job",
                 subject_id=job.id,
                 urgency=AttentionUrgency.ACT_TODAY.value,
-                title=f"Automation paused after {int(job.consecutive_errors or 0)} failed runs: "
-                      f"{job.name or job.job_id}",
+                title=f"An automation needs you: {job.name or job.job_id}",
                 opened_at=job.last_run_at or job.updated_at or now,
                 evidence={
                     "label": job.name or job.job_id, "job_id": job.job_id,

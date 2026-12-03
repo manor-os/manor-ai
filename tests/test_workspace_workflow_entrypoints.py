@@ -77,6 +77,19 @@ def _entrypoint(binding_id: str, *, threshold: float = 0.85):
     return normalize_chat_entrypoint(binding, workflow)
 
 
+def test_a_flow_an_agent_starts_can_stay_off_the_starter_list() -> None:
+    """A Flow started with material an agent prepared showed as an empty-chat starter with JSON inputs."""
+    listed = _entrypoint("listed")
+    assert listed.starter is True and listed.public_dict()["starter"] is True
+    from packages.core.services.workspace_workflow_router import normalize_chat_entrypoint
+
+    binding = _Binding(id="agent-only", workflow_id="workflow-agent-only", workspace_id="workspace-a",
+                       config={"chat_entrypoint": {"enabled": True, "starter": False}})
+    agent_only = normalize_chat_entrypoint(binding, _Workflow(id="workflow-agent-only", name="Produce"))
+    # Still an entrypoint (agents and the % picker reach it), only not offered as a starter.
+    assert agent_only is not None and agent_only.public_dict()["starter"] is False
+
+
 def test_run_inputs_carry_the_input_schema_constraints_the_run_is_validated_against() -> None:
     """A brief the run's input_schema refused was accepted by the form, so the run failed at step one."""
     from packages.core.services.workspace_workflow_router import workflow_run_inputs
@@ -2239,6 +2252,60 @@ async def test_unconfirmed_effect_projects_reconciliation_without_retry_action(
 
 
 @pytest.mark.asyncio
+async def test_a_run_that_newly_needs_input_moves_its_card_after_earlier_approvals(
+    monkeypatch,
+) -> None:
+    """The activity row dates from the run's start; its retry card must not sit above later approvals."""
+    from datetime import datetime, timezone
+
+    from packages.core.services import workflow_chat_projection as projection
+
+    started = datetime(2026, 11, 16, 3, 31, tzinfo=timezone.utc)
+    activity = SimpleNamespace(
+        meta={"workflow_title": "Create product video"},
+        content="",
+        pending_action=None,
+        created_at=started,
+    )
+    run = SimpleNamespace(
+        id="needs-input",
+        binding_id="binding-1",
+        trigger_source="workspace_chat",
+        trigger_data={"_workspace_chat_entrypoint": {
+            "enabled": True, "conversation_id": "conversation-1", "activity_message_id": "activity-1",
+        }},
+        definition_snapshot={"nodes": [{"id": "collect_assets", "type": "agent", "name": "Collect assets"}]},
+        step_results={"end": {"status": "completed", "retry_state": {
+            "retry_from_step_id": "collect_assets", "observed_problem": "Scene S01 shows the wrong section.",
+        }}},
+        variables={"__result": {"status": "needs_input"}},
+        status="completed",
+        current_step_id="end",
+        effective_attempt_number=1,
+        effective_retry_of_run_id=None,
+        effective_retry_from_step_id=None,
+        error=None,
+    )
+
+    async def activity_message(*_args, **_kwargs):
+        return activity
+
+    async def noop(*_args, **_kwargs):
+        return None
+
+    monkeypatch.setattr(projection, "_activity_message", activity_message)
+    monkeypatch.setattr(projection, "_notify_update", noop)
+
+    await projection._project_workflow_run_status_chat(object(), run=run)
+    assert activity.pending_action["kind"] == "workflow_retry"
+    moved = activity.created_at
+    assert moved > started
+    # Re-projecting the same open card keeps its place.
+    await projection._project_workflow_run_status_chat(object(), run=run)
+    assert activity.created_at == moved
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "global_conversation",
     [False, True],
@@ -3630,6 +3697,35 @@ async def test_latest_chat_page_recovers_old_actionable_workflow_rows(
         "Z",
     )
 
+    # The Flow runs again: the failed run needs nothing now (its Retry card is
+    # closed as superseded), so its card stays in history, off the latest page.
+    old_run = await db_session.get(WorkflowRun, run_id)
+    db_session.add(WorkflowRun(
+        id=generate_ulid(),
+        workflow_id=old_run.workflow_id,
+        entity_id=registration["entity_id"],
+        workspace_id=workspace["id"],
+        status="running",
+        variables={},
+        step_results={},
+        trigger_data={},
+        definition_snapshot={},
+        execution_trace=[],
+        started_by=registration["user_id"],
+        created_at=old_run.created_at + timedelta(minutes=1),
+    ))
+    action = await db_session.get(Message, action.id)
+    action.resolved_at = datetime.now(UTC)
+    action.resolution = {"choice": "superseded"}
+    await db_session.commit()
+
+    page = (await client.get(
+        f"/api/v1/workspaces/{workspace['id']}/chat/messages/page?limit=2",
+        headers=headers,
+    )).json()
+    assert [item["id"] for item in page["items"]] == [ordinary_messages[3].id, ordinary_messages[4].id]
+    assert page["next_cursor"].endswith(f"|{ordinary_messages[3].id}")
+
 
 @pytest.mark.asyncio
 async def test_workspace_chat_lists_configured_entrypoints(client: AsyncClient) -> None:
@@ -3649,6 +3745,7 @@ async def test_workspace_chat_lists_configured_entrypoints(client: AsyncClient) 
         "placeholder": "",
         "order": 100,
         "intent_enabled": True,
+        "starter": True,
         "inputs": [],
     }]
 
@@ -5616,6 +5713,7 @@ async def test_workflow_final_output_projection_attaches_nested_durable_artifact
                         "filename": "final.mp4",
                         "fs_path": fs_path,
                         "document_id": document_id,
+                        "viewer_url": f"/viewer/{document_id}",
                     },
                 },
                 "receipt": {
@@ -5642,6 +5740,17 @@ async def test_workflow_final_output_projection_attaches_nested_durable_artifact
 
         # Re-observing a completed run must also repair older Result-card
         # projections that were persisted before Workflow attachments existed.
+        await project_workflow_run_status(db, run=workflow_run)
+        await db.commit()
+
+        # Older projections also stored a bare viewer link's ID as the name.
+        projected_message.attachments = [{
+            "name": document_id,
+            "type": "knowledge",
+            "document_id": document_id,
+            "openUrl": f"/viewer/{document_id}",
+        }]
+        await db.commit()
         await project_workflow_run_status(db, run=workflow_run)
         await db.commit()
 
@@ -5833,6 +5942,33 @@ def test_completed_message_speaks_the_results_language_and_attaches_linked_files
     attachments = _workflow_final_output_attachments(result, entity_id="entity-1")
     assert [(item["name"], item["document_id"], item["fileType"]) for item in attachments] == [
         ("EP.04.mp4", "01M5R4RNCAW2MEACMBNBE35EYZ", "mp4"),
+    ]
+
+
+def test_completed_file_collection_keeps_names_when_viewer_urls_repeat_the_ids():
+    from packages.core.services.workflow_chat_projection import workflow_result_files
+
+    overview_id = "01M7BZVB5Y73Z8N8VZM6D02QCG"
+    report_id = "01M7BZD2Z6M8TM30ZPY3MC2F1G"
+    unnamed_id = "01M7BZCZMJ6K8NS7MY4N25W2Q2"
+    attachments = workflow_result_files({
+        "files": [
+            {"name": "release-overview.md", "document_id": overview_id,
+             "viewer_url": f"/viewer/{overview_id}"},
+            {"filename": "quarterly-report.csv", "document_id": report_id,
+             "open_url": f"/viewer/{report_id}"},
+        ],
+        "summary": f"Files: /viewer/{overview_id} and /viewer/{report_id}.",
+        "other_link": f"/viewer/{unnamed_id}",
+    }, entity_id="entity-1")
+
+    assert [(item["document_id"], item["name"], item.get("fileType")) for item in attachments] == [
+        (overview_id, "release-overview.md", "md"),
+        (report_id, "quarterly-report.csv", "csv"),
+        (unnamed_id, unnamed_id, None),
+    ]
+    assert [item["openUrl"] for item in attachments] == [
+        f"/viewer/{overview_id}", f"/viewer/{report_id}", f"/viewer/{unnamed_id}",
     ]
 
 
@@ -6453,6 +6589,7 @@ async def test_workflow_approval_card_resumes_same_run(
                 "wait_type": "approval",
                 "message": "Review and approve the plan.",
                 "review_title": "Product video plan",
+                "attention_context": {"subject_title": "{{plan.product_promise}}"},
                 "review": "{{plan}}",
                 "options": ["approve", "cancel"],
                 "response_variable": "plan_decision",
@@ -6499,6 +6636,14 @@ async def test_workflow_approval_card_resumes_same_run(
     approval = next(message for message in messages if message["pending_action"])
     assert approval["pending_action"]["kind"] == "workflow_approval"
     assert approval["pending_action"]["review_title"] == "Product video plan"
+    display = approval["pending_action"]["display_context"]
+    assert display["subject_title"] == "Keep one operating context"
+    assert display["action_label"] == "Product video plan"
+    assert display["time_source"] == "request"
+    listed = (await client.get(
+        f"/api/v1/workspaces/{workspace['id']}/chat/attention?scope=open", headers=headers,
+    )).json()["items"]
+    assert next(item for item in listed if item["message_id"] == approval["id"])["display_context"] == display
     assert approval["pending_action"]["review"] == {
         "product_promise": "Keep one operating context",
         "scene_ids": ["overview", "workflows"],
@@ -6678,7 +6823,7 @@ async def test_scheduled_run_waiting_for_review_posts_its_card_in_workspace_chat
     messages = (await client.get(f"/api/v1/workspaces/{workspace['id']}/chat/messages", headers=headers)).json()
     card = next(m for m in cards(messages) if m["pending_action"].get("workflow_run_id") == run_id)
     assert card["pending_action"]["kind"] == "workflow_approval"
-    assert card["pending_action"]["options"] == ["approve", "request_changes"]
+    assert card["pending_action"]["options"] == ["approve", "request_changes", "reject"]
     resolved = await client.post(
         f"/api/v1/workspaces/{workspace['id']}/chat/messages/{card['id']}/resolve",
         headers=headers, json={"choice": "approve"},
@@ -6950,7 +7095,7 @@ async def test_internal_stage_approval_card_uses_wait_operation_contract(
     approval = next(message for message in messages if message["pending_action"])
     assert approval["pending_action"]["step_id"] == "review"
     assert approval["pending_action"]["response_variable"] == "plan_decision"
-    assert approval["pending_action"]["options"] == ["approve", "revise"]
+    assert approval["pending_action"]["options"] == ["approve", "revise", "reject"]
     assert approval["pending_action"]["review_location"] == "workflow_history"
     assert "review" not in approval["pending_action"]
     paused = (await client.get(
@@ -7245,6 +7390,8 @@ async def test_retry_of_a_run_its_flow_could_not_advance_starts_over_on_the_curr
     client: AsyncClient, db_session, surface: str,
 ) -> None:
     """Retrying the frozen Flow would stop at the same step; once the Flow changed, Retry starts over."""
+    from datetime import datetime, timedelta, timezone
+
     from packages.core.models.task import Message
     from packages.core.models.workflow import WorkflowRun
     from packages.core.services.workflow_chat_projection import project_workflow_run_status
@@ -7268,6 +7415,11 @@ async def test_retry_of_a_run_its_flow_could_not_advance_starts_over_on_the_curr
     stalled.status = "failed"
     stalled.current_step_id = "end"
     stalled.error = "No runnable steps and workflow not complete (current step: end). Steps: end [end]: not run"
+    # A test that keeps full records; starting it over must not make a live run of it.
+    stalled.execution_mode, stalled.test_run_id = "test", "tr_1"
+    stalled.capture_expires_at = datetime.now(timezone.utc) + timedelta(days=1)
+    mode_context = {"capture": "full", "test_attempt_id": "ta_1"}
+    stalled.trigger_data = {**stalled.trigger_data, "_workflow_runtime_context": {"task_id": "t", **mode_context}}
     await db_session.commit()
 
     summary_url = f"/api/v1/workflows/runs/{run_id}?detail=false"
@@ -7313,10 +7465,51 @@ async def test_retry_of_a_run_its_flow_could_not_advance_starts_over_on_the_curr
     assert fresh.trigger_data["_workspace_app_action"] == "action:tips"
     assert [node["id"] for node in fresh.definition_snapshot["nodes"]] == ["trigger", "finish"]
     assert stalled.trigger_data["_restarted_as_run_id"] == fresh.id
+    assert (fresh.execution_mode, fresh.test_run_id) == ("test", "tr_1")
+    assert fresh.capture_expires_at is not None
+    assert fresh.trigger_data["_workflow_runtime_context"] == mode_context
     # Once started again, the stalled run offers nothing more and a second Retry starts nothing.
     assert (await client.get(summary_url, headers=headers)).json()["intervention"] is None
     again = await client.post(f"/api/v1/workflows/runs/{run_id}/retry", headers=headers, json={})
     assert again.status_code == 409, again.text
+
+
+@pytest.mark.asyncio
+async def test_stalled_run_starts_over_on_the_flow_its_binding_moved_to(
+    client: AsyncClient, db_session,
+) -> None:
+    """An upgrade that copies a shared Flow moves the Workspace's binding to the copy;
+    the run's own Flow is left unchanged, and Retry starts over on the copy."""
+    from packages.core.models.workflow import WorkflowBinding, WorkflowRun
+
+    steps = [
+        {"id": "trigger", "type": "trigger", "config": {}, "next": ["end"]},
+        {"id": "end", "type": "end", "config": {}, "next": []},
+    ]
+    _, headers, _workspace, binding = await _seed_workspace_entrypoint(client, "stalled_moved", steps=steps)
+    started = await client.post(f"/api/v1/workflows/bindings/{binding['id']}/run", headers=headers, json={
+        "variables": {"request": "Three tips"}, "trigger_data": {"workspace_manual": True},
+    })
+    assert started.status_code == 201, started.text
+    run_id = started.json()["id"]
+    stalled = await db_session.get(WorkflowRun, run_id)
+    stalled.status = "failed"
+    stalled.current_step_id = "end"
+    stalled.error = "No runnable steps and workflow not complete (current step: end). Steps: end [end]: not run"
+    copy = (await client.post("/api/v1/workflows", headers=headers, json={
+        "name": "Workflow stalled_moved (upgraded)",
+        "steps": [{**steps[0], "next": ["finish"]}, {"id": "finish", "type": "end", "config": {}, "next": []}],
+    })).json()
+    (await db_session.get(WorkflowBinding, binding["id"])).workflow_id = copy["id"]
+    await db_session.commit()
+
+    restarted = await client.post(f"/api/v1/workflows/runs/{run_id}/retry", headers=headers, json={})
+    assert restarted.status_code == 201, restarted.text
+    db_session.expire_all()
+    fresh = await db_session.get(WorkflowRun, restarted.json()["id"])
+    assert fresh.workflow_id == copy["id"] and fresh.binding_id == binding["id"]
+    assert [node["id"] for node in fresh.definition_snapshot["nodes"]] == ["trigger", "finish"]
+    assert (await db_session.get(WorkflowRun, run_id)).trigger_data["_restarted_as_run_id"] == fresh.id
 
 
 @pytest.mark.asyncio

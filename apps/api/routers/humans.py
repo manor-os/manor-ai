@@ -34,7 +34,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from apps.api.deps import get_current_user
+from apps.api.deps import get_current_user, require_workspace_readable
 from packages.core.constants.approvals import ApprovalStatus, is_governance_hitl
 from packages.core.constants.execution import COORDINATOR_OUTER_APPROVAL_CONTEXT_KEY
 from packages.core.database import get_db
@@ -245,10 +245,16 @@ class ProfilePatchRequest(BaseModel):
 
 # ── Helpers ───────────────────────────────────────────────────────────
 
-async def _require_workspace(db: AsyncSession, workspace_id: str, entity_id: str):
-    ws = await get_workspace(db, workspace_id, entity_id)
+async def _require_workspace(db: AsyncSession, workspace_id: str, user: User):
+    """The Workspace, when ``user`` may read it.
+
+    Being in the same company is not enough: a members-only Workspace keeps its
+    queue, its people and their answers to its own members.
+    """
+    ws = await get_workspace(db, workspace_id, user.entity_id)
     if not ws:
         raise HTTPException(404, "Workspace not found")
+    await require_workspace_readable(db, user, workspace_id)
     return ws
 
 
@@ -301,7 +307,7 @@ async def get_human_queue(
     ``approvals``, everything the run is merely stuck on in
     ``information_requests``. Same query, same ordering — one pass, two
     buckets."""
-    await _require_workspace(db, workspace_id, user.entity_id)
+    await _require_workspace(db, workspace_id, user)
 
     commitments = await list_open_commitments(db, workspace_id)
 
@@ -382,7 +388,7 @@ async def get_human_participation(
     Contributions carry the NAMES of the fields a human changed, never
     the old/new values.
     """
-    await _require_workspace(db, workspace_id, user.entity_id)
+    await _require_workspace(db, workspace_id, user)
     now = datetime.now(timezone.utc)
 
     # ── queue (whole workspace) ───────────────────────────────────
@@ -609,7 +615,8 @@ async def respond_to_commitment(
     role-required commitment needs ``participant_can("approve_tasks")``;
     a role-free commitment is answerable by any workspace member.
     """
-    await _require_workspace(db, workspace_id, user.entity_id)
+    # A Workspace viewer may answer a role-free commitment, so reading is the bar.
+    await _require_workspace(db, workspace_id, user)
 
     commitment = (await db.execute(
         select(HumanCommitment).where(
@@ -700,7 +707,7 @@ async def get_own_profile(
 ):
     """Own participant profile for this workspace — created empty on
     first read."""
-    await _require_workspace(db, workspace_id, user.entity_id)
+    await _require_workspace(db, workspace_id, user)
     profile = await get_or_create_profile(
         db, entity_id=user.entity_id, user_id=user.id, workspace_id=workspace_id,
     )
@@ -717,11 +724,19 @@ async def put_own_profile(
     db: AsyncSession = Depends(get_db),
 ):
     """Whitelisted patch of the own profile; bumps the revision."""
-    await _require_workspace(db, workspace_id, user.entity_id)
+    await _require_workspace(db, workspace_id, user)
     profile = await get_or_create_profile(
         db, entity_id=user.entity_id, user_id=user.id, workspace_id=workspace_id,
     )
     patch = req.model_dump(exclude_none=True)
+    if "authority" in patch:
+        # Authority decides who may approve here; nobody grants it to themself.
+        from packages.core.services.workspace_access import user_can_manage_workspace
+
+        if not await user_can_manage_workspace(
+            db, workspace_id=workspace_id, user_id=user.id, entity_role=user.role,
+        ):
+            raise HTTPException(403, "Only a Workspace owner or company admin can change approval authority")
     if patch.get("authority"):
         from packages.core.humans import PERMISSION_KEYS
         unknown = set(patch["authority"]) - PERMISSION_KEYS

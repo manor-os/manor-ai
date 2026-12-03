@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 import json
 import logging
 from types import SimpleNamespace
@@ -833,3 +834,97 @@ async def test_unanswered_cohort_expires_and_the_review_runs(db_session, monkeyp
     await db_session.refresh(expired)
     assert expired.status == "cancelled"
     assert expired.details["rejection_reason_code"] == "EXPIRED"
+
+
+# ── a watch finding ─────────────────────────────────────────────────────
+
+
+async def _seed_watch(db, workspace: Workspace) -> str:
+    from packages.core.attention.wake import FLAG
+    from packages.core.models.attention import AttentionItem
+    from packages.core.services import feature_flags
+
+    await feature_flags.seed_known_flags(db)
+    await feature_flags.set_override(
+        db, key=FLAG, scope="tenant", scope_id=workspace.entity_id, enabled=True,
+        set_by_admin_id=None, set_reason="test",
+    )
+    item_id = generate_ulid()
+    db.add(AttentionItem(
+        id=item_id, entity_id=workspace.entity_id, workspace_id=workspace.id, kind="work_overdue",
+        source="work_overdue", subject_type="task", subject_id=generate_ulid(),
+        fingerprint=f"work_overdue:{workspace.id}:{item_id}", urgency="act_today", title="Overdue: budget",
+        opened_at=datetime.now(timezone.utc),
+    ))
+    await db.commit()
+    return item_id
+
+
+def _install_watch_llm(monkeypatch, item_id: str, seen: list[str]):
+    async def fake(system_prompt, user_prompt, **kwargs):
+        seen.append(user_prompt)
+        payload = {**_ONE_TASK, "report": {"body": "The budget is a day late.", "attention_item_ids": [item_id]}}
+        return SimpleNamespace(content=json.dumps(proposal_with_execution_review(payload, user_prompt)))
+
+    monkeypatch.setattr("packages.core.strategist.prompt.runtime_execute_strategist_completion", fake)
+
+
+async def test_a_watch_finding_is_told_while_a_decision_is_open_and_adds_no_work(db_session, monkeypatch):
+    workspace = await _seed_workspace(db_session)
+    await _emit(db_session, workspace)
+    await _set_flag(db_session, True)
+    item_id = await _seed_watch(db_session, workspace)
+    seen: list[str] = []
+    _install_watch_llm(monkeypatch, item_id, seen)
+    _quiet_side_effects(monkeypatch)
+    blocking = await _seed_open_proposal(db_session, workspace, review_id="rv_prev")
+
+    await _execute_strategist_review_cycle(
+        db_session, workspace.id, ReviewTrigger(kind=ReviewTriggerKind.WATCH, detail="Overdue: budget"),
+    )
+
+    assert len(seen) == 1 and "Overdue: budget" in seen[0]
+    tasks = (await db_session.execute(select(Task).where(Task.workspace_id == workspace.id))).scalars().all()
+    assert [task.id for task in tasks] == [blocking.id]
+    assert blocking.status == "proposed"
+    assert [line.content for line in await _chat_lines(db_session, workspace)] == ["The budget is a day late."]
+
+
+async def test_a_scheduled_review_still_waits_for_an_open_decision(db_session, monkeypatch):
+    workspace = await _seed_workspace(db_session)
+    await _emit(db_session, workspace)
+    await _set_flag(db_session, True)
+    item_id = await _seed_watch(db_session, workspace)
+    seen: list[str] = []
+    _install_watch_llm(monkeypatch, item_id, seen)
+    _quiet_side_effects(monkeypatch)
+    await _seed_open_proposal(db_session, workspace, review_id="rv_prev")
+
+    result = await _execute_strategist_review_cycle(
+        db_session, workspace.id, ReviewTrigger(kind=ReviewTriggerKind.SCHEDULED),
+    )
+
+    assert result["reason"] == "open_proposals"
+    assert seen == []
+
+
+@pytest.mark.parametrize("kind,shown", [
+    (ReviewTriggerKind.HUMAN_REQUESTED, True),
+    (ReviewTriggerKind.SCHEDULED, False),
+    (ReviewTriggerKind.WATCH, False),
+])
+async def test_only_a_person_waiting_sees_review_progress(db_session, monkeypatch, kind, shown):
+    workspace = await _seed_workspace(db_session)
+    await _emit(db_session, workspace)
+    await _set_flag(db_session, True)
+    _install_llm(monkeypatch, [])
+    _quiet_side_effects(monkeypatch)
+
+    await _execute_strategist_review_cycle(db_session, workspace.id, ReviewTrigger(kind=kind))
+
+    progress = (await db_session.execute(
+        select(Message).join(Conversation, Conversation.id == Message.conversation_id).where(
+            Conversation.workspace_id == workspace.id, Message.message_kind == "strategist_activity",
+        )
+    )).scalars().all()
+    assert bool(progress) is shown

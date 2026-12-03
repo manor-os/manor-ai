@@ -118,19 +118,27 @@ async def resolve_scope(db: AsyncSession, *, entity_id: str, workspace_id: str |
 
 async def _load(db: AsyncSession, scope: ApprovalScope, *, lock: bool = False) -> tuple[ResolvedPolicyChain, Any]:
     root_query = select(Entity.settings).where(Entity.id == scope.entity_id, Entity.deleted_at.is_(None))
+    personal_query = select(User.preferences).where(User.id == scope.id, User.deleted_at.is_(None))
+    personal = None
     if lock:
-        root_query = root_query.with_for_update()
-    settings = (await db.execute(root_query)).scalar_one_or_none()
+        settings = (await db.execute(root_query.with_for_update())).scalar_one_or_none()
+    elif scope.kind == 'personal':
+        # A plain read takes the account defaults and the person's own
+        # settings together; a locking one keeps its Entity -> User order.
+        settings, personal = (await db.execute(select(
+            root_query.scalar_subquery(), personal_query.scalar_subquery(),
+        ))).one()
+    else:
+        settings = (await db.execute(root_query)).scalar_one_or_none()
     if not isinstance(settings, dict) or not isinstance(settings.get('approval_defaults'), dict):
         raise ApprovalPolicyIntegrityError('Account approval defaults are missing')
     local = None
     revision = None
     owner = settings
     if scope.kind == 'personal':
-        query = select(User.preferences).where(User.id == scope.id, User.deleted_at.is_(None))
         if lock:
-            query = query.with_for_update()
-        owner = (await db.execute(query)).scalar_one_or_none()
+            personal = (await db.execute(personal_query.with_for_update())).scalar_one_or_none()
+        owner = personal
         local = (owner or {}).get('approval_policy', {}).get(scope.entity_id)
     elif scope.kind == 'room':
         query = select(ChatRoom.owner_entity_id, ChatRoom.owner_user_id, ChatRoom.approval_policy).where(

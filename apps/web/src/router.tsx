@@ -32,7 +32,6 @@ const FileViewer = lazy(() => import("./pages/FileViewer"));
 const VideoEditor = lazy(() => import("./pages/VideoEditor"));
 const DiagramStudio = lazy(() => import("./pages/DiagramStudio"));
 const AgentDetail = lazy(() => import("./pages/AgentDetail"));
-const AgentDashboard = lazy(() => import("./pages/AgentDashboard"));
 const Flows = lazy(() => import("./pages/Flows"));
 const WorkflowRun = lazy(() => import("./pages/WorkflowRun"));
 const Integrations = lazy(() => import("./pages/Integrations"));
@@ -44,8 +43,6 @@ const TeamPeople = lazy(() => import("./pages/team/TeamPeople"));
 const TeamRoles = lazy(() => import("./pages/team/TeamRoles"));
 
 const Messages = lazy(() => import("./pages/Messages"));
-const Users = lazy(() => import("./pages/Users"));
-const Activity = lazy(() => import("./pages/Activity"));
 const Settings = lazy(() => import("./pages/Settings"));
 // Team, clients and integrations open inside the Settings frame.
 const SettingsFrame = lazy(() => import("./pages/Settings").then((m) => ({ default: m.SettingsFrame })));
@@ -57,6 +54,7 @@ const WorkspaceCollaboration = lazy(() => import("./pages/WorkspaceCollaboration
 const Account = lazy(() => import("./pages/Account"));
 const BrowserSessions = lazy(() => import("./pages/BrowserSessions"));
 const OAuthCallback = lazy(() => import("./pages/OAuthCallback"));
+const SiteAccess = lazy(() => import("./pages/SiteAccess"));
 const IntegrationOAuthDone = lazy(() => import("./pages/IntegrationOAuthDone"));
 const OAuthAuthorize = lazy(() => import("./pages/OAuthAuthorize"));
 const NotFound = lazy(() => import("./pages/NotFound"));
@@ -214,6 +212,15 @@ const routes: RouteObject[] = [
     element: <ProtectedRoute />,
     children: [
       {
+        // A members-only site sends its visitors here for a one-time pass.
+        path: "/site-access",
+        element: (
+          <S>
+            <SiteAccess />
+          </S>
+        ),
+      },
+      {
         element: (
           <Suspense fallback={<PageLoader />}>
             <AppLayout />
@@ -337,14 +344,7 @@ const routes: RouteObject[] = [
           },
           // The AI libraries live in Settings › AI; old links keep their query.
           { path: "/agents", element: <SettingsTabRedirect tab="agents" /> },
-          {
-            path: "/agents/dashboard",
-            element: (
-              <S>
-                <AgentDashboard />
-              </S>
-            ),
-          },
+          { path: "/agents/dashboard", element: <SettingsTabRedirect tab="agents" /> },
           {
             path: "/agents/:agentId",
             element: (
@@ -400,22 +400,9 @@ const routes: RouteObject[] = [
               </S>
             ),
           },
-          {
-            path: "/activity",
-            element: (
-              <S>
-                <Activity />
-              </S>
-            ),
-          },
-          {
-            path: "/users",
-            element: (
-              <S>
-                <Users />
-              </S>
-            ),
-          },
+          // Old pages: events read in Notifications, people in Settings › Team.
+          { path: "/activity", element: <Navigate to="/notifications" replace /> },
+          { path: "/users", element: <Navigate to="/team" replace /> },
           {
             path: "/workspaces/new",
             element: (
@@ -681,7 +668,7 @@ const routes: RouteObject[] = [
   { path: "/playground/message", element: <Navigate to="/messages" replace /> },
   {
     path: "/playground/agentDashboard",
-    element: <Navigate to="/agents/dashboard" replace />,
+    element: <Navigate to="/settings?tab=agents" replace />,
   },
   { path: "/playground/qrcode", element: <Navigate to="/qrcode" replace /> },
   { path: "/playground/*", element: <Navigate to="/chat" replace /> },

@@ -14,7 +14,8 @@ Storage is one ``platform_settings`` row (key ``model_catalog``)::
     {
       "disabled_models":  {"primary": ["openai/gpt-4o", ...], ...},
       "default_overrides": {"worker": "google/gemini-2.5-flash", ...},
-      "platform_backend_model": "anthropic/claude-sonnet-4.6"
+      "platform_backend_model": "anthropic/claude-sonnet-4.6",
+      "video_routes": {"*": "native", "bytedance/seedance-2.0": "openrouter"}
     }
 
 ``platform_backend_model`` selects the model for platform-backend AI
@@ -22,6 +23,9 @@ calls (``entity_id=None`` Runtime completions, e.g. announcement
 drafting). Unset means the env-configured global default. Choices come
 from the ``primary`` catalog; it is intentionally NOT a catalog role so
 it never leaks into the user-facing catalog payloads.
+
+``video_routes`` pins the route managed video calls take, per catalog
+video model or for all of them (``"*"``); see ``video_routes``.
 
 Reads on hot paths go through a 60s in-process cache, mirroring
 ``feature_flags``. Admin mutations clear the cache in this process;
@@ -39,6 +43,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from packages.core.constants.models import CATALOG, DEFAULTS
 from packages.core.models.base import generate_ulid
 from packages.core.models.platform_setting import PlatformSetting
+from packages.core.services.video_routes import (
+    ALL_VIDEO_MODELS,
+    VIDEO_ROUTES,
+    normalize_video_routes,
+    video_route_support,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -73,6 +83,7 @@ def _normalize(value: dict | None) -> dict[str, Any]:
         "disabled_models": disabled,
         "default_overrides": overrides,
         "platform_backend_model": backend or None,
+        "video_routes": normalize_video_routes(value.get("video_routes")),
     }
 
 
@@ -268,6 +279,39 @@ async def set_default_override(
                 f"Cannot clear the {role} override while the factory default "
                 f"({factory}) is disabled"
             )
+    row.value = settings
+    row.updated_by = actor_user_id
+    await db.flush()
+    invalidate_model_settings_cache()
+    return settings
+
+
+async def set_video_route(
+    db: AsyncSession,
+    *,
+    model_id: str,
+    route: Optional[str],
+    actor_user_id: Optional[str] = None,
+) -> dict[str, Any]:
+    """Pin the route managed calls to a video model take (``"*"`` = every
+    video model); ``None`` or ``"auto"`` clears the pin (built-in order)."""
+    model_id = str(model_id or "").strip()
+    name = str(route or "").strip().lower()
+    if name == "auto":
+        name = ""
+    if name and name not in VIDEO_ROUTES:
+        raise ValueError(f"Unknown video route: {route}")
+    if model_id != ALL_VIDEO_MODELS:
+        _validate_role_model("video", model_id)
+        reason = video_route_support(model_id)[name] if name else ""
+        if reason:
+            raise ValueError(f"{model_id} cannot use the {name} route: {reason}")
+    row = await _get_or_create_row(db)
+    settings = _normalize(row.value)
+    if name:
+        settings["video_routes"][model_id] = name
+    else:
+        settings["video_routes"].pop(model_id, None)
     row.value = settings
     row.updated_by = actor_user_id
     await db.flush()

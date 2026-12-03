@@ -539,6 +539,7 @@ async def test_a_run_started_outside_chat_is_still_in_the_app_queue(db_session) 
 
     viewer = SimpleNamespace(id=user_id, entity_id=entity_id, preferences={})
     items = await _queue_items(db_session, workspace, user=viewer)
+    # A run without a song title shows the approval question directly.
     assert [(item["kind"], item["summary"]) for item in items] == [("workflow_approval", "Approve the plan?")]
     assert items[0]["workflow_run"] == {"workflow_id": workflow.id, "run_id": run.id}
 
@@ -1206,3 +1207,32 @@ async def test_personal_chat_approval_uses_execution_snapshot_after_live_config_
         )
     )).scalars().all()
     assert redundant_receipts == []
+
+
+@pytest.mark.asyncio
+async def test_a_run_started_without_a_binding_is_shown_under_its_workspace_flow_name(db_session) -> None:
+    """Local 2026-11-20: a report run started from chat showed on the App page as
+    "daily_operations_report", the definition's technical name."""
+    from packages.core.models.workflow import WorkflowBinding
+    from packages.core.models.workspace import Workspace
+
+    entity_id, workspace_id = generate_ulid(), generate_ulid()
+    db_session.add(Workspace(id=workspace_id, entity_id=entity_id, name="Bakery", status="active"))
+    steps = [{"id": "start", "type": "trigger", "name": "Start", "config": {}, "next": ["done"]},
+             {"id": "done", "type": "end", "name": "Done", "config": {}, "next": []}]
+    workflow = await create_workflow(db_session, entity_id=entity_id, created_by=generate_ulid(),
+                                     name="daily_operations_report", steps=steps)
+    binding = WorkflowBinding(entity_id=entity_id, workspace_id=workspace_id, workflow_id=workflow.id,
+                              name="每日经营日报", trigger_type="manual", config={})
+    db_session.add(binding)
+    await db_session.flush()
+
+    run = await start_workflow(db_session, entity_id, workflow.id, workspace_id=workspace_id)
+    assert run.trigger_data["_workflow_name"] == "每日经营日报" and run.binding_id is None
+
+    # Two Flows of one definition: which one is not known, so the definition's own name stays.
+    db_session.add(WorkflowBinding(entity_id=entity_id, workspace_id=workspace_id, workflow_id=workflow.id,
+                                   name="另一个入口", trigger_type="manual", config={}))
+    await db_session.flush()
+    again = await start_workflow(db_session, entity_id, workflow.id, workspace_id=workspace_id)
+    assert again.trigger_data["_workflow_name"] == "daily_operations_report"

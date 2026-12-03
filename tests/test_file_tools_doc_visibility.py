@@ -141,6 +141,29 @@ async def test_execution_archive_listing_finds_workspace_home_folders(
     assert missing == {"error": f"Directory not found: {archive}/documents/Nope"}
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["", "/", "./"])
+async def test_a_new_task_lists_its_workspace_home_from_the_top(fs_enabled, tmp_path, monkeypatch, path):
+    """Local run 2026-11-29: a Task agent listed "/" and got "Path traversal
+    detected", then "" and got "Directory not found" for its own folder, which a
+    Task has not written yet."""
+    from unittest.mock import AsyncMock
+
+    entity_id = "new_task_listing"
+    home = "Workspaces/_by_id/HOME"
+    root = tmp_path / entity_id
+    (root / home / "Marketing").mkdir(parents=True)
+    (root / home / "Marketing" / "plan.md").write_text("# Plan", encoding="utf-8")
+    monkeypatch.setattr(
+        "packages.core.services.generated_media_naming.resolve_workspace_artifact_base_dir",
+        AsyncMock(return_value=f"{home}/tasks/T1"),
+    )
+    monkeypatch.setattr(file_tools_module, "_blocked_doc_paths", AsyncMock(return_value=[]))
+    monkeypatch.setattr(file_tools_module, "_blocked_doc_paths_batched", AsyncMock(return_value=[]))
+
+    listed = await _list_files(entity_id, path=path, recursive=True, workspace_id="workspace1", task_id="T1")
+
+    assert f"{home}/Marketing/plan.md" in listed, listed
 @pytest.mark.parametrize(
     ("handler", "kwargs"),
     (

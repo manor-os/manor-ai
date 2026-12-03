@@ -46,6 +46,8 @@ class StatCreateRequest(BaseModel):
     collection_cadence: Optional[str] = None
     freshness_limit_seconds: Optional[int] = Field(default=None, ge=60)
     goal_eligible: bool = True
+    # {"at_least": n} or {"at_most": n}: the value this Stat must stay within.
+    value_limit: Optional[dict[str, float]] = None
 
 
 class StatUpdateRequest(BaseModel):
@@ -59,6 +61,8 @@ class StatUpdateRequest(BaseModel):
     freshness_limit_seconds: Optional[int] = Field(default=None, ge=60)
     status: Optional[str] = None
     goal_eligible: Optional[bool] = None
+    # null clears the limit.
+    value_limit: Optional[dict[str, float]] = None
 
 
 class ObservationCreateRequest(BaseModel):
@@ -94,6 +98,9 @@ def _stat_payload(stat: WorkspaceStat) -> dict[str, Any]:
         "collector_config": stat.collector_config or {},
         "collection_cadence": stat.collection_cadence,
         "freshness_limit_seconds": stat.freshness_limit_seconds,
+        "value_limit": stat.value_limit,
+        # kept | broken | unknown (no value yet); None when the Stat has no limit.
+        "value_limit_state": stat_service.value_limit_state(stat),
         "origin": stat.origin,
         "library_key": stat.library_key,
         "status": stat.status,
@@ -293,6 +300,24 @@ async def list_workspace_stats(
     return {"items": items}
 
 
+@router.get("/{workspace_id}/flow-quality")
+async def get_workspace_flow_quality(
+    workspace_id: str,
+    days: int = Query(30, ge=1, le=90),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """How the Workspace's Flows did on their own: unattended completion, revisions and cost per run.
+
+    Per Flow and for the Workspace, over the last ``days``, with the limits
+    set on these numbers as Stats (``value_limit``) and whether each is kept.
+    """
+    from packages.core.services.flow_quality import flow_quality_report
+
+    await require_workspace_readable(db, user, workspace_id)
+    return await flow_quality_report(db, entity_id=user.entity_id, workspace_id=workspace_id, days=days)
+
+
 @router.post("/{workspace_id}/stats", status_code=201)
 async def create_workspace_stat(
     workspace_id: str,
@@ -351,6 +376,7 @@ async def create_workspace_stat(
                 window=req.window if "window" in req.model_fields_set else None,
                 collector_overrides=collector_overrides,
                 origin="library",
+                value_limit=req.value_limit,
                 **cadence_override,
             )
         else:
@@ -372,6 +398,7 @@ async def create_workspace_stat(
                 freshness_limit_seconds=req.freshness_limit_seconds,
                 origin="user",
                 goal_eligible=req.goal_eligible,
+                value_limit=req.value_limit,
             )
         await db.commit()
         await db.refresh(row)

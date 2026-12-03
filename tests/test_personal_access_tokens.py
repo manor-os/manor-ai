@@ -58,6 +58,19 @@ async def test_token_is_shown_once_acts_as_its_user_and_is_listed_without_its_se
     assert "token" not in listed[0] and listed[0]["last_used_at"] is not None
 
 
+async def test_making_a_token_shows_the_developer_view_unless_the_person_switched_it_off(mcp_http):
+    http, sessions, _ = mcp_http
+    await _create(http, name="first tool")
+    async with sessions() as db:
+        assert (await db.scalar(select(User.preferences).where(User.id == USER_ID)))["developer_view"] is True
+
+    async with sessions.begin() as db:
+        await db.execute(update(User).where(User.id == USER_ID).values(preferences={"developer_view": False}))
+    await _create(http, name="second tool")
+    async with sessions() as db:
+        assert (await db.scalar(select(User.preferences).where(User.id == USER_ID)))["developer_view"] is False
+
+
 async def test_rest_routes_never_accept_a_personal_access_token(mcp_http):
     http, _, _ = mcp_http
     token = (await _create(http))["token"]

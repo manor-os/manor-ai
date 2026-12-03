@@ -393,7 +393,9 @@ async def _run_strategist_review_cycle(
     )
     try:
         initial_activity_message_id: str | None = None
-        if workspace_allows_manual_work(workspace):
+        from packages.core.strategist.service import review_shows_progress
+
+        if workspace_allows_manual_work(workspace) and review_shows_progress(trigger):
             from packages.core.strategist.service import _post_strategist_activity
 
             initial_activity_message_id = await _post_strategist_activity(

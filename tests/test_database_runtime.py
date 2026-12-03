@@ -276,6 +276,47 @@ async def test_admission_bounds_queue_timeout_and_cancel():
 
 
 @pytest.mark.asyncio
+async def test_admission_demand_average_tracks_sustained_load_not_bursts(monkeypatch):
+    """The API scales on this average: sustained queueing must read high while
+    a page's one-second burst barely moves it (instant counts sampled every few
+    seconds are mostly zero, which left the autoscaler blind to admission)."""
+    from packages.core import database_runtime
+
+    clock = [1000.0]
+    monkeypatch.setattr(database_runtime, "_demand_clock", lambda: clock[0])
+    gate = DatabaseAdmission(AdmissionPolicy(4, 64, 60))
+
+    # A page burst: 20 reads wanted for one second, then nothing.
+    for _ in range(4):
+        await gate.acquire()
+    waiters = [asyncio.create_task(gate.acquire()) for _ in range(16)]
+    await asyncio.sleep(0)
+    clock[0] += 1
+    for _ in range(20):
+        gate.release()
+        await asyncio.sleep(0)
+    await asyncio.gather(*waiters)
+    assert gate.active == 0 and gate.waiting == 0
+    assert gate.demand_average() < 1.0
+
+    # Sustained: all 4 permits held and 4 more waiting for a minute.
+    for _ in range(4):
+        await gate.acquire()
+    waiters = [asyncio.create_task(gate.acquire()) for _ in range(4)]
+    await asyncio.sleep(0)
+    clock[0] += 60
+    assert gate.demand_average() > 6.5
+    for _ in range(8):
+        gate.release()
+        await asyncio.sleep(0)
+    await asyncio.gather(*waiters)
+
+    # Idle again: the average falls back.
+    clock[0] += 120
+    assert gate.demand_average() < 0.2
+
+
+@pytest.mark.asyncio
 async def test_thousand_waiting_clients_do_not_pin_connections_and_burst_is_bounded(_test_database_guard):
     from conftest import TEST_DATABASE_URL
 
@@ -1975,3 +2016,122 @@ async def test_a_group_lets_requests_already_waiting_go_first(tight_engine):
     later = asyncio.create_task(caller("later request"))
     await asyncio.gather(holder, first, member, later)
     assert order == ["holder", "first request", "later request", "group member"]
+
+
+def _commit_probe_app(factory, monkeypatch):
+    from fastapi.responses import StreamingResponse
+
+    from apps.api import middleware_core
+    from apps.api.middleware.commit_before_response import CommitBeforeResponseMiddleware
+
+    monkeypatch.setattr(database, "async_session", factory)
+    monkeypatch.setattr(middleware_core, "_record_server_error", AsyncMock())
+    app = FastAPI()
+
+    @app.post("/json/{probe_id}")
+    async def write_json(probe_id: int, db=Depends(database.get_db)):
+        db.add(Probe(id=probe_id, value="json"))
+        await db.flush()
+        return {"ok": True}
+
+    @app.post("/failing/{probe_id}")
+    async def write_failing(probe_id: int, db=Depends(database.get_db)):
+        db.add(Probe(id=probe_id, value="failing"))
+        await db.flush()
+
+        def refuse(session):
+            # Fails the request's own commit once, as a constraint would; the
+            # empty commit get_db makes after the response then succeeds.
+            event.remove(session, "before_commit", refuse)
+            raise RuntimeError("commit refused")
+
+        event.listen(db.sync_session, "before_commit", refuse)
+        return {"ok": True}
+
+    @app.post("/stream/{probe_id}")
+    async def write_stream(probe_id: int, db=Depends(database.get_db)):
+        db.add(Probe(id=probe_id, value="stream"))
+        await db.flush()
+        return StreamingResponse(iter([b"chunk"]))
+
+    app.add_middleware(CommitBeforeResponseMiddleware)
+    return app
+
+
+async def _post(app, path, on_start):
+    messages = []
+    finished = asyncio.Event()
+    requested = False
+
+    async def receive():
+        # One request body, then a disconnect once the response is complete:
+        # a streaming response listens for it while it streams.
+        nonlocal requested
+        if not requested:
+            requested = True
+            return {"type": "http.request", "body": b"", "more_body": False}
+        await finished.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            await on_start(message)
+        messages.append(message)
+        if message["type"] == "http.response.body" and not message.get("more_body"):
+            finished.set()
+
+    await app({
+        "type": "http", "asgi": {"version": "3.0"}, "http_version": "1.1", "method": "POST",
+        "scheme": "http", "path": path, "raw_path": path.encode(), "root_path": "",
+        "query_string": b"", "headers": [], "client": ("test", 1), "server": ("test", 80),
+    }, receive, send)
+    return messages
+
+
+@pytest.mark.asyncio
+async def test_bounded_response_commits_before_it_starts(managed_db, monkeypatch):
+    engine, factory = managed_db
+    app = _commit_probe_app(factory, monkeypatch)
+    seen_at_start = []
+
+    async def check(_message):
+        async with factory() as other:
+            seen_at_start.append(await other.get(Probe, 9101))
+
+    messages = await _post(app, "/json/9101", check)
+    assert messages[0]["status"] == 200
+    # Committed (and its admission released) before any byte of the response.
+    assert seen_at_start[0] is not None and seen_at_start[0].value == "json"
+    assert engine.sync_engine._manor_database_runtime.checked_out == 0
+
+
+@pytest.mark.asyncio
+async def test_failed_commit_replaces_the_success_response(managed_db, monkeypatch):
+    _engine, factory = managed_db
+    app = _commit_probe_app(factory, monkeypatch)
+
+    async def started(_message):
+        return None
+
+    messages = await _post(app, "/failing/9102", started)
+    assert messages[0]["status"] == 500
+    assert b'"ok"' not in b"".join(m.get("body", b"") for m in messages)
+    async with factory() as other:
+        assert await other.get(Probe, 9102) is None
+
+
+@pytest.mark.asyncio
+async def test_stream_keeps_committing_after_the_response(managed_db, monkeypatch):
+    _engine, factory = managed_db
+    app = _commit_probe_app(factory, monkeypatch)
+    seen_at_start = []
+
+    async def check(_message):
+        async with factory() as other:
+            seen_at_start.append(await other.get(Probe, 9103))
+
+    messages = await _post(app, "/stream/9103", check)
+    assert messages[0]["status"] == 200
+    assert seen_at_start == [None]
+    async with factory() as other:
+        assert (await other.get(Probe, 9103)).value == "stream"

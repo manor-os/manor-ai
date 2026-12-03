@@ -282,16 +282,156 @@ async def test_a_page_with_a_block_outside_its_context_warns_then_is_sent_back_o
     assert reply["ok"] is False and any("(invalid_context)" in message for message in reply["errors"]), reply
 
 
-async def test_a_view_with_nothing_to_read_is_not_a_failure(client):
-    """A new Workspace has no projects yet: its page says so instead of claiming the reads passed."""
+async def test_what_the_drawn_page_shows_sends_it_back_twice_then_goes_on_as_warnings(client):
+    """The screenshot check (workspace_page_shot) runs on a candidate every read passes, with its samples."""
+    _, me, workspace_id, _ = await _article_studio(client)
+    context = await _context(workspace_id, me)
+    looked: list[tuple[dict, list]] = []
+    cut_off = "“Next reading 11/25, 01:00 AM” in Sales does not fit on a phone and is cut off"
+
+    async def page_shot(config, samples):
+        looked.append((config, samples))
+        return {"looked": [390, 1280], "errors": [cut_off], "warnings": [], "platform": [], "limits": []}
+
+    context.page_shot = page_shot
+    state: dict = {}
+    submit = app_designer_executor(context, state)
+    for _ in range(2):
+        reply = json.loads(await submit("app_submit_candidate", {"app_view": copy.deepcopy(ARTICLE_PAGE)}))
+        assert reply["ok"] is False and reply["errors"] == [cut_off], reply
+        assert "candidate" not in state
+    reply = json.loads(await submit("app_submit_candidate", {"app_view": copy.deepcopy(ARTICLE_PAGE)}))
+    assert reply["ok"] is True and cut_off in reply["warnings"], reply
+    assert state["candidate"] and state["page_shot"]["errors"] == [cut_off]
+    assert len(looked) == 3 and looked[0][0]["entries"]
+
+
+async def test_a_new_workspaces_page_is_read_against_sample_records_that_are_never_saved(client):
+    """A new Workspace has no projects yet, and empty reads prove nothing: made-up records stand in for them."""
+    import packages.core.database as db_module
+
     _, me, workspace_id, _ = await _workspace(client, name="Fresh desk", flow=ARTICLE_FLOW, username="selfcheck_fresh")
     context = await _context(workspace_id, me)
     reply, state = await _submit(context, copy.deepcopy(ARTICLE_PAGE))
     assert reply["ok"] is True, reply
     report = state["self_check"]
-    assert report["status"] == "passed" and report["counts"]["no_data"] >= 4
-    assert {row["id"]: row["status"] for row in report["items"]}["block:article.document"] == "no_data"
-    assert "had no data to read yet" in report["summary"]
+    rows = {row["id"]: row for row in report["items"]}
+    assert report["status"] == "passed" and report["sampled"] == ["client_article"]
+    # A record in each stage the page reads: the queue and the article's own view are read for real.
+    assert (rows["block:desk.waiting"]["status"], rows["block:desk.waiting"]["rows"]) == ("passed", 1)
+    assert rows["block:article.brief"]["status"] == "passed" and rows["context:article"]["rows"] == 2
+    assert "sample records that were never saved" in report["limits"]
+    async with db_module.async_session() as session:
+        assert (await session.execute(text("SELECT count(*) FROM workflow_projects WHERE workspace_id = :id"),
+                                      {"id": workspace_id})).scalar_one() == 0
+
+    # A Workspace with records of its own is read as it is.
+    await _add_project(workspace_id, me, "client_article", "acme", "drafting", {"client": "Acme", "topic": "Pricing"})
+    _, state = await _submit(context, copy.deepcopy(ARTICLE_PAGE))
+    report = state["self_check"]
+    rows = {row["id"]: row for row in report["items"]}
+    assert report["sampled"] == [] and "sample records" not in report["limits"]
+    assert (rows["context:article"]["rows"], rows["block:desk.waiting"]["rows"]) == (1, 0)
+
+
+def test_a_sample_is_what_a_person_could_have_typed_and_never_a_link():
+    from packages.core.services.workspace_app_selfcheck import sample_projects
+
+    flow = copy.deepcopy(ARTICLE_FLOW)
+    flow["steps"][1]["config"]["state_schema"] = {"type": "object", "properties": {
+        "client": {"type": "string"}, "platform": {"type": "string", "enum": ["instagram_reels", "tiktok"]},
+        "due_date": {"type": "string"}, "words": {"type": "integer"}, "tags": {"type": "array", "items": {"type": "string"}},
+        "deliverable_document_id": {"type": "string"}, "parent_project_id": {"type": "string"},
+        "project_root": {"type": "string"}, "notes": {"type": "object"}}}
+    context = AppDesignContext.from_draft_fields({"workflows": [flow]})
+    samples = sample_projects(context, ARTICLE_PAGE)
+    # One per stage the page reads: the first stage for the source that takes any, and the queue's.
+    assert [(sample["project_type"], sample["stage"]) for sample in samples] == [
+        ("client_article", "drafting"), ("client_article", "awaiting_approval")]
+    state = samples[0]["state"]
+    # A stored choice is sampled as stored, so a page that shows it without labels is caught.
+    assert (state["client"], state["platform"], state["words"], state["tags"]) == (
+        "Sample client", "instagram_reels", 1, ["Sample"])
+    assert len(state["due_date"]) == 10 and state["due_date"][4] == "-"
+    assert not {"deliverable_document_id", "parent_project_id", "project_root", "notes"} & set(state)
+    assert sample_projects(None, ARTICLE_PAGE) == []
+
+
+async def test_a_gallery_over_records_that_show_no_picture_is_reported_not_passed(client):
+    """One tile per picture: records without one leave the block empty while its records exist."""
+    flow = copy.deepcopy(ARTICLE_FLOW)
+    # Its Flow does save a cover; this article has none yet.
+    flow["steps"][1]["config"]["state"] = {"client": "{{client}}", "display": {"media": ["{{cover_document_id}}"]}}
+    _, me, workspace_id, _ = await _workspace(client, name="Client desk", flow=flow, username="selfcheck_gallery")
+    await _add_project(workspace_id, me, "client_article", "acme", "awaiting_approval", {"client": "Acme", "topic": "Pricing"})
+    context = await _context(workspace_id, me)
+    page = copy.deepcopy(ARTICLE_PAGE)
+    page["components"][0]["blocks"].append({"key": "all", "type": "gallery", "source": "articles", "title": "Articles"})
+    reply, state = await _submit(context, page)
+    assert reply["ok"] is True, reply
+    report = state["self_check"]
+    rows = {row["id"]: row for row in report["items"]}
+    assert report["status"] == "passed" and rows["block:desk.all"]["status"] == "no_data", rows["block:desk.all"]
+    message = rows["block:desk.all"]["message"]
+    assert "reads 1 record and shows none" in message and message in report["warnings"]
+    # The same record listed beside it is read and shown.
+    assert (rows["block:desk.waiting"]["status"], rows["block:desk.waiting"]["rows"]) == ("passed", 1)
+
+
+async def test_a_gallery_is_not_judged_by_sample_records(client):
+    """A sample holds no file: on a new Workspace a gallery of covers has nothing to read, which is no finding."""
+    flow = copy.deepcopy(ARTICLE_FLOW)
+    flow["steps"][1]["config"]["state"] = {"client": "{{client}}", "display": {"media": ["{{cover_document_id}}"]}}
+    _, me, workspace_id, _ = await _workspace(client, name="Cover desk", flow=flow, username="selfcheck_covers")
+    context = await _context(workspace_id, me)
+    page = copy.deepcopy(ARTICLE_PAGE)
+    page["components"][0]["blocks"].append({"key": "all", "type": "gallery", "source": "articles", "title": "Articles"})
+    _, state = await _submit(context, page)
+    report = state["self_check"]
+    row = {row["id"]: row for row in report["items"]}["block:desk.all"]
+    assert row["status"] == "no_data" and "no picture to read yet" in row["message"]
+    assert not [warning for warning in report["warnings"] if "desk.all" in warning]
+
+
+async def test_a_results_section_left_empty_beside_saved_files_says_how_to_list_them(client):
+    """Staging 11-24: asked to show the generated games in the App, the designer added an outputs
+    section that lists App-started work only. It stayed empty beside the saved games and every read passed."""
+    import packages.core.database as db_module
+    from packages.core.models.document import Document
+    from packages.core.models.user import User as _User
+    from packages.core.services.workspace_app_selfcheck import self_check_app_page
+    from packages.core.services.workspace_artifacts import workspace_artifact_storage_base
+
+    _, me, workspace_id, _ = await _workspace(client, name="Game lab", flow=ARTICLE_FLOW, username="selfcheck_games")
+    shelf = {"id": "saved_files", "block": "outputs", "source": "workspace", "view": "list", "title": "Saved files"}
+
+    async def check(section: dict) -> dict:
+        async with db_module.async_session() as session:
+            workspace = await session.get(Workspace, workspace_id)
+            workspace.operating_model = {**(workspace.operating_model or {}), "app_view": {"sections": [
+                {"id": "actions", "block": "actions"}, section,
+            ]}}
+            await session.commit()
+            report = await self_check_app_page(session, workspace, user=await session.get(_User, me["id"]))
+        return {row["id"]: row for row in report["items"]}["section:saved_files"]
+
+    # Nothing saved yet: an empty section is only empty.
+    assert (await check(shelf))["status"] == "passed"
+
+    async with db_module.async_session() as session:
+        workspace = await session.get(Workspace, workspace_id)
+        base = workspace_artifact_storage_base(workspace.artifact_folder_id)
+        session.add(Document(
+            entity_id=me["entity_id"], name="game.html", mime_type="text/html", file_type="html",
+            fs_path=f"{base}/agent-1/game.html", source="ai_generated", visibility="workspace", owner_id=me["id"],
+        ))
+        await session.commit()
+
+    empty = await check(shelf)
+    assert empty["status"] == "failed"
+    assert "1 text/html" in empty["message"] and "set this section's mime_types" in empty["message"]
+    listed = await check({**shelf, "mime_types": ["text/html"]})
+    assert (listed["status"], listed["rows"]) == ("passed", 1)
 
 
 async def _add_project(workspace_id: str, me: dict, project_type: str, key: str, stage: str, state: dict) -> None:

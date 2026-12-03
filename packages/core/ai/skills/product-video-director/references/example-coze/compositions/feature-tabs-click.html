@@ -1,0 +1,60 @@
+<template id="s06-template">
+<div id="s06-root" data-composition-id="s06" data-width="1920" data-height="1080">
+<div id="s06-wrap" class="wrap">
+<div id="s06-backdrop" class="backdrop"><img class="art" src="assets/references/RS-004.png" alt="" style="object-fit:cover;object-position:top center"></div>
+<div class="lens"><div id="s06-cam" class="cam" style="left:0;top:0;width:1060px;height:642px">
+<div id="s06-win" class="win" style="width:1060px;height:642px">
+<div class="win-bar"><i></i><i></i><i></i><span>扣子</span></div>
+<div id="s06-view" class="view" style="width:1060px;height:642px">
+<div id="s06-equipment" class="ui-title" style="left:32px;top:82px;width:996px">不只会思考，也有设备可以动手</div>
+<div id="s06-devices" class="ui-chips" style="left:32px;top:142px;width:996px">
+<span id="s06-devices-0" class="chip" style="left:0px;width:112px">你的电脑</span>
+<span id="s06-devices-1" class="chip on" style="left:122px;width:131px">云端服务器</span>
+<span id="s06-devices-2" class="chip" style="left:263px;width:93px">云手机</span>
+</div>
+<div id="s06-server" class="ui-detail" style="left:32px;top:206px;width:996px;height:190px"><div class="crumb narrow">当前演示</div><div id="s06-server-title" class="d-title narrow">任务服务器</div><div class="d-text narrow">运行代码、浏览器与数据任务</div><div class="d-meta narrow">已分配云端服务器</div></div>
+<div id="s06-server_state" class="ui-title" style="left:32px;top:416px;width:996px">等待任务</div>
+<div id="s06-pics" class="ui-pics" style="left:32px;top:476px;width:996px;height:132px"><span class="pic-l"><img class="art" src="assets/references/coze-logo.png" alt="" style="object-fit:contain;object-position:center"></span><span class="pic-l"><img class="art" src="assets/references/avatar-default.webp" alt="" style="object-fit:contain;object-position:center"></span><span class="pic-l"><img class="art" src="assets/references/avatar-11.webp" alt="" style="object-fit:contain;object-position:center"></span></div>
+<div id="s06-ring" class="ring"></div><div id="s06-ripple" class="ripple"></div>
+<svg id="s06-cursor" class="cursor" width="34" height="40" viewBox="0 0 34 40"><path d="M3 2 L3 32 L11 25 L17 38 L23 35 L17 22 L28 22 Z"/></svg>
+</div></div>
+</div></div>
+<div id="s06-beat" class="beat"><div id="s06-head" class="h2 cjk" style="font-size:132px"><span class="ph"><span class="w"><span class="wi">看</span></span></span><span class="ph"><span class="w"><span class="wi">看</span></span></span><span class="ph"><span class="w"><span class="wi">云</span></span></span><span class="ph"><span class="w"><span class="wi">端</span></span></span><span class="ph"><span class="w"><span class="wi">服</span></span></span><span class="ph"><span class="w"><span class="wi">务</span></span></span><span class="ph"><span class="w"><span class="wi">器</span></span></span><span class="ph"><span class="w"><span class="wi">演</span></span></span><span class="ph"><span class="w"><span class="wi">示</span></span></span></div></div>
+</div>
+<style></style>
+<script>
+(function(){
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+gsap.set('#s06-cam',{transformOrigin:'0px 0px',x:235,y:44,scale:1.368});
+tl.fromTo('#s06-backdrop',{scale:1.08},{scale:1.18,duration:15.08,ease:'none'},0);
+tl.fromTo('#s06-head .wi',{scale:0.9},{scale:1,duration:0.6,ease:'expo.out',stagger:0.05},0);
+tl.to('#s06-beat',{y:-760,duration:0.45,ease:'power2.in'},0.70);
+tl.fromTo('#s06-cam',{y:944},{y:44,duration:0.9,ease:'expo.out'},1.15);
+tl.fromTo('#s06-equipment',{y:14},{y:0,duration:0.5,ease:'power3.out'},1.15);
+tl.fromTo('#s06-devices',{y:14},{y:0,duration:0.5,ease:'power3.out'},1.15);
+tl.fromTo('#s06-server_state',{y:14},{y:0,duration:0.5,ease:'power3.out'},1.15);
+tl.fromTo('#s06-pics',{y:14},{y:0,duration:0.5,ease:'power3.out'},1.15);
+gsap.set('#s06-cursor',{x:657,y:552});
+tl.fromTo('#s06-cursor',{opacity:0},{opacity:1,duration:0.3},1.85);
+tl.to('#s06-cam',{x:70,y:44,scale:1.710,duration:0.85,ease:'power3.inOut'},3.18);
+tl.to('#s06-cursor',{x:220,y:165,duration:0.7,ease:'power2.inOut'},3.33);
+tl.set('#s06-ripple',{left:190,top:135},4.03);
+tl.fromTo('#s06-ripple',{opacity:0.55,scale:0.3},{opacity:0,scale:1.6,duration:0.55,ease:'power2.out'},4.08);
+tl.fromTo('#s06-cursor',{scale:1},{scale:0.85,duration:0.1,yoyo:true,repeat:1},4.08);
+tl.set('#s06-devices-1',{backgroundColor:'#362680',color:'#ffffff'},4.13);
+tl.fromTo('#s06-devices-1',{scale:1},{scale:1.06,duration:0.15,yoyo:true,repeat:1},4.13);
+tl.fromTo('#s06-server',{opacity:0,y:26},{opacity:1,y:0,duration:0.55,ease:'power3.out'},1.65);
+tl.to('#s06-cam',{x:121,y:7,scale:1.583,duration:0.85,ease:'power3.inOut'},6.18);
+tl.to('#s06-cursor',{x:988,y:324,duration:0.7,ease:'power2.inOut'},6.33);
+gsap.set('#s06-ring',{left:140,top:135,width:159,height:56});
+tl.fromTo('#s06-ring',{opacity:0,scale:1.08},{opacity:1,scale:1,duration:0.5,ease:'power3.out'},4.18);
+tl.to('#s06-cam',{y:'-=14',duration:7.65,ease:'none'},7.08);
+tl.to('#s06-cursor',{opacity:0,duration:0.3},14.18);
+tl.to('#s06-wrap',{x:-70,duration:0.35,ease:'power2.in'},14.73);
+tl.set('#s06-wrap',{opacity:0},15.08);
+window.__timelines['s06'] = tl;
+})();
+</script>
+</div>
+</template>

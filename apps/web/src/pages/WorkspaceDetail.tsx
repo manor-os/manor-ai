@@ -24,6 +24,7 @@ import {
 import { useToastStore } from "../stores/toast";
 import type { AgentLearningCandidate, RuntimeEvidence, Workspace, WorkspaceStaff, WorkspaceActivity } from "../lib/types";
 import { canManageWorkspace, canWriteWorkspace } from "../lib/permissions";
+import { showsWorkspaceDevelop } from "../lib/developerView";
 import { useAuthStore } from "../stores/auth";
 import { useIsCollaborator } from "../lib/collaboratorSession";
 import { agentListQueryOptions, useCatalogScope } from "../lib/catalogQueries";
@@ -34,6 +35,11 @@ import { formatDate, getPreferredTimeZone, relativeTime } from "../lib/format";
 import PageHeader from "../components/ui/PageHeader";
 import { FeatureDiscoveryBadge } from "../components/ui/FeatureDiscoveryHint";
 import useFeatureDiscovery from "../components/useFeatureDiscovery";
+import useDeveloperView from "../components/useDeveloperView";
+import WorkspaceDeveloperTab from "../components/workspaces/WorkspaceDeveloperTab";
+import WorkspaceDatabaseTab from "../components/workspaces/WorkspaceDatabaseTab";
+import WorkspaceServiceTab from "../components/workspaces/WorkspaceServiceTab";
+import WorkspaceRepositoryTab from "../components/workspaces/WorkspaceRepositoryTab";
 import { FEATURE_DISCOVERIES } from "../lib/featureDiscovery";
 import StatusBadge from "../components/ui/StatusBadge";
 import StatusPill from "../components/ui/StatusPill";
@@ -257,7 +263,7 @@ const KPI_CARD: React.CSSProperties = {
   padding: "20px 24px",
 };
 
-type Tab = "app" | "staff" | "channels" | "documents" | "rules" | "goals" | "workflows" | "records" | "usage" | "settings" | "collaboration" | "client-trials";
+type Tab = "app" | "staff" | "channels" | "documents" | "rules" | "goals" | "workflows" | "records" | "usage" | "settings" | "collaboration" | "client-trials" | "develop" | "develop-data" | "develop-service" | "develop-repo";
 type RecordView = "activity" | "data" | "review" | "learning";
 const RECORD_VIEWS: RecordView[] = ["activity", "data", "review", "learning"];
 
@@ -294,6 +300,10 @@ const WORKSPACE_DETAIL_TABS: Tab[] = [
   "settings",
   "collaboration",
   "client-trials",
+  "develop",
+  "develop-data",
+  "develop-service",
+  "develop-repo",
 ];
 
 // Older links keep working: each page they named now lives inside one of these.
@@ -1061,6 +1071,8 @@ const SOURCE_LIST_GROUPS: { key: string; label: string; items: Tab[] }[] = [
   { key: "records", label: t("page.workspace_config.group_records"), items: ["records", "usage"] },
   { key: "share", label: t("page.workspace_detail.group_share"), items: ["collaboration", "client-trials"] },
   { key: "general", label: t("page.workspace_detail.group_general"), items: ["settings"] },
+  // Shown only to managers who turned the developer view on (Settings › Developer).
+  { key: "develop", label: t("page.workspace_develop.group"), items: ["develop-repo", "develop", "develop-data", "develop-service"] },
 ];
 
 const TAB_LABELS: Record<Tab, string> = {
@@ -1076,6 +1088,10 @@ const TAB_LABELS: Record<Tab, string> = {
   collaboration: t("page.collaboration.tab"),
   "client-trials": t("page.client_trials.tab"),
   settings: t("page.workspace_config.general"),
+  develop: t("page.workspace_develop.title"),
+  "develop-data": t("page.workspace_data.title"),
+  "develop-service": t("page.workspace_service.title"),
+  "develop-repo": t("page.workspace_repository.title"),
 };
 
 // ── Notification routing card ────────────────────────────────────────────
@@ -1682,6 +1698,9 @@ export default function WorkspaceDetail() {
   // Every manager of a source Workspace can open its customer trials.
   const clientTrials = useClientTrials(workspaceId || "", identity, !!workspaceId && canAdministerWs);
   const showClientTrials = canAdministerWs && (!!clientTrials.data?.length || tab === "client-trials");
+  // The developer view is a display choice; the routes behind it keep their own checks.
+  const developerView = useDeveloperView(!!workspaceId);
+  const showDevelop = showsWorkspaceDevelop(developerView.on, canManageWs);
   // The launch review page judges a live Workspace's runs; a simulation has none yet.
   let launchReviewPage = false;
   const canWriteWs = canWriteWorkspace(currentUser, staffList || []);
@@ -4944,6 +4963,7 @@ export default function WorkspaceDetail() {
               || (g.metric_key ? formatUserFacingLabel(g.metric_key) : t("page.workspace_stats.no_measurement_source"));
             const noteParts = [
               source,
+              g.period ? t(`page.workspace_config.goal_period.${g.period}`) : "",
               g.measurement_cadence,
               g.deadline ? `${t("page.task_process.due")} ${g.deadline}` : "",
               linkedTaskCount > 0 ? `${completedTaskCount}/${linkedTaskCount}` : "",
@@ -6141,6 +6161,18 @@ export default function WorkspaceDetail() {
         }}
       />
     ) : <EmptyState title={t("page.collaboration.manager_required")} />,
+    develop: () => showDevelop
+      ? <WorkspaceDeveloperTab workspaceId={workspaceId!} />
+      : <EmptyState title={t(canManageWs ? "page.workspace_develop.turn_on_first" : "page.collaboration.manager_required")} />,
+    "develop-data": () => showDevelop
+      ? <WorkspaceDatabaseTab workspaceId={workspaceId!} />
+      : <EmptyState title={t(canManageWs ? "page.workspace_develop.turn_on_first" : "page.collaboration.manager_required")} />,
+    "develop-service": () => showDevelop
+      ? <WorkspaceServiceTab workspaceId={workspaceId!} />
+      : <EmptyState title={t(canManageWs ? "page.workspace_develop.turn_on_first" : "page.collaboration.manager_required")} />,
+    "develop-repo": () => showDevelop
+      ? <WorkspaceRepositoryTab workspaceId={workspaceId!} />
+      : <EmptyState title={t(canManageWs ? "page.workspace_develop.turn_on_first" : "page.collaboration.manager_required")} />,
   };
   const trialFrameOpen = tab === "client-trials" && !!searchParams.get("trial");
 
@@ -6482,6 +6514,7 @@ export default function WorkspaceDetail() {
             const items = group.items.flatMap((key) => {
               if (key === "client-trials" && !showClientTrials) return [];
               if (key === "collaboration" && !canAdministerWs) return [];
+              if ((key === "develop" || key === "develop-data" || key === "develop-service" || key === "develop-repo") && !showDevelop) return [];
               return [{ key, label: TAB_LABELS[key] }];
             });
             if (items.length === 0) return null;

@@ -648,6 +648,7 @@ async def test_workspace_agent_records_goal_measurement_value(client: AsyncClien
     from packages.core.ai.tools.workspace_agent_tools import _workspace_agent_handler
 
     headers = await _register(client, "ws_agent_goal_measurement")
+    user_id = (await client.get("/api/v1/auth/me", headers=headers)).json()["id"]
     create = await client.post(
         "/api/v1/workspaces",
         headers=headers,
@@ -672,10 +673,17 @@ async def test_workspace_agent_records_goal_measurement_value(client: AsyncClien
     assert goal.status_code == 201
     goal_id = goal.json()["id"]
 
+    refused = json.loads(await _workspace_agent_handler(
+        entity_id=entity_id, user_id="test-user", workspace_id=workspace_id,
+        conversation_id="test-conversation", action="update_goal_value",
+        params={"goal_id": goal_id, "value": 39},
+    ))
+    assert refused == {"error": "goal not found"}
+
     status = json.loads(
         await _workspace_agent_handler(
             entity_id=entity_id,
-            user_id="test-user",
+            user_id=user_id,
             workspace_id=workspace_id,
             conversation_id="test-conversation",
             action="get_goal_status",
@@ -687,7 +695,7 @@ async def test_workspace_agent_records_goal_measurement_value(client: AsyncClien
     updated = json.loads(
         await _workspace_agent_handler(
             entity_id=entity_id,
-            user_id="test-user",
+            user_id=user_id,
             workspace_id=workspace_id,
             conversation_id="test-conversation",
             action="update_goal_value",
@@ -3611,7 +3619,7 @@ async def test_workspace_operation_channel_apply_materializes_webchat_binding(cl
     assert config.name == "Leasing Webchat"
     assert config.owner_user_id == create.json()["created_by_user_id"]
     assert binding.user_id == config.owner_user_id
-    assert config.config["public_token"]
+    assert len(config.config["public_token"]) >= 43  # 256 random bits, not a ULID
     assert config.config["linked_service_key"] == "leasing_consultant"
     assert binding.agent_subscription_id is not None
     assert binding.agent_id == agent.json()["id"]
@@ -3664,6 +3672,73 @@ async def test_workspace_operation_channel_apply_materializes_webchat_binding(cl
     assert len(bindings) == 1
     assert configs[0].name == "Leasing Webchat Updated"
     assert configs[0].config["purpose"] == "Updated routing purpose."
+
+
+@pytest.mark.asyncio
+async def test_workspace_operation_caller_webchat_token_must_be_strong_and_unused(
+    client: AsyncClient, db_session,
+):
+    """A link token named in an operation draft opens the public chat, so a new
+    one must be as strong as a generated one and not open another channel; the
+    stored token sent back, a legacy one included, keeps working."""
+    from sqlalchemy import select
+    from packages.core.models.channel import ChannelConfig
+
+    headers = await _register(client, "ws_op_channel_token")
+    agent_id = (await client.post("/api/v1/agents", headers=headers, json={"name": "Token Agent"})).json()["id"]
+
+    async def workspace(name: str) -> str:
+        ws_id = (await client.post("/api/v1/workspaces", headers=headers, json={"name": name})).json()["id"]
+        setup = await client.post(f"/api/v1/workspaces/{ws_id}/operation/drafts", headers=headers, json={"patches": [
+            {"op": "service_role.upsert", "payload": {"service": {"key": "desk", "title": "Desk"}}},
+            {"op": "agent_mapping.upsert", "payload": {"mapping": {"service_key": "desk", "agent_id": agent_id}}},
+        ]})
+        assert (await client.post(
+            f"/api/v1/workspaces/{ws_id}/operation/drafts/{setup.json()['id']}/apply",
+            headers=headers, json={"user_confirmation": True},
+        )).status_code == 200
+        return ws_id
+
+    async def apply_token(ws_id: str, token: str):
+        draft = await client.post(f"/api/v1/workspaces/{ws_id}/operation/drafts", headers=headers, json={"patches": [{
+            "op": "channel.upsert",
+            "payload": {"channel": {
+                "role": "primary_external", "channel_type": "webchat", "provider": "webchat",
+                "linked_service_key": "desk", "config": {"public_token": token},
+            }},
+        }]})
+        assert draft.status_code in (200, 201), draft.text
+        return await client.post(
+            f"/api/v1/workspaces/{ws_id}/operation/drafts/{draft.json()['id']}/apply",
+            headers=headers, json={"user_confirmation": True},
+        )
+
+    first = await workspace("Token A")
+    second = await workspace("Token B")
+    strong = "A" * 20 + "b-_9" * 6  # 44 URL-safe characters
+
+    weak = await apply_token(first, "guessable-token")
+    assert weak.status_code == 400, weak.text
+    assert weak.json()["detail"]["errors"][0]["code"] == "weak_public_token"
+
+    assert (await apply_token(first, strong)).status_code == 200
+    stored = (await db_session.execute(select(ChannelConfig).where(
+        ChannelConfig.workspace_id == first, ChannelConfig.channel_type == "webchat",
+    ))).scalar_one()
+    assert stored.config["public_token"] == strong
+
+    taken = await apply_token(second, strong)
+    assert taken.status_code == 409, taken.text
+    assert taken.json()["detail"]["errors"][0]["code"] == "public_token_in_use"
+
+    # A legacy (ULID) token already stored is accepted back unchanged.
+    legacy = "01JLEGACYWEBCHATTOKEN00000"
+    stored_id = stored.id
+    stored.config = {**stored.config, "public_token": legacy}
+    await db_session.commit()
+    assert (await apply_token(first, legacy)).status_code == 200
+    db_session.expire_all()
+    assert (await db_session.get(ChannelConfig, stored_id)).config["public_token"] == legacy
 
 
 @pytest.mark.asyncio
@@ -7675,7 +7750,7 @@ async def test_workspace_agent_delegated_file_approval_resumes_same_service_call
                 **direct_arguments,
                 "approval_token": direct_hitl["approval_token"],
             },
-            "disable_followup_tools": True,
+            "disable_followup_tools": False,
         }
     ]
     direct_retry_arguments = dict(
@@ -8105,7 +8180,7 @@ async def test_workspace_agent_add_rule_updates_operating_model_and_governance(c
     headers = await _register(client, "ws_agent_rule")
     ws = await client.post("/api/v1/workspaces", headers=headers, json={"name": "Agent Rule Runtime"})
     ws_body = ws.json()
-    user_id = generate_ulid()
+    user_id = (await client.get("/api/v1/auth/me", headers=headers)).json()["id"]
     conversation_id = generate_ulid()
     db_session.add(
         Conversation(
@@ -8183,7 +8258,7 @@ async def test_workspace_operation_create_draft_returns_review_card_for_goal_cha
     headers = await _register(client, "ws_agent_goal_review")
     ws = await client.post("/api/v1/workspaces", headers=headers, json={"name": "Goal Review Runtime"})
     ws_body = ws.json()
-    user_id = generate_ulid()
+    user_id = (await client.get("/api/v1/auth/me", headers=headers)).json()["id"]
     conversation_id = generate_ulid()
     db_session.add(
         Conversation(
@@ -8236,6 +8311,17 @@ async def test_workspace_operation_create_draft_returns_review_card_for_goal_cha
     assert "goals" in result["operation"]["changed_keys"]
 
     await _persist_workspace_operation_review(db_session, conversation_id, result)
+
+    refused = await resolve_workspace_operation_review_message(
+        db_session,
+        conversation_id=conversation_id,
+        entity_id=ws_body["entity_id"],
+        user_id=generate_ulid(),
+        hitl_id=result["approval_token"],
+        action="approve",
+    )
+    assert refused and refused.startswith("[Workspace operation not applied]")
+    assert await db_session.scalar(select(Goal.id).where(Goal.workspace_id == ws_body["id"])) is None
 
     replacement = await resolve_workspace_operation_review_message(
         db_session,
@@ -12376,6 +12462,96 @@ async def test_workspace_architect_sets_credit_budget(db_session):
         "auto_pause_on_budget": False,
         "notes": "Founder-requested cap",
     }
+
+
+@pytest.mark.asyncio
+async def test_a_budget_named_in_dollars_is_converted_at_the_platform_rate(db_session):
+    """Regression (local runs 2026-11-10 to 11-17): "每月预算 200 美元" left the Workspace with no
+    cap at all, because the Architect had only a credits field and no rate to convert with."""
+    import json
+    from packages.core.ai.tools.workspace_arch_tools import _set_budget
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.workspace_draft import WorkspaceDraft
+    from packages.core.services.credit_service import credits_to_usd, get_rates
+
+    entity_id, user_id = generate_ulid(), generate_ulid()
+    draft = WorkspaceDraft(entity_id=entity_id, user_id=user_id, fields={}, messages=[], missing=[], ready=False,
+                           status="active")
+    db_session.add(draft)
+    await db_session.flush()
+    owner = {"entity_id": entity_id, "user_id": user_id, "draft_id": draft.id}
+
+    data = json.loads(await _set_budget(db_session, **owner, monthly_budget_usd=200, notes="每月预算 200 美元"))
+    rate = get_rates()["credits_per_usd"]
+    assert data == {"ok": True, "monthly_budget_credits": 200 * rate, "auto_pause_on_budget": True,
+                    "converted_from_usd": 200.0, "credits_per_usd": rate}
+    assert draft.fields["budget_policy"]["monthly_budget_credits"] == 200 * rate
+    # What creation stores as the Workspace's dollar budget is the amount they named.
+    assert credits_to_usd(draft.fields["budget_policy"]["monthly_budget_credits"]) == 200
+
+    twice = json.loads(await _set_budget(db_session, **owner, monthly_budget_usd=200, monthly_budget_credits=5))
+    assert twice["ok"] is False and "not both" in twice["error"]
+    assert json.loads(await _set_budget(db_session, **owner, monthly_budget_usd=-1))["ok"] is False
+
+
+async def test_architect_planning_policy_reaches_the_created_workspace_reviews(db_session):
+    import json
+    from sqlalchemy import select
+    from packages.core.ai.tools.workspace_arch_tools import _lint_draft, _set_planning_policy
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.workspace import Workspace
+    from packages.core.models.workspace_draft import WorkspaceDraft
+    from packages.core.services.workspace_setup_service import WorkspaceSetupSession, finalize_setup
+
+    entity_id, user_id = generate_ulid(), generate_ulid()
+    draft = WorkspaceDraft(
+        entity_id=entity_id, user_id=user_id, messages=[], missing=[], ready=False, status="active",
+        fields={
+            "name": "Corner Bistro", "kind": "restaurant", "heartbeat_enabled": True,
+            "operating_context": "A neighbourhood restaurant", "primary_work": "Run daily operations and marketing.",
+            "services": [], "agent_mappings": [], "goals": [], "channel_config": {},
+            "_blueprint_operating_model": {"strategist": {"cadence": "daily"}},
+        },
+    )
+    db_session.add(draft)
+    await db_session.flush()
+
+    async def planning_issues() -> list[dict]:
+        linted = json.loads(await _lint_draft(db_session, entity_id=entity_id, user_id=user_id, draft_id=draft.id))
+        return [issue for issue in linted["issues"] if issue["where"] == "strategist"]
+
+    # Runs itself, and nothing says what its reviews plan from.
+    assert [issue["severity"] for issue in await planning_issues()] == ["P1"]
+
+    refused = json.loads(await _set_planning_policy(
+        db_session, entity_id=entity_id, user_id=user_id, draft_id=draft.id,
+        business_model={"model_type": "Neighbourhood restaurant"},
+    ))
+    assert refused["ok"] is False
+    stored = json.loads(await _set_planning_policy(
+        db_session, entity_id=entity_id, user_id=user_id, draft_id=draft.id,
+        business_model={"model_type": "Neighbourhood restaurant", "primary_signal": "Weekday lunch covers"},
+        priors=["When a nearby rival runs a promotion, propose a response no deeper than 20% off", ""],
+        do_not_propose=["Menu price changes"], unknown_key="dropped",
+    ))
+    assert stored["ok"] is True
+    await db_session.flush()
+    await db_session.refresh(draft)
+    assert draft.fields["strategist"] == {
+        "business_model": {"model_type": "Neighbourhood restaurant", "primary_signal": "Weekday lunch covers"},
+        "priors": ["When a nearby rival runs a promotion, propose a response no deeper than 20% off"],
+        "do_not_propose": ["Menu price changes"],
+    }
+    assert await planning_issues() == []
+
+    # A Blueprint's own keys stay; its planning keys give way to the Draft's.
+    fields = {**draft.fields, "_blueprint_operating_model": {"strategist": {"cadence": "daily", "priors": ["Old"]}}}
+    workspace_id = await finalize_setup(WorkspaceSetupSession(
+        entity_id=entity_id, user_id=user_id, fields=fields, messages=[], ready=True, missing=[],
+    ), db_session)
+    await db_session.commit()
+    workspace = (await db_session.execute(select(Workspace).where(Workspace.id == workspace_id))).scalar_one()
+    assert workspace.operating_model["strategist"] == {"cadence": "daily", **draft.fields["strategist"]}
 
 
 @pytest.mark.asyncio

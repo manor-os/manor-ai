@@ -111,7 +111,9 @@ export function StructuredReviewValue({ value }: { value: unknown }) {
   const href = reviewHref(text);
   return href ? (
     <a className="chat-workflow-review-link" href={href} target={href.startsWith("http") ? "_blank" : undefined} rel={href.startsWith("http") ? "noreferrer" : undefined}>{text}</a>
-  ) : <span className="chat-workflow-review-value">{formatUserFacingText(text)}</span>;
+  // A reviewed value is the work itself (a post, a caption): shown exactly as it will be used,
+  // never reworded the way status messages are ("an operator signs" must not read "an you signs").
+  ) : <span className="chat-workflow-review-value">{text}</span>;
 }
 
 export function workflowReviewIsEditable(review: unknown): review is Record<string, unknown> {
@@ -423,7 +425,7 @@ export interface ReviewArtifactReference {
 const KIND_BY_EXTENSION: Array<[RegExp, ReviewArtifactKind]> = [
   [/\.(png|jpe?g|webp|gif|avif)$/i, "image"],
   [/\.(mp4|mov|webm|m4v)$/i, "video"],
-  [/\.(mp3|wav|m4a|aac|ogg|flac)$/i, "audio"],
+  [/\.(mp3|wav|m4a|aac|ogg|flac|opus)$/i, "audio"],
   [/\.(pptx?|key)$/i, "presentation"],
   [/\.(pdf|docx?)$/i, "document"],
   [/\.(md|markdown|txt)$/i, "text"],
@@ -653,7 +655,7 @@ export default function WorkflowApprovalReview({
     const summary = typeof plan?.summary === "string" ? plan.summary.trim() : "";
     const entries = plan
       ? Object.entries(plan).filter(([key, value]) => (
-        !["review_artifacts", "artifacts", "files", "checklist", "summary", "previews", "pages"].includes(key)
+        !["review_artifacts", "artifacts", "files", "checklist", "summary", "previews", "pages", "review_title"].includes(key)
         && hasReviewValue(value)
       ))
       : [];
@@ -682,7 +684,8 @@ export default function WorkflowApprovalReview({
         )}
         <ReviewDeliverables artifacts={artifacts} pages={pages} compact />
         {(foldedSummary || guidance || checks.length > 0) && (
-          <details className="workflow-review-guidance">
+          // What to check is part of the decision: open while it waits, folded once decided.
+          <details className="workflow-review-guidance" open={checks.length > 0 || undefined}>
             <summary>{t(guidance || checks.length > 0 ? "component.workflow_review.what_to_check" : "component.workflow_review.details")}</summary>
             {foldedSummary && <p>{formatUserFacingText(foldedSummary)}</p>}
             {guidance && <p>{formatUserFacingText(guidance)}</p>}

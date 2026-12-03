@@ -1,0 +1,243 @@
+# Tool-finding cases: does search_tools put the right capability in front of the model?
+#
+# `request` is what the person typed. `queries` are English search_tools queries a model
+# would write for it (search_tools takes English keywords only): one close translation,
+# one terse. `expect`: any of these in the top 5 is a hit (a provider and its mcp_<provider>
+# Skill count as the same integration). `avoid`: must not rank above the first hit.
+cases:
+  # ── People and network ──────────────────────────────────────────────
+  - id: net-linkedin-new-connections
+    request: 查LinkedIn，根据最近加我的这些人做下分析，怎么联系怎么合作
+    queries: ["read my recent LinkedIn connections who added me", "linkedin connections list"]
+    expect: [provider:chrome, skill:chrome]
+  - id: net-linkedin-profile
+    request: 看一下这个人的 LinkedIn 主页，他在哪家公司做什么
+    queries: ["read a person's LinkedIn profile", "linkedin profile company title"]
+    expect: [provider:chrome, skill:chrome]
+  - id: net-linkedin-invitations
+    request: 帮我看看 LinkedIn 上还没处理的好友邀请
+    queries: ["pending LinkedIn invitations", "accept linkedin connection requests"]
+    expect: [provider:chrome, skill:chrome]
+  - id: net-linkedin-message
+    request: 在 LinkedIn 上给周明远发条私信
+    queries: ["send a LinkedIn direct message", "linkedin message to a connection"]
+    expect: [provider:chrome, skill:chrome]
+  - id: net-linkedin-post
+    request: 把这段话发到我的 LinkedIn
+    queries: ["post update to LinkedIn", "publish linkedin post"]
+    expect: [provider:linkedin]
+  - id: net-linkedin-post-stats
+    request: 我上周那条 LinkedIn 帖子数据怎么样
+    queries: ["LinkedIn post engagement stats", "linkedin post analytics"]
+    expect: [provider:linkedin]
+  - id: net-relationship-history
+    request: 我和鲜到家之前都聊过什么，上次跟进是什么时候
+    queries: ["relationship history with a company and last follow up", "contact interaction history crm"]
+    expect: [tool:read_relationship_ledger, skill:relationship-ledger]
+  - id: net-record-contact
+    request: 记一下，今天和吴迪通了电话，他答应帮我们引荐
+    queries: ["record a contact interaction note", "log call with contact in crm"]
+    expect: [tool:record_relationship_ledger, skill:relationship-ledger]
+  - id: net-find-colleague
+    request: 我们团队里谁负责渠道合作？
+    queries: ["find team member responsible for partnerships", "who on my team"]
+    expect: [tool:find_team_members]
+
+  # ── Calendar and meetings ───────────────────────────────────────────
+  - id: cal-who-did-i-meet
+    request: 最近一个月我都见了哪些人
+    queries: ["calendar events last month meetings with people", "past meetings attendees"]
+    expect: [provider:google_calendar, provider:ms_calendar, skill:mcp_manor_mcp_calendar]
+    avoid: [tool:record_content_ledger, tool:read_content_ledger, tool:expand_schedule_occurrences]
+  - id: cal-next-week
+    request: 下周我有什么会
+    queries: ["my calendar events next week", "upcoming meetings"]
+    expect: [provider:google_calendar, provider:ms_calendar, skill:mcp_manor_mcp_calendar]
+    avoid: [tool:record_content_ledger, tool:read_content_ledger, tool:expand_schedule_occurrences]
+  - id: cal-list-events
+    request: 看看我的日历
+    queries: ["list calendar events", "calendar events meetings"]
+    expect: [provider:google_calendar, provider:ms_calendar, skill:mcp_manor_mcp_calendar]
+    avoid: [tool:record_content_ledger, tool:read_content_ledger, tool:expand_schedule_occurrences]
+  - id: cal-free-slot
+    request: 帮我找个周四下午大家都有空的时间
+    queries: ["find a free time slot for attendees", "check availability meeting time"]
+    expect: [provider:google_calendar, provider:ms_calendar]
+  - id: cal-create-meeting
+    request: 约周明远周五下午三点开个会
+    queries: ["create a calendar meeting with a contact", "schedule meeting invite"]
+    expect: [provider:google_calendar, provider:ms_calendar]
+  - id: cal-booking-link
+    request: 给我做一个 30 分钟的预约链接
+    queries: ["create a booking link", "scheduling link 30 minutes"]
+    expect: [skill:mcp_manor_mcp_calendar]
+  - id: cal-meeting-notes
+    request: 把昨天那个会的会议纪要找出来
+    queries: ["meeting minutes from yesterday", "meeting notes transcript"]
+    expect: [provider:manor_mcp_minutes]
+
+  # ── Email and messages ──────────────────────────────────────────────
+  - id: mail-unanswered
+    request: 看看邮箱里有哪些还没回的重要邮件
+    queries: ["unanswered important emails in my inbox", "read inbox emails"]
+    expect: [provider:gmail, provider:outlook, provider:email]
+  - id: mail-from-person
+    request: 林婉清上次给我发的邮件说了什么
+    queries: ["search emails from a person", "find email from investor"]
+    expect: [provider:gmail, provider:outlook, provider:email]
+  - id: mail-send
+    request: 给刘洋回封邮件，说我们先看 A 和 C
+    queries: ["reply to an email", "send email reply"]
+    expect: [provider:gmail, provider:outlook, provider:email]
+  - id: msg-slack
+    request: 在 Slack 的销售频道发个通知
+    queries: ["post message to a Slack channel", "slack send message"]
+    expect: [provider:slack]
+  - id: msg-wechat
+    request: 用微信给客户发一条消息
+    queries: ["send a WeChat message", "wechat message to customer"]
+    expect: [provider:wechat_personal, provider:wechat_official]
+  - id: msg-whatsapp
+    request: Send a WhatsApp message to the supplier
+    queries: ["send WhatsApp message", "whatsapp message supplier"]
+    expect: [provider:whatsapp]
+  - id: msg-notify-me
+    request: 做完了提醒我一下
+    queries: ["notify me when done", "send me a notification"]
+    expect: [tool:notify_user]
+
+  # ── Files and knowledge ─────────────────────────────────────────────
+  - id: kb-find-export
+    request: 我上传的那份 CRM 导出在哪
+    queries: ["find an uploaded file in knowledge", "search documents crm export"]
+    expect: [tool:search_documents, tool:list_documents]
+  - id: kb-search-content
+    request: 资料里有没有提到智渠的返点
+    queries: ["search document contents for a term", "search knowledge documents"]
+    expect: [tool:search_documents, tool:grep_files]
+  - id: kb-read-spreadsheet
+    request: 读一下这个 Excel 表，算出每个渠道的转化率
+    queries: ["read an excel spreadsheet and compute conversion rates", "analyze spreadsheet data"]
+    expect: [skill:xlsx, tool:extract_data, tool:code, tool:sandbox]
+  - id: kb-make-report
+    request: 把分析结果做成一份 Word 报告
+    queries: ["create a Word document report", "generate docx report"]
+    expect: [skill:docx, tool:generate_file]
+  - id: kb-make-slides
+    request: 做一份给投资人看的 PPT
+    queries: ["create a presentation deck for investors", "make slides pptx"]
+    expect: [skill:pptx, tool:generate_file]
+  - id: kb-pdf
+    request: 把这个 PDF 里的表格提出来
+    queries: ["extract tables from a PDF", "pdf table extraction"]
+    expect: [skill:pdf, tool:extract_data]
+  - id: kb-google-drive
+    request: 在 Google Drive 里找去年的预算表
+    queries: ["search Google Drive for a file", "google drive budget spreadsheet"]
+    expect: [provider:google_drive]
+  - id: kb-notion
+    request: 把会议要点写进 Notion
+    queries: ["write a page in Notion", "notion create page"]
+    expect: [provider:notion]
+
+  # ── Web research ────────────────────────────────────────────────────
+  - id: web-company-research
+    request: 查一下小象云POS这家公司最近有什么新闻
+    queries: ["research a company recent news", "web search company news"]
+    expect: [tool:web_search, provider:tavily]
+  - id: web-read-page
+    request: 打开这个网址看看他们的价格
+    queries: ["read a web page url pricing", "fetch webpage content"]
+    expect: [tool:web_fetch, tool:browse_web]
+  - id: web-logged-in-site
+    request: 去我登录的那个后台把上个月的订单导出来
+    queries: ["use my logged in browser to export orders from a website", "operate a website where I am logged in"]
+    expect: [provider:chrome, skill:chrome]
+  - id: web-events
+    request: 下个月上海有哪些零售行业的展会
+    queries: ["find industry events next month", "conference events search"]
+    expect: [tool:web_event_search, tool:web_search]
+  - id: web-weather
+    request: 明天北京天气怎么样
+    queries: ["weather forecast tomorrow", "weather in a city"]
+    expect: [tool:weather_search]
+
+  # ── Tasks, reminders and goals ──────────────────────────────────────
+  - id: task-followups
+    request: 把这几个跟进事项建成任务
+    queries: ["create tasks for follow ups", "create task"]
+    expect: [tool:create_task, tool:workspace_create_task]
+  - id: task-remind-weekly
+    request: 每周一早上提醒我看一下渠道进展
+    queries: ["remind me every Monday morning", "recurring weekly reminder schedule"]
+    expect: [tool:create_scheduled_job, tool:create_agent_initiative]
+  - id: task-goal
+    request: 设一个目标：Q4 签下一家 200 店以上的客户
+    queries: ["create a goal with a target", "set quarterly goal"]
+    expect: [tool:create_goal]
+  - id: task-status
+    request: 我那几个任务现在进展到哪了
+    queries: ["check status of my tasks", "search tasks progress"]
+    expect: [tool:search_tasks, tool:get_task_details]
+  - id: task-remember
+    request: 记住，以后给投资人的材料都用英文
+    queries: ["remember a preference for later", "save a memory"]
+    expect: [tool:remember]
+
+  # ── Money and commerce ──────────────────────────────────────────────
+  - id: biz-stripe-mrr
+    request: 看看这个月 Stripe 上收了多少钱
+    queries: ["Stripe revenue this month", "stripe payments total"]
+    expect: [provider:stripe]
+  - id: biz-shopify-orders
+    request: 店铺最近的订单有哪些退款
+    queries: ["Shopify orders refunds", "online store refunded orders"]
+    expect: [provider:shopify, provider:woocommerce]
+  - id: biz-quickbooks
+    request: 出一份上个季度的利润表
+    queries: ["profit and loss report last quarter", "accounting profit loss statement"]
+    expect: [provider:quickbooks, tool:read_finance_ledger, skill:finance-ledger]
+  - id: biz-stock
+    request: 苹果今天股价多少
+    queries: ["stock price today", "stock quote AAPL"]
+    expect: [provider:alpaca_market_data, provider:alpha_vantage, provider:twelve_data]
+
+  # ── Content and media ───────────────────────────────────────────────
+  - id: media-image
+    request: 给这篇文章配一张封面图
+    queries: ["generate a cover image", "create image for article"]
+    expect: [tool:generate_image]
+  - id: media-video
+    request: 做一个 30 秒的产品宣传视频
+    queries: ["make a 30 second product promo video", "create product video"]
+    expect: [skill:product-promotion-video, skill:video-producer, skill:video-production, tool:generate_video]
+  - id: media-transcribe
+    request: 把这段录音转成文字
+    queries: ["transcribe an audio recording", "speech to text"]
+    expect: [tool:transcribe_audio]
+  - id: media-youtube
+    request: 把视频传到 YouTube
+    queries: ["upload a video to YouTube", "youtube upload"]
+    expect: [provider:youtube]
+  - id: media-x-post
+    request: 发一条推特
+    queries: ["post a tweet on X", "twitter post"]
+    expect: [provider:twitter_x]
+  - id: media-site
+    request: 把这个落地页发布上线
+    queries: ["publish a website landing page", "publish site"]
+    expect: [tool:publish_site]
+
+  # ── Code and data ───────────────────────────────────────────────────
+  - id: code-github-pr
+    request: 看看 GitHub 上还开着的 PR
+    queries: ["list open pull requests on GitHub", "github open PRs"]
+    expect: [provider:github]
+  - id: code-run-python
+    request: 写段 Python 把这两张表按公司名合并
+    queries: ["run python to merge two tables by company name", "execute code join csv"]
+    expect: [tool:code, tool:sandbox, tool:bash]
+  - id: code-chart
+    request: 把各渠道的线索数画个柱状图
+    queries: ["make a bar chart from data", "plot chart"]
+    expect: [tool:code, tool:sandbox, tool:render_response_surface, tool:generate_file]

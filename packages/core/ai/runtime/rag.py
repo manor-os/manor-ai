@@ -121,6 +121,7 @@ async def runtime_rag_action(
                 actor_type="agent",
                 name_search=question,
                 limit=limit * 4 if (workspace_scope or net_ids) else limit,
+                count_total=False,
             )
             fallback_results: list[dict[str, Any]] = []
             for doc in docs:

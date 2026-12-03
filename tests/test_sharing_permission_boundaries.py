@@ -1296,7 +1296,7 @@ async def test_raw_content_keeps_physical_read_boundary_until_bytes_are_read(cli
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", ["content", "preview/content", "download"])
-async def test_live_ledger_read_does_not_reacquire_workspace_mutation_lock(
+async def test_shared_document_read_respects_grants_and_uses_edition_content(
     client,
     monkeypatch,
     tmp_path,
@@ -1317,9 +1317,7 @@ async def test_live_ledger_read_does_not_reacquire_workspace_mutation_lock(
         await session.flush()
         document = await session.get(Document, doc_id)
         document.metadata_ = {
-            "content": "stale ledger content",
-            "blueprint_knowledge_pack_slug": "solo-stickman-studio-ops",
-            "blueprint_starter_path": "topic-ledger/ledger.md",
+            "content": "stored document content",
             "origin": {"workspace_id": workspace.id},
         }
         await session.commit()
@@ -1336,9 +1334,8 @@ async def test_live_ledger_read_does_not_reacquire_workspace_mutation_lock(
     response = await asyncio.wait_for(client.get(f"{base}/{action}", headers=member_headers), timeout=60)
     assert response.status_code == 200, response.text
     content = response.json()["content"] if action == "content" else response.text
-    assert "Topics created or reserved: 0" in content
-    assert "stale ledger content" not in content
-    assert not list(tmp_path.rglob("topic-ledger"))
+    expected_content = "stored document content"
+    assert expected_content in content
     revoked = await client.delete(f"{base}/grants/{grant.json()['id']}", headers=headers)
     assert revoked.status_code == 204, revoked.text
     assert (await client.get(f"{base}/{action}", headers=member_headers)).status_code == 404
@@ -1903,6 +1900,9 @@ async def test_folder_list_gate_rechecks_grant_before_response(
         json={"subject_id": member["user_id"], "capabilities": ["view"]},
     )
     assert granted.status_code == 201, granted.text
+    # The grant alone shows the private folder, in the tree Knowledge opens with.
+    shown = await client.get("/api/v1/documents/folder-tree?include_counts=false", headers=member_headers)
+    assert folder_id in {row["id"] for row in shown.json()}
 
     ready = asyncio.Event()
     proceed = asyncio.Event()
@@ -2641,3 +2641,46 @@ async def test_private_raw_file_rejects_revoked_bearer_token(
     denied = await client.get(path, headers=headers)
     assert denied.status_code == 401, denied.text
     assert "raw secret" not in denied.text
+
+
+@pytest.mark.asyncio
+async def test_document_reads_share_workspace_policy_but_still_exclude_its_writers(client):
+    """Reads of a Workspace's documents used to lock its row exclusively, so one
+    slow preview queued every other read of that Workspace. Reads now share the
+    policy rows; a document write still waits for them."""
+    from sqlalchemy import text
+
+    from packages.core.models import Workspace
+    from packages.core.services.document_service import get_document_for_read, get_document_for_update
+
+    _headers, owner, _member_headers, _member = await _actors(client)
+    first_id, folder_id = await _document(owner, in_folder=True)
+    async with db_module.async_session() as session:
+        workspace = Workspace(
+            entity_id=owner["entity_id"], name="Shared policy reads", artifact_folder_id=folder_id,
+        )
+        session.add(workspace)
+        second = Document(
+            entity_id=owner["entity_id"], name="second.md", owner_id=owner["id"],
+            created_by=owner["id"], visibility="private", classification="internal",
+            file_type="md", mime_type="text/markdown",
+            metadata_={"content": "second"}, folder_id=folder_id,
+        )
+        session.add(second)
+        await session.commit()
+        second_id = second.id
+        scope = await access.resolve_document_policy_lock_scope(session, await session.get(Document, second_id))
+        assert workspace.id in scope.workspace_ids
+
+    async with db_module.async_session() as reader:
+        assert await get_document_for_read(reader, first_id, owner["entity_id"]) is not None
+        async with db_module.async_session() as other_reader:
+            await other_reader.execute(text("SET LOCAL lock_timeout = '2s'"))
+            assert await get_document_for_read(other_reader, second_id, owner["entity_id"]) is not None
+            await other_reader.rollback()
+        async with db_module.async_session() as writer:
+            await writer.execute(text("SET LOCAL lock_timeout = '300ms'"))
+            with pytest.raises(Exception, match="lock"):
+                await get_document_for_update(writer, second_id, owner["entity_id"])
+            await writer.rollback()
+        await reader.rollback()

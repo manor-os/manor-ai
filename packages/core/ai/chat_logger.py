@@ -19,6 +19,7 @@ import uuid
 from dataclasses import dataclass, field
 from typing import Any
 
+from packages.core.services.run_capture import schedule_tool_capture
 from packages.core.services.sensitive_data import (
     sanitize_approval_credentials,
     sanitize_sensitive_payload,
@@ -26,11 +27,29 @@ from packages.core.services.sensitive_data import (
 
 logger = logging.getLogger("manor.chat")
 
-CHAT_TOOL_CALL_SOURCE = "chat"
-"""``tool_call_logs.source`` for rows written from a chat turn."""
-
+# A loop's rows default to its billing source ("chat", "workflow", "skill", ...);
+# these are the sources a host sets explicitly.
 DELEGATION_TOOL_CALL_SOURCE = "delegation"
 """``tool_call_logs.source`` for rows written from a delegated child Agent."""
+
+WORKFLOW_TOOL_STEP_SOURCE = "workflow_tool"
+"""``tool_call_logs.source`` for a workflow ``tool`` step (no agent loop)."""
+
+TASK_TOOL_CALL_SOURCE = "task"
+"""``tool_call_logs.source`` for a Task agent loop's calls."""
+
+
+@dataclass(frozen=True)
+class ToolCallLogTarget:
+    """Who a loop's tool calls belong to; the run, step and Task come from the execution scope."""
+
+    entity_id: str
+    source: str
+    workspace_id: str | None = None
+    agent_id: str | None = None
+    user_id: str | None = None
+    conversation_id: str | None = None
+
 
 _TOOL_ARG_PREVIEW_CHARS = 200
 
@@ -73,15 +92,26 @@ def schedule_tool_call_log(
     conversation_id: str | None = None,
     tool_args: dict[str, Any] | None = None,
     outcome: str = "success",
-) -> None:
-    """Append one row to ``tool_call_logs``, fire-and-forget.
+) -> str:
+    """Append one row to ``tool_call_logs``, fire-and-forget, and return its id.
 
-    The single writer for the table, shared by the chat trace and the
-    InternalWorker's subagent steps — the worker path used to pass no
-    ``on_tool_end`` at all, so a plan step's tool calls produced zero rows.
-    Best-effort by construction: it must never slow or fail its caller.
+    The single writer for the table. Agent loops reach it through
+    ``schedule_loop_tool_call_log`` when a call ends (live or restored), and a
+    workflow ``tool`` step calls that too. Best-effort by construction: it
+    must never slow or fail its caller.
     """
+    from packages.core.execution_scope import current_scope
+    from packages.core.models.base import generate_ulid
+
+    # Taken now: the write runs later, after the step may have ended.
+    scope = current_scope()
+    row_id = generate_ulid()
     snap = {
+        "id": row_id,
+        "workflow_run_id": scope.workflow_run_id,
+        "step_id": scope.step_id,
+        "task_id": scope.task_id,
+        "test_run_id": scope.test_run_id,
         "entity_id": entity_id,
         "workspace_id": workspace_id,
         "agent_id": agent_id,
@@ -107,6 +137,43 @@ def schedule_tool_call_log(
 
     from packages.core.ai.llm_client import fire_and_forget
     fire_and_forget(_write, label="tool_call_log persist")
+    return row_id
+
+
+def schedule_loop_tool_call_log(
+    target: ToolCallLogTarget,
+    *,
+    name: str,
+    result: Any,
+    duration_ms: float,
+    args: dict[str, Any] | None,
+    round_num: int | None,
+) -> str:
+    """The one writer every agent loop calls when a tool call ends (live or restored from a park)."""
+    from packages.core.ai.runtime.streams import runtime_tool_call_error, runtime_tool_call_outcome
+
+    text = result if isinstance(result, str) else ("" if result is None else str(result))
+    error = runtime_tool_call_error(result)
+    row_id = schedule_tool_call_log(
+        entity_id=target.entity_id,
+        workspace_id=target.workspace_id,
+        agent_id=target.agent_id,
+        user_id=target.user_id,
+        conversation_id=target.conversation_id,
+        tool_name=name,
+        round_num=round_num,
+        duration_ms=int(duration_ms or 0),
+        result_chars=len(text),
+        success=error is None,
+        error=error,
+        tool_args=safe_tool_args(args),
+        source=target.source,
+        outcome=runtime_tool_call_outcome(name, result),
+    )
+    schedule_tool_capture(
+        target.entity_id, row_id, name=name, args=args, result=result, workspace_id=target.workspace_id,
+    )
+    return row_id
 
 
 @dataclass
@@ -349,25 +416,8 @@ class ChatTrace:
             },
         )
 
-        # Fire-and-forget DB persist — same fields, append-only row in
-        # ``tool_call_logs``. Best-effort; never blocks the chat loop.
-        if self.entity_id:
-            schedule_tool_call_log(
-                entity_id=self.entity_id,
-                workspace_id=self.workspace_id,
-                agent_id=self.agent_id,
-                user_id=self.user_id,
-                conversation_id=self.conversation_id,
-                tool_name=tool_name,
-                round_num=round_num,
-                duration_ms=int(duration_ms),
-                result_chars=int(result_length or 0),
-                success=success,
-                error=error,
-                tool_args=safe_args,
-                source=CHAT_TOOL_CALL_SOURCE,
-                outcome=outcome,
-            )
+        # The row in ``tool_call_logs`` is written by the agent loop itself
+        # (``schedule_loop_tool_call_log``); this keeps the structured log line.
 
     def log_complete(self, *, result: Any = None) -> None:
         self.stop_loop_probe()

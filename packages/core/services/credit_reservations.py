@@ -159,6 +159,17 @@ async def reservation_payer_by_source(
     return row.entity_id if row is not None else None
 
 
+async def reservation_payer_and_meta_by_source(
+    db: AsyncSession,
+    *,
+    source_kind: str,
+    source_id: str,
+) -> tuple[str, dict] | None:
+    """The payer and metadata of the hold ``reservation_payer_by_source`` reads; None when there is none."""
+    row = await _reservation_by_source(db, source_kind=source_kind, source_id=source_id)
+    return (row.entity_id, dict(row.meta or {})) if row is not None else None
+
+
 async def _reservation_by_id(
     db: AsyncSession,
     reservation_id: str,

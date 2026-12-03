@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 from apps.api.deps import get_current_user
 from packages.core.blueprints.exporter import ExportError
-from packages.core.blueprints.installer import InstallError
+from packages.core.blueprints.installer import InstallError, InstallRefusedError, InstallRehearsalFailedError
 from packages.core.blueprints.payload import RELEASE_NOTES_MAX_CHARS
 from packages.core.constants.blueprints import BLUEPRINT_KNOWLEDGE_MAX_DOCUMENTS
 from packages.core.database import get_db
@@ -33,6 +33,7 @@ class DeliveryRequest(BaseModel):
     contact_id: str
     workspace_id: str
     phase: Literal["trial", "delivered"] = "trial"
+    auto_follow: bool = True
     knowledge_document_ids: list[str] = Field(default_factory=list, max_length=BLUEPRINT_KNOWLEDGE_MAX_DOCUMENTS)
 
     @field_validator("knowledge_document_ids")
@@ -42,8 +43,40 @@ class DeliveryRequest(BaseModel):
 
 
 class AcceptRequest(BaseModel):
+    auto_follow: bool = False
     variable_values: dict = Field(default_factory=dict)
     channel_config_ids: dict[str, str] = Field(default_factory=dict)
+
+
+class AutoSyncRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    enabled: bool
+    source_managed: bool | None = None
+
+
+@router.put("/clients/{client_id}/deliveries/{delivery_id}/auto-sync")
+async def auto_sync_policy(
+    client_id: str, delivery_id: str, req: AutoSyncRequest,
+    user: User = Depends(get_current_user), db: AsyncSession = Depends(get_db),
+):
+    from sqlalchemy import select
+    from packages.core.models.client_delivery import ClientWorkspaceDelivery
+    from packages.core.services.delivery_auto_sync import set_policy
+
+    row = await db.scalar(select(ClientWorkspaceDelivery).where(
+        ClientWorkspaceDelivery.id == delivery_id, ClientWorkspaceDelivery.client_id == client_id,
+        ClientWorkspaceDelivery.entity_id == user.entity_id,
+    ))
+    if row is None:
+        raise HTTPException(404, "Delivery not found")
+    await service.require_delivery_management(db, user, row)
+    if row.target_workspace_id:
+        await service.lock_workspace_access_boundary(
+            db, workspace_id=row.target_workspace_id, entity_id=row.target_entity_id,
+        )
+    await db.refresh(row, with_for_update=True)
+    await set_policy(db, row, enabled=req.enabled, user_id=user.id, source_managed=req.source_managed)
+    return receipt(row, can_manage=True)
 
 
 @router.get("/clients/{client_id}/contacts")
@@ -139,7 +172,7 @@ async def publish_update_file(
     """Send a Blueprint built elsewhere — a ``.manor`` package or its JSON
     payload, e.g. merged in git or exported from staging — as the delivery's
     next release, in place of re-exporting the source Workspace."""
-    from packages.core.blueprints.package import MAX_PACKAGE_BYTES, PackageError, is_package, unpack
+    from packages.core.blueprints.package import MAX_PACKAGE_BYTES, PackageAssetRejected, PackageError, is_package, unpack
 
     data = await file.read(MAX_PACKAGE_BYTES + 1)
     if len(data) > MAX_PACKAGE_BYTES:
@@ -161,6 +194,8 @@ async def publish_update_file(
             db, user=user, client_id=client_id, delivery_id=delivery_id,
             release_notes=release_notes or None, payload=payload, assets=assets, dry_run=dry_run,
         )
+    except PackageAssetRejected as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
     except (ExportError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
     await db.commit()
@@ -207,6 +242,10 @@ async def accept(
 ):
     try:
         row = await service.accept_delivery(db, token=token, user=user, **req.model_dump())
+    except InstallRefusedError as exc:
+        raise HTTPException(402 if exc.code == "plan_required" else 403, {"code": exc.code, "message": str(exc)}) from exc
+    except InstallRehearsalFailedError as exc:
+        raise HTTPException(422, {"code": "rehearsal_failed", "message": str(exc), "rehearsal": exc.rehearsal}) from exc
     except (InstallError, ValueError) as exc:
         raise HTTPException(422, str(exc)) from exc
     return receipt(row)

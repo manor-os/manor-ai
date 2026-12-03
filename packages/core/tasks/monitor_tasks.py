@@ -52,9 +52,14 @@ def hitl_waiting_reminder(self):
             run_unanswered_authorization_expiry,
         )
 
+        from packages.core.services.workflow_wait_expiry import expire_unanswered_workflow_waits
+
         expired = _run_async(run_unanswered_authorization_expiry())
         if expired:
             logger.info("hitl_waiting_reminder: skipped %d unanswered authorization(s)", expired)
+        ended = _run_async(expire_unanswered_workflow_waits())
+        if ended:
+            logger.info("hitl_waiting_reminder: ended %d Workflow run(s) nobody answered", ended)
         delivered = _run_async(run_hitl_reminder_sweep())
         if delivered:
             logger.info("hitl_waiting_reminder: delivered %d reminder(s)", delivered)
@@ -93,6 +98,34 @@ def workspace_attention_sweep() -> dict:
     changed = {key: stats for key, stats in results.items() if any(stats.values())}
     if changed:
         logger.info("workspace_attention_sweep: %s", changed)
+    return results
+
+
+@celery_app.task(name="automation.platform_recovery")
+def automation_platform_recovery() -> dict:
+    """Retry what a platform fault stopped, without asking anyone (every 5 min)."""
+    if not MONITOR_ENABLED:
+        logger.info("automation_platform_recovery: disabled via MONITOR_ENABLED=false")
+        return {}
+    from packages.core.services.platform_recovery import run_platform_recovery
+
+    results = _run_async(run_platform_recovery())
+    if any(results.values()):
+        logger.info("automation_platform_recovery: %s", results)
+    return results
+
+
+@celery_app.task(name="automation.stale_work_sweep")
+def automation_stale_work_sweep() -> dict:
+    """Close work nothing will move again and expire old asks (hourly)."""
+    if not MONITOR_ENABLED:
+        logger.info("automation_stale_work_sweep: disabled via MONITOR_ENABLED=false")
+        return {}
+    from packages.core.services.stale_work import run_stale_work_sweep
+
+    results = _run_async(run_stale_work_sweep())
+    if any(results.values()):
+        logger.info("automation_stale_work_sweep: %s", results)
     return results
 
 

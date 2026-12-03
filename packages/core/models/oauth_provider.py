@@ -95,7 +95,8 @@ class OAuthAuthorizationCode(Base, TimestampMixin):
 
     id: Mapped[str] = mapped_column(String(26), primary_key=True, default=generate_ulid)
 
-    # The opaque code string (random, URL-safe). 10-minute lifetime.
+    # SHA-256 hex digest of the opaque code (the plaintext is never stored).
+    # 10-minute lifetime.
     code: Mapped[str] = mapped_column(String(64), nullable=False, unique=True)
 
     client_id: Mapped[str] = mapped_column(String(512), nullable=False)
@@ -163,6 +164,8 @@ class PersonalAccessToken(Base, TimestampMixin):
     id: Mapped[str] = mapped_column(String(26), primary_key=True, default=generate_ulid)
     user_id: Mapped[str] = mapped_column(String(26), nullable=False)
     entity_id: Mapped[str] = mapped_column(String(26), nullable=False)
+    # Set: the token reaches only this Workspace (a deploy key). None: every Workspace its user can.
+    workspace_id: Mapped[Optional[str]] = mapped_column(String(26))
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     audience: Mapped[str] = mapped_column(String(64), nullable=False)
     scope: Mapped[str] = mapped_column(String(64), nullable=False)

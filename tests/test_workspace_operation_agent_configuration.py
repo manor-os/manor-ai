@@ -443,3 +443,49 @@ def test_collection_replacement_requires_explicit_array_to_clear(op, field, stat
     assert state == before
     cleared = operations._apply_single_patch(state, {"op": op, "payload": {field: []}})
     assert cleared[state_key] == []
+
+
+@pytest.mark.asyncio
+async def test_agent_model_on_a_mapping_fixes_the_agent_it_may_change(db_session):
+    from sqlalchemy import select
+    from packages.core.constants.models import CATALOG
+    from packages.core.models.workspace import Agent, AgentSubscription
+
+    seeded = await _seed_agent_operation(db_session)
+    workspace_id, entity_id = seeded.workspace.id, seeded.workspace.entity_id
+    offered = CATALOG["primary"][0]["id"]
+
+    unknown = _add_video_patches(seeded.design)
+    unknown[1]["payload"]["mapping"]["agent_model"] = "vendor/not-a-model"
+    draft = await operations.create_operation_draft(db_session, workspace_id, entity_id,
+        user_id=seeded.requester.id, initial_patches=unknown)
+    assert any(error["path"].endswith(".agent_model") for error in draft.validation["errors"])
+    await operations.discard_operation_draft(db_session, draft.id, entity_id, workspace_id, user_id=seeded.requester.id)
+
+    patches = _add_video_patches(seeded.design)
+    patches[1]["payload"]["mapping"]["agent_model"] = offered
+    draft = await operations.create_operation_draft(db_session, workspace_id, entity_id,
+        user_id=seeded.requester.id, initial_patches=patches)
+    assert draft.validation["valid"], draft.validation
+    await operations.apply_operation_draft(db_session, draft.id, entity_id, workspace_id,
+        user_id=seeded.requester.id, user_confirmation=True)
+    video = (await db_session.execute(select(AgentSubscription).where(
+        AgentSubscription.workspace_id == workspace_id, AgentSubscription.service_key == "marketing_video",
+        AgentSubscription.status == "active",
+    ))).scalar_one()
+    created = await db_session.get(Agent, video.agent_id)
+    assert created.config["model_mode"] == "fixed" and created.config["model"] == offered
+
+    # An Agent the requester did not create and may not edit keeps its model.
+    shared = (await db_session.execute(select(AgentSubscription).where(
+        AgentSubscription.workspace_id == workspace_id, AgentSubscription.service_key == "market_research",
+    ))).scalar_one()
+    draft = await operations.create_operation_draft(db_session, workspace_id, entity_id,
+        user_id=seeded.requester.id, initial_patches=[{"op": "agent_mapping.upsert", "payload": {"mapping": {
+            "service_key": "market_research", "agent_id": shared.agent_id, "agent_model": offered,
+        }}}])
+    assert draft.validation["valid"], draft.validation
+    with pytest.raises(ValueError, match="cannot change the model"):
+        await operations.apply_operation_draft(db_session, draft.id, entity_id, workspace_id,
+            user_id=seeded.requester.id, user_confirmation=True)
+    assert (await db_session.get(Agent, shared.agent_id)).config.get("model") is None

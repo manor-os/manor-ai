@@ -9,6 +9,7 @@ plaintext after a write should use ``CredentialService.lease_integration``.
 """
 from __future__ import annotations
 
+import logging
 import os
 from typing import Any, Optional
 
@@ -36,6 +37,8 @@ class IntegrationProviderImmutableError(ValueError):
 class IntegrationCredentialConflictError(ValueError):
     """Raised when a credential update was based on a stale secret snapshot."""
 
+
+logger = logging.getLogger(__name__)
 
 def _parse_csv_env(name: str) -> set[str]:
     """Parse a comma-separated env var into a set of stripped, lowercased
@@ -161,7 +164,19 @@ async def create_integration(
         provider=provider,
     )
     await db.refresh(integration)
+    if credentials:
+        await _release_servers_waiting(db, entity_id=entity_id, provider=provider)
     return integration
+
+
+async def _release_servers_waiting(db: AsyncSession, *, entity_id: str, provider: str) -> None:
+    """A Workspace server installed from a Blueprint may be waiting for this account: release it after commit."""
+    from packages.core.services.workspace_server_builds import release_waiting_for
+
+    try:
+        await release_waiting_for(db, entity_id=entity_id, provider=provider)
+    except Exception:  # noqa: BLE001 - connecting the account never fails on a server's account
+        logger.warning("[integrations] servers waiting for %s not queued", provider, exc_info=True)
 
 
 async def update_integration(
@@ -249,6 +264,8 @@ async def update_integration(
             new_creds = normalize_email_credentials(new_creds)
         get_credential_service().store_integration(integration, new_creds)
     await db.flush()
+    if new_creds:
+        await _release_servers_waiting(db, entity_id=entity_id, provider=integration.provider)
     await normalize_runtime_integration_account_defaults(
         db,
         kind=IntegrationAccountKind.INTEGRATION,

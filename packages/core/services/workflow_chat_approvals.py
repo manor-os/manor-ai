@@ -6,7 +6,7 @@ from copy import deepcopy
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import event, select
+from sqlalchemy import event, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -87,6 +87,21 @@ def _review_variable(config: dict[str, Any]) -> str | None:
         return None
     match = _REVIEW_VARIABLE_PATTERN.match(str(config.get("review") or ""))
     return match.group(1) if match else None
+
+
+WORKFLOW_REVIEW_WRITTEN_KEY = "review_written"
+
+
+def workflow_review_written_record(config: dict[str, Any], submitted_review: Any) -> dict[str, Any]:
+    """The review value an answered wait wrote into its review variable.
+
+    Kept on the wait's step result so a retry from a later step restores the
+    reviewed value after it rehydrates the step that first made the review.
+    """
+    variable = _review_variable(config)
+    if not variable or submitted_review is None:
+        return {}
+    return {WORKFLOW_REVIEW_WRITTEN_KEY: {"variable": variable, "value": deepcopy(submitted_review)}}
 
 
 def workflow_review_is_editable(config: dict[str, Any]) -> bool:
@@ -252,10 +267,13 @@ async def resolve_chat_workflow_wait(
         return "This Workflow is no longer waiting for that response."
 
     normalized_choice = str(action or "").strip().lower()
-    options = [str(item).strip().lower() for item in pending.get("options") or []]
+    from packages.core.services.workflow_contracts import WORKFLOW_DECLINE_CHOICES, with_workflow_decline
+
+    # Cards stored before every approval offered a decline still take one.
+    options = [str(item).strip().lower() for item in with_workflow_decline(list(pending.get("options") or []))]
     if options and normalized_choice not in options:
         return None
-    cancel_choices = {"cancel", "reject", "rejected", "decline", "deny", "no", "skip"}
+    cancel_choices = WORKFLOW_DECLINE_CHOICES
     workflow = (await db.execute(
         select(WorkflowDefinition).where(
             WorkflowDefinition.id == run.workflow_id,
@@ -418,6 +436,7 @@ async def resolve_chat_workflow_wait(
         **({"standing": True} if normalized_choice == "always_approve" else {}),
     }
     run.variables = {**dict(run.variables or {}), response_variable: response_value}
+    wait_key = step_id
     if isinstance(step, dict) and step.get("type") == "stage":
         from packages.core.ai.workflow_runner import (
             complete_workflow_stage_wait,
@@ -427,6 +446,7 @@ async def resolve_chat_workflow_wait(
         stage_wait = workflow_stage_wait_context(run, step)
         if stage_wait is None:
             return "This Workflow step is not a human wait."
+        wait_key = f"{step_id}.{stage_wait[0]}"
         complete_workflow_stage_wait(
             run,
             step,
@@ -438,6 +458,7 @@ async def resolve_chat_workflow_wait(
                     if submitted_review is not None
                     else {}
                 ),
+                **workflow_review_written_record(config, submitted_review),
                 **approval_metadata,
             },
         )
@@ -452,10 +473,17 @@ async def resolve_chat_workflow_wait(
                 if submitted_review is not None
                 else {}
             ),
+            **workflow_review_written_record(config, submitted_review),
             "resumed_at": datetime.now(timezone.utc).isoformat(),
             **approval_metadata,
         })
         run.step_results = {**dict(run.step_results or {}), step_id: previous}
+    from packages.core.services.workflow_review_files import record_workflow_review_verdict
+
+    await record_workflow_review_verdict(
+        db, run=run, wait_key=wait_key, review=pending.get("review"), approval_metadata=approval_metadata,
+        note=note, actor_id=user_id,
+    )
     run.status = "running"
     run.error = None
 
@@ -468,4 +496,56 @@ async def resolve_chat_workflow_wait(
         "operations will not ask again until you change the approval setting."
         if normalized_choice == "always_approve"
         else "The Workflow approval was recorded and the Workflow is continuing."
+    )
+
+
+async def resolve_pending_workflow_wait_from_reply(
+    db: AsyncSession,
+    *,
+    conversation_id: str,
+    entity_id: str,
+    user_id: str,
+    message: str,
+) -> str | None:
+    """Resolve the one open Workflow approval card from a short typed or spoken verdict.
+
+    Only a complete verdict counts ("可以", "不要", "yes"): a question or an
+    instruction ("可以吗？", "可以，把价格改一下") goes to the agent, and so does
+    any reply while more than one card is open. The card's own checks run as
+    if its button had been pressed.
+    """
+    from packages.core.models.task import MESSAGE_OPEN_CARD_CONDITION
+    from packages.core.services.voice.approvals import voice_approval_reply_choice
+    from packages.core.services.workflow_contracts import WORKFLOW_DECLINE_CHOICES, with_workflow_decline
+
+    choice = voice_approval_reply_choice(message)
+    if choice is None:
+        return None
+    open_cards = (await db.execute(
+        select(Message.id, Message.pending_action)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(
+            Message.conversation_id == conversation_id,
+            Conversation.entity_id == entity_id,
+            text(MESSAGE_OPEN_CARD_CONDITION),
+        )
+        .limit(2)
+    )).all()
+    if len(open_cards) != 1:
+        return None
+    card_id, pending = open_cards[0]
+    if not isinstance(pending, dict) or pending.get("kind") != PendingActionKind.WORKFLOW_APPROVAL.value:
+        return None
+    options = [str(item).strip().lower() for item in with_workflow_decline(list(pending.get("options") or []))]
+    if choice == "reject":
+        action = next((option for option in options if option in WORKFLOW_DECLINE_CHOICES), None)
+    elif choice == "always_approve" and "always_approve" in options:
+        action = "always_approve"
+    else:
+        action = "approve" if "approve" in options else None
+    if action is None:
+        return None
+    return await resolve_chat_workflow_wait(
+        db, conversation_id=conversation_id, entity_id=entity_id, user_id=user_id,
+        hitl_id=card_id, action=action,
     )

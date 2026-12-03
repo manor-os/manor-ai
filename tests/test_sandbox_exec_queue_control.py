@@ -133,12 +133,61 @@ async def test_a_command_that_never_got_a_slot_is_reported_not_started(tool) -> 
     ],
 )
 async def test_a_killed_command_says_why(tool, outcome, detail) -> None:
+    from packages.core.ai.runtime.receipts import EffectState, runtime_tool_effect_state
+
     client = ScriptedClient(
         _status("running"),
         [_status("failed", exit_code=137, stderr="Killed", outcome=outcome, outcome_detail=detail)],
     )
     result = await tool(client)
     assert result.endswith(f"[{detail}]\n[exit_code: 137]")
+    assert runtime_tool_effect_state("sandbox", {"action": "exec", "command": "make"}, result) is EffectState.UNCONFIRMED
+
+
+@pytest.mark.asyncio
+async def test_a_command_that_filled_a_disk_is_told_where_to_write_instead(tool) -> None:
+    # 2026-11-11 prod: `git clone` into `mktemp -d` (/tmp) hit ENOSPC and the
+    # Task gave up. Even --depth 1 overflows the 256 MB work area for that
+    # repository; a sparse partial clone of the files needed fits (3.4 MB).
+    client = ScriptedClient(
+        _status("running"),
+        [_status("failed", exit_code=128, stderr="fatal: write error: No space left on device")],
+    )
+    result = await tool(client)
+    assert "not /tmp" in result and "--filter=blob:none --sparse" in result
+    assert result.endswith("[exit_code: 128]")
+
+
+@pytest.mark.asyncio
+async def test_a_failed_work_area_command_keeps_its_effect_unconfirmed(tool, monkeypatch) -> None:
+    # A failed command may already have performed an HTTP write; lacking a
+    # Skill's credentials does not prove there were no external effects.
+    from packages.core.ai.runtime.receipts import EffectState, runtime_tool_effect_state
+    from packages.core.ai.tools import sandbox_tools
+
+    exec_args = {"action": "exec", "command": "git clone https://example.test/repo.git"}
+    failed = await tool(ScriptedClient(
+        _status("running"),
+        [_status("failed", exit_code=128, stderr="fatal: write error: No space left on device")],
+    ))
+    assert runtime_tool_effect_state("sandbox", exec_args, failed) is EffectState.UNCONFIRMED
+    succeeded = await tool(ScriptedClient(
+        _status("running"), [_status("completed", stdout="ok", exit_code=0)],
+    ))
+    assert runtime_tool_effect_state("sandbox", exec_args, succeeded) is EffectState.CONFIRMED
+    timed_out = await tool(ScriptedClient(
+        _status("running"), [_status("failed", error="command timed out")],
+    ))
+    assert runtime_tool_effect_state("sandbox", exec_args, timed_out) is EffectState.UNCONFIRMED
+
+    async def skill_placement(*_args, **_kwargs):
+        return {"workdir": "/workspace/c/conv/agents/main", "skill_env": True, "skill": "publisher"}
+
+    monkeypatch.setattr(sandbox_tools, "_agent_exec_placement", skill_placement)
+    with_skill = await tool(ScriptedClient(
+        _status("running"), [_status("failed", exit_code=1, stderr="boom")],
+    ))
+    assert runtime_tool_effect_state("sandbox", exec_args, with_skill) is EffectState.UNCONFIRMED
 
 
 @pytest.mark.asyncio

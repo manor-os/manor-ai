@@ -79,7 +79,7 @@ test("idle outputs discover new results without page activity and pause while hi
   });
   await page.goto("/e2e/fixtures/workspace-app-pane.html");
   await expect.poll(() => reads).toBe(1);
-  await expect(app(page).getByRole("region", { name: "Functions" })).toBeVisible();
+  await expect(app(page).locator(".workspace-app-view__banner-primary")).toBeVisible();
   await expect(app(page).getByRole("region", { name: "Recent outputs" })).toHaveCount(0);
 
   // A scheduler or another client creates a result; this page gets no event.
@@ -144,7 +144,7 @@ test("default App page shows pending decisions and recent outputs after its acti
   const queue = app(page).getByRole("region", { name: "Needs you" });
   const tracking = app(page).getByRole("region", { name: "Key metrics" });
   const outputs = app(page).getByRole("region", { name: "Recent outputs" });
-  await expect(queue.getByText("Send Weekly W41 to 3 recipients")).toBeVisible();
+  await expect(queue.getByRole("button", { name: /Send Weekly W41 to 3 recipients/ })).toBeVisible();
   await expect(tracking.getByRole("button", { name: /Orders today\s*128/ })).toBeVisible();
   await expect(tracking.locator(".workspace-app-metric__spark")).toHaveCount(3);
   const refunds = tracking.getByRole("button", { name: /Refund rate/ });
@@ -165,14 +165,17 @@ test("default App page shows pending decisions and recent outputs after its acti
   await expect(outputs.locator(".workspace-app-outputs__stages i.is-done")).toHaveCount(1);
   await expect(outputs.getByRole("link", { name: "linkedin · Launch post ↗" })).toHaveAttribute("href", "https://www.linkedin.com/feed/update/1");
   await expect(outputs.getByText("Not verified yet")).toBeVisible();
-  // The four zones, always in this order: notices, functions, data, outputs.
+  // The brand cover first, then the zones in their order: notices, data, outputs. The cover
+  // holds the only function, so no functions zone is left.
   const order = await app(page).locator("section[aria-label]").evaluateAll(
     (nodes) => nodes.map((node) => node.getAttribute("aria-label")),
   );
-  expect(order.indexOf("Needs you")).toBeLessThan(order.indexOf("Functions"));
-  expect(order.indexOf("Functions")).toBeLessThan(order.indexOf("Key metrics"));
+  expect(order.indexOf("Needs you")).toBeGreaterThan(0);
+  expect(order).not.toContain("Functions");
+  expect(order.indexOf("Needs you")).toBeLessThan(order.indexOf("Key metrics"));
   expect(order.indexOf("Key metrics")).toBeLessThan(order.indexOf("Recent outputs"));
-  await expect(app(page).getByRole("region", { name: "Functions" }).locator(".workspace-app-view__hero")).toHaveCount(1);
+  // The main function sits on the brand cover above the zones, once.
+  await expect(app(page).locator(".workspace-app-view__banner-primary")).toHaveCount(1);
   await app(page).screenshot({ path: testInfo.outputPath("workspace-app-sections.png"), animations: "disabled" });
 
   // Decisions now open the shared review card in a dialog within the App.
@@ -180,6 +183,32 @@ test("default App page shows pending decisions and recent outputs after its acti
   await expect(page.getByRole("dialog", { name: "Send Weekly W41 to 3 recipients" })).toBeVisible();
   await expect(app(page)).toBeVisible();
   expect(errors).toEqual([]);
+});
+
+test("attention rows preserve object identity, action, and absolute request time", async ({ page }, testInfo) => {
+  await page.setViewportSize({ width: 390, height: 900 });
+  await mockApp(page, {
+    sections: [section("queue", "queue", "approvals:pending")], outputs: [], metrics: [],
+    queue: [
+      { key: "decision-a", message_id: "message-a", source_id: "message-a", kind: "workflow_approval", summary: "Legacy summary", created_at: "2026-10-10T09:05:00Z",
+        display_context: { subject_title: "Make to Spark", subject_subtitle: "Gary", action_label: "Review final cut", requested_at: "2026-10-10T09:05:01Z", time_source: "request" } },
+      { key: "decision-b", message_id: "message-b", source_id: "message-b", kind: "workflow_approval", summary: "Another legacy summary", created_at: "2026-10-10T09:05:00Z",
+        display_context: { subject_title: "Make to Spark", subject_subtitle: "Gary", action_label: "Review final cut", requested_at: "2026-10-10T09:05:09Z", time_source: "request" } },
+      { key: "decision-c", message_id: "message-c", source_id: "message-c", kind: "workflow_approval", summary: "Run summary", created_at: "2026-10-10T09:05:00Z",
+        display_context: { subject_title: "Campaign run", action_label: "Continue", requested_at: "2026-10-10T09:05:00Z", time_source: "run_start" } },
+    ],
+  });
+  await page.goto("/e2e/fixtures/workspace-app-pane.html");
+
+  const rows = app(page).getByRole("region", { name: "Needs you" }).locator(".workspace-app-notices__row");
+  await expect(rows).toHaveCount(3);
+  await expect(rows.nth(0)).toContainText("Make to Spark · Gary");
+  await expect(rows.nth(0)).toContainText("Review final cut · Requested");
+  await expect(rows.nth(0).locator("time")).toContainText(":01");
+  await expect(rows.nth(0).locator(".workspace-attention-context > strong")).toHaveCSS("white-space", "nowrap");
+  await expect(rows.nth(0).getByRole("button", { name: /Make to Spark/ })).toBeEnabled();
+  await expect(rows.nth(2)).toContainText("Continue · Started");
+  await app(page).screenshot({ path: testInfo.outputPath("attention-context-390.png"), animations: "disabled" });
 });
 
 test("a tracking tile opens its readings and evidence, and can start an assessment", async ({ page }) => {

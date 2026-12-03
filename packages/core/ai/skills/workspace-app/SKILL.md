@@ -52,7 +52,9 @@ Use returned action keys for existing entries and catalog IDs for runner referen
 New entries do not require a Workspace Service: add
 `entries:{"action:<unique id>":{"title":"Entry name"}}`, with a typed target in
 `targets`. Agent command text goes in `prompts:{"action:<id>":"Instruction"}`;
-input questions go in `forms`. Multiple entries can use the same Agent with
+input questions go in `forms` (asked one per step; list the entry in `one_page_forms` to ask them all on one
+page). A question's `default` is the answer it starts with, such as the usual length or size; for a select it
+is one of its options. Multiple entries can use the same Agent with
 different commands. Remove a custom entry with `entries:{"action:<id>":null}`;
 this removes only its App display settings and preserves the runner.
 To target a saved Workflow, add the entry and `workflow_binding.attach` with
@@ -105,6 +107,10 @@ cover:"<references block of images>",progress:"<project_rollup block with
 completion>"}` to list the parents as cards (cover, name, children done); one
 opens that parent's blocks, and a `packs` block over `project_files` with
 `results_only:true` shows each child as a cover card that opens its results.
+For individual project cards, `context.summary` names a `summary` block of
+the same project source. Its configured text, date and provider fields appear
+on each card; clicking opens that project's blocks. This also works when the
+context is a child source, so posts or inspections can appear directly.
 Give that block `plan:"<project_records source of the parent's plan list>"` to
 list every planned child in the plan's order (one not started yet is a card
 too), and `item_action:{action:"action:<entry>",input:"episode_id",
@@ -171,6 +177,10 @@ stored stage values to human-readable copy. Labels do not establish that work
 was generated, published, delivered, or otherwise completed. Use an optional
 `empty_message` on any data block only for an honest configured empty state;
 it must not imply output or evidence that the configured sources do not have.
+A component's `display.empty_message` says what the whole view means when it
+has nothing to show (no project yet, every block empty) instead of "Awaiting
+data"; `display.hide_when_empty: true` takes the view off the page until it
+has something. Set one, not both.
 
 A `progress` block can use the same labeled field declarations as `summary`
 below, in any context, when its source is a project source; a Workspace-level

@@ -201,7 +201,9 @@ def is_credential_rejection(detail: str | None) -> bool:
 
 # classify_nango_health codes that mean the account itself must be reconnected
 # (or re-granted), as opposed to an unreachable provider or deployment setup.
-_CREDENTIAL_REASON_CODES = frozenset({"credentials_rejected", "permission_denied"})
+_CREDENTIAL_REASON_CODES = frozenset(
+    {"credentials_rejected", "permission_denied", "credential_decrypt_failed"}
+)
 
 
 def is_credential_failure(result: dict) -> bool:
@@ -881,6 +883,9 @@ async def test_wechat_personal(
     if creds.get("bearer_token"):
         headers["Authorization"] = f"Bearer {creds['bearer_token']}"
     session_id = (creds.get("session_id") or "").strip()
+    if session_id and not session_id.replace("-", "").replace("_", "").isalnum():
+        # A session id is one path segment; anything else would address another runner route.
+        return _fail("Stored WeChat session id is not valid; reconnect by scanning the QR code.", t0)
 
     if not session_id:
         try:
@@ -967,11 +972,21 @@ async def test_webhook(creds: dict) -> HealthResult:
     if not url:
         return _fail("No webhook URL on record.", t0)
     try:
-        async with httpx.AsyncClient(timeout=8) as client:  # type: ignore[union-attr]
+        # The address is saved by a company member; probe public hosts only.
+        from packages.core.services.dashboard_http import (
+            create_public_https_transport,
+            resolve_public_https_target,
+        )
+
+        target = await resolve_public_https_target(str(url), allow_nonstandard_port=True)
+        async with httpx.AsyncClient(  # type: ignore[union-attr]
+            timeout=8, trust_env=False, follow_redirects=False,
+            transport=create_public_https_transport(target),
+        ) as client:
             # HEAD may not be supported; fall back to OPTIONS
-            resp = await client.head(url)
+            resp = await client.head(target.url)
             if resp.status_code == 405:
-                resp = await client.options(url)
+                resp = await client.options(target.url)
     except Exception as e:
         return _fail(f"Network error: {e}", t0)
     if resp.status_code in (401, 403):
@@ -1642,6 +1657,22 @@ async def _resolve_nango_runtime_credentials(
         return leased_creds or {}
 
 
+def _credential_service_unavailable() -> HealthResult:
+    """The saved credentials could not be read right now: an outage, not this connection.
+
+    Not persisted and never a credential failure, so the last check stays and
+    no one is asked to reconnect.
+    """
+
+    return {
+        "ok": False,
+        "detail": "Saved sign-in details can't be read right now. Nothing needs reconnecting; try again in a few minutes.",
+        "reason_code": "credential_service_unavailable",
+        "latency_ms": 0.0,
+        "checked_at": _now_iso(),
+    }
+
+
 def _changed_during_health_check() -> HealthResult:
     return {
         "ok": False,
@@ -1665,6 +1696,7 @@ async def run_and_persist_integration(db, integration_id: str) -> HealthResult:
     from packages.core.models.document import Integration
     from packages.core.credentials import (
         CredentialDecryptError,
+        CredentialProviderUnavailable,
         get_credential_service,
         Requester,
     )
@@ -1686,28 +1718,46 @@ async def run_and_persist_integration(db, integration_id: str) -> HealthResult:
 
     observed_revision = getattr(row, "updated_at", None)
     released = await release_read_transaction(db)
+    provider_key = canonical_integration_key(row.provider)
     try:
         creds = get_credential_service().lease_integration(
             row,
             requester=Requester(kind="system", id=f"health_check:{integration_id}"),
             reason="integration_health.run_and_persist_integration",
         )
+    except CredentialProviderUnavailable as exc:
+        # Says nothing about this connection: keep its last check, open no
+        # incident, and check again on the next tick.
+        logger.warning("Health check %s: saved credentials could not be read right now (%s)", integration_id, exc)
+        return _credential_service_unavailable()
     except CredentialDecryptError as exc:
         # Expected, operator-actionable state: the stored ciphertext can no
         # longer be decrypted (e.g. the credential predates a Vault transit
         # key change). This recurs on every health tick, so log a single line
-        # instead of a full traceback and flag the integration for reconnect.
+        # instead of a full traceback. The result is persisted below like any
+        # other credential failure: the stored health stops showing the last
+        # good check and an account incident tells the owner to reconnect.
         logger.warning(
             "Health check %s: stored credentials could not be decrypted (%s); needs reconnect",
             integration_id, exc,
         )
-        return {
+        result = {
             "ok": False,
+            "reason_code": "credential_decrypt_failed",
             "detail": "Stored credentials could not be decrypted; reconnect this integration.",
             "needs_reconnect": True,
             "latency_ms": 0.0,
             "checked_at": _now_iso(),
         }
+        return await _persist_integration_health(
+            db,
+            row,
+            integration_id=integration_id,
+            provider_key=provider_key,
+            result=result,
+            released=released,
+            observed_revision=observed_revision,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed to lease credentials for health check %s", integration_id)
         return {
@@ -1719,7 +1769,6 @@ async def run_and_persist_integration(db, integration_id: str) -> HealthResult:
 
     resolved_creds = await _resolve_nango_runtime_credentials(db, row, creds or {})
     wiring_ctx = await _wiring_ctx_for_integration(db, row)
-    provider_key = canonical_integration_key(row.provider)
     # A persisted connection is a known Integration identity even when an
     # extension/Nango provider has no first-party checker.
     register_integration(provider_key)
@@ -1753,6 +1802,31 @@ async def run_and_persist_integration(db, integration_id: str) -> HealthResult:
             ),
             webhook_configured=nango_meta.get("webhook_configured"),
         )
+
+    return await _persist_integration_health(
+        db,
+        row,
+        integration_id=integration_id,
+        provider_key=provider_key,
+        result=result,
+        released=released,
+        observed_revision=observed_revision,
+    )
+
+
+async def _persist_integration_health(
+    db,
+    row,
+    *,
+    integration_id: str,
+    provider_key: str,
+    result: HealthResult,
+    released: bool,
+    observed_revision,
+) -> HealthResult:
+    """Store one probe result on the Integration and open/close its incident."""
+    from sqlalchemy import select
+    from packages.core.models.document import Integration
 
     if released:
         # A reconnect/edit during the probe must not be overwritten by its old
@@ -1950,7 +2024,7 @@ async def run_and_persist_oauth(db, oauth_account_id: str) -> HealthResult:
     its ``profile.last_health_check``."""
     from sqlalchemy import select
     from packages.core.models.user import OAuthAccount
-    from packages.core.credentials import CredentialDecryptError
+    from packages.core.credentials import CredentialDecryptError, CredentialProviderUnavailable
     from packages.core.services.oauth_account_credentials import (
         lease_oauth_account_tokens,
         mark_oauth_account_credential_reconnect_required,
@@ -2007,6 +2081,9 @@ async def run_and_persist_oauth(db, oauth_account_id: str) -> HealthResult:
             requester_id="integration_health",
             reason="oauth.integration_health",
         )
+    except CredentialProviderUnavailable as exc:
+        logger.warning("OAuth health check %s: saved tokens could not be read right now (%s)", oauth_account_id, exc)
+        return _credential_service_unavailable()
     except CredentialDecryptError:
         if released:
             row = (await db.execute(

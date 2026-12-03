@@ -98,6 +98,12 @@ _DECLARED: dict[str, ActionEffect] = {
     "workspace.update_task": _WORKSPACE,
     "workspace.add_task_comment": _WORKSPACE,
     "workspace.knowledge.update": _WORKSPACE,
+    "workspace.data.update": _WORKSPACE,
+    # What it does outside is only known to the Workspace's own code, so the category is not claimed.
+    "workspace.service.external": _effect(
+        "external", "unknown", "The Workspace's own service acts outside Manor; only its code says how.",
+    ),
+    "workspace.knowledge.configure": _WORKSPACE,
     "workspace.goal.create": _WORKSPACE,
     "workspace.goal.update": _WORKSPACE,
     "workspace.stat.create": _WORKSPACE,
@@ -185,6 +191,10 @@ _DECLARED: dict[str, ActionEffect] = {
     "workspace.file.create": _FILES,
     "workspace.file.modify": _FILES,
     "workspace.file.write": _FILES,
+    # An alias on AI video generation in chat and Tasks (the call itself is a
+    # workspace.file.create), so a rule can ask before a video without asking
+    # for images or other files. A Workflow's own run is not re-gated by it.
+    "workspace.media.video.generate": _FILES,
     "workspace.file.delete": _DELETION,
     "workspace.upload_document": _FILES,
     "workspace.create_document_folder": _FILES,
@@ -451,6 +461,7 @@ _CATALOG_LABELS: tuple[tuple[str, str], ...] = (
     ("chrome.browser.interact", "Use browser"),
     ("workspace.file.create", "Create a file"),
     ("workspace.file.modify", "Edit a file"),
+    ("workspace.media.video.generate", "Generate a video outside a Workflow"),
     ("external_message.send", "Send an external message"),
     ("social_post.publish", "Publish a social post"),
     ("workspace.file.delete", "Delete a file"),

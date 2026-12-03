@@ -4,6 +4,8 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from typing import Any
 
+_NO_MODEL_RELAY = object()
+
 
 @dataclass(frozen=True)
 class RuntimeMediaCredentials:
@@ -12,6 +14,14 @@ class RuntimeMediaCredentials:
     catalog_provider: str
     base_url_override: str = ""
     is_byok: bool = False
+    is_platform_relay: bool = False
+
+
+async def _bound_video_relay_credentials(binding, *, entity_id: str, model: str) -> RuntimeMediaCredentials:
+    from packages.core.services.platform_model_relays import resolve_bound_video_relay
+
+    route = await resolve_bound_video_relay(binding, entity_id=entity_id, model=model)
+    return RuntimeMediaCredentials(route.api_key, route.provider, route.provider, route.base_url, False, True)
 
 
 def _trusted_workflow_arguments(workflow_context: dict[str, Any] | None) -> dict[str, Any]:
@@ -142,6 +152,7 @@ async def runtime_resolve_video_recovery_credentials(
     entity_id: str,
     model: str,
     stored_provider: str,
+    platform_relay_binding: object = _NO_MODEL_RELAY,
 ) -> RuntimeMediaCredentials:
     """Resolve provider credentials for recovering a stranded video job."""
 
@@ -154,6 +165,8 @@ async def runtime_resolve_video_recovery_credentials(
         _selectable_media_model,
     )
 
+    if platform_relay_binding is not _NO_MODEL_RELAY:
+        return await _bound_video_relay_credentials(platform_relay_binding, entity_id=entity_id, model=model)
     catalog_provider = _catalog_provider(model)
     provider_hint = str(stored_provider or "").lower()
     if provider_hint == "vercel":
@@ -226,6 +239,7 @@ async def runtime_resolve_video_generation_credentials(
     stored_adapter_name: str,
     openrouter_adapter_name: str,
     vercel_adapter_name: str = "vercel_gateway",
+    platform_relay_binding: object = _NO_MODEL_RELAY,
 ) -> RuntimeMediaCredentials:
     """Resolve provider credentials for a stored video generation job."""
 
@@ -238,6 +252,8 @@ async def runtime_resolve_video_generation_credentials(
         _selectable_media_model,
     )
 
+    if platform_relay_binding is not _NO_MODEL_RELAY:
+        return await _bound_video_relay_credentials(platform_relay_binding, entity_id=entity_id, model=model)
     catalog_provider = _catalog_provider(model)
     adapter_name = str(stored_adapter_name or "").strip()
     if adapter_name == vercel_adapter_name:

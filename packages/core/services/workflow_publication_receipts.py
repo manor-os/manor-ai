@@ -184,7 +184,10 @@ def normalize_publication_receipt(
         # evidence of when the platform published it.  Keep the latter unknown
         # until the provider supplies it.
         "published_at": _iso_datetime(record.get("published_at")),
-        "verified_at": _iso_datetime(record.get("verified_at"), fallback=now, key="verified_at"),
+        "verified_at": (
+            _iso_datetime(record.get("verified_at"), fallback=now, key="verified_at")
+            if verification_status == "verified" else None
+        ),
         "payload_hash": payload_hash,
         "fallback_used": fallback_used,
         "evidence": evidence,

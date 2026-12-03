@@ -14,6 +14,8 @@ from alembic.operations import Operations
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import NoBackoff
 from sqlalchemy import JSON, MetaData, create_engine, select, text, update
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.dialects import postgresql
@@ -99,7 +101,10 @@ async def proof_store(tmp_path, monkeypatch):
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
     )
-    store = Redis(unix_socket_path=str(socket), decode_responses=True, socket_timeout=0.2, socket_connect_timeout=0.2)
+    # The budget script increments its counters, so it must never be sent twice: redis-py retries a command
+    # after a timeout by default, and on a slow runner a retried EVAL counted one request as two.
+    store = Redis(unix_socket_path=str(socket), decode_responses=True, socket_timeout=2, socket_connect_timeout=0.2,
+                  retry=Retry(NoBackoff(), 0))
     try:
         for _ in range(100):
             if process.poll() is not None:

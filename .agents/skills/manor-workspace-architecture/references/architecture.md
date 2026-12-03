@@ -2564,6 +2564,13 @@ Hide `_by_id` folder entries, never their projected Documents; workspace
   bytes when no Document still references that path. Uploads without a client
   idempotency key still receive an internal cleanup-only intent, so an ambiguous
   commit cannot strand uncorrelated bytes forever.
+  Chunked document uploads stage actor/key-scoped parts in hidden entity
+  storage. Direct part PUTs enforce the existing entity storage plan against
+  committed Documents plus all uploaders' staged bytes under the entity
+  mutation lock; replacement parts count only once. Completion still uses the
+  canonical upload scanner, projection and idempotency receipt. Cancellation
+  and expiry remove staged bytes; parts and upload keys are runtime-only and
+  never Blueprint configuration. No model credit or approval route is added.
   A human-created PDF signature request commits before email provider I/O and
   rejects unreadable, encrypted, digitally signed, or out-of-range-page sources
   before creating a request or sending an invitation. The owner places,

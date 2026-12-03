@@ -12,6 +12,7 @@ import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import ReactMarkdown from "react-markdown";
 import remarkBreaks from "remark-breaks";
 import remarkGfm from "remark-gfm";
+import remarkCjkFriendly from "remark-cjk-friendly";
 import { PrismAsync as CodeSyntaxHighlighter } from "react-syntax-highlighter";
 import { vs, vscDarkPlus } from "react-syntax-highlighter/dist/esm/styles/prism";
 import { api, ApiError } from "../lib/api";
@@ -137,6 +138,7 @@ import {
 import {
   codeProjectDirectory,
   codeProjectName,
+  codeProjectRoot,
   useCodeProjectWorkspace,
 } from "../lib/useCodeProjectWorkspace";
 import { useHtmlPreviewDocument } from "../lib/useHtmlPreviewDocument";
@@ -8174,7 +8176,9 @@ export default function DocEditor() {
     queueMicrotask(() => finishPlainTextComposition(textarea, composition));
   }, [finishPlainTextComposition]);
 
-  const projectRootPath = mode === "code" ? codeProjectDirectory(doc?.fs_path) : null;
+  const projectRootPath = mode === "code"
+    ? codeProjectRoot(doc?.fs_path, (location.state as { projectRoot?: unknown } | null)?.projectRoot)
+    : null;
   const projectRootName = codeProjectName(projectRootPath);
   const handleAuxiliarySaveError = useCallback((path: string, message: string) => {
     showSaveError(t("page.blueprint_detail.save_failed"), `${path}: ${message}`);
@@ -12031,7 +12035,7 @@ export default function DocEditor() {
                     onKeyUp={refreshMarkdownPreviewCommentAnchor}
                   >
                     <ReactMarkdown
-                      remarkPlugins={[remarkGfm, remarkBreaks]}
+                      remarkPlugins={[remarkGfm, remarkCjkFriendly, remarkBreaks]}
                       components={{
                         a({ href, children, ...props }: any) {
                           const hrefString = String(href || "");

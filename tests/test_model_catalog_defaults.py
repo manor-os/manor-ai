@@ -52,10 +52,13 @@ def test_chat_catalog_records_video_understanding_separately_from_generation():
             )
 
     supported = {
-        "google/gemini-2.5-pro",
+        "google/gemini-4-neon",
+        "google/gemini-4-hydrogen",
+        "google/gemini-4-carbon",
+        "google/gemini-4-argon",
+        "google/gemini-3.8-flash",
         "moonshotai/kimi-k3",
-        "moonshotai/kimi-k2.6",
-        "qwen/qwen3.8-max",
+        "qwen/qwen4-max",
         "qwen/qwen3.7-flash",
         "qwen/qwen3.6-plus",
     }

@@ -32,6 +32,7 @@ from packages.core.services.model_provider_adapters import (  # noqa: F401 — r
 )
 from packages.core.services import platform_model_provider_keys as provider_key_service
 from packages.core.services.platform_model_provider_keys import OfficialProviderCredential
+from packages.core.services.platform_model_relays import resolve_model_relay as resolve_platform_model_relay  # noqa: F401
 
 logger = logging.getLogger(__name__)
 
@@ -43,10 +44,18 @@ class ModelGatewayRoute:
     provider: str | None
     source: str
     source_detail: str = ""
+    # The model id to send when it differs from the catalog id: a custom endpoint
+    # serves the model under the id it was saved and tested with (claude-opus-5-5,
+    # never anthropic/claude-opus-5.5).
+    wire_model: str = ""
 
     @property
     def is_byok(self) -> bool:
         return self.source == "byok"
+
+    @property
+    def is_model_relay(self) -> bool:
+        return self.source_detail.startswith("model_relay:")
 
     @property
     def pricing_source(self) -> str:

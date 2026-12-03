@@ -1,0 +1,65 @@
+<template id="d1-template">
+<div id="d1-root" data-composition-id="d1" data-width="1920" data-height="1080">
+<div id="d1-wrap" class="wrap">
+<div id="d1-h-a" class="h1">Your business runs on <span class="em">six tools</span></div>
+<div id="d1-h-b" class="h1" style="opacity:0">One <span class="em">Manor workspace</span> runs it</div>
+<svg id="d1-web" width="1920" height="1080" style="position:absolute;left:0;top:0"><path id="d1-l0" d="M315,335 C550,130 900,470 1205,315" stroke="#C9821A" stroke-width="4" stroke-dasharray="10 12" fill="none" opacity="0.7"/><path id="d1-l1" d="M785,305 C1020,100 1340,510 1645,355" stroke="#C9821A" stroke-width="4" stroke-dasharray="10 12" fill="none" opacity="0.7"/><path id="d1-l2" d="M1205,315 C1440,110 160,840 465,685" stroke="#C9821A" stroke-width="4" stroke-dasharray="10 12" fill="none" opacity="0.7"/><path id="d1-l3" d="M1645,355 C1880,150 1200,850 1505,695" stroke="#C9821A" stroke-width="4" stroke-dasharray="10 12" fill="none" opacity="0.7"/><path id="d1-l4" d="M465,685 C700,480 10,490 315,335" stroke="#C9821A" stroke-width="4" stroke-dasharray="10 12" fill="none" opacity="0.7"/><path id="d1-l5" d="M1505,695 C1740,490 480,460 785,305" stroke="#C9821A" stroke-width="4" stroke-dasharray="10 12" fill="none" opacity="0.7"/></svg>
+<div id="d1-t0" class="tile" style="left:230px;top:250px"><span class="ico i-chat-circle-text"></span></div>
+<div id="d1-t1" class="tile" style="left:700px;top:220px"><span class="ico i-envelope"></span></div>
+<div id="d1-t2" class="tile" style="left:1120px;top:230px"><span class="ico i-calendar"></span></div>
+<div id="d1-t3" class="tile" style="left:1560px;top:270px"><span class="ico i-table"></span></div>
+<div id="d1-t4" class="tile" style="left:380px;top:600px"><span class="ico i-file-text"></span></div>
+<div id="d1-t5" class="tile" style="left:1420px;top:610px"><span class="ico i-megaphone"></span></div>
+<div id="d1-hub" class="hub" style="left:680px;top:260px;width:560px;height:540px;opacity:0"><div class="logo" style="width:180px;height:180px"><svg viewBox="0 0 1024 1024" width="111" height="111"><path fill="#FFFFFF" d="M295.152941 0l224.376471 224.376471L743.905882 0H1024v63.247059L519.529412 567.717647 0 49.694118V0h295.152941zM0 256l243.952941 243.952941V1024H0V256zm1024 15.058824v752.941176H780.047059V515.011765L1024 271.058824z"/></svg></div>
+<div class="t">Your workspace</div><div class="s">Know-how, agents, workflows</div></div>
+<div id="d1-ring" style="position:absolute;left:600px;top:470px;width:720px;font-size:72px;display:flex;justify-content:space-between;opacity:0">
+<span class="ico i-chat-circle-text" id="d1-r0" style="color:var(--accent)"></span><span class="ico i-envelope" id="d1-r1" style="color:var(--accent)"></span><span class="ico i-calendar" id="d1-r2" style="color:var(--accent)"></span><span class="ico i-table" id="d1-r3" style="color:var(--accent)"></span><span class="ico i-file-text" id="d1-r4" style="color:var(--accent)"></span><span class="ico i-megaphone" id="d1-r5" style="color:var(--accent)"></span></div>
+</div>
+<script>
+(function(){
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+tl.fromTo('#d1-h-a',{y:40,scale:0.94},{y:0,scale:1,duration:0.7,ease:'expo.out'},0);
+tl.fromTo('#d1-t0',{scale:0.3,rotation:-14},{scale:1,rotation:6,duration:0.7,ease:'back.out(1.8)'},0.15);
+tl.to('#d1-t0',{y:24,duration:1.5,ease:'sine.inOut'},0.90);
+tl.fromTo('#d1-l0',{strokeDashoffset:300},{strokeDashoffset:0,duration:2.2,ease:'none'},0.4);
+tl.fromTo('#d1-t1',{scale:0.3,rotation:-8},{scale:1,rotation:-6,duration:0.7,ease:'back.out(1.8)'},0.27);
+tl.to('#d1-t1',{y:-24,duration:1.5,ease:'sine.inOut'},0.95);
+tl.fromTo('#d1-l1',{strokeDashoffset:300},{strokeDashoffset:0,duration:2.2,ease:'none'},0.4);
+tl.fromTo('#d1-t2',{scale:0.3,rotation:-2},{scale:1,rotation:6,duration:0.7,ease:'back.out(1.8)'},0.39);
+tl.to('#d1-t2',{y:24,duration:1.5,ease:'sine.inOut'},1.00);
+tl.fromTo('#d1-l2',{strokeDashoffset:300},{strokeDashoffset:0,duration:2.2,ease:'none'},0.4);
+tl.fromTo('#d1-t3',{scale:0.3,rotation:4},{scale:1,rotation:-6,duration:0.7,ease:'back.out(1.8)'},0.51);
+tl.to('#d1-t3',{y:-24,duration:1.5,ease:'sine.inOut'},1.05);
+tl.fromTo('#d1-l3',{strokeDashoffset:300},{strokeDashoffset:0,duration:2.2,ease:'none'},0.4);
+tl.fromTo('#d1-t4',{scale:0.3,rotation:10},{scale:1,rotation:6,duration:0.7,ease:'back.out(1.8)'},0.63);
+tl.to('#d1-t4',{y:24,duration:1.5,ease:'sine.inOut'},1.10);
+tl.fromTo('#d1-l4',{strokeDashoffset:300},{strokeDashoffset:0,duration:2.2,ease:'none'},0.4);
+tl.fromTo('#d1-t5',{scale:0.3,rotation:16},{scale:1,rotation:-6,duration:0.7,ease:'back.out(1.8)'},0.75);
+tl.to('#d1-t5',{y:-24,duration:1.5,ease:'sine.inOut'},1.15);
+tl.fromTo('#d1-l5',{strokeDashoffset:300},{strokeDashoffset:0,duration:2.2,ease:'none'},0.4);
+tl.to('#d1-web',{opacity:0,duration:0.4},3.0);
+tl.to('#d1-t0',{x:645,y:195,scale:0.35,rotation:0,duration:0.8,ease:'power3.in'},3.00);
+tl.set('#d1-t0',{opacity:0},3.80);
+tl.to('#d1-t1',{x:175,y:225,scale:0.35,rotation:0,duration:0.8,ease:'power3.in'},3.06);
+tl.set('#d1-t1',{opacity:0},3.86);
+tl.to('#d1-t2',{x:-245,y:215,scale:0.35,rotation:0,duration:0.8,ease:'power3.in'},3.12);
+tl.set('#d1-t2',{opacity:0},3.92);
+tl.to('#d1-t3',{x:-685,y:175,scale:0.35,rotation:0,duration:0.8,ease:'power3.in'},3.18);
+tl.set('#d1-t3',{opacity:0},3.98);
+tl.to('#d1-t4',{x:495,y:-155,scale:0.35,rotation:0,duration:0.8,ease:'power3.in'},3.24);
+tl.set('#d1-t4',{opacity:0},4.04);
+tl.to('#d1-t5',{x:-545,y:-165,scale:0.35,rotation:0,duration:0.8,ease:'power3.in'},3.30);
+tl.set('#d1-t5',{opacity:0},4.10);
+tl.to('#d1-h-a',{y:-220,duration:0.45,ease:'power2.in'},3.0);
+tl.set('#d1-h-a',{opacity:0},3.45);
+tl.fromTo('#d1-hub',{opacity:0,scale:0.6},{opacity:1,scale:1,duration:0.8,ease:'back.out(1.6)'},3.6);
+tl.fromTo('#d1-h-b',{opacity:0,y:40},{opacity:1,y:0,duration:0.6,ease:'expo.out'},3.9);
+tl.to('#d1-hub',{scale:1.05,duration:2.2,ease:'sine.inOut'},4.5);
+tl.to('#d1-wrap',{x:-90,duration:0.35,ease:'power2.in'},6.65);
+tl.set('#d1-wrap',{opacity:0},7.00);
+window.__timelines['d1'] = tl;
+})();
+</script>
+</div>
+</template>

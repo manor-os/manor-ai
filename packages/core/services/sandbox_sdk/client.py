@@ -12,8 +12,7 @@ from __future__ import annotations
 import base64
 
 import httpx
-from typing import Awaitable, Callable, Optional
-
+from typing import Any, AsyncIterator, Awaitable, Callable, Mapping, Optional
 
 from .capabilities import (
     REQUEST_GATES,
@@ -35,6 +34,7 @@ from .exceptions import (
     SandboxSecurityError,
     SandboxTimeoutError,
 )
+from .tls import runner_ssl_context
 from .models import (
     RUNNER_OWNED_CONTAINER_FIELDS,
     CancelExecutionResult,
@@ -196,6 +196,9 @@ class SandboxClient:
             timeout=timeout,
             headers=headers,
             transport=transport,
+            # A public runner (https) is trusted only through the runner CA,
+            # and is shown this side's client certificate (sandbox_sdk.tls).
+            verify=runner_ssl_context() if self._base_url.startswith("https://") else True,
         )
         # What the runner can do (``sandbox_sdk.capabilities``): set directly,
         # or read on the first gated request through ``capability_loader``
@@ -248,6 +251,101 @@ class SandboxClient:
     async def close(self) -> None:
         await self._http.aclose()
 
+    # ── Builds (a runner configured as a builder: sandbox-service/sandbox/builder.py) ──
+
+    async def put_build_source(self, build_id: str, archive: bytes | AsyncIterator[bytes]) -> dict:
+        """Hand the build machine the source, a .tar.gz: whole, or streamed chunk by chunk."""
+        await self._gate("PUT", "/api/v1/builds/{build_id}/source")
+        resp = await self._http.put(
+            f"/api/v1/builds/{build_id}/source", content=archive,
+            headers={"Content-Type": "application/gzip"}, timeout=self._provision_timeout(),
+        )
+        _raise_for_status(resp)
+        return resp.json()
+
+    async def start_build(self, build_id: str, *, tag: str, dockerfile: str = "Dockerfile") -> dict:
+        body = await self._gate("POST", "/api/v1/builds/{build_id}", {"tag": tag, "dockerfile": dockerfile})
+        resp = await self._http.post(f"/api/v1/builds/{build_id}", json=body)
+        _raise_for_status(resp)
+        return resp.json()
+
+    async def get_build(self, build_id: str) -> dict:
+        """Status, image, refused hosts and the end of the log of one build."""
+        await self._gate("GET", "/api/v1/builds/{build_id}")
+        resp = await self._http.get(f"/api/v1/builds/{build_id}")
+        _raise_for_status(resp)
+        return resp.json()
+
+    # ── Servers (a Workspace's independent code server: sandbox-service/sandbox/servers.py) ──
+
+    async def start_server(self, server_id: str, *, image: str, port: int = 8080, env: dict[str, str] | None = None,
+                           outbound: list[str] | None = None, database: bool = False, health_path: str = "/",
+                           memory: str = "512m", cpus: float = 0.5, model_token: str = "") -> dict:
+        """Start the server from ``image`` (no network, only its channels); answers once it is healthy.
+
+        ``model_token`` opens its model channel to Manor's model gateway; the
+        runner keeps it and the container never sees it.
+        """
+        body = {"image": image, "port": port, "env": env or {}, "outbound": outbound or [], "database": database,
+                "health_path": health_path, "memory": memory, "cpus": cpus}
+        if model_token:
+            body["model_token"] = model_token
+        await self._gate("POST", "/api/v1/servers/{server_id}")
+        resp = await self._http.post(f"/api/v1/servers/{server_id}", json=body, timeout=self._provision_timeout())
+        _raise_for_status(resp)
+        return resp.json()
+
+    async def run_server_command(self, run_id: str, *, image: str, command: str, env: dict[str, str] | None = None,
+                                 outbound: list[str] | None = None, database: bool = False, timeout: int = 600) -> dict:
+        """One command in a server image with a server's isolation (a migration): exit code and output."""
+        body = {"image": image, "command": command, "env": env or {}, "outbound": outbound or [],
+                "database": database, "timeout": timeout}
+        await self._gate("POST", "/api/v1/servers/runs/{run_id}")
+        resp = await self._http.post(f"/api/v1/servers/runs/{run_id}", json=body, timeout=timeout + 120)
+        _raise_for_status(resp)
+        return resp.json()
+
+    async def get_server(self, server_id: str) -> dict:
+        await self._gate("GET", "/api/v1/servers/{server_id}")
+        resp = await self._http.get(f"/api/v1/servers/{server_id}")
+        _raise_for_status(resp)
+        return resp.json()
+
+    async def collect_server_usage(self) -> dict[str, float]:
+        """Seconds each server on this machine ran since the last collection; counting starts again."""
+        await self._gate("POST", "/api/v1/servers/usage/collect")
+        resp = await self._http.post("/api/v1/servers/usage/collect")
+        _raise_for_status(resp)
+        return dict(resp.json().get("usage") or {})
+
+    async def stop_server(self, server_id: str) -> dict:
+        await self._gate("DELETE", "/api/v1/servers/{server_id}")
+        resp = await self._http.delete(f"/api/v1/servers/{server_id}")
+        _raise_for_status(resp)
+        return resp.json()
+
+    async def server_logs(self, server_id: str, *, tail: int = 200) -> str:
+        await self._gate("GET", "/api/v1/servers/{server_id}/logs")
+        resp = await self._http.get(f"/api/v1/servers/{server_id}/logs", params={"tail": tail})
+        _raise_for_status(resp)
+        return resp.json()["log"]
+
+    async def server_request(self, server_id: str, method: str, path: str, *, headers: dict[str, str] | None = None,
+                             content: bytes = b"", timeout: float = 300) -> httpx.Response:
+        """Pass one HTTP request in to the server; its answer as it gave it (any status)."""
+        await self._gate(method.upper(), "/api/v1/servers/{server_id}/http/{path:path}")
+        return await self._http.request(method.upper(), f"/api/v1/servers/{server_id}/http/{path.lstrip('/')}",
+                                        headers=headers or {}, content=content, timeout=timeout)
+
+    async def open_server_request(self, server_id: str, method: str, path: str, *,
+                                  headers: dict[str, str] | None = None, content: bytes = b"",
+                                  timeout: float = 300) -> httpx.Response:
+        """Like ``server_request``, but the answer's body is not read yet: stream it, then ``aclose()`` it."""
+        await self._gate(method.upper(), "/api/v1/servers/{server_id}/http/{path:path}")
+        request = self._http.build_request(method.upper(), f"/api/v1/servers/{server_id}/http/{path.lstrip('/')}",
+                                           headers=headers or {}, content=content, timeout=timeout)
+        return await self._http.send(request, stream=True)
+
     async def health(self) -> dict:
         try:
             resp = await self._http.get("/health")
@@ -276,8 +374,13 @@ class SandboxClient:
         config: Optional[ContainerConfig | dict] = None,
         auto_install: bool = True,
         idempotency_key: str | None = None,
+        channels: Mapping[str, Any] | None = None,
     ) -> CreateSandboxResult:
-        """Create a sandbox from in-memory file contents (MinIO / workspace skills)."""
+        """Create a sandbox from in-memory file contents (MinIO / workspace skills).
+
+        ``channels`` (``database``, ``outbound``): no network, only those
+        runner-served channels; refused on a runner not known to have them.
+        """
         body: dict = {
             "skill_name": skill_name,
             "files": files,
@@ -291,6 +394,9 @@ class SandboxClient:
             body["config_overrides"] = config_payload
         if idempotency_key is not None:
             body["idempotency_key"] = idempotency_key
+        if channels is not None:
+            body["channels"] = {"database": bool(channels.get("database")),
+                                "outbound": list(channels.get("outbound") or [])}
         body = await self._gate("POST", "/api/v1/sandbox/create-from-files", body)
         resp = await self._http.post(
             "/api/v1/sandbox/create-from-files", json=body, timeout=self._provision_timeout()
@@ -500,6 +606,23 @@ class SandboxClient:
             execution_id=data["execution_id"],
             cancelled=bool(data["cancelled"]),
         )
+
+    async def extend_execution(self, sandbox_id: str, execution_id: str, timeout: int) -> float:
+        """Renew a running started command's timeout; returns the seconds it now has.
+
+        The command then ends ``timeout`` seconds from now (at most the
+        sandbox's own ``exec_timeout``) unless it is renewed again, so a
+        command its caller keeps vouching for has no total time limit. A
+        runner without the route is refused (``SandboxRunnerOutdatedError``);
+        a command that is not running answers 404.
+        """
+        route = "/api/v1/sandbox/{sandbox_id}/executions/{execution_id}/extend"
+        await self._gate("POST", route)
+        resp = await self._http.post(
+            route.format(sandbox_id=sandbox_id, execution_id=execution_id), json={"timeout": int(timeout)},
+        )
+        _raise_for_status(resp)
+        return float(resp.json()["timeout_seconds"])
 
     @staticmethod
     def _parse_execution_status(data: dict) -> ExecutionStatusResult:

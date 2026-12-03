@@ -67,6 +67,8 @@ def repair_context(monkeypatch):
     monkeypatch.setattr("packages.core.ai.runtime.workspace_drafts.runtime_lint_workspace_draft", lint)
     monkeypatch.setattr(service, "runtime_run_workspace_architect_turn", architect)
     monkeypatch.setattr(service, "finalize_setup", create)
+    # ``create`` is a stand-in that makes no Workspace, so there is nothing to package.
+    monkeypatch.setattr(service, "_start_own_package", AsyncMock())
     monkeypatch.setattr("packages.core.services.plan_gate.enforce_workspace_capacity", gate)
     return SimpleNamespace(
         draft=draft, db=db, lint=lint, architect=architect, create=create,

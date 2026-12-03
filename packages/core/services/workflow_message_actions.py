@@ -19,12 +19,13 @@ from packages.core.models.task import Conversation, Message
 from packages.core.models.user import User
 from packages.core.models.workflow import WorkflowDefinition, WorkflowRun
 from packages.core.services.hitl_options import APPROVAL_CHOICE_ALWAYS_APPROVE
+from packages.core.services.workflow_contracts import WORKFLOW_DECLINE_CHOICES
 from packages.core.services.workflow_run_control import cancel_run
 from packages.core.services.workspace_access import user_can_control_workspace_run
 from packages.core.workspace_chat import service as chat_service
 
 
-_CANCEL_CHOICES = {"cancel", "reject", "rejected", "decline", "deny", "no", "skip"}
+_CANCEL_CHOICES = WORKFLOW_DECLINE_CHOICES
 _WORKFLOW_WAIT_KINDS = {
     PendingActionKind.WORKFLOW_APPROVAL.value,
     PendingActionKind.WORKFLOW_INPUT.value,
@@ -116,6 +117,7 @@ async def _resolve_starter(
     user: User,
 ) -> str | None:
     from packages.core.services.workflow_record_source import record_selection_errors
+    from packages.core.services.workflow_service import without_reserved_trigger_fields
     from packages.core.services.workspace_workflow_router import (
         assemble_workspace_workflow_inputs,
         get_workspace_chat_entrypoint,
@@ -164,8 +166,9 @@ async def _resolve_starter(
         _fail(422, {"message": "Invalid workflow inputs", "errors": record_errors})
     mapped = assemble_workspace_workflow_inputs(entrypoint, input_values)
     trigger_data = dict(run.trigger_data or {})
-    trigger_data.update(input_values)
-    trigger_data.update(mapped)
+    # An author names the inputs and where they go; neither may reach the run's server-owned fields.
+    trigger_data.update(without_reserved_trigger_fields(input_values))
+    trigger_data.update(without_reserved_trigger_fields(mapped))
     run.trigger_data = trigger_data
     variables = dict(run.variables or {})
     variables.update(input_values)
@@ -339,9 +342,11 @@ async def _resolve_wait(
         workflow_review_matches_original,
         workflow_review_revision_field,
         workflow_review_revision_note,
+        workflow_review_written_record,
     )
 
     review_edited = False
+    review_written: dict[str, Any] = {}
     revising = kind == PendingActionKind.WORKFLOW_APPROVAL.value and workflow_review_is_revision_choice(choice)
     submitted_review = (
         payload.get("review")
@@ -379,6 +384,16 @@ async def _resolve_wait(
     if kind == PendingActionKind.WORKFLOW_APPROVAL.value and choice == "approve":
         if workflow_review_revision_note(current_config, review_for_decision):
             _fail(422, "Submit the video change request or clear it before approving this post")
+    if revising:
+        from packages.core.services.workflow_service import revise_review_on_current_workflow
+
+        # A run on an older Workflow makes its next version on the current one.
+        revised = await revise_review_on_current_workflow(
+            db, run=run, step_id=str(pending_action["step_id"]), choice=choice, note=note, user_id=user.id,
+        )
+        if revised is not None:
+            await _project_run(db, run)
+            return revised.id
     if (
         kind == PendingActionKind.WORKFLOW_APPROVAL.value
         and submitted_review is not None
@@ -389,6 +404,7 @@ async def _resolve_wait(
         }
         _replace_projected_review(message, submitted_review)
         review_edited = submitted_review != original_review
+        review_written = workflow_review_written_record(current_config, submitted_review)
 
     response_variable = str(
         pending_action.get("response_variable")
@@ -492,6 +508,7 @@ async def _resolve_wait(
                     if submitted_review is not None
                     else {}
                 ),
+                **review_written,
                 **approval_metadata,
             },
         )
@@ -507,11 +524,20 @@ async def _resolve_wait(
                 if submitted_review is not None
                 else {}
             ),
+            **review_written,
             "resumed_at": datetime.now(timezone.utc).isoformat(),
             **approval_metadata,
         })
         step_results[str(pending_action["step_id"])] = previous
         run.step_results = step_results
+    if approval_metadata:
+        from packages.core.services.workflow_review_files import record_workflow_review_verdict
+
+        await record_workflow_review_verdict(
+            db, run=run, review=pending_action.get("review"), approval_metadata=approval_metadata,
+            note=note, actor_id=user.id,
+            wait_key=str(pending_action["step_id"]) + (f".{stage_wait[0]}" if stage_wait is not None else ""),
+        )
     run.status = "running"
     run.error = None
     await _project_run(db, run)
@@ -616,5 +642,11 @@ async def resolve_workflow_message_action(
         _fail(404, "message not found")
 
     await db.commit()
-    await _enqueue_run(db, run, run_to_enqueue)
+    # A review sent to the current Workflow starts the run's next version; that one is queued.
+    queued = run if run_to_enqueue in {None, run.id} else await db.get(WorkflowRun, run_to_enqueue)
+    await _enqueue_run(db, queued or run, run_to_enqueue)
+    if queued is not None and queued is not run:
+        from packages.core.ai.workflow_runner import finalize_workflow_terminal_effects_best_effort
+
+        await finalize_workflow_terminal_effects_best_effort(run, db, context="review sent to the current Workflow")
     return WorkflowMessageActionResult(resolved, run, str(run.workspace_id))

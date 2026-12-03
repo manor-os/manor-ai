@@ -873,6 +873,18 @@ def _tool_display_metadata(
             "display_key": f"{ASSISTANT_PROCESS_TOOL_KEY_PREFIX}.workspace.search",
             "display_params": {"target": _tool_target(args, fallback=target or "workspace")},
         }
+    if lower_name in {"workspace_service_read", "workspace_service_write", "workspace_service_external"}:
+        return {
+            "display_key": f"{ASSISTANT_PROCESS_TOOL_KEY_PREFIX}.workspace.{lower_name.removeprefix('workspace_')}",
+            # The endpoint's name says what was done; its query or body would not.
+            "display_params": {"target": str(args.get("endpoint") or "").strip() or "endpoints"},
+        }
+    if lower_name in {"workspace_data_read", "workspace_data_write"}:
+        # The Workspace's own database is its data, not its configuration.
+        return {
+            "display_key": f"{ASSISTANT_PROCESS_TOOL_KEY_PREFIX}.workspace.{lower_name.removeprefix('workspace_')}",
+            "display_params": {},
+        }
     if lower_name.startswith("workspace_"):
         workspace_action = (
             str(args.get("action") or "").strip().lower()
@@ -1414,8 +1426,70 @@ class AssistantBlocksBuilder:
         self._finished_duration_ms: int | None = None
         # Tool calls still being written: stream key -> step id.
         self._drafts: dict[str, str] = {}
+        # Steps a resumed turn carried over while still running (the call the
+        # turn parked on): its finish completes them instead of adding a copy.
+        self._carried_running: set[str] = set()
         if started_at_ms is not None:
             self._ensure_process()
+
+    def restore(self, blocks: Any) -> None:
+        """Continue the timeline a durable turn saved before it parked.
+
+        A turn that parks (on a sandbox, an external agent, an approval) is
+        resumed by a new stream; without this the resumed stream's blocks
+        replace everything the turn showed before the park.
+        """
+
+        if not isinstance(blocks, list):
+            return
+        restored = [deepcopy(block) for block in blocks if isinstance(block, dict)]
+        if not restored:
+            return
+        self._blocks = restored
+        self._active_text = None
+        self._has_final_text = False
+        # The resumed stream writes the reply's final text; what the turn
+        # already showed as final before the park was progress toward it.
+        steps_before = sum(len(block.get("steps") or ()) for block in self._blocks if block.get("type") == "process")
+        for block in self._blocks:
+            if block.get("type") == "text" and block.get("phase") == "final":
+                block["phase"] = "progress"
+                block.setdefault("after_step_seq", steps_before)
+
+        def max_seq(prefix: str, ids: list[Any]) -> int:
+            values = [int(match.group(1)) for value in ids
+                      if (match := re.fullmatch(re.escape(prefix) + r"(\d+)", str(value or "")))]
+            return max(values, default=0)
+
+        block_ids = [block.get("id") for block in self._blocks]
+        steps = [step for block in self._blocks if block.get("type") == "process"
+                 for step in block.get("steps") or () if isinstance(step, dict)]
+        self._text_seq = max(self._text_seq, max_seq("blk_text_", block_ids))
+        self._process_seq = max(self._process_seq, max_seq("blk_process_", block_ids))
+        self._visualization_seq = max(self._visualization_seq, max_seq("blk_visualization_", block_ids))
+        self._surface_seq = max(self._surface_seq, max_seq("blk_surface_", block_ids))
+        self._step_seq = max(self._step_seq, max_seq("step_", [step.get("id") for step in steps]),
+                             max((int(step.get("seq") or 0) for step in steps), default=0))
+        self._process = next((block for block in reversed(self._blocks) if block.get("type") == "process"), None)
+        if self._process is not None:
+            self._process["status"] = "running"
+            self._process["lifecycle_status"] = self._lifecycle_status
+            self._process.pop("ended_at_ms", None)
+            self._process.pop("duration_ms", None)
+            for step in self._process.get("steps") or ():
+                if isinstance(step, dict) and step.get("status") in {"running", "waiting"}:
+                    step["status"] = "running"
+                    self._carried_running.add(str(step.get("id")))
+        self._drafts = {}
+
+    def _take_carried_step(self, name: str) -> dict[str, Any] | None:
+        """The carried-over running step for ``name``, consumed once."""
+
+        for step in (self._process or {}).get("steps") or ():
+            if step.get("id") in self._carried_running and step.get("name") == (name or "tool"):
+                self._carried_running.discard(step["id"])
+                return step
+        return None
 
     def map_text(self, transform: Callable[[str], str]) -> None:
         """Rewrite text already in the timeline, dropping blocks left empty."""
@@ -1573,6 +1647,11 @@ class AssistantBlocksBuilder:
     ) -> None:
         process = self._ensure_process()
         self._active_text = None
+        if not _draft and (carried := self._take_carried_step(name)) is not None:
+            # A resumed turn re-runs the call it parked on: same step.
+            self._tool_arguments[carried["id"]] = arguments
+            self._refresh_process_status()
+            return
         if not _draft:
             # The finished call continues the step that showed it being written.
             drafts = [item for item in process.get("steps") or () if item.get("drafting")]
@@ -1652,6 +1731,10 @@ class AssistantBlocksBuilder:
             ):
                 step = candidate
                 break
+        if step is None:
+            # A resumed turn's stored result for the call it parked on ends
+            # the step shown before the park (it never starts again).
+            step = self._take_carried_step(wanted)
         if step is None:
             self.start_tool(wanted, arguments)
             step = process["steps"][-1]
@@ -2141,6 +2224,43 @@ def assistant_blocks_stream_payload(builder: AssistantBlocksBuilder) -> dict[str
     return builder.meta()
 
 
+def _processes_from_tool_calls(tool_calls: Any) -> list[dict]:
+    """Saved tool calls read as the process a turn now keeps, labelled the same way."""
+    if not isinstance(tool_calls, list) or not tool_calls:
+        return []
+    builder = AssistantBlocksBuilder()
+    for call in tool_calls:
+        if isinstance(call, dict) and call.get("name"):
+            builder.end_tool(
+                str(call["name"]), arguments=call.get("arguments"),
+                result=call.get("result"), structured_result=call.get("raw_result"),
+                status=call.get("status") or "unknown", duration_ms=call.get("duration_ms"),
+            )
+    processes = [deepcopy(block) for block in builder.blocks() if block.get("type") == "process"]
+    for process in processes:
+        # Tool durations cannot reconstruct total loop time.
+        for key in ("started_at_ms", "ended_at_ms", "duration_ms"):
+            process.pop(key, None)
+    return processes
+
+
+def project_tool_call_process(blocks: Any, tool_calls: Any, meta: Any = None) -> Any:
+    """A finished reply saved before replies kept their steps shows its tool calls as that process.
+
+    Without it the reply's work is drawn by a second, older list of raw tool
+    names ("Operation & Chrome: Open New Tab") beside replies that have steps.
+    """
+    if blocks or not isinstance(tool_calls, list) or not tool_calls:
+        return blocks
+    # A turn still writing is not finished; its live stream draws it.
+    if isinstance(meta, dict) and str(meta.get("stream_status") or "").lower() in {"streaming", "running"}:
+        return blocks
+    processes = _processes_from_tool_calls(tool_calls)
+    for process in processes:
+        process["lifecycle_status"] = "completed"
+    return processes or blocks
+
+
 def project_failed_assistant_blocks(
     blocks: Any, content: str | None, *, tool_calls: Any = None,
     lifecycle: str = "failed",
@@ -2148,21 +2268,9 @@ def project_failed_assistant_blocks(
     """Keep historical execution facts, replacing all answer/surface candidates."""
     processes = [deepcopy(block) for block in (blocks or [])
                  if isinstance(block, dict) and block.get("type") == "process"] if isinstance(blocks, list) else []
-    if not processes and not blocks and isinstance(tool_calls, list) and tool_calls:
-        # Read-only compatibility for turns whose old failure path discarded
-        # blocks. Tool durations cannot reconstruct total loop time.
-        builder = AssistantBlocksBuilder()
-        for call in tool_calls:
-            if isinstance(call, dict) and call.get("name"):
-                builder.end_tool(
-                    str(call["name"]), arguments=call.get("arguments"),
-                    result=call.get("result"), structured_result=call.get("raw_result"),
-                    status=call.get("status") or "unknown", duration_ms=call.get("duration_ms"),
-                )
-        processes = [deepcopy(block) for block in builder.blocks() if block.get("type") == "process"]
-        for process in processes:
-            for key in ("started_at_ms", "ended_at_ms", "duration_ms"):
-                process.pop(key, None)
+    if not processes and not blocks:
+        # Read-only compatibility for turns whose old failure path discarded blocks.
+        processes = _processes_from_tool_calls(tool_calls)
     if not processes:
         return None
     for process in processes:

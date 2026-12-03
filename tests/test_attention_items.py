@@ -217,7 +217,7 @@ async def test_workspace_state_watchers_follow_their_source_fields(db_session):
         await reconcile_watcher(db_session, watcher, now=NOW, entity_id=entity_id)
     items = {item.kind: item for watcher in watchers for item in await _items(db_session, watcher.key, entity_id)}
     assert items["setup_incomplete"].title == "Setup still needs: Gmail"
-    assert items["automation_paused"].title == "Automation paused after 3 failed runs: Weekly report"
+    assert items["automation_paused"].title == "An automation needs you: Weekly report"
     assert (items["budget_threshold"].urgency, items["budget_threshold"].stage) == ("fyi", 0)
     assert (items["goal_off_pace"].urgency, items["goal_off_pace"].title) == ("fyi", "Goal behind: Grow followers")
 
@@ -259,26 +259,43 @@ async def test_work_needing_a_person_but_not_platform_faults(db_session):
 
     needs_person, needs_person_log = blocked_task("Design the launch banner", "agent")
     platform, platform_log = blocked_task("Render the video", "platform")
+    # Delivered text, but a call's effect could not be confirmed (W1a): a
+    # person checks it, and sees what was delivered, not the host's detail.
+    unconfirmed = Task(id=generate_ulid(), entity_id=entity_id, workspace_id=workspace_id,
+                       title="Email Philip the deck", status="blocked")
+    unconfirmed_log = TaskLog(task_id=unconfirmed.id, log_type="ai_execution_failed",
+                              content="The Task agent reported the work complete, but ...",
+                              meta={"error": "agent_loop_completed_non_success", "coordinator_outcome": {
+                                  "details": {"submission": {"summary": "Drafted the email to Philip."}},
+                              }})
+    behind_failed = Task(id=generate_ulid(), entity_id=entity_id, workspace_id=workspace_id,
+                         title="Publish the recap", status="blocked", status_changed_at=NOW - 30 * H,
+                         details={"dependency_status": "blocked", "depends_on_task_ids": [platform.id]})
     late = Task(id=generate_ulid(), entity_id=entity_id, workspace_id=workspace_id, title="Send the proposal",
                 status="in_progress", deadline=NOW - 2 * H)
     done_late = Task(id=generate_ulid(), entity_id=entity_id, workspace_id=workspace_id, title="Old",
                      status="completed", deadline=NOW - 2 * H)
-    db_session.add_all([needs_person, needs_person_log, platform, platform_log, late, done_late])
+    db_session.add_all([needs_person, needs_person_log, platform, platform_log, unconfirmed, unconfirmed_log,
+                        behind_failed, late, done_late])
     await db_session.flush()
 
     blocked, overdue = WorkBlockedWatcher(), WorkOverdueWatcher()
     await reconcile_watcher(db_session, blocked, now=NOW, entity_id=entity_id)
     await reconcile_watcher(db_session, overdue, now=NOW, entity_id=entity_id)
-    [blocked_item] = await _items(db_session, blocked.key, entity_id)
-    assert (blocked_item.subject_id, blocked_item.summary) == (
-        needs_person.id, "Need the client's logo files from the owner.",
-    )
+    by_subject = {item.subject_id: item for item in await _items(db_session, blocked.key, entity_id)}
+    assert set(by_subject) == {needs_person.id, unconfirmed.id, behind_failed.id}
+    assert by_subject[needs_person.id].summary == "Need the client's logo files from the owner."
+    assert by_subject[unconfirmed.id].summary == "Drafted the email to Philip."
+    assert by_subject[behind_failed.id].summary == "An earlier task it waits for did not finish."
+    assert by_subject[behind_failed.id].stage == 1
+    unconfirmed.status = behind_failed.status = "cancelled"
+    await db_session.flush()
     assert [item.subject_id for item in await _items(db_session, overdue.key, entity_id)] == [late.id]
 
     needs_person.status = "in_progress"
     late.deadline = NOW + 24 * H
     await db_session.flush()
-    assert (await reconcile_watcher(db_session, blocked, now=NOW, entity_id=entity_id))["resolved"] == 1
+    assert (await reconcile_watcher(db_session, blocked, now=NOW, entity_id=entity_id))["resolved"] == 3
     assert (await reconcile_watcher(db_session, overdue, now=NOW, entity_id=entity_id))["resolved"] == 1
 
 
@@ -359,3 +376,66 @@ async def test_a_workflow_paused_at_a_person_wait_is_one_item_until_it_moves_on(
     await reconcile_watcher(db_session, watcher, now=NOW, entity_id=entity_id)
     await db_session.refresh(run_item)
     assert (run_item.state, run_item.resolved_at) == ("resolved", NOW)
+
+
+@pytest.mark.asyncio
+async def test_a_finding_lasts_until_the_next_check_or_a_day(db_session):
+    """A newsletter inbox check, not a restaurant: what it could not handle reaches the watch."""
+    from packages.core.attention.watchers.finding import FindingWatcher
+
+    entity_id, workspace_id = generate_ulid(), generate_ulid()
+    db_session.add(Workspace(id=workspace_id, entity_id=entity_id, name="Newsletter", status="active"))
+
+    def check(*, completed_at: datetime, follow_up: list, job: str = "inbox-check") -> Task:
+        return Task(id=generate_ulid(), entity_id=entity_id, workspace_id=workspace_id, title="[Auto] Inbox check",
+                    status="completed", completed_at=completed_at, details={"scheduled_job_id": job},
+                    actual_output={"summary": "Checked", "follow_up": follow_up})
+
+    earlier = check(completed_at=NOW - 3 * H, follow_up=[{"what": "Bounce rate doubled", "urgent": False}])
+    latest = check(completed_at=NOW - H, follow_up=[
+        {"what": "Three subscribers asked to cancel after the price email; propose a reply.", "urgent": True},
+    ])
+    stale = check(completed_at=NOW - 30 * H, job="weekly-stats",
+                  follow_up=[{"what": "Open rate fell", "urgent": False}])
+    db_session.add_all([earlier, latest, stale])
+    await db_session.flush()
+
+    watcher = FindingWatcher()
+    await reconcile_watcher(db_session, watcher, now=NOW, entity_id=entity_id)
+    [item] = await _items(db_session, watcher.key, entity_id)
+    assert (item.subject_id, item.urgency) == (f"{latest.id}:0", "act_today")
+    assert item.title.startswith("Three subscribers asked to cancel")
+
+    # The next check looked again and handed nothing on: the finding is settled.
+    quiet = check(completed_at=NOW, follow_up=[])
+    quiet.actual_output = {"summary": "Checked"}
+    db_session.add(quiet)
+    await db_session.flush()
+    assert (await reconcile_watcher(db_session, watcher, now=NOW, entity_id=entity_id))["resolved"] == 1
+
+    # A one-off Task's finding is kept for a day.
+    one_off = Task(id=generate_ulid(), entity_id=entity_id, workspace_id=workspace_id, title="Draft the price email",
+                   status="completed", completed_at=NOW - 2 * H, details={},
+                   actual_output={"follow_up": [{"what": "Legal must approve the refund wording", "urgent": False}]})
+    db_session.add(one_off)
+    await db_session.flush()
+    await reconcile_watcher(db_session, watcher, now=NOW, entity_id=entity_id)
+    assert [item.urgency for item in await _items(db_session, watcher.key, entity_id) if item.state == "open"] == ["fyi"]
+    assert (await reconcile_watcher(db_session, watcher, now=NOW + 23 * H, entity_id=entity_id))["resolved"] == 1
+
+    # A condition named by its record and seen by every check is one finding, not one per check.
+    first = check(completed_at=NOW + 24 * H, follow_up=[
+        {"what": "Domain verification still failing", "urgent": True, "about": "dns-1"},
+    ])
+    db_session.add(first)
+    await db_session.flush()
+    await reconcile_watcher(db_session, watcher, now=NOW + 24 * H, entity_id=entity_id)
+    second = check(completed_at=NOW + 48 * H, follow_up=[
+        {"what": "Domain verification has failed for two days", "urgent": True, "about": "dns-1"},
+    ])
+    db_session.add(second)
+    await db_session.flush()
+    await reconcile_watcher(db_session, watcher, now=NOW + 48 * H, entity_id=entity_id)
+    [repeated] = [item for item in await _items(db_session, watcher.key, entity_id) if item.state == "open"]
+    assert repeated.subject_id == "about:dns-1"
+    assert repeated.title.startswith("Domain verification has failed for two days")

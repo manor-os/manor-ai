@@ -30,7 +30,12 @@ from packages.core.database import get_db
 from packages.core.models.task import Task, TaskLog
 from packages.core.models.base import generate_ulid
 from packages.core.models.user import User
-from apps.api.deps import get_current_user
+from apps.api.deps import (
+    get_current_user,
+    require_workspace_readable,
+    require_workspace_writable,
+)
+from packages.core.permissions import Permission, check_effective_permission
 
 logger = logging.getLogger(__name__)
 
@@ -253,14 +258,27 @@ async def generate_session_code(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Generate a session code for public task access (authenticated)."""
-    # Verify task exists and belongs to user's entity
+    """Generate a session code for public task access (authenticated).
+
+    The code lets whoever holds it view the task and change its status, so
+    handing one out is a write on the task: the caller must be able to read
+    the task's Workspace (404 otherwise, like every Workspace read) and to
+    update tasks in it (403 otherwise).
+    """
     result = await db.execute(
         select(Task).where(Task.id == req.task_id, Task.entity_id == user.entity_id)
     )
     task = result.scalar_one_or_none()
     if not task:
         raise HTTPException(404, "Task not found")
+    try:
+        await require_workspace_readable(db, user, task.workspace_id)
+    except HTTPException as exc:
+        raise HTTPException(404, "Task not found") from exc
+    await check_effective_permission(
+        db, user.id, user.entity_id, user.role, Permission.TASKS_UPDATE,
+    )
+    await require_workspace_writable(db, user, task.workspace_id)
 
     code = secrets.token_urlsafe(32)
     r = _redis()

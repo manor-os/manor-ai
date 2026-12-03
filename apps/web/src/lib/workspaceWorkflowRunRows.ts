@@ -286,3 +286,27 @@ export function foldWorkflowRunRows(messages: WorkflowRunRowMessage[]): Workflow
 
   return { rows, rowKeyByMessageId, speakerByMessageId };
 }
+
+/** What the row reads from its run to offer a change: the run summary's
+ *  production (its Flow's `production.revise`) and the viewer's control. */
+export interface WorkflowRunRowRevisableRun {
+  id?: string | null;
+  status?: string | null;
+  production?: { revise?: unknown } | null;
+  capabilities?: { can_control?: boolean } | null;
+}
+
+/** A finished run whose Flow says how its result is changed, shown as its
+ *  family's newest version, that this viewer may control. A run that ended
+ *  asking for input or a revision reads "waiting" and offers its retry form. */
+export function workflowRunRowRevisable(
+  row: Pick<WorkflowRunRow, "runId" | "state">,
+  run: WorkflowRunRowRevisableRun | null | undefined,
+): boolean {
+  return row.state === "completed"
+    && Boolean(run)
+    && text(run!.id) === row.runId
+    && run!.status === "completed"
+    && Boolean(run!.production?.revise)
+    && run!.capabilities?.can_control === true;
+}

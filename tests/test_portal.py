@@ -131,3 +131,92 @@ async def test_invalid_portal_token(client: AsyncClient):
 
     resp = await client.get("/api/v1/portal/profile", headers=portal_headers)
     assert resp.status_code == 401
+
+
+async def _teammate_headers(client: AsyncClient, owner_headers: dict, name: str, role: str) -> dict:
+    """A same-entity teammate holding a system role (member, admin)."""
+    from auth_helpers import set_password_from_link
+
+    roles = (await client.get("/api/v1/staff/roles", headers=owner_headers)).json()
+    member_role = next(row for row in roles if row["name"].lower() == role)
+    staff = await client.post(
+        "/api/v1/staff",
+        headers=owner_headers,
+        json={"name": name, "email": f"{name}@test.com", "role_id": member_role["id"]},
+    )
+    assert staff.status_code == 201, staff.text
+    account = await client.post(f"/api/v1/staff/{staff.json()['id']}/create-account", headers=owner_headers)
+    assert account.status_code == 201, account.text
+    password = await set_password_from_link(client, account)
+    login = await client.post("/api/v1/auth/login", json={"email": f"{name}@test.com", "password": password})
+    assert login.status_code == 200, login.text
+    return {"Authorization": f"Bearer {login.json()['access_token']}"}
+
+
+@pytest.mark.asyncio
+async def test_portal_token_issuance_requires_admin_settings(client: AsyncClient):
+    # Catches: any signed-in teammate minting or revoking an outside party's
+    # portal credential, and an admin reaching another entity's client.
+    owner_headers = await _auth(client, "ptk_perm_owner")
+    member_headers = await _teammate_headers(client, owner_headers, "ptk_perm_member", "member")
+    admin_headers = await _teammate_headers(client, owner_headers, "ptk_perm_admin", "admin")
+    client_id = (await client.post("/api/v1/clients", headers=owner_headers, json={"name": "Perm"})).json()["id"]
+
+    assert (await client.post(f"/api/v1/portal/tokens/{client_id}", headers=member_headers)).status_code == 403
+    assert (await client.delete(f"/api/v1/portal/tokens/{client_id}", headers=member_headers)).status_code == 403
+    for headers in (admin_headers, owner_headers):
+        issued = await client.post(f"/api/v1/portal/tokens/{client_id}", headers=headers)
+        assert issued.status_code == 200, issued.text
+        assert (await client.delete(f"/api/v1/portal/tokens/{client_id}", headers=headers)).status_code == 204
+
+    other_headers = await _auth(client, "ptk_perm_other")
+    assert (await client.post(f"/api/v1/portal/tokens/{client_id}", headers=other_headers)).status_code == 404
+    assert (await client.delete(f"/api/v1/portal/tokens/{client_id}", headers=other_headers)).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_portal_tokens_are_hashed_expire_rotate_and_convert_legacy(client: AsyncClient, db_session):
+    # Catches: a plaintext portal token at rest, a token that never expires,
+    # rotation that leaves the old token working, and a pre-hashing plaintext
+    # token that is neither accepted nor converted to a digest.
+    import hashlib
+    from datetime import datetime, timedelta, timezone
+
+    from packages.core.models.people import Client
+
+    headers = await _auth(client, "ptk_hash")
+    client_id, token = await _create_client_and_token(client, headers, "Hashed Client")
+    row = await db_session.get(Client, client_id)
+    assert row.meta["portal_token_hash"] == hashlib.sha256(token.encode()).hexdigest()
+    assert token not in str(row.meta)
+    remaining = datetime.fromisoformat(row.meta["portal_token_expires_at"]) - datetime.now(timezone.utc)
+    assert timedelta(days=29, hours=23) < remaining <= timedelta(days=30)
+    assert (await client.get("/api/v1/portal/profile", headers={"X-Portal-Token": token})).status_code == 200
+
+    # The client rotates its own token: the new one works, the old one stops.
+    rotated = await client.post("/api/v1/portal/token/rotate", headers={"X-Portal-Token": token})
+    assert rotated.status_code == 200, rotated.text
+    fresh = rotated.json()["token"]
+    assert fresh != token and rotated.json()["expires_at"]
+    assert (await client.get("/api/v1/portal/profile", headers={"X-Portal-Token": token})).status_code == 401
+    assert (await client.get("/api/v1/portal/profile", headers={"X-Portal-Token": fresh})).status_code == 200
+
+    # An expired token is refused.
+    await db_session.refresh(row)
+    expired_at = (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()
+    row.meta = {**row.meta, "portal_token_expires_at": expired_at}
+    await db_session.commit()
+    assert (await client.get("/api/v1/portal/profile", headers={"X-Portal-Token": fresh})).status_code == 401
+
+    # A token stored before hashing works and is converted to a digest on first use.
+    legacy_token = "legacy-plaintext-portal-token-0123456789"
+    row.meta = {"portal_token": legacy_token}
+    await db_session.commit()
+    legacy_headers = {"X-Portal-Token": legacy_token}
+    assert (await client.get("/api/v1/portal/profile", headers=legacy_headers)).status_code == 200
+    await db_session.refresh(row)
+    assert "portal_token" not in row.meta
+    assert row.meta["portal_token_hash"] == hashlib.sha256(legacy_token.encode()).hexdigest()
+    legacy_expiry = datetime.fromisoformat(row.meta["portal_token_expires_at"])
+    assert legacy_expiry > datetime.now(timezone.utc) + timedelta(days=29)
+    assert (await client.get("/api/v1/portal/profile", headers=legacy_headers)).status_code == 200

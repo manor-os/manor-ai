@@ -96,18 +96,21 @@ async def _update_skill_handler(
         entity_id=entity_id,
         skill_id=skill_id,
         change_description=change_description,
-        user_id=kwargs.get("user_id") or None,
+        user_id=runtime_tool_call_context_from_kwargs(kwargs).user_id or kwargs.get("user_id") or None,
     )
 
 
 async def _delete_skill_handler(entity_id: str = "", skill_id: str = "", **kwargs):
     """Delete a custom skill."""
-    return await runtime_delete_skill_action(entity_id=entity_id, skill_id=skill_id)
+    return await runtime_delete_skill_action(
+        entity_id=entity_id, skill_id=skill_id,
+        user_id=runtime_tool_call_context_from_kwargs(kwargs).user_id,
+    )
 
 
 async def _get_skill_handler(entity_id: str = "", skill_id: str = "", **kwargs):
     """Get full details of a skill."""
-    return await runtime_get_skill_details_action(skill_id=skill_id, tool_kwargs=kwargs)
+    return await runtime_get_skill_details_action(entity_id=entity_id, skill_id=skill_id, tool_kwargs=kwargs)
 
 
 def get_tools():

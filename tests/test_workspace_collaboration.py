@@ -1104,15 +1104,17 @@ async def test_customer_team_invite_takes_over_a_derived_seat(client, db_session
     # Catches: a team invite inheriting the derived owner role, or leaving the
     # seat marked as derived so the trial's revoke deletes a customer decision.
     from packages.core.services.external_collaboration_access import sync_external_access
-    from packages.core.services.team_invite_service import accept_team_invite_for_user
+    from packages.core.services.team_invite_service import accept_team_invite_for_user, issue_invite_token
 
     p, r, target, customer, grant = await trialing(client, db_session)
-    db_session.add(Staff(
+    invite = Staff(
         entity_id=customer, name="Provider", email=p.email, status="invited",
-        meta={"invite_token": "team-invite-takeover", "workspace_ids": [target]},
-    ))
+        meta={"workspace_ids": [target]},
+    )
+    token, _ = issue_invite_token(invite)
+    db_session.add(invite)
     await db_session.commit()
-    await accept_team_invite_for_user(db_session, token="team-invite-takeover", user=p)
+    await accept_team_invite_for_user(db_session, token=token, user=p)
     await db_session.commit()
     grant.status = "revoked"
     await sync_external_access(db_session, grant)

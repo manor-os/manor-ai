@@ -2028,6 +2028,7 @@ async def _read_file_locked(entity_id: str, **kwargs: Any) -> str:
 
     # A path read still names its Document, so a caller can link or reopen it by id.
     path_document_id = None
+    path_document_metadata = None
     document_name, document_created_at = (document.name, document.created_at) if document is not None else (None, None)
     if document is None and not chat_upload:
         from sqlalchemy import select
@@ -2036,12 +2037,12 @@ async def _read_file_locked(entity_id: str, **kwargs: Any) -> str:
         from packages.core.models.document import Document
 
         async with async_session() as db:
-            row = (await db.execute(select(Document.id, Document.name, Document.created_at).where(
+            row = (await db.execute(select(Document.id, Document.name, Document.created_at, Document.metadata_).where(
                 Document.entity_id == entity_id, Document.fs_path == resolved_path,
                 Document.is_trashed == False,  # noqa: E712
             ))).first()
         if row:
-            path_document_id, document_name, document_created_at = row
+            path_document_id, document_name, document_created_at, path_document_metadata = row
     # Once per file: a continuation slice already had them.
     first_slice = all(str(kwargs.get(key) or 0).strip() == "0" for key in ("offset", "char_offset"))
     mentions = await _file_chat_mentions(
@@ -2049,9 +2050,16 @@ async def _read_file_locked(entity_id: str, **kwargs: Any) -> str:
     ) if first_slice and (document is not None or path_document_id) else {}
 
     def document_read_context(meta: dict[str, Any]) -> dict[str, Any]:
+        from packages.core.services.document_review import review_badge
+
         if document is None:
-            return {"document_id": path_document_id, **mentions} if path_document_id else {}
+            if not path_document_id:
+                return {}
+            badge = review_badge(path_document_metadata, meta.get("source_sha256"))
+            return {"document_id": path_document_id, **mentions, **({"review": badge} if badge else {})}
         result: dict[str, Any] = {"document_id": document.id, **mentions}
+        if badge := review_badge(document.metadata_, meta.get("source_sha256")):
+            result["review"] = badge
         if path_alias:
             # Read by document_id; path/resolved_path carry the real fs_path.
             result["requested_path"] = path_alias
@@ -2340,6 +2348,10 @@ async def _list_files_locked(entity_id: str, **kwargs: Any) -> str:
         return _FS_DISABLED_MSG
 
     rel_path = str(kwargs.get("path", "") or "")
+    if not rel_path.strip("/."):
+        # Local run 2026-11-29: a Task agent listed "/" for "the top" and was
+        # told "Path traversal detected".
+        rel_path = ""
     recursive = bool(kwargs.get("recursive", False))
     limit = _bounded_int(kwargs.get("limit"), LIST_FILES_DEFAULT_LIMIT, LIST_FILES_MAX_LIMIT, 1)
     offset = _bounded_int(kwargs.get("offset"), 0, 100_000, 0)
@@ -2374,15 +2386,18 @@ async def _list_files_locked(entity_id: str, **kwargs: Any) -> str:
             scoped_abs = _safe_path(root, scoped_rel)
             workspace_home = workspace_storage_root(workspace_base)
             if (
-                rel_path.strip("./")
-                and not (scoped_abs and os.path.isdir(scoped_abs))
+                not (scoped_abs and os.path.isdir(scoped_abs))
                 and workspace_home
                 and workspace_home != workspace_base
             ):
                 # Like read_file, a logical folder missing from this run's
                 # archive resolves to the shared Workspace home, where
-                # generate_file(storage_scope='workspace') writes.
-                home_rel = scope_workspace_artifact_path(logical_rel, workspace_home)
+                # generate_file(storage_scope='workspace') writes. So does the
+                # top of a Task that has not written its own folder yet.
+                home_rel = (
+                    scope_workspace_artifact_path(logical_rel, workspace_home)
+                    if rel_path.strip("./") else workspace_home
+                )
                 home_abs = _safe_path(root, home_rel)
                 if home_abs and os.path.isdir(home_abs):
                     scoped_rel, scoped_abs = home_rel, home_abs
@@ -2466,12 +2481,35 @@ async def _list_files_locked(entity_id: str, **kwargs: Any) -> str:
     })
 
 
+async def _with_review_badges(entity_id: str, payload: str, key: str) -> str:
+    """Add ``reviews`` {path: verdict} for listed files that have one; a failed lookup changes nothing."""
+    from packages.core.services import document_review
+
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        return payload
+    items = data.get(key) if isinstance(data, dict) else None
+    if not items:
+        return payload
+    paths = [item.get("path") if isinstance(item, dict) else item for item in items]
+    try:
+        badges = await document_review.review_badges_by_path(entity_id, paths)
+    except Exception:
+        logger.debug("review badges unavailable for listing", exc_info=True)
+        return payload
+    if not badges:
+        return payload
+    return json.dumps({**data, "reviews": badges})
+
+
 async def _list_files(entity_id: str, **kwargs: Any) -> str:
     root = _get_entity_root(entity_id)
     if not root:
         return _FS_DISABLED_MSG
     async with runtime_entity_filesystem_read_lock(root):
-        return await _list_files_locked(entity_id, **kwargs)
+        listed = await _list_files_locked(entity_id, **kwargs)
+    return await _with_review_badges(entity_id, listed, "entries")
 
 
 def _scan_glob_files(
@@ -2588,7 +2626,8 @@ async def _glob_files(entity_id: str, **kwargs: Any) -> str:
     if not root:
         return _FS_DISABLED_MSG
     async with runtime_entity_filesystem_read_lock(root):
-        return await _glob_files_locked(entity_id, **kwargs)
+        globbed = await _glob_files_locked(entity_id, **kwargs)
+    return await _with_review_badges(entity_id, globbed, "files")
 
 
 def _grep_is_binary(full: str, sniff_bytes: int = GREP_BINARY_SNIFF_BYTES) -> bool:

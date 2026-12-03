@@ -27,7 +27,10 @@ from packages.core.ai.runtime.capability_bindings import (
     runtime_capability_binding_identity,
     validate_runtime_capability_binding,
 )
+from packages.core.change_log import CHANGE_REVERT_EVENT_PREFIX, operation_sides, record_operation_change
+from packages.core.change_origin import current_change_origin, person_decision, use_change_origin
 from packages.core.constants.goals import GoalStatus
+from packages.core.services.workspace_autonomy import PROACTIVITY_LEVELS, workspace_proactivity
 from packages.core.constants.agents import is_master_agent
 from packages.core.models.base import generate_ulid
 from packages.core.constants.pending_actions import PendingActionKind
@@ -48,6 +51,11 @@ from packages.core.services.reusable_resource_locks import (
     lock_reusable_resource_lifecycle,
     lock_reusable_resource_references,
     reusable_skill_ids_from_runtime_state,
+)
+from packages.core.services.agent_service import (
+    AGENT_MODEL_INHERIT,
+    AgentModelChangeError,
+    agent_model_problem,
 )
 from packages.core.services.provider_keys import canonical_provider_key
 from packages.core.services.workspace_app_view import _ACTION_KEY
@@ -85,6 +93,15 @@ class OperationValidationError(ValueError):
             "workspace operation draft has validation errors" + (f": {detail}" if detail else "")
         )
         self.validation = validation
+
+    # HTTP status a router answers with for this validation failure.
+    http_status = 400
+
+
+class OperationTokenInUseError(OperationValidationError):
+    """A caller-chosen link token already opens another channel."""
+
+    http_status = 409
 
 
 # A model-facing message, not the full list: the rest stay in ``.validation``.
@@ -411,6 +428,7 @@ async def _snapshot_workspace_state(
         "heartbeat_policy": {
             "enabled": bool(workspace.heartbeat_enabled),
             "cadence": workspace.heartbeat_cadence or "daily",
+            "proactivity": workspace_proactivity(workspace),
         },
         "immediate_tasks": [],
         "workflow_attachments": [],
@@ -609,6 +627,9 @@ def _apply_goal_measurement_updates(
         for key in ("metric_key", "target_value", "target", "status", "deadline", "description", "priority"):
             if key in update and update[key] is not None:
                 fields["target_value" if key == "target" else key] = update[key]
+        if "period" in update:
+            # null turns a recurring Goal back into a one-off.
+            fields["period"] = update["period"]
 
         if not fields:
             continue
@@ -970,7 +991,7 @@ def _op_app_view_update(state, payload, raw_patch):
     update = payload.get("app_view", payload)
     if not isinstance(update, dict):
         raise ValueError("app_view.update requires an app_view object")
-    unknown = set(update) - {"eyebrow", "title", "description", "hero", "order", "hidden", "labels", "descriptions", "forms", "targets", "entries", "prompts", "presets", "asks", "choices", "icons", "visual", "layout", "cover_image_url", "motion_cover_url", "motion_cover_source_url", "data_sources", "components", "sections", "open_as", "i18n", "theme"}
+    unknown = set(update) - {"eyebrow", "title", "description", "hero", "order", "hidden", "labels", "descriptions", "forms", "targets", "entries", "prompts", "presets", "asks", "choices", "icons", "visual", "layout", "cover_image_url", "motion_cover_url", "motion_cover_source_url", "data_sources", "components", "sections", "open_as", "i18n", "theme", "one_page_forms"}
     if unknown:
         raise ValueError(f"unsupported app_view update fields: {', '.join(sorted(unknown))}")
     model = _as_dict(state.get("operating_model"))
@@ -990,6 +1011,12 @@ def _op_app_view_update(state, payload, raw_patch):
             config["cover_image_url"] = update["cover_image_url"]
         else:
             config.pop("cover_image_url", None)
+    if "one_page_forms" in update:
+        # The whole list is replaced; null or [] asks every chat form one question per step again.
+        if update["one_page_forms"]:
+            config["one_page_forms"] = update["one_page_forms"]
+        else:
+            config.pop("one_page_forms", None)
     if "open_as" in update:
         # null clears it, so the Workspace opens the way each viewer last left it.
         if update["open_as"] is None:
@@ -1036,6 +1063,11 @@ def _op_app_view_update(state, payload, raw_patch):
             else:
                 forms[key] = fields
         config["forms"] = forms
+        # An entry whose form is removed no longer asks anything on one page.
+        if config.get("one_page_forms"):
+            config["one_page_forms"] = [key for key in config["one_page_forms"] if key in forms] or None
+            if not config["one_page_forms"]:
+                config.pop("one_page_forms")
     if "targets" in update:
         if not isinstance(update["targets"], dict):
             raise ValueError("app_view.targets must be an object")
@@ -1176,7 +1208,14 @@ def _op_budget_policy_update(state, payload, raw_patch):
     return _sync_operating_model_from_state(state)
 
 
-@_patch_op("heartbeat_policy.update", "heartbeat.update", summary="merge heartbeat policy (enabled, cadence)")
+@_patch_op(
+    "heartbeat_policy.update",
+    "heartbeat.update",
+    summary=(
+        "merge heartbeat policy (enabled, cadence, proactivity: how much Manor tells people unasked, "
+        "off/low/default/high; a person's own 'contact me less/more' goes here, not in a rule)"
+    ),
+)
 def _op_heartbeat_policy_update(state, payload, raw_patch):
     heartbeat = _as_dict(state.get("heartbeat_policy"))
     heartbeat.update(payload)
@@ -1286,15 +1325,27 @@ def _op_rules_replace(state, payload, raw_patch):
     return _sync_operating_model_from_state(state)
 
 
+def _with_valid_goal_period(goal: Any) -> Any:
+    """Reject an unknown period while the change is staged, not at apply."""
+    if not isinstance(goal, dict) or "period" not in goal:
+        return goal
+    from packages.core.goals.period import normalize_goal_period
+
+    try:
+        return {**goal, "period": normalize_goal_period(goal["period"])}
+    except ValueError as exc:
+        raise OperationValidationError(str(exc)) from exc
+
+
 @_patch_op("goals.replace", "goal.replace", summary="replace the full goal list")
 def _op_goals_replace(state, payload, raw_patch):
-    state["goals"] = _as_list(payload.get("goals") or [])
+    state["goals"] = [_with_valid_goal_period(goal) for goal in _as_list(payload.get("goals") or [])]
     return _sync_operating_model_from_state(state)
 
 
 @_patch_op("goal.upsert", "goal.add", summary="insert or merge one goal by goal_key")
 def _op_goal_upsert(state, payload, raw_patch):
-    goal = _as_dict(payload.get("goal") or payload)
+    goal = _with_valid_goal_period(_as_dict(payload.get("goal") or payload))
     state["goals"] = _merge_by_key(
         state.get("goals"),
         goal,
@@ -1744,6 +1795,19 @@ def _upsert_capability_binding(
     )
     rows = [dict(row) for row in _as_list(items) if isinstance(row, dict)]
     return _merge_by_key(rows, binding, "binding_key")
+
+
+_PROJECTED_OPERATION_KEYS = frozenset({
+    "services", "goals", "rules", "automations", "evaluation", "knowledge_policy",
+    "capability_bindings", "skill_bindings", "integration_scope", "channel_config",
+    "processes", "strategist", "agent_mappings", "governance_policy", "budget_policy",
+    "heartbeat_policy", "immediate_tasks", "workflow_attachments", "knowledge", "governance",
+})
+
+
+def _operating_model_extras(model: Any) -> dict[str, Any]:
+    """The ``operating_model`` keys outside the projected lists (``app_view`` …)."""
+    return {key: value for key, value in _as_dict(model).items() if key not in _PROJECTED_OPERATION_KEYS}
 
 
 def _state_diff(base: dict[str, Any], target: dict[str, Any]) -> dict[str, Any]:
@@ -2219,6 +2283,30 @@ async def get_current_operation_state(
     return await _snapshot_workspace_state(db, workspace)
 
 
+def public_source_event(value: str | None) -> str | None:
+    """A caller's own source label. Only Manor marks a draft as the undo of a
+    change, by passing the reserved label to ``create_operation_draft`` itself."""
+    if str(value or "").strip().lower().startswith(CHANGE_REVERT_EVENT_PREFIX):
+        raise ValueError(
+            "source_event_id cannot say that this draft undoes a change. Leave it out or use your own label."
+        )
+    return value
+
+
+async def _undone_change_id(db: AsyncSession, draft: WorkspaceOperationDraft) -> str | None:
+    """The logged change this draft undoes: one of the same Workspace."""
+    source_event = str(draft.source_event_id or "")
+    if not source_event.startswith(CHANGE_REVERT_EVENT_PREFIX):
+        return None
+    from packages.core.models.automation_revision import AutomationRevision
+
+    return (await db.execute(select(AutomationRevision.id).where(
+        AutomationRevision.id == source_event[len(CHANGE_REVERT_EVENT_PREFIX):],
+        AutomationRevision.workspace_id == draft.workspace_id,
+        AutomationRevision.entity_id == draft.entity_id,
+    ))).scalar_one_or_none()
+
+
 async def create_operation_draft(
     db: AsyncSession,
     workspace_id: str,
@@ -2253,6 +2341,9 @@ async def create_operation_draft(
         ),
         workflow_ids={row["workflow_id"] for row in state.get("workflow_attachments") or []},
     )
+    staged_by = current_change_origin().as_json()
+    if origin_conversation_id:
+        staged_by["context"] = {**staged_by["context"], "conversation_id": origin_conversation_id}
     draft = WorkspaceOperationDraft(
         id=generate_ulid(),
         workspace_id=workspace.id,
@@ -2260,6 +2351,7 @@ async def create_operation_draft(
         created_by_user_id=user_id,
         source_event_id=source_event_id,
         origin_conversation_id=origin_conversation_id,
+        origin=staged_by,
         base_revision=int(workspace.operation_revision or 0),
         status=WorkspaceOperationDraftStatus.OPEN,
         current_state=_json_safe(state),
@@ -2709,6 +2801,22 @@ async def _collect_operation_draft_issues(
             })
         if "config" in mapping and not isinstance(mapping["config"], dict):
             errors.append({"path": f"agent_mappings[{idx}].config", "message": "subscription config must be an object"})
+        if "agent_model" in mapping and mapping not in current_mappings:
+            raw_model = mapping["agent_model"]
+            if not isinstance(raw_model, str):
+                errors.append({
+                    "path": f"agent_mappings[{idx}].agent_model",
+                    "message": "agent_model must be a model id or 'inherit'",
+                })
+            elif raw_model.strip() and raw_model.strip() != AGENT_MODEL_INHERIT:
+
+                problem = await agent_model_problem(
+                    db,
+                    getattr(draft, "entity_id", None),
+                    {"model_mode": "fixed", "model": raw_model.strip()},
+                )
+                if problem:
+                    errors.append({"path": f"agent_mappings[{idx}].agent_model", "message": problem})
         if "create_agent_draft" in mapping and not isinstance(mapping["create_agent_draft"], dict):
             errors.append({"path": f"agent_mappings[{idx}].create_agent_draft", "message": "create_agent_draft must be an object"})
         create_draft = _as_dict(mapping.get("create_agent_draft"))
@@ -2881,6 +2989,11 @@ async def _collect_operation_draft_issues(
         errors.append({
             "path": "heartbeat_policy.cadence",
             "message": "cadence must be hourly/daily/weekly/biweekly or a cron expression",
+        })
+    if heartbeat.get("proactivity", "default") not in PROACTIVITY_LEVELS:
+        errors.append({
+            "path": "heartbeat_policy.proactivity",
+            "message": "proactivity must be off, low, default or high",
         })
 
     from packages.core.services.workspace_setup_service import (
@@ -3133,6 +3246,19 @@ async def preview_operation_diff(
     return draft.diff
 
 
+async def _set_goal_status(db: AsyncSession, goal: Any, status: str) -> None:
+    """The Workspace row lists the goals it keeps; the goal's own row says what
+    became of this one."""
+    from packages.core.revisions import bump_revision
+
+    before = goal.status
+    goal.status = status
+    await bump_revision(
+        db, goal, patch={"status": status}, before={"status": before},
+        summary=f"Set the goal “{goal.title}” to {status.replace('_', ' ')}",
+    )
+
+
 async def _sync_goals_from_operation_state(
     db: AsyncSession,
     workspace: Workspace,
@@ -3152,6 +3278,7 @@ async def _sync_goals_from_operation_state(
         should_install_measurement_schedule,
     )
     from packages.core.goals.locking import lock_workspace_for_goal_mutation
+    from packages.core.goals.period import normalize_goal_period
     from packages.core.goals.service import (
         create_goal,
         sync_workspace_goal_mode,
@@ -3274,6 +3401,11 @@ async def _sync_goals_from_operation_state(
             if "deadline" in raw
             else (existing.deadline if existing else None)
         )
+        period = (
+            normalize_goal_period(raw.get("period"))
+            if "period" in raw
+            else (existing.period if existing else None)
+        )
         description = raw.get("description") if "description" in raw else (existing.description if existing else None)
         priority = _coerce_goal_priority(raw.get("priority")) if "priority" in raw else (
             existing.priority if existing else _coerce_goal_priority(None)
@@ -3292,6 +3424,7 @@ async def _sync_goals_from_operation_state(
                 baseline_value=baseline_value,
                 current_value=current_value,
                 deadline=deadline,
+                period=period,
                 measurement_source=measurement_source,
                 measurement_cadence=measurement_cadence,
                 priority=priority,
@@ -3314,6 +3447,7 @@ async def _sync_goals_from_operation_state(
                 target_value=target_value,
                 baseline_value=baseline_value,
                 deadline=deadline,
+                period=period,
                 measurement_source=measurement_source,
                 measurement_cadence=measurement_cadence,
                 priority=priority,
@@ -3324,7 +3458,7 @@ async def _sync_goals_from_operation_state(
                 GoalStatus.ACTIVE.value,
                 GoalStatus.ACHIEVED.value,
             }:
-                goal.status = status
+                await _set_goal_status(db, goal, status)
             if current_value is not None:
                 goal.current_value = current_value
             created += 1
@@ -3349,7 +3483,7 @@ async def _sync_goals_from_operation_state(
                 or goal.status != GoalStatus.ACTIVE.value
             ):
                 continue
-            goal.status = GoalStatus.PAUSED.value
+            await _set_goal_status(db, goal, GoalStatus.PAUSED.value)
             await remove_measurement_schedule(db, goal)
             paused += 1
 
@@ -3411,6 +3545,7 @@ async def _sync_agent_mappings_from_operation_state(
     skipped = 0
     desired_service_keys: set[str] = set()
     custom_agent_cache: dict[str, tuple[str, str]] = {}
+    provisioned_agent_ids: set[str] = set()
     untouched = [row for row in _as_list(unchanged_mappings) if isinstance(row, dict)]
     active_per_service: dict[str, int] = {}
     for sub in existing_subs:
@@ -3523,9 +3658,26 @@ async def _sync_agent_mappings_from_operation_state(
                     requester_user_id=requester_user_id,
                 )
                 custom_agent_cache[cache_key] = (agent_id, _agent_name)
+                provisioned_agent_ids.add(agent_id)
                 custom_agents += 1
         if not agent_id:
             raise ValueError(f"Service {service_key!r} has no materializable Agent")
+        model_changed = False
+        # A runtime repair re-reads persisted rows; it never changes an Agent's model.
+        if "agent_model" in mapping and not preserve_existing_deployments:
+            from packages.core.services.agent_service import set_mapped_agent_model
+
+            try:
+                model_changed = await set_mapped_agent_model(
+                    db,
+                    workspace.entity_id,
+                    agent_id,
+                    mapping["agent_model"],
+                    requester_user_id=requester_user_id,
+                    created_here=agent_id in provisioned_agent_ids,
+                )
+            except AgentModelChangeError as exc:
+                raise ValueError(str(exc)) from exc
 
         existing = existing_by_service.get(service_key)
         before_agent_id = existing.agent_id if existing else None
@@ -3556,7 +3708,10 @@ async def _sync_agent_mappings_from_operation_state(
             sub.config = _json_safe(mapping["config"])
         if existing is None:
             created += 1
-        elif before_agent_id != agent_id or before_custom_prompt != custom_prompt or before_config != sub.config:
+        elif (
+            model_changed or before_agent_id != agent_id
+            or before_custom_prompt != custom_prompt or before_config != sub.config
+        ):
             updated += 1
         else:
             unchanged += 1
@@ -3626,6 +3781,50 @@ def _channel_config_match(
     if len(fallback_matches) == 1:
         return fallback_matches[0]
     return None
+
+
+async def _settle_operation_public_token(
+    db: AsyncSession,
+    *,
+    supplied: Any,
+    stored: str | None,
+    channel_config_id: str,
+    generate: bool,
+    path: str,
+) -> str:
+    """The webchat link token to store for one operation channel block.
+
+    The token alone opens the public chat. Omitted: the stored token stays or
+    a webchat gets a generated one. The stored token sent back (legacy ULIDs
+    included) is kept. A new value must be as strong as a generated token
+    (400) and not open another channel already (409).
+    """
+    from packages.core.services.url_secret_tokens import (
+        UrlSecretTokenInUseError,
+        WeakUrlSecretTokenError,
+    )
+    from packages.core.services.workspace_channel_routes import settle_public_channel_token
+
+    try:
+        return await settle_public_channel_token(
+            db,
+            supplied=supplied,
+            stored=stored,
+            channel_config_id=channel_config_id,
+            generate=generate,
+        ) or ""
+    except UrlSecretTokenInUseError as exc:
+        raise OperationTokenInUseError({
+            "valid": False,
+            "errors": [{"path": path, "code": "public_token_in_use", "message": str(exc)}],
+            "warnings": [],
+        }) from exc
+    except WeakUrlSecretTokenError as exc:
+        raise OperationValidationError({
+            "valid": False,
+            "errors": [{"path": path, "code": "weak_public_token", "message": str(exc)}],
+            "warnings": [],
+        }) from exc
 
 
 async def _sync_channels_from_operation_state(
@@ -3744,10 +3943,16 @@ async def _sync_channels_from_operation_state(
             getattr(config_row, "channel_type", "") or ""
         )
         config_payload = _as_dict(getattr(config_row, "config", None))
+        stored_token = config_payload.get("public_token")
         config_payload.update(_as_dict(block.get("config")))
-        public_token = str(block.get("public_token") or config_payload.get("public_token") or "").strip()
-        if channel_type == "webchat" and not public_token:
-            public_token = generate_ulid()
+        public_token = await _settle_operation_public_token(
+            db,
+            supplied=block.get("public_token") or _as_dict(block.get("config")).get("public_token"),
+            stored=stored_token if isinstance(stored_token, str) else None,
+            channel_config_id=str(getattr(config_row, "id", "") or ""),
+            generate=channel_type == "webchat",
+            path=f"channel_config.{role}.public_token",
+        )
         config_payload.update({
             "role": role,
             "purpose": block.get("purpose") or config_payload.get("purpose") or "",
@@ -4028,11 +4233,38 @@ async def apply_operation_draft(
     allowed_patch_operations: list[str] | None = None,
     origin_task_id: str | None = None,
 ) -> dict[str, Any] | None:
+    """Apply a reviewed draft. Every row it writes (goals, agents, the
+    Workspace change) carries this draft's id."""
+    with use_change_origin(context={"draft_id": draft_id}):
+        return await _apply_operation_draft(
+            db,
+            draft_id,
+            entity_id,
+            workspace_id,
+            user_id=user_id,
+            user_confirmation=user_confirmation,
+            expected_review_fingerprint=expected_review_fingerprint,
+            allowed_patch_operations=allowed_patch_operations,
+            origin_task_id=origin_task_id,
+        )
+
+
+async def _apply_operation_draft(
+    db: AsyncSession,
+    draft_id: str,
+    entity_id: str,
+    workspace_id: str,
+    *,
+    user_id: str | None = None,
+    user_confirmation: bool = False,
+    expected_review_fingerprint: str | None = None,
+    allowed_patch_operations: list[str] | None = None,
+    origin_task_id: str | None = None,
+) -> dict[str, Any] | None:
     """``origin_task_id``: the Task run applying the draft (host provenance).
 
-    Known gap: a draft a person applies from the UI (REST or the chat card)
-    has no origin, even when a Task run authored it. Recording that would
-    need a draft-origin column written when the draft is created.
+    The change row names the person or agent applying it; ``draft.origin``
+    names who staged it.
     """
     if not user_confirmation:
         raise OperationValidationError({
@@ -4133,6 +4365,10 @@ async def apply_operation_draft(
         workspace.heartbeat_cadence = cadence
     elif workspace.heartbeat_enabled and not workspace.heartbeat_cadence:
         workspace.heartbeat_cadence = "daily"
+    if heartbeat.get("proactivity") in PROACTIVITY_LEVELS:
+        settings = dict(workspace.settings or {})
+        settings["strategist"] = {**(settings.get("strategist") or {}), "proactivity": heartbeat["proactivity"]}
+        workspace.settings = settings
     if heartbeat_disabled_by_operation:
         from packages.core.workspaces import is_sandbox_workspace
 
@@ -4231,6 +4467,25 @@ async def apply_operation_draft(
 
     workspace.operation_revision = int(workspace.operation_revision or 0) + 1
     draft.status = WorkspaceOperationDraftStatus.APPLIED
+    changes = _as_dict((applied_diff or {}).get("changes"))
+    change_before = {key: _as_dict(value).get("before") for key, value in changes.items()}
+    change_after = {key: _as_dict(value).get("after") for key, value in changes.items()}
+    # Attaching Flows edits app_view after the diff was taken; record what landed.
+    initial_extra = _operating_model_extras(current_state.get("operating_model"))
+    final_extra = _operating_model_extras(workspace.operating_model)
+    moved = sorted(
+        key for key in set(initial_extra) | set(final_extra)
+        if initial_extra.get(key) != final_extra.get(key)
+    )
+    change_before.pop("operating_model", None)
+    change_after.pop("operating_model", None)
+    if moved:
+        change_before["operating_model"] = {key: initial_extra.get(key) for key in moved}
+        change_after["operating_model"] = {key: final_extra.get(key) for key in moved}
+    await record_operation_change(
+        db, workspace, before=change_before, after=change_after, draft_id=draft.id,
+        reverts_change_id=await _undone_change_id(db, draft),
+    )
     draft.applied_at = _utcnow()
     draft.validation = validation
     draft.diff = applied_diff
@@ -4380,6 +4635,14 @@ async def repair_workspace_operation_runtime(
         or previous_agent_mappings != operating_model["agent_mappings"]
     ):
         workspace.operation_revision = int(workspace.operation_revision or 0) + 1
+        repaired_before, repaired_after = operation_sides(previous_operating_model, workspace.operating_model)
+        if previous_agent_mappings != operating_model["agent_mappings"]:
+            repaired_before["agent_mappings"] = previous_agent_mappings
+            repaired_after["agent_mappings"] = operating_model["agent_mappings"]
+        await record_operation_change(
+            db, workspace, before=repaired_before, after=repaired_after,
+            summary="Manor brought the Workspace's running setup back in line with its settings",
+        )
 
     invalidate(workspace.id)
     result = {
@@ -4578,11 +4841,14 @@ async def check_work_batch_completion(
     task: Task,
     *,
     trigger_source: str = "task_status_changed",
+    wake_strategist: bool = True,
 ) -> WorkspaceWorkBatch | None:
     """Complete a task wave once all tasks in it reach a terminal state.
 
     Strategist should react to a whole wave finishing, not to every individual
     task. This keeps workspace autonomy useful without creating review spam.
+    ``wake_strategist=False`` completes the wave without a review: closing
+    stale work (``stale_work``) leaves nothing for the Strategist to react to.
     """
     from packages.core.services.task_state_machine import TERMINAL_STATUSES
     from packages.core.services.workspace_service import record_activity
@@ -4676,6 +4942,9 @@ async def check_work_batch_completion(
     except Exception:
         pass
 
+    if not wake_strategist:
+        await db.flush()
+        return batch
     try:
         from packages.core.tasks.ai_tasks import run_strategist_review
 
@@ -4849,6 +5118,23 @@ async def resolve_workspace_operation_review(
         return None
 
     if normalised_action == "approve":
+        if draft.status == WorkspaceOperationDraftStatus.OPEN and user_id and draft.workspace_id:
+            # Applying a draft is Workspace administration wherever the card
+            # is answered (REST card or an agent's resolve_hitl), the same
+            # authority operation.apply_draft needs at the gate.
+            from packages.core.services.workspace_access import user_can_manage_workspace
+
+            if not await user_can_manage_workspace(db, workspace_id=draft.workspace_id, user_id=user_id):
+                return {
+                    "status": "forbidden",
+                    "draft_id": draft.id,
+                    "message": "Applying Workspace changes requires Workspace owner authority.",
+                    "llm_message": (
+                        "[Workspace operation not applied]\n"
+                        "Only a Workspace owner or manager can approve this change. "
+                        "Tell the user who can approve it."
+                    ),
+                }
         if draft.status == WorkspaceOperationDraftStatus.OPEN:
             if not expected_review_fingerprint:
                 return {
@@ -4867,16 +5153,17 @@ async def resolve_workspace_operation_review(
                 # may still commit the conversation. Roll back the whole
                 # apply if continuation validation rejects its final state.
                 async with db.begin_nested():
-                    result = await apply_operation_draft(
-                        db,
-                        review_draft_id,
-                        entity_id,
-                        review_workspace_id,
-                        user_id=user_id or None,
-                        user_confirmation=True,
-                        expected_review_fingerprint=expected_review_fingerprint,
-                        origin_task_id=origin_task_id,
-                    )
+                    with use_change_origin(**person_decision(user_id, conversation_id=conversation_id)):
+                        result = await apply_operation_draft(
+                            db,
+                            review_draft_id,
+                            entity_id,
+                            review_workspace_id,
+                            user_id=user_id or None,
+                            user_confirmation=True,
+                            expected_review_fingerprint=expected_review_fingerprint,
+                            origin_task_id=origin_task_id,
+                        )
             except OperationConflictError as exc:
                 return {
                     "status": "conflict",
@@ -5013,7 +5300,7 @@ async def resolve_workspace_operation_review_message(
     )
     if not result:
         return None
-    if result.get("status") in {"conflict", "validation_failed", "review_required", "not_found"}:
+    if result.get("status") in {"conflict", "validation_failed", "review_required", "not_found", "forbidden"}:
         return str(result.get("llm_message") or result.get("message") or "").strip() or None
     choice = str(result.get("action") or action or "")
     try:

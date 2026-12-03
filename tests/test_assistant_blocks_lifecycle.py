@@ -216,7 +216,6 @@ async def test_stream_terminal_clock_uses_loop_outcome_instead_of_failed_attempt
         patch("packages.core.services.chat_service.resolve_runtime_chat_context", new=fake_context),
         patch("packages.core.services.chat_service.runtime_execute_chat_agent_loop", new=fake_loop),
         patch("packages.core.services.chat_service.save_assistant_stream_interrupted_message", new=AsyncMock(return_value=None)),
-        patch("packages.core.services.chat_service.record_chat_llm_usage", new=AsyncMock()),
     ):
         async for raw in stream_chat_response(
             "Inspect files", "conv-clock", entity_id="ent-clock", user_id="user-clock",

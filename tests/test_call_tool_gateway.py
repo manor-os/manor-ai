@@ -256,7 +256,7 @@ def test_gateway_section_renders_definitions_and_lists_overflow_by_name():
     assert "Also loaded" in section and "tool_0" in section.split("Also loaded")[1]
 
 
-def _run_loop(monkeypatch, *, script, gateway_tool_schemas=None, tools=None):
+def _run_loop(monkeypatch, *, script, gateway_tool_schemas=None, tools=None, search_reply=None):
     loop = importlib.import_module("packages.core.ai.agentic_loop")
     sent: list[tuple[list[dict], list[dict]]] = []
     executed: list[tuple[str, dict]] = []
@@ -270,8 +270,9 @@ def _run_loop(monkeypatch, *, script, gateway_tool_schemas=None, tools=None):
     async def execute(name, args):
         executed.append((name, {k: v for k, v in args.items() if not k.startswith("_")}))
         if name == "search_tools":
-            return json.dumps({"loaded_tools": ["slack_send_message"],
-                               "matches": [{"name": "slack_send_message", "schema": SLACK}]})
+            return json.dumps(search_reply if search_reply is not None else {
+                "loaded_tools": ["slack_send_message"],
+                "matches": [{"name": "slack_send_message", "schema": SLACK}]})
         return json.dumps({"ok": True, "tool": name})
 
     def on_tool_start(name, *_args, **_kwargs):
@@ -324,13 +325,30 @@ def test_tools_restored_from_earlier_turns_are_callable_without_searching_again(
     assert any('"name":"slack_send_message"' in m["content"] for m in sent[0][0] if runtime_is_turn_context_message(m))
 
 
-def test_a_tool_that_was_never_loaded_is_rejected_without_running(monkeypatch):
-    _result, _sent, executed, _ = _run_loop(monkeypatch, script=[
+def test_a_known_tool_is_called_without_a_search_round(monkeypatch):
+    # A Skill's instructions name the tool; the model calls it without loading it.
+    result, sent, executed, started = _run_loop(monkeypatch, script=[
+        ("", [GATEWAY_CALL], {"total": 1}),
+        ("Posted.", [], {"total": 1}),
+    ])
+    assert result.content == "Posted."
+    # The host looked the name up with search_tools' exact mode, then ran it in the same round.
+    assert executed[0] == ("search_tools", {"mode": "exact", "exact_names": ["slack_send_message"], "max_results": 1})
+    assert executed[-1] == ("slack_send_message", {"channel": "#ops", "text": "shipped"})
+    assert started == ["slack_send_message"] and result.tool_calls_made == ["slack_send_message"]
+    assert len(sent) == 2 and "slack_send_message" not in sent[0][1]
+    # Later rounds see its definition, like a searched tool.
+    assert any('"name":"slack_send_message"' in m["content"] for m in sent[1][0] if runtime_is_turn_context_message(m))
+
+
+def test_a_tool_the_lookup_does_not_return_is_rejected_without_running(monkeypatch):
+    hint = "slack_send_message exists but is not bound to this agent."
+    _result, _sent, executed, _ = _run_loop(monkeypatch, search_reply={"matches": [], "hint": hint}, script=[
         ("", [GATEWAY_CALL], {"total": 1}),
         ("Could not post.", [], {"total": 1}),
     ])
-    assert executed[0][0] == CALL_TOOL_NAME
-    assert "not loaded" in executed[0][1]["rejected_reason"]
+    rejected = next(args for name, args in executed if name == CALL_TOOL_NAME)
+    assert hint in rejected["rejected_reason"]
     assert all(name != "slack_send_message" for name, _ in executed)
 
 

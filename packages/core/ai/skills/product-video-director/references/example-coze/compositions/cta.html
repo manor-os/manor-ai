@@ -1,0 +1,33 @@
+<template id="s08-template">
+<div id="s08-root" data-composition-id="s08" data-width="1920" data-height="1080">
+<div id="s08-wrap" class="wrap">
+<span id="s08-float-0" class="float" style="left:250px;top:260px"><img class="art" src="assets/references/coze-logo.png" alt="" style="object-fit:contain;object-position:center"></span><span id="s08-float-1" class="float" style="left:1560px;top:220px"><img class="art" src="assets/references/avatar-default.webp" alt="" style="object-fit:contain;object-position:center"></span><span id="s08-float-2" class="float" style="left:170px;top:620px"><img class="art" src="assets/references/avatar-11.webp" alt="" style="object-fit:contain;object-position:center"></span>
+<div id="s08-stack" class="center-stack">
+<div id="s08-mark" class="mark"><img class="logo" src="assets/references/coze-logo.png?v=2" alt="" style="object-fit:contain;object-position:center"></div>
+<div id="s08-head" class="cta-h cjk" style="font-size:88px"><span class="ph"><span class="w"><span class="wi">把</span></span></span><span class="ph"><span class="w"><span class="wi">工</span></span></span><span class="ph"><span class="w"><span class="wi">作</span></span></span><span class="ph"><span class="w"><span class="wi">交</span></span></span><span class="ph"><span class="w"><span class="wi">给</span></span></span><span class="ph"><span class="w"><span class="wi">扣</span></span></span><span class="ph"><span class="w"><span class="wi">子</span></span></span></div>
+<div id="s08-btn" class="cta-btn">打开扣子网页版</div>
+<div id="s08-url" class="cta-url">https://www.coze.cn/</div>
+</div>
+</div>
+<style></style>
+<script>
+(function(){
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+tl.fromTo('#s08-wrap',{scale:1.04},{scale:1,duration:0.6,ease:'expo.out'},0);
+tl.fromTo('#s08-mark',{y:-20},{y:0,duration:0.5,ease:'power3.out'},0);
+tl.fromTo('#s08-head .wi',{scale:0.92},{scale:1,duration:0.7,ease:'expo.out',stagger:0.06},0.3);
+tl.fromTo('#s08-btn',{scale:0.85},{scale:1,duration:0.55,ease:'expo.out'},0);
+tl.fromTo('#s08-url',{opacity:0},{opacity:1,duration:0.5},1.3);
+tl.to('#s08-btn',{scale:1.05,duration:0.7,ease:'sine.inOut',yoyo:true,repeat:1},1.8);
+tl.fromTo('#s08-float-0',{scale:0.5,y:40},{scale:1,y:0,duration:0.7,ease:'back.out(1.8)'},0.00);
+tl.to('#s08-float-0',{y:16,duration:1.4,ease:'sine.inOut',yoyo:true,repeat:1},0.9);
+tl.fromTo('#s08-float-1',{scale:0.5,y:40},{scale:1,y:0,duration:0.7,ease:'back.out(1.8)'},0.08);
+tl.to('#s08-float-1',{y:-16,duration:1.4,ease:'sine.inOut',yoyo:true,repeat:1},0.9);
+tl.fromTo('#s08-float-2',{scale:0.5,y:40},{scale:1,y:0,duration:0.7,ease:'back.out(1.8)'},0.16);
+tl.to('#s08-float-2',{y:16,duration:1.4,ease:'sine.inOut',yoyo:true,repeat:1},0.9);
+window.__timelines['s08'] = tl;
+})();
+</script>
+</div>
+</template>

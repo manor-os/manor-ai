@@ -10,6 +10,32 @@ from packages.core.ai.runtime.tool_effect_classification import RuntimeToolClass
 _MAX_ACTION_KEYS = 64
 
 
+def normalize_effect_project_guard(value: Any) -> dict[str, Any] | None:
+    """Normalize the optional project fence frozen with an effect deadline."""
+    if value is None:
+        return None
+    if not isinstance(value, dict) or set(value) - {"project_id", "allowed_stages", "state_matches"}:
+        raise ValueError("workflow effect deadline project_guard must be an object")
+    project_id = value.get("project_id")
+    stages = value.get("allowed_stages")
+    matches = value.get("state_matches", {})
+    if not isinstance(project_id, str) or not 1 <= len(project_id.strip()) <= 200:
+        raise ValueError("workflow effect deadline project_guard project_id is required")
+    if (not isinstance(stages, list) or not 1 <= len(stages) <= 32
+            or any(not isinstance(stage, str) or not 1 <= len(stage.strip()) <= 80 for stage in stages)):
+        raise ValueError("workflow effect deadline project_guard allowed_stages must be a nonempty string array")
+    if (not isinstance(matches, dict) or len(matches) > 32
+            or any(not isinstance(key, str) or not 1 <= len(key) <= 300
+                   or any(not part.strip() for part in key.split(".")) or value is None
+                   for key, value in matches.items())):
+        raise ValueError("workflow effect deadline project_guard state_matches must be an object")
+    return {
+        "project_id": project_id.strip(),
+        "allowed_stages": list(dict.fromkeys(stage.strip() for stage in stages)),
+        "state_matches": dict(matches),
+    }
+
+
 def normalize_effect_deadline(value: Any) -> str:
     if not isinstance(value, str) or not value.strip():
         raise ValueError("workflow effect deadline must be a timezone-aware ISO timestamp")
@@ -57,3 +83,44 @@ def workflow_effect_deadline_expired(*, deadline_at: str | None, action_keys: It
     if current.tzinfo is None:
         current = current.replace(tzinfo=timezone.utc)
     return current.astimezone(timezone.utc) >= deadline.astimezone(timezone.utc)
+
+
+async def workflow_effect_project_guard_blocked(*, guard: dict[str, Any] | None,
+                                                action_keys: Iterable[str] | None,
+                                                classification: RuntimeToolClassification,
+                                                entity_id: str, workspace_id: str | None) -> str | None:
+    """Re-read a frozen project before a guarded external effect.
+
+    This deliberately runs immediately before provider I/O. It cannot undo an
+    already-dispatched effect, but cancellation or an approval-payload change
+    fences every later action in the run.
+    """
+    if guard is None or classification.effect is not RuntimeToolEffect.ACTION:
+        return None
+    action = classification.action
+    if action is None or not action_keys or not workflow_effect_deadline_covers_action(action.action_key, action_keys):
+        return None
+    from packages.core.database import async_session
+    from packages.core.models.workflow import WorkflowProject
+    from sqlalchemy import select
+
+    async with async_session() as db:
+        project = await db.scalar(select(WorkflowProject).where(
+            WorkflowProject.id == guard["project_id"],
+            WorkflowProject.entity_id == entity_id,
+            WorkflowProject.workspace_id == workspace_id,
+        ).with_for_update())
+        if project is None:
+            return "workflow_effect_project_guard_missing"
+        if project.current_stage in {"cancelled", "ended"}:
+            return "workflow_effect_project_guard_cancelled"
+        if project.current_stage not in guard["allowed_stages"]:
+            return "workflow_effect_project_guard_stage_changed"
+        value: Any = project.state or {}
+        for path, expected in guard["state_matches"].items():
+            for part in path.split("."):
+                value = value.get(part) if isinstance(value, dict) else None
+            if value != expected:
+                return "workflow_effect_project_guard_state_changed"
+            value = project.state or {}
+    return None

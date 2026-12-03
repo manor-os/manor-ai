@@ -405,8 +405,18 @@ async def _send_slack_webhook(webhook_url: str, text: str) -> bool:
         logger.warning("httpx is required for Slack webhook notifications")
         return False
 
-    async with httpx.AsyncClient(timeout=10) as client:
-        resp = await client.post(webhook_url, json={"text": text})
+    # The webhook address is saved by a company member; post to public hosts only.
+    from packages.core.services.dashboard_http import (
+        create_public_https_transport,
+        resolve_public_https_target,
+    )
+
+    target = await resolve_public_https_target(webhook_url, allow_nonstandard_port=True)
+    async with httpx.AsyncClient(
+        timeout=10, trust_env=False, follow_redirects=False,
+        transport=create_public_https_transport(target),
+    ) as client:
+        resp = await client.post(target.url, json={"text": text})
     if not resp.is_success:
         raise RuntimeError(f"Slack webhook HTTP {resp.status_code}: {resp.text[:160]}")
     return True

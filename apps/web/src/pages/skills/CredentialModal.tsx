@@ -20,12 +20,9 @@ export function CredentialModal({ skill, open, onClose }: CredentialModalProps) 
   const toast = useToastStore();
   const [values, setValues] = useState<Record<string, string>>({});
 
+  // Saved values are never sent back; a field left blank keeps what is stored.
   useEffect(() => {
-    if (skill) {
-      setValues((skill.config as any)?.env_var_values || {});
-    } else {
-      setValues({});
-    }
+    setValues({});
   }, [skill]);
 
   const saveMutation = useMutation({

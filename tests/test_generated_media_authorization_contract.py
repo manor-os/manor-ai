@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import base64
 import json
+import sys
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass
 from types import SimpleNamespace
@@ -113,9 +114,32 @@ def media_storage(monkeypatch, tmp_path):
         async def flush(self):
             return None
 
+    # Several modules bind ``async_session`` at import time
+    # (``from packages.core.database import async_session``). Point every
+    # copy already loaded, knowledge_sync included, at the fake through
+    # monkeypatch so it is restored, and the test sees the same session
+    # boundary whatever ran before it.
+    import packages.core.services.knowledge_sync  # noqa: F401  (load before patching)
+
+    real_session = database.async_session
+
+    def modules_bound_to(session):
+        return [
+            module for module in list(sys.modules.values())
+            if module is not database
+            and (getattr(module, "__dict__", None) or {}).get("async_session") is session
+        ]
+
+    for module in modules_bound_to(real_session):
+        monkeypatch.setattr(module, "async_session", Session)
     monkeypatch.setattr(database, "async_session", Session)
-    monkeypatch.setattr(extended_tools, "_bill_media", AsyncMock())
-    return tmp_path / ENTITY
+    monkeypatch.setattr(extended_tools, "_meter_media", AsyncMock())
+    yield tmp_path / ENTITY
+    # A module first imported during the test bound the fake at load time and
+    # monkeypatch does not know it; hand it the real session back so later
+    # tests in this process do not query this fake.
+    for module in modules_bound_to(Session):
+        module.async_session = real_session
 
 
 async def _approve(
@@ -196,29 +220,46 @@ RUN = "01M5EY2EGFM4DPCMJECTPJJP0J"
     ({"task_id": TASK}, "user_media_qa", f"tasks/{TASK}/artifacts"),
     # A user-less Task with a conversation: Task binding key, real conversation.
     ({"task_id": TASK, "conversation_id": "conv_media_qa"}, None, f"tasks/{TASK}/artifacts"),
+    # A Task saving a Workspace-shared file: it lands at the Workspace home.
+    ({"task_id": TASK, "storage_scope": "workspace"}, "user_media_qa", ""),
 ])
 async def test_sandbox_save_result_receipt_matches_its_inner_write(media_storage, injected, user_id, archive):
-    """The sandbox binding is the approval scope, never the receipt's conversation.
+    """The receipt binds the destination the save writes, under the same scope.
 
     The handler checks its inner save against the run's real conversation, so
-    the receipt must record that conversation whatever binding the run uses.
+    the receipt must record that conversation whatever binding the run uses,
+    and a Workspace-shared save must be approved at the home it writes to.
     """
     from packages.core.ai.runtime.tool_context import (
         runtime_authorization_sandbox_binding_key,
         runtime_tool_call_context_from_kwargs,
     )
-    from packages.core.services.generated_media_naming import WorkspaceArtifactScope, workspace_artifact_scope
+    from packages.core.ai.runtime.tool_execution import _output_scope
+    from packages.core.services.generated_media_naming import (
+        resolve_workspace_artifact_base_dir,
+        scope_workspace_artifact_path,
+        workspace_artifact_scope,
+    )
 
+    injected = dict(injected)
+    storage_scope = injected.pop("storage_scope", None)
     context = runtime_tool_call_context_from_kwargs(
         injected, entity_id=ENTITY, user_id=user_id, workspace_id=WORKSPACE,
     )
     arguments = {"action": "save_result", "params": {
         "sandbox_id": "sb", "file_path": "/skill/work/cues.json", "filename": "EP.05-n1-cues.json",
+        **({"storage_scope": storage_scope} if storage_scope else {}),
     }}
-    with workspace_artifact_scope(WorkspaceArtifactScope(
-        ENTITY, WORKSPACE, context.workflow_run_id, context.workflow_lineage_root_run_id,
-        workflow_project_root=context.workflow_project_root,
-    )):
+    # The production scope the dispatcher sets around both approval and save.
+    with workspace_artifact_scope(_output_scope(context, "sandbox", arguments)):
+        # Where the save handler writes, resolved the way it resolves it.
+        written = scope_workspace_artifact_path(
+            "EP.05-n1-cues.json",
+            await resolve_workspace_artifact_base_dir(
+                entity_id=ENTITY, workspace_id=WORKSPACE, task_id=context.task_id,
+            ),
+            default_subdir="artifacts",
+        )
         scope = await resolve_runtime_workspace_file_scope(
             tool_name="sandbox", arguments=arguments, entity_id=ENTITY, workspace_id=WORKSPACE,
             task_id=context.task_id,
@@ -238,9 +279,10 @@ async def test_sandbox_save_result_receipt_matches_its_inner_write(media_storage
         )
 
     assert request.approval_scope_id and request.approval_scope_id != context.conversation_id
+    assert written == "/".join(filter(None, (f"Workspaces/_by_id/{FOLDER}", archive, "EP.05-n1-cues.json")))
     assert receipt.authorizes_workspace_file_mutation(
         capability_id="file.write", action_key="workspace.file.create",
-        paths=[f"Workspaces/_by_id/{FOLDER}/{archive}/EP.05-n1-cues.json"],
+        paths=[written],
         entity_id=ENTITY, user_id=context.user_id, workspace_id=WORKSPACE,
         conversation_id=context.conversation_id, task_id=context.task_id,
     )

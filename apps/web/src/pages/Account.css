@@ -338,3 +338,218 @@ html[data-theme="dark"] .account-ai-section--settings .account-ai-role-actions b
 .account-ai-edit-preview__footer i:last-child {
   background: rgba(128, 128, 128, 0.5);
 }
+
+/* Provider API keys: one saved chat key per provider. */
+.account-provider-keys {
+  margin: 14px 0 18px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: var(--surface-panel);
+  box-shadow: var(--shadow-sm);
+}
+
+.account-provider-keys-heading {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.account-provider-keys-heading > button {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.account-provider-keys-heading h4 {
+  margin: 0;
+  color: var(--text-strong);
+  font-size: 14px;
+  font-weight: 700;
+}
+
+.account-provider-keys-heading p {
+  margin: 4px 0 0;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.account-provider-keys-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+}
+
+.account-provider-key-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  padding: 8px 0;
+}
+
+.account-provider-key-row + .account-provider-key-row {
+  border-top: 0.5px solid rgba(29, 29, 31, 0.06);
+}
+
+.account-provider-key-name {
+  display: flex;
+  flex-direction: column;
+  min-width: 140px;
+  color: var(--text-strong);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.account-provider-key-name small,
+.account-provider-key-endpoint {
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 400;
+}
+
+.account-provider-key-row code {
+  color: var(--text-default);
+  font-size: 12px;
+}
+
+.account-provider-key-actions {
+  display: flex;
+  gap: 4px;
+  margin-left: auto;
+}
+
+.account-provider-key-editor {
+  margin-top: 10px;
+  padding: 12px;
+  border-radius: 12px;
+  background: var(--surface-muted);
+}
+
+.account-provider-key-fields {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+  gap: 8px;
+  align-items: start;
+}
+
+/* Base URL and key take the whole row: both are long values. */
+.account-provider-key-wide {
+  grid-column: 1 / -1;
+}
+
+.account-provider-key-fields .manor-input {
+  box-shadow: var(--shadow-sm);
+}
+
+.account-provider-key-editor-title {
+  margin: 0 0 8px;
+  color: var(--text-strong);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.account-provider-key-editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.account-provider-key-status {
+  margin: 8px 0 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.account-provider-key-status.is-error {
+  color: var(--chip-danger-fg);
+}
+
+.account-provider-key-hint {
+  margin: 4px 2px 0;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.account-provider-key-in-use {
+  margin: 6px 0 0;
+  color: var(--text-muted);
+  font-size: 11px;
+}
+
+/* A chat role's custom model: a model and the saved key it runs on. */
+.account-role-key-fields {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+  align-items: start;
+}
+
+@media (max-width: 640px) {
+  .account-role-key-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.account-role-key-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.account-role-key-field > span {
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.account-role-key-fields .manor-input {
+  box-shadow: var(--shadow-sm);
+}
+
+.account-role-key-missing {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 36px;
+  padding: 0 4px 0 10px;
+  border-radius: var(--radius-control);
+  background: var(--surface-panel);
+  box-shadow: var(--shadow-sm);
+  color: var(--text-faint);
+  font-size: 13px;
+  white-space: nowrap;
+}
+
+.account-role-key-missing > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.account-role-key-status {
+  margin: 8px 0 0;
+  color: var(--text-muted);
+  font-size: 12px;
+}
+
+.account-role-key-status.is-error {
+  color: var(--chip-danger-fg);
+}
+
+.account-role-key-status.is-warning {
+  color: var(--chip-warning-fg, var(--text-muted));
+}
+
+.account-role-key-link {
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--text-strong);
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}

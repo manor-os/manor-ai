@@ -350,3 +350,73 @@ async def test_workflow_keeps_parent_task_restrictions(db_session, rule_type):
     assert not decision.allowed
     assert decision.pause_for_hitl == (rule_type == "approval_required")
     assert decision.matched_rule == "task-file-rule"
+
+
+async def _ask_before_ai_video(db, ids):
+    await update_policy(db, entity_id=ids["entity_id"], workspace_id=ids["workspace_id"], changed_by=ids["user_id"],
+        policy=WorkspacePolicy(approval=ApprovalPolicyOverride(mode="automatic", rules=[ApprovalRule(
+            id="video-rule", effect="ask",
+            selector={"kind": "action", "action_key": "workspace.media.video.generate"},
+        )])))
+    await db.commit()
+
+
+@pytest.mark.asyncio
+async def test_a_video_rule_asks_in_chat_but_not_inside_a_running_workflow(db_session, monkeypatch):
+    ids, run = await _running_workflow(db_session, mode="automatic")
+    await _ask_before_ai_video(db_session, ids)
+    monkeypatch.setattr(database, "async_session", lambda: _SessionContext(db_session))
+    workflow = replace(_runtime_envelope(ids, name="generate_video"), surface=ChatSurface.WORKFLOW_AGENT_STEP)
+    chat = replace(workflow, surface=ChatSurface.WORKSPACE_CHAT)
+
+    async def guard(name, args, envelope, operation):
+        return await guard_runtime_tool_action(
+            **ids, conversation_id=None, name=name, arguments=args,
+            runtime_envelope=replace(envelope, allowed_tool_names=(name,)), operation_id=operation,
+        )
+
+    video = {"prompt": "A ten second product teaser"}
+    chat_video = await guard("generate_video", dict(video), chat, "chat:video")
+    assert json.loads(chat_video)["error"] == "approval_required"
+    # The running Workflow already passed its own approval path.
+    assert await guard(
+        "generate_video", {**video, "_workflow_run_id_from_context": run.id}, workflow, f"workflow:{run.id}:video",
+    ) is None
+    # Images and other files are not asked for by the video rule.
+    assert await guard("generate_image", {"prompt": "A product poster"}, chat, "chat:image") is None
+
+
+@pytest.mark.asyncio
+async def test_nested_skill_video_calls_keep_the_workflow_surface(db_session, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from packages.core.ai.runtime import tool_registry
+    from packages.core.ai.runtime.skills import runtime_prompt_skill_registered_tool_executor
+    from packages.core.ai.tool_pool import ToolPool
+    from packages.core.ai.tools import extended_tools
+
+    ids, run = await _running_workflow(db_session, mode="automatic")
+    await _ask_before_ai_video(db_session, ids)
+    monkeypatch.setattr(database, "async_session", lambda: _SessionContext(db_session))
+    handler = AsyncMock(return_value='{"status": "queued"}')
+    pool = ToolPool()
+    pool.register("generate_video", extended_tools.GENERATE_VIDEO_SCHEMA, handler)
+    monkeypatch.setattr(tool_registry, "_tool_pool", lambda: pool)
+
+    async def nested_video(surface):
+        execute = runtime_prompt_skill_registered_tool_executor(
+            **ids, allowed_tool_names={"generate_video"}, skill_slug="ad-video",
+            runtime_envelope=replace(_runtime_envelope(ids, name="generate_video"), surface=surface),
+            runtime_tool_context={
+                "_workflow_run_id_from_context": run.id, "_runtime_run_id_from_context": f"workflow:{run.id}",
+            },
+        )
+        return await execute("generate_video", {
+            "prompt": "A ten second product teaser",
+            "_runtime_tool_call_id_from_context": f"nested-{surface.value}",
+        })
+
+    assert json.loads(await nested_video(ChatSurface.WORKFLOW_AGENT_STEP)) == {"status": "queued"}
+    handler.assert_awaited_once()
+    assert json.loads(await nested_video(ChatSurface.WORKSPACE_CHAT))["error"] == "approval_required"
+    handler.assert_awaited_once()

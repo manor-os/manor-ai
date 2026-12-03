@@ -28,6 +28,7 @@ from packages.core.constants.execution import (
     SCHEDULED_RUN_EXECUTION_RECHECK_SECONDS,
     SCHEDULED_SETTLEMENT_MAX_RETRIES,
     SCHEDULED_SETTLEMENT_RECOVERY_DELAY_SECONDS,
+    ScheduledResultProjectionKind,
     ScheduledResultProjectionState,
     ScheduledRunStatus,
     ScheduledSettlementKind,
@@ -554,7 +555,9 @@ async def _finalize_scheduled_run(
                     finalized_run_id=run.id,
                 )
             elif run is None:
-                auto_paused = project_scheduled_job_outcome(job, run_status)
+                auto_paused = project_scheduled_job_outcome(
+                    job, run_status, error=terminal_outcome.error,
+                )
                 if auto_paused:
                     await ScheduledJobMutationFactory.apply_locked(
                         db,
@@ -854,6 +857,13 @@ async def _handle_strategist_terminal_failure(
     event) runs as usual. No Retry card is posted.
     """
     reason = _compact_error(error_msg)
+    from packages.core.strategist.triggers import ReviewTriggerKind
+
+    if getattr(trigger, "kind", None) is ReviewTriggerKind.WATCH:
+        # It never looked at what woke it; a later sweep tries again.
+        from packages.core.attention.wake import release_wake
+
+        await release_wake(workspace_id)
     if not str(error_msg or "").startswith("credits_exhausted"):
         from packages.core.services.platform_faults import report_platform_fault
 
@@ -1633,6 +1643,23 @@ def migrate_memory_layers():
     return _run_async(migrate_pending_entities())
 
 
+@celery_app.task(name="documents.backfill_reviews", max_retries=0, soft_time_limit=900, time_limit=960)
+def backfill_document_reviews():
+    """Copy approval and workflow review decisions made before files kept verdicts onto those files."""
+    from packages.core.services.document_review_backfill import backfill_pending_entities
+
+    return _run_async(backfill_pending_entities())
+
+
+@celery_app.task(name="memory.tidy_layer", max_retries=0, soft_time_limit=240, time_limit=300)
+def tidy_memory_layer_task(entity_id: str, layer: str, workspace_id: str | None = None,
+                           user_id: str | None = None):
+    """Merge one memory layer file that a write left over its soft limit."""
+    from packages.core.memory.tidy import tidy_memory_layer
+
+    return _run_async(tidy_memory_layer(entity_id, layer, workspace_id=workspace_id, user_id=user_id))
+
+
 @celery_app.task(bind=True, max_retries=2, name="learning.apply_candidate")
 def apply_learning_candidate_async(
     self,
@@ -1744,7 +1771,8 @@ def run_strategist_review(
     ``ReviewTrigger.from_wire`` with a deprecation warning instead of
     crashing the worker.
     """
-    from packages.core.strategist import ReviewTrigger
+    from packages.core.constants.review import ReviewSkipReason
+    from packages.core.strategist import ReviewTrigger, ReviewTriggerKind
 
     review_trigger = ReviewTrigger.from_wire(
         trigger=trigger,
@@ -1774,7 +1802,7 @@ def run_strategist_review(
                     "scheduled_job_id": job_id_str,
                     "scheduled_run_id": run_id,
                 }
-            return await _execute_strategist_review_cycle(
+            outcome = await _execute_strategist_review_cycle(
                 db,
                 workspace_id,
                 review_trigger,
@@ -1784,6 +1812,15 @@ def run_strategist_review(
                 automation_context=automation_context,
                 user_id=user_id,
             )
+        if (
+            review_trigger.kind is ReviewTriggerKind.WATCH
+            and isinstance(outcome, dict)
+            and outcome.get("reason") == ReviewSkipReason.REVIEW_ALREADY_RUNNING
+        ):
+            from packages.core.attention.wake import release_wake
+
+            await release_wake(workspace_id)
+        return outcome
 
     async def _notify_failure(error_msg: str):
         await _handle_strategist_terminal_failure(
@@ -3624,7 +3661,7 @@ async def _update_job_run_status_async(
                             job=job,
                             run_id=run_id,
                             result=result,
-                            force_workspace_chat=True,
+                            kind=projection.kind,
                         )
                 except Exception as exc:
                     await db.refresh(run)
@@ -3706,12 +3743,10 @@ async def _update_job_run_status_async(
                     run_id,
                 )
         if projected_message is not None:
-            from packages.core.workspace_chat import service as chat_service
-
-            await chat_service.publish_workspace_chat_message_event(
-                projected_entity_id,
+            await _publish_scheduled_agent_result(
+                projected_message,
+                entity_id=projected_entity_id,
                 workspace_id=projected_workspace_id,
-                message=projected_message,
             )
         elif projection_retry_run_id is not None:
             try:
@@ -3734,28 +3769,33 @@ def _scheduled_agent_result_projection(*, task, job, result: dict):
         or has_initiative_task_marker(getattr(task, "details", None))
     ):
         return None
-    from packages.core.services.scheduler_service import scheduled_job_delivery_mode
+    from packages.core.services.scheduled_job_delivery import (
+        scheduled_job_delivery_kind,
+        scheduled_job_delivery_mode,
+    )
 
     # Local eval 2026-11-03: a Monday reminder completed and reached nobody.
-    delivery_mode = str(
+    kind = scheduled_job_delivery_kind(
         scheduled_job_delivery_mode(job)
         or (task.details or {}).get("default_delivery_mode")
-        or ""
-    ).strip()
+    )
     response = str(result.get("response") or "").strip()
-    if (
-        delivery_mode != "workspace_chat"
-        or not task.entity_id
-        or not task.workspace_id
-        or not response
+    if kind is None or not task.entity_id or not response:
+        return None
+    if kind is ScheduledResultProjectionKind.WORKSPACE_CHAT and not task.workspace_id:
+        return None
+    if kind is ScheduledResultProjectionKind.CONVERSATION and not (
+        getattr(job, "conversation_id", None) or task.workspace_id
     ):
+        return None
+    if kind is ScheduledResultProjectionKind.NOTIFICATION and not getattr(job, "user_id", None):
         return None
 
     from packages.core.services.scheduled_run_lifecycle import (
         ScheduledResultProjection,
     )
 
-    return ScheduledResultProjection.workspace_chat(task_id=task.id)
+    return ScheduledResultProjection.pending(kind=kind, task_id=task.id)
 
 
 def _scheduled_projection_task_matches_lineage(*, task, job, run) -> bool:
@@ -3764,9 +3804,8 @@ def _scheduled_projection_task_matches_lineage(*, task, job, run) -> bool:
     details = task.details if isinstance(task.details, dict) else {}
     return bool(
         task.entity_id
-        and task.workspace_id
         and str(task.entity_id) == str(job.entity_id)
-        and str(task.workspace_id) == str(job.workspace_id)
+        and str(task.workspace_id or "") == str(job.workspace_id or "")
         and str(details.get("scheduled_job_id") or "") == str(job.job_id)
         and str(details.get("scheduled_run_id") or "") == str(run.id)
     )
@@ -3886,7 +3925,7 @@ async def _project_scheduled_agent_result_async(session_factory, run_id: str) ->
             job=job,
             run_id=run.id,
             result=dict(run.result or {}),
-            force_workspace_chat=True,
+            kind=projection.kind,
         )
         if message is None:
             apply_scheduled_result_projection(
@@ -3907,12 +3946,10 @@ async def _project_scheduled_agent_result_async(session_factory, run_id: str) ->
         workspace_id = task.workspace_id
         await db.commit()
 
-    from packages.core.workspace_chat import service as chat_service
-
-    await chat_service.publish_workspace_chat_message_event(
-        entity_id,
+    await _publish_scheduled_agent_result(
+        message,
+        entity_id=entity_id,
         workspace_id=workspace_id,
-        message=message,
     )
     return {"run_id": run_id, "status": "delivered"}
 
@@ -4081,9 +4118,13 @@ async def _deliver_scheduled_agent_result(
     job,
     run_id: str | None,
     result: dict,
-    force_workspace_chat: bool = False,
+    kind: ScheduledResultProjectionKind | None = None,
 ):
-    """Post the final response to the main Workspace Chat when requested."""
+    """Hand the final response to the destination the Job records.
+
+    Returns the durable row that carries it (a Chat Message or a Notification),
+    or None when there is nothing to deliver or nowhere it may go.
+    """
     from packages.core.services.agent_initiative_decision import (
         has_initiative_task_marker,
     )
@@ -4093,32 +4134,66 @@ async def _deliver_scheduled_agent_result(
         or has_initiative_task_marker(getattr(task, "details", None))
     ):
         return None
-    delivery_mode = (
-        "workspace_chat"
-        if force_workspace_chat
-        else str(
+    from packages.core.services.scheduled_job_delivery import (
+        scheduled_job_delivery_conversation,
+        scheduled_job_delivery_kind,
+    )
+
+    if kind is None:
+        kind = scheduled_job_delivery_kind(
             job.default_delivery_mode
             or (task.details or {}).get("default_delivery_mode")
-            or ""
-        ).strip()
-    )
+        )
     response = str(result.get("response") or "").strip()
-    if (
-        delivery_mode != "workspace_chat"
-        or not task.entity_id
-        or not task.workspace_id
-        or not response
-    ):
-        return
+    if kind is None or not task.entity_id or not response:
+        return None
+
+    if kind is ScheduledResultProjectionKind.NOTIFICATION:
+        return await _notify_scheduled_agent_result(
+            db, task=task, job=job, run_id=run_id, response=response,
+        )
+
+    conversation = None
+    if kind is ScheduledResultProjectionKind.CONVERSATION and job.conversation_id:
+        conversation = await scheduled_job_delivery_conversation(
+            db,
+            entity_id=task.entity_id,
+            workspace_id=job.workspace_id,
+            user_id=job.user_id,
+            conversation_id=job.conversation_id,
+        )
+        if conversation is None:
+            return None
+    # A Job that reports "in its conversation" but carries none is a Workspace
+    # copy installed from a Blueprint: its conversation is the Workspace chat.
+    in_main_chat = conversation is None or (
+        bool(conversation.workspace_id) and conversation.scope == "workspace_main"
+    )
+    if in_main_chat and not task.workspace_id:
+        return None
 
     from sqlalchemy import select
 
+    from packages.core.models.task import Message
     from packages.core.models.workspace import AgentSubscription
     from packages.core.workspace_chat import service as chat_service
 
+    refs = [
+        {"type": "task", "id": task.id},
+        {"type": "scheduled_job", "id": job.id},
+    ]
+    meta = {
+        "delivery_mode": kind.value,
+        "scheduled_job_id": job.job_id,
+        "scheduled_run_id": run_id,
+        "task_id": task.id,
+    }
+
     subscription_id = None
     owner_subscription_id = str(task.owner_subscription_id or "").strip()
-    if owner_subscription_id:
+    if not task.workspace_id:
+        subscription_id = conversation.agent_subscription_id
+    elif owner_subscription_id:
         exact_subscription = (
             await db.execute(
                 select(AgentSubscription.id).where(
@@ -4142,25 +4217,140 @@ async def _deliver_scheduled_agent_result(
         if len(legacy_candidates) == 1:
             subscription_id = legacy_candidates[0]
 
-    return await chat_service.post_message(
+    if in_main_chat:
+        return await chat_service.post_message(
+            db,
+            entity_id=task.entity_id,
+            workspace_id=task.workspace_id,
+            body=response,
+            message_kind="text",
+            author_kind="agent",
+            author_subscription_id=subscription_id,
+            refs=refs,
+            meta=meta,
+            publish_event=False,
+        )
+
+    # One exact conversation (a Workspace thread or a personal chat): one
+    # Message per run, whoever retries.
+    from packages.core.services.conversation_messages import add_message
+
+    event_id = f"scheduled-run:{run_id}" if run_id else None
+    message = None
+    if event_id:
+        message = (await db.execute(
+            select(Message).where(
+                Message.conversation_id == conversation.id,
+                Message.response_surface_event_id == event_id,
+            )
+        )).scalar_one_or_none()
+    if message is None:
+        message = await add_message(
+            db,
+            conversation.id,
+            role="assistant",
+            content=response,
+            author_subscription_id=subscription_id,
+            meta=meta,
+            response_surface_event_id=event_id,
+            refs=refs,
+        )
+    # Transient, for the refresh after commit: a Workspace thread's event is
+    # already queued by add_message; a personal chat's owner is told directly.
+    message._scheduled_result_refresh = (
+        ("queued", None) if conversation.workspace_id else ("owner", conversation.user_id)
+    )
+    return message
+
+
+async def _notify_scheduled_agent_result(db, *, task, job, run_id, response: str):
+    """Stage the result for the Job owner's channel, in the caller's transaction."""
+    from packages.core.services.agent_initiative_delivery import (
+        initiative_notification_body,
+    )
+    from packages.core.services.notify import (
+        notification_recipient_is_authorized,
+        stage_routed_notification,
+    )
+    from packages.core.services.scheduled_job_delivery import (
+        SCHEDULED_JOB_CHANNEL_DELIVERY_MODES,
+    )
+
+    channel = str(
+        job.default_delivery_mode
+        or (task.details or {}).get("default_delivery_mode")
+        or ""
+    ).strip()
+    if channel not in SCHEDULED_JOB_CHANNEL_DELIVERY_MODES:
+        # The Job's destination changed after this run; its owner still hears of it.
+        channel = "inapp"
+    if not job.user_id or not await notification_recipient_is_authorized(
+        entity_id=task.entity_id,
+        user_id=job.user_id,
+        workspace_id=task.workspace_id,
+        db=db,
+    ):
+        return None
+    return await stage_routed_notification(
         db,
         entity_id=task.entity_id,
-        workspace_id=task.workspace_id,
-        body=response,
-        message_kind="text",
-        author_kind="agent",
-        author_subscription_id=subscription_id,
-        refs=[
-            {"type": "task", "id": task.id},
-            {"type": "scheduled_job", "id": job.id},
-        ],
+        user_id=job.user_id,
+        type="agent_message",
+        title=str(job.name or "Scheduled automation"),
+        body=initiative_notification_body(response, content_mode="full"),
+        link=f"/jobs?job={job.job_id}",
         meta={
-            "delivery_mode": "workspace_chat",
             "scheduled_job_id": job.job_id,
             "scheduled_run_id": run_id,
             "task_id": task.id,
+            "agent_id": job.agent_id,
         },
-        publish_event=False,
+        channels=list(dict.fromkeys(["inapp", channel])),
+        workspace_id=task.workspace_id,
+        idempotency_key=(
+            f"scheduled-run-result:{run_id}"[:255] if run_id else None
+        ),
+    )
+
+
+async def _publish_scheduled_agent_result(
+    delivered,
+    *,
+    entity_id: str | None,
+    workspace_id: str | None,
+) -> None:
+    """Refresh the Chat surface a committed result Message landed in."""
+    from packages.core.models.notification import Notification
+
+    if delivered is None or isinstance(delivered, Notification):
+        # A staged Notification dispatches itself once its transaction commits.
+        return
+    refresh, owner_user_id = getattr(delivered, "_scheduled_result_refresh", (None, None))
+    if refresh == "queued":
+        return
+    if refresh == "owner":
+        if not owner_user_id:
+            return
+        from packages.core.services.realtime import push_conversation_message
+
+        await push_conversation_message(
+            owner_user_id,
+            {
+                "conversation_id": delivered.conversation_id,
+                "message_id": delivered.id,
+                "message_kind": delivered.message_kind,
+                "author_kind": delivered.author_kind,
+                "has_pending_action": False,
+            },
+            entity_id=entity_id,
+        )
+        return
+    from packages.core.workspace_chat import service as chat_service
+
+    await chat_service.publish_workspace_chat_message_event(
+        entity_id,
+        workspace_id=workspace_id,
+        message=delivered,
     )
 
 
@@ -5098,6 +5288,147 @@ def workflow_terminal_effect_sweep():
     return {"claimed": len(run_ids), "published": published}
 
 
+# Each half of the hourly purge; together under the task's soft time limit.
+_CAPTURE_PURGE_SECONDS = 100.0
+
+
+async def _purge_expired_captures(*, limit: int = 200) -> int:
+    """Delete the full records of runs past their expiry; returns how many runs are done with.
+
+    A run is first told to record nothing more (its trace says why); then its
+    records go; then its expiry is cleared, so a delete that fails is tried
+    again next hour. A run that is working has stopped recording, but what it
+    read of its row it may write back: it stays due until it stops. Runs are
+    taken in another order each time, ``limit`` at once until none is left or
+    the time is up, so ones that cannot be deleted never hold back the rest.
+    Two ticks at once do the same work once. ``updated_at`` is kept: dispatch
+    recovery reads it as the run's last activity.
+    """
+    import time
+    from datetime import datetime, timezone
+
+    from sqlalchemy import Text, cast, exists, func, select, update
+    from sqlalchemy.dialects.postgresql import ARRAY, JSONB
+
+    from packages.core.database import create_worker_session
+    from packages.core.execution_scope import CAPTURE_CONTEXT_KEY, CAPTURE_EXPIRED, RUNTIME_CONTEXT_KEY
+    from packages.core.models.execution_claim import RuntimeExecutionClaim
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.services import object_store
+    from packages.core.services.run_capture import purge_run_captures
+
+    if object_store.object_store() is None:
+        return 0  # nothing can be deleted, so every run stays due
+    path = (RUNTIME_CONTEXT_KEY, CAPTURE_CONTEXT_KEY)
+    capture = WorkflowRun.trigger_data[path].astext
+    working = exists().where(
+        RuntimeExecutionClaim.claim_key == "workflow-run:" + WorkflowRun.id,
+        RuntimeExecutionClaim.expires_at > func.now(),
+    )
+    rank = func.md5(func.concat(WorkflowRun.id, uuid4().hex))
+    deadline = time.monotonic() + _CAPTURE_PURGE_SECONDS
+    purged, after = 0, ""
+    async with create_worker_session()() as db:
+        while time.monotonic() < deadline:
+            due = (await db.execute(
+                select(WorkflowRun.id, WorkflowRun.entity_id, WorkflowRun.capture_expires_at, rank.label("rank"))
+                .where(WorkflowRun.capture_expires_at < datetime.now(timezone.utc), rank > after)
+                .order_by(rank)
+                .limit(limit)
+                .with_for_update(skip_locked=True)
+            )).all()
+            if due:
+                after = due[-1].rank
+                await db.execute(
+                    update(WorkflowRun)
+                    .where(WorkflowRun.id.in_([row.id for row in due]), capture == "full", ~working)
+                    .values(
+                        trigger_data=func.jsonb_set(
+                            WorkflowRun.trigger_data, cast(list(path), ARRAY(Text)), cast(CAPTURE_EXPIRED, JSONB),
+                        ),
+                        updated_at=WorkflowRun.updated_at,
+                    )
+                    .execution_options(synchronize_session=False)
+                )
+            await db.commit()
+            for run_id, entity_id, expires_at, _ in due:
+                if time.monotonic() >= deadline:
+                    break
+                try:
+                    await purge_run_captures(entity_id, run_id)
+                except Exception:  # noqa: BLE001 - still due; tried again next hour
+                    logger.warning("run record purge failed run=%s", run_id, exc_info=True)
+                    continue
+                cleared = await db.execute(
+                    update(WorkflowRun)
+                    .where(
+                        WorkflowRun.id == run_id, WorkflowRun.capture_expires_at == expires_at,
+                        capture.is_distinct_from("full"), ~working,
+                    )
+                    .values(capture_expires_at=None, updated_at=WorkflowRun.updated_at)
+                    .execution_options(synchronize_session=False)
+                )
+                await db.commit()
+                purged += cleared.rowcount
+            if len(due) < limit:
+                break
+    return purged
+
+
+async def _sweep_orphaned_captures() -> int:
+    """Delete records no run row answers for; returns how many runs' records went.
+
+    Their row was deleted (with its Workspace) or no longer keeps a record (a
+    write that landed after the purge). Storage itself is the list, so a delete
+    that fails, or a way of deleting runs that forgets about records, is made
+    up for the next hour. A run past its expiry is the purge's.
+    """
+    import random
+    import time
+
+    from sqlalchemy import select
+
+    from packages.core.database import create_worker_session
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.services.run_capture import captured_runs, purge_orphaned_captures
+
+    deadline = time.monotonic() + _CAPTURE_PURGE_SECONDS
+    runs = await captured_runs()
+    random.shuffle(runs)  # ones that cannot be deleted never hold back the rest
+    swept = 0
+    async with create_worker_session()() as db:
+        for start in range(0, len(runs), 500):
+            batch = runs[start:start + 500]
+            kept = set((await db.execute(
+                select(WorkflowRun.entity_id, WorkflowRun.id).where(
+                    WorkflowRun.id.in_([run_id for _, run_id in batch]), WorkflowRun.capture_expires_at.is_not(None),
+                )
+            )).tuples())
+            await db.commit()
+            for entity_id, run_id in batch:
+                if (entity_id, run_id) in kept:
+                    continue
+                if time.monotonic() >= deadline:
+                    return swept
+                try:
+                    swept += await purge_orphaned_captures(entity_id, run_id)
+                except Exception:  # noqa: BLE001 - tried again next hour
+                    logger.warning("orphaned run record purge failed run=%s", run_id, exc_info=True)
+    return swept
+
+
+async def _purge_captures() -> dict[str, int]:
+    purged = await _purge_expired_captures()
+    return {"purged": purged, "swept": await _sweep_orphaned_captures()}
+
+
+@celery_app.task(name="workflow.purge_expired_captures")
+def workflow_purge_expired_captures():
+    """Hourly: a run's full records are kept 7 days, and no longer than its row."""
+
+    return _run_async(_purge_captures())
+
+
 async def _recover_expired_workflow_claims(*, limit: int = 25) -> dict[str, int]:
     """Resume or settle runs whose execution owner disappeared.
 
@@ -5193,6 +5524,9 @@ async def _redispatch_unclaimed_workflow_runs(*, limit: int = 25) -> dict[str, i
     ``_recover_expired_workflow_claims`` only sees runs a worker once claimed.
     A duplicate delivery is harmless, because the execution claim fences it
     and a settled run is skipped, so republishing after a quiet period is safe.
+    A run whose owner exited mid-node also has no lease; its delivery goes
+    through claim-loss recovery (``workflow_run_interrupted_without_owner``)
+    rather than re-running that node.
     Each republish waits twice as long as the previous one, so a run that is
     merely queued behind long work gains a few cheap duplicates, not a stream.
     Runs quiet for longer than the window predate execution claims or were
@@ -5347,6 +5681,11 @@ def fetch_and_index_url_document(self, document_id: str, url: str):
                 bump_tool_cache_version,
             )
             from packages.core.services.text_extraction import extract_text
+            from packages.core.services.upload_security import (
+                DOCUMENT_UPLOAD_EXTENSIONS,
+                UploadSecurityError,
+                inspect_upload_content,
+            )
             from packages.core.services.web_fetch import fetch_url
 
             settings = get_settings()
@@ -5439,6 +5778,22 @@ def fetch_and_index_url_document(self, document_id: str, url: str):
                                 if response_file_type
                                 else detected_type.mime_type or mime_for_extension(fetched_file_type)
                             )
+                        # The fetched bytes pass the same gate as an uploaded
+                        # document, under the type they will be stored as.
+                        stored_name = (
+                            f"{Path(doc.name).stem}.{fetched_file_type}" if fetched_file_type else doc.name
+                        )
+                        try:
+                            await inspect_upload_content(
+                                fetched.content,
+                                filename=stored_name,
+                                allowed_extensions=DOCUMENT_UPLOAD_EXTENSIONS,
+                            )
+                        except UploadSecurityError as exc:
+                            raise UploadSecurityError(
+                                f"The file at this link was not added: {exc}",
+                                status_code=exc.status_code,
+                            ) from exc
                         if not settings.MANOR_FS_ENABLED:
                             fetched_content_text = await extract_text(
                                 extraction_path,
@@ -5622,6 +5977,11 @@ def fetch_and_index_url_document(self, document_id: str, url: str):
             _run_async(_mark_failed())
         except Exception:
             pass
+        from packages.core.services.upload_security import UploadSecurityError
+
+        if isinstance(exc, UploadSecurityError) and exc.status_code < 500:
+            # Refused content stays refused; only an unfinished scan retries.
+            return {"document_id": document_id, "status": "rejected"}
         raise self.retry(exc=exc, countdown=30 * (2**self.request.retries))
 
 

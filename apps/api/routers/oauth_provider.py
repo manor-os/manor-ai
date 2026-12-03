@@ -60,9 +60,10 @@ from packages.core.database import get_db
 from packages.core.database_runtime import release_read_transaction
 from packages.core.models.user import User
 from packages.core.services import oauth_client_metadata as cimd
+from packages.core.services.developer_view import turn_on_developer_view_once
 from packages.core.services import oauth_provider_service as svc
 from packages.core.services import personal_access_tokens as pats
-from apps.api.deps import get_current_user
+from apps.api.deps import get_current_user, require_workspace_readable, require_workspace_writable
 from apps.api.middleware.rate_limit import RateLimiter, client_ip
 from apps.api.routers.oauth_metadata import issuer, resource_allowed
 
@@ -332,6 +333,8 @@ class ConnectedClient(BaseModel):
     # Personal access tokens only.
     scope: Optional[str] = None
     token_prefix: Optional[str] = None
+    # Set when the token reaches only this one Workspace.
+    workspace_id: Optional[str] = None
 
 
 @router.get("/connections", response_model=List[ConnectedClient])
@@ -369,6 +372,8 @@ class PersonalTokenRequest(BaseModel):
     scope: str = svc.MCP_SCOPE
     # 30, 90 or 365 days, or null for a token that never expires.
     expires_in_days: Optional[int] = pats.DEFAULT_EXPIRY_DAYS
+    # Limit the token to one Workspace the person can change (a deploy key for CI); null for all.
+    workspace_id: Optional[str] = Field(None, max_length=26)
 
 
 class PersonalTokenResponse(ConnectedClient):
@@ -382,13 +387,23 @@ async def create_personal_token(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Create an access token for the MCP endpoint, acting as this user in the current team."""
+    """Create an access token for the MCP endpoint, acting as this user in the current team.
+
+    With ``workspace_id`` the token reaches only that Workspace, which the
+    person must be able to change now and for as long as the token works.
+    """
+    if body.workspace_id:
+        await require_workspace_readable(db, user, body.workspace_id)
+        await require_workspace_writable(db, user, body.workspace_id)
     try:
         row, token = await pats.create_personal_access_token(
             db, user, name=body.name, scope=body.scope, expires_in_days=body.expires_in_days,
+            workspace_id=body.workspace_id,
         )
     except ValueError as e:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(e)) from None
+    # Someone who makes a token for a coding tool is shown the developer view.
+    await turn_on_developer_view_once(db, user.id)
     await db.commit()
     return JSONResponse(
         status_code=status.HTTP_201_CREATED,
@@ -396,7 +411,7 @@ async def create_personal_token(
         content=PersonalTokenResponse(
             kind="personal_token", id=row.id, name=row.name, verified=True, entity_id=row.entity_id,
             connected_at=row.created_at, expires_at=row.expires_at, scope=row.scope,
-            token_prefix=pats.TOKEN_PREFIX + row.token_prefix, token=token,
+            token_prefix=pats.TOKEN_PREFIX + row.token_prefix, workspace_id=row.workspace_id, token=token,
         ).model_dump(mode="json"),
     )
 
@@ -454,6 +469,9 @@ async def authorize(
     except ValueError as e:
         raise HTTPException(status.HTTP_400_BAD_REQUEST, str(e))
 
+    if client.token_audience == svc.MCP_TOKEN_AUDIENCE:
+        # Signing a coding tool in to the MCP endpoint shows them the developer view.
+        await turn_on_developer_view_once(db, user.id)
     await db.commit()
 
     qs = {"code": code.code}
@@ -543,7 +561,7 @@ async def token(
         else:
             return _oauth_error("unsupported_grant_type", status.HTTP_400_BAD_REQUEST)
         await db.commit()
-    except svc.RefreshTokenReuse as e:
+    except (svc.RefreshTokenReuse, svc.AuthorizationCodeReplay) as e:
         await db.commit()  # persist the family revocation
         return _oauth_error(str(e), status.HTTP_400_BAD_REQUEST)
     except ValueError as e:

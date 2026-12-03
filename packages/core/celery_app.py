@@ -118,6 +118,8 @@ celery_app.conf.include = [
     "packages.core.tasks.embedding_tasks",
     "packages.core.tasks.media_analysis_tasks",
     "packages.core.tasks.workspace_translation_tasks",
+    "packages.core.tasks.workspace_cover_tasks",
+    "packages.core.tasks.workspace_server_tasks",
     "packages.core.tasks.workspace_recommendation_tasks",
     "packages.core.tasks.monitor_tasks",
     "packages.core.tasks.scheduler_tasks",
@@ -132,10 +134,12 @@ celery_app.conf.include = [
     "packages.core.tasks.runtime_tasks",
     "packages.core.tasks.room_agent_tasks",
     "packages.core.tasks.workspace_draft_tasks",
+    "packages.core.tasks.delivery_tasks",
 ]
 
 # Beat schedule — periodic jobs
 celery_app.conf.beat_schedule = {
+    "delivery-sync-sweep": {"task": "delivery.sync_sweep", "schedule": 30.0},
     # Uploaded media awaiting its description (lost dispatches, retries due,
     # accounts that topped up credit). Bounded batch; the work runs on HEAVY.
     "knowledge-media-analysis-sweep": {
@@ -192,6 +196,12 @@ celery_app.conf.beat_schedule = {
         "task": "workflow.terminal_effect_sweep",
         "schedule": 15.0,
     },
+    "workflow-purge-expired-captures": {
+        # A heavy tick may wait behind long work; two hours on, a later tick does its work.
+        "task": "workflow.purge_expired_captures",
+        "schedule": 3600.0,
+        "options": {"expires": 7200.0},
+    },
     "workflow-expired-claim-recovery": {
         "task": "workflow.recover_expired_claims",
         "schedule": 60.0,
@@ -235,6 +245,12 @@ celery_app.conf.beat_schedule = {
         # Earlier memory moves into the layer files a few entities at a time;
         # once every entity is marked complete it is one indexed query.
         "task": "memory.migrate_layers",
+        "schedule": 1800.0,
+    },
+    "document-review-backfill": {
+        # Past review decisions onto their files a few entities at a time;
+        # once every entity is marked complete it is one indexed query.
+        "task": "documents.backfill_reviews",
         "schedule": 1800.0,
     },
     "teams-subscription-renewal": {
@@ -298,6 +314,18 @@ celery_app.conf.beat_schedule = {
         "task": "workspace.attention_sweep",
         "schedule": 300.0,
         "options": {"expires": 240.0},
+    },
+    "automation-platform-recovery": {
+        # Technical failures are recovered here, without asking anyone.
+        "task": "automation.platform_recovery",
+        "schedule": 300.0,
+        "options": {"expires": 240.0},
+    },
+    "automation-stale-work-sweep": {
+        # Close work nothing will move again (30 days quiet) and expire old asks.
+        "task": "automation.stale_work_sweep",
+        "schedule": 3600.0,
+        "options": {"expires": 3000.0},
     },
     "sync-openrouter-pricing": {
         # Keep runtime pricing aligned with OpenRouter changes.
@@ -368,11 +396,36 @@ celery_app.conf.beat_schedule = {
         "task": "maintenance.recover_runtime_file_commits",
         "schedule": 60.0,
     },
+    "maintenance-settle-staged-approval-outputs": {
+        # Files a run made while its approval was pending: kept once the
+        # approval is spent, deleted once it is refused or abandoned.
+        "task": "maintenance.settle_staged_approval_outputs",
+        "schedule": 600.0,
+    },
+    "maintenance-sweep-approval-blobs": {
+        # Large attachment bytes held outside an approval's frozen call:
+        # deleted once no pending or granted approval names them.
+        "task": "maintenance.sweep_approval_blobs",
+        "schedule": 3600.0,
+    },
     "maintenance-cleanup-chat-uploads": {
         # Daily 03:05 UTC - removes expired hidden chat attachments from
         # uploads/chat. Knowledge files and generated artifacts are excluded.
         "task": "maintenance.cleanup_chat_uploads",
         "schedule": crontab(hour=3, minute=5),
+    },
+    "maintenance-cleanup-knowledge-temp": {
+        # Daily 03:25 UTC - removes expired files from Knowledge scratch
+        # directories (tmp/, temp/, sandbox output). Files a Document row
+        # points at are kept.
+        "task": "maintenance.cleanup_knowledge_temp",
+        "schedule": crontab(hour=3, minute=25),
+    },
+    "maintenance-cleanup-work-artifacts": {
+        # Daily 03:35 UTC - permanently deletes expired work files that media
+        # tools registered in Knowledge and that nothing refers to any more.
+        "task": "maintenance.cleanup_work_artifacts",
+        "schedule": crontab(hour=3, minute=35),
     },
     "maintenance-cleanup-document-upload-recovery": {
         # Daily 03:15 UTC - removes expired browser-upload recovery markers

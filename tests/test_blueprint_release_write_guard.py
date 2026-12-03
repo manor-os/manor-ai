@@ -36,12 +36,14 @@ RELEASE_WRITERS = {
 # ``payload`` attributes of unrelated models and objects.
 OTHER_PAYLOAD_WRITES = {
     "packages/core/ai/tools/bash_tool.py::_StagingRefused.__init__": "an exception's payload",
+    "packages/core/services/legacy_token_scrub.py::scrub_legacy_access_tokens":
+        "NotificationOutboxEvent.payload",
     "packages/core/services/notification_scheduler.py::_record_delivered_target":
         "NotificationOutboxEvent.payload",
     "packages/core/services/runtime_learning.py::_upsert_learning_candidate":
         "AgentLearningCandidate.payload",
     "packages/core/services/task_chat_hitl.py::ensure_task_recovery_hitl": "HitlRequest.payload",
-    "apps/api/routers/workspace_chat.py::resolve_chat_action": "a pending-action request body",
+    "apps/api/routers/workspace_chat.py::_answer_chat_action": "a pending-action request body",
 }
 
 GUARDED_MODELS = {"WorkspaceBlueprint", "ClientWorkspaceDelivery"}

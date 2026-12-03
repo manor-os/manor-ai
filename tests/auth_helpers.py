@@ -38,6 +38,24 @@ async def register_user_and_get_token(
     return verify
 
 
+async def start_google_sign_in(
+    client: AsyncClient,
+    monkeypatch: Any,
+    redirect_uri: str = "http://test/oauth/callback",
+) -> dict[str, str]:
+    """Begin Google sign-in as the web client does; returns the exchange's redirect_uri and state.
+
+    The client keeps the state cookie, so the following /oauth/google call is
+    the same browser. Requires a mocked ``gmail`` OAuth provider config.
+    """
+    from packages.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "APP_URL", "http://test")
+    response = await client.post("/api/v1/auth/oauth/google/start", json={"redirect_uri": redirect_uri})
+    assert response.status_code == 200, response.text
+    return {"redirect_uri": redirect_uri, "state": response.json()["state"]}
+
+
 async def enable_test_mfa_session(data: dict[str, Any]) -> dict[str, Any]:
     """Enable test TOTP state and replace the token with an MFA session token."""
     from packages.core.database import async_session
@@ -57,6 +75,31 @@ async def enable_test_mfa_session(data: dict[str, Any]) -> dict[str, Any]:
             mfa_authenticated=True,
         )
     return {**data, "access_token": token}
+
+
+TEST_ACCOUNT_PASSWORD = "Chosen-by-the-holder-42"
+
+
+async def set_password_from_link(
+    client: AsyncClient,
+    account: Response | dict[str, Any],
+    password: str = TEST_ACCOUNT_PASSWORD,
+) -> str:
+    """Redeem an admin-issued set-password link the way its holder would.
+
+    Staff create-account / reset-password return a one-time link instead of a
+    password; tests that then sign in as that person choose the password here.
+    """
+    from urllib.parse import parse_qs, urlsplit
+
+    data = account.json() if isinstance(account, Response) else account
+    token = parse_qs(urlsplit(data["set_password_url"]).query)["token"][0]
+    redeemed = await client.post(
+        "/api/v1/auth/reset-password",
+        json={"token": token, "new_password": password},
+    )
+    assert redeemed.status_code == 200, redeemed.text
+    return password
 
 
 def _verification_code_for(email: str) -> str:

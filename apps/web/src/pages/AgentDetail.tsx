@@ -602,7 +602,7 @@ export default function AgentDetail({ agentId: embeddedAgentId }: { agentId?: st
             <ConfigGroup title={t("page.agent_profile.who")}>
               <ConfigRow
                 label={t("page.agent_profile.job_description")}
-                note={!editingPrompt && agent.system_prompt ? String(agent.system_prompt).slice(0, 80) : undefined}
+                note={!editingPrompt && agent.system_prompt ? String(agent.system_prompt).split("{{agentName}}").join(agent.name).slice(0, 80) : undefined}
                 expanded={editingPrompt}
                 onClick={() => setEditingPrompt((open) => !open)}
               />
@@ -988,6 +988,7 @@ export default function AgentDetail({ agentId: embeddedAgentId }: { agentId?: st
 
         {/* ====== LEARNING ====== */}
         {(tab === "learning" || (embedded && tab === "overview")) && (
+          <ConfigPage>
           <AgentLearningPanel
             candidates={learningCandidates || []}
             evidence={runtimeEvidence || []}
@@ -999,6 +1000,7 @@ export default function AgentDetail({ agentId: embeddedAgentId }: { agentId?: st
             onToggleEnabled={toggleAgentLearning}
             onAdjustAgent={() => navigate(`/agents?edit=${agent.id}`)}
           />
+          </ConfigPage>
         )}
 
         {/* ====== INITIATIVE ====== */}

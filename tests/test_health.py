@@ -43,6 +43,18 @@ async def test_client_config_defaults_flows_to_coming_soon_in_prod(client, monke
 
 
 @pytest.mark.asyncio
+async def test_client_config_reports_chat_attachment_limit(monkeypatch):
+    """The composer refuses oversized attachments from this value, before any upload."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(
+        health_router, "get_settings", lambda: SimpleNamespace(MANOR_CHAT_MAX_ATTACHMENT_MB=7),
+    )
+    config = await health_router.client_config()
+    assert config["chat_max_attachment_mb"] == 7
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("environment", ["prod", "production"])
 async def test_oss_production_enables_stable_flows(monkeypatch, environment):
     monkeypatch.setenv("DEPLOYMENT_MODE", "oss")
@@ -159,7 +171,7 @@ async def test_system_info(client):
     data = resp.json()
     assert "system" in data
     system = data["system"]
-    assert system["version"] == "0.2.1"
+    assert system["version"] == "0.3.0"
     assert "uptime_seconds" in system
     assert isinstance(system["uptime_seconds"], int)
     assert system["uptime_seconds"] >= 0

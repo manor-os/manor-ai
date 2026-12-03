@@ -100,6 +100,11 @@ ARG GSAP_VERSION=3.14.2
 ENV HYPERFRAMES_BROWSER_PATH=/usr/bin/chromium \
     HYPERFRAMES_CLI_BIN=/usr/local/bin/hyperframes \
     HYPERFRAMES_GSAP_PATH=/usr/local/lib/node_modules/gsap/dist/gsap.min.js
+# onnxruntime-node (a hyperframes dependency) downloads its GPU binaries from
+# a GitHub release when it installs, and fails the install when that download
+# does. A sandbox has no GPU: the CPU binaries ship inside the npm package.
+# Set for the image, so an install inside a running sandbox skips it too.
+ENV ONNXRUNTIME_NODE_INSTALL_CUDA=skip
 RUN npm install --global --prefix /usr/local \
       "hyperframes@${HYPERFRAMES_VERSION}" \
       "gsap@${GSAP_VERSION}" \
@@ -188,6 +193,7 @@ ENV SANDBOX_LOCAL_DIR=/opt/sandbox-local \
 # `python3 /opt/manor/toolset/sandbox_toolset.py verify` against it, which
 # also checks the baked Skills below with builtin_skill_bundle.py.
 COPY packages/core/ai/runtime/sandbox_toolset.toml packages/core/ai/runtime/sandbox_toolset.py packages/core/ai/runtime/builtin_skill_bundle.py /opt/manor/toolset/
+
 
 # Built-in Skills (see the baked-skills stage), root-owned and read-only for
 # the sandbox user. Last, so a Skill edit rebuilds only this layer.

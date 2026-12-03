@@ -18,12 +18,11 @@ the ``metrics.http_flush`` Celery task syncs the hashes into the
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import logging
 import time
-from typing import Callable
 
-from fastapi import Request, Response
-from starlette.middleware.base import BaseHTTPMiddleware
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from packages.core.services.http_stats import (
     STATS_KEY_TTL_SECONDS,
@@ -101,43 +100,65 @@ def _schedule_increment(key: str, field: str) -> None:
     task.add_done_callback(_pending.discard)
 
 
-class HttpStatsMiddleware(BaseHTTPMiddleware):
-    """Count every request per (hour, method, route template, status class)."""
+class HttpStatsMiddleware:
+    """Count every request per (hour, method, route template, status class).
 
-    async def dispatch(self, request: Request, call_next: Callable) -> Response:
+    It is the outermost of the API's own HTTP middleware, and it runs the
+    rest of the request in a task of its own with a copy of the context, as
+    Starlette's ``BaseHTTPMiddleware`` did: what a request sets in context
+    (its locale, request ID, admitted actor) never outlives it, even when the
+    caller awaits the app directly (an in-process ASGI client).
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        started = False
+
+        async def send_counted(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start" and not started:
+                # Counted at the status line, like any response: a stream too.
+                started = True
+                self._record(scope, message["status"])
+            await send(message)
+
         try:
-            response = await call_next(request)
+            await asyncio.create_task(
+                self.app(scope, receive, send_counted), context=contextvars.copy_context(),
+            )
         except Exception:
             # Crash-500s: the catch-all generic_error_handler is mounted on
             # Starlette's ServerErrorMiddleware, which sits OUTSIDE the user
             # middleware stack — an uncaught route exception propagates
-            # straight through here with no response object at all. Count it
-            # as a 5xx (under its matched template — routing DID happen
-            # before the endpoint raised), then re-raise unchanged so the
-            # outer handler still produces the client's 500.
-            self._record(request, 500)
+            # straight through here with no response at all. Count it as a
+            # 5xx (under its matched template — routing DID happen before the
+            # endpoint raised), then re-raise unchanged so the outer handler
+            # still produces the client's 500.
+            if not started:
+                self._record(scope, 500)
             raise
-        self._record(request, response.status_code)
-        return response
 
     @staticmethod
-    def _record(request: Request, status_code: int) -> None:
+    def _record(scope: Scope, status_code: int) -> None:
         try:
-            if request.url.path in _EXCLUDED_PATHS:
+            if scope["path"] in _EXCLUDED_PATHS:
                 return
             # scope["route"] is set by the router AFTER matching, and the
             # scope dict is shared, so it's visible here on the way back
             # out. None means routing never matched (404 scans,
             # short-circuited rate-limit/degraded responses) — all
             # collapsed into one "unmatched" field instead of exploding
-            # cardinality with raw scan paths. Streaming responses are
-            # counted like any other: the status line exists as soon as
-            # call_next returns, and the response object is not touched.
-            route = request.scope.get("route")
+            # cardinality with raw scan paths.
+            route = scope.get("route")
             template = getattr(route, "path", None) or UNMATCHED_PATH
             _schedule_increment(
                 hour_key(),
-                stats_field(request.method, template, status_code),
+                stats_field(scope["method"], template, status_code),
             )
         except Exception:
             # Counting must never fail a request.

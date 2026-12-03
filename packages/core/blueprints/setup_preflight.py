@@ -158,7 +158,7 @@ class BlueprintSetupPreflightFactory:
                 f"invalid Blueprint payload: {exc}"
             ) from exc
 
-        return await cls.from_contract(
+        result = await cls.from_contract(
             db,
             contract=canonical.get("contract") or {},
             entity_id=entity_id,
@@ -166,6 +166,12 @@ class BlueprintSetupPreflightFactory:
             selected_channel_config_ids=selected_channel_config_ids,
             workspace_id=workspace_id,
         )
+        if workspace_id is None:
+            # A new Workspace: say before the install, not at it, when the plan or rules refuse what it runs.
+            runtime = await _runtime_requirement(db, recipe=canonical.get("recipe") or {}, entity_id=entity_id)
+            if runtime is not None:
+                result = BlueprintSetupPreflight(requirements=(*result.requirements, runtime))
+        return result
 
     @classmethod
     async def from_contract(
@@ -177,6 +183,7 @@ class BlueprintSetupPreflightFactory:
         user_id: str | None,
         selected_channel_config_ids: dict[str, str] | None = None,
         workspace_id: str | None = None,
+        existing_routes_only: bool = False,
     ) -> BlueprintSetupPreflight:
         """Evaluate an already validated, credential-free contract subset."""
         integration_specs = [
@@ -374,6 +381,10 @@ class BlueprintSetupPreflightFactory:
                     ChannelConfig.owner_user_id == user_id,
                     ChannelConfig.workspace_id.is_(None),
                 )
+            if existing_routes_only:
+                # A background delivery cannot choose an unbound account or
+                # repurpose an existing route to satisfy a new declaration.
+                statement = statement.where(ChannelConfig.id.in_(matching_ids))
             channel_rows = list((await db.execute(
                 statement.order_by(ChannelConfig.created_at, ChannelConfig.id)
                 .execution_options(populate_existing=True)
@@ -486,6 +497,46 @@ class BlueprintSetupPreflightFactory:
             ))
 
         return BlueprintSetupPreflight(requirements=tuple(requirements))
+
+
+async def _runtime_requirement(
+    db: AsyncSession, *, recipe: dict[str, Any], entity_id: str,
+) -> BlueprintSetupRequirementState | None:
+    """What the plan or the company's rules refuse of the Blueprint's own database, service or server; None if nothing.
+
+    The same check the install makes (``company_rules.require_level``), so the
+    install dialog says it first. ``provider`` is the refusal's code
+    (``plan_required`` or ``company_rule``).
+    """
+    from packages.core.blueprints.payload import (
+        database_migrations_from_recipe,
+        server_from_recipe,
+        service_from_recipe,
+    )
+    from packages.core.services.company_rules import CompanyRuleError, require_level
+
+    try:
+        server = server_from_recipe(recipe)
+        # A server its author runs for everyone needs nothing of the installing company's plan.
+        runs = service_from_recipe(recipe) is not None or (server is not None and server["mode"] != "author_hosted")
+        level = 2 if runs else (1 if database_migrations_from_recipe(recipe) else 0)
+    except PayloadError as exc:
+        raise BlueprintSetupPreflightError(f"invalid Blueprint payload: {exc}") from exc
+    if level == 0:
+        return None
+    try:
+        await require_level(db, entity_id=entity_id, level=level, workspace_id="")
+    except CompanyRuleError as exc:
+        return BlueprintSetupRequirementState(
+            kind=BlueprintInstallRequirementKind.RUNTIME,
+            provider=exc.code,
+            label="Own server" if runs else "Own database",
+            required=True,
+            ready=False,
+            reason=exc.message,
+            scope="entity",
+        )
+    return None
 
 
 def _optional_text(value: object) -> str | None:

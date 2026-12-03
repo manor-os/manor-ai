@@ -50,6 +50,7 @@ async def runtime_create_goal_action(
                 metric_key=raw_params["metric_key"],
                 target_value=Decimal(str(target)),
                 deadline=deadline,
+                period=raw_params.get("period") or None,
                 measurement_source=raw_params.get("measurement_source") or None,
                 measurement_cadence=raw_params.get("measurement_cadence") or None,
             )
@@ -64,6 +65,7 @@ async def runtime_create_goal_action(
             "target_value": float(goal.target_value),
             "status": goal.status,
             "deadline": goal.deadline.isoformat() if goal.deadline else None,
+            "period": goal.period,
         })
     except Exception as exc:
         logger.exception("create_goal failed")
@@ -74,8 +76,13 @@ async def runtime_get_goal_status_action(
     *,
     entity_id: str,
     params: dict[str, Any] | None = None,
+    user_id: str | None = None,
 ) -> str:
-    """Read goal status through the Runtime boundary."""
+    """Read goal status through the Runtime boundary.
+
+    A person sees only the Goals of Workspaces they can read, plus company
+    Goals that belong to no Workspace.
+    """
 
     raw_params = dict(params or {})
     try:
@@ -92,6 +99,13 @@ async def runtime_get_goal_status_action(
                 stmt = stmt.where(Goal.status == GoalStatus.ACTIVE.value)
             if raw_params.get("workspace_id"):
                 stmt = stmt.where(Goal.workspace_id == raw_params["workspace_id"])
+            if user_id:
+                from sqlalchemy import or_
+
+                from packages.core.services.workspace_access import user_readable_workspace_ids
+
+                readable = await user_readable_workspace_ids(db, entity_id=entity_id, user_id=user_id)
+                stmt = stmt.where(or_(Goal.workspace_id.is_(None), Goal.workspace_id.in_(readable)))
 
             rows = (await db.execute(stmt)).scalars().all()
 
@@ -125,6 +139,7 @@ async def runtime_get_goal_status_action(
                     "measurement_cadence": getattr(goal, "measurement_cadence", None),
                     "pace_status": goal.pace_status,
                     "deadline": goal.deadline.isoformat() if goal.deadline else None,
+                    "period": getattr(goal, "period", None),
                     "status": goal.status,
                     "workspace_id": goal.workspace_id,
                     "stat_id": goal.stat_id,
@@ -186,8 +201,12 @@ async def runtime_update_goal_value_action(
     *,
     entity_id: str,
     params: dict[str, Any] | None = None,
+    user_id: str | None = None,
 ) -> str:
-    """Record a manual goal measurement through the Runtime boundary."""
+    """Record a manual goal measurement through the Runtime boundary.
+
+    A person may record only on Goals of Workspaces they can write.
+    """
 
     raw_params = dict(params or {})
     goal_id = _goal_measurement_lookup(raw_params)
@@ -227,6 +246,13 @@ async def runtime_update_goal_value_action(
                 return json.dumps({"error": "goal not found"})
             if not goal:
                 return json.dumps({"error": "goal not found"})
+            if user_id and goal.workspace_id:
+                from packages.core.services.workspace_access import user_can_write_workspace_id
+
+                if not await user_can_write_workspace_id(
+                    db, workspace_id=goal.workspace_id, entity_id=entity_id, user_id=user_id,
+                ):
+                    return json.dumps({"error": "goal not found"})
 
             scale_error = _goal_value_scale_mismatch_error(goal, value)
             if scale_error:

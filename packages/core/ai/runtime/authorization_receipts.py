@@ -22,7 +22,10 @@ from packages.core.services.runtime_authorization.domain import (
 )
 from packages.core.services.workspace_layout import WorkspaceArtifactDir
 from packages.core.services.generated_media_naming import (
-    GeneratedMediaOutputPlan, workspace_artifact_default_dir,
+    GeneratedMediaOutputPlan,
+    current_workspace_artifact_scope,
+    workspace_artifact_default_dir,
+    workspace_shared_output_requested,
 )
 
 if TYPE_CHECKING:
@@ -341,6 +344,21 @@ def _file_resource_matches(
     return False
 
 
+def _task_archive_scope(request: "RuntimeApprovalRequest", arguments: dict[str, object]) -> bool:
+    """Without a resolved base, a Task's output goes to its typed archive.
+
+    Shared output goes to the Workspace home whatever the Task, under the same
+    rule the write's artifact scope uses.
+    """
+    if not (request.workspace_id and request.task_id):
+        return False
+    scope = current_workspace_artifact_scope(request.entity_id, request.workspace_id)
+    return not (
+        workspace_shared_output_requested(arguments)
+        or bool(scope and scope.workspace_shared)
+    )
+
+
 def _default_artifact_resource_id(resource_id: str, directory: str) -> str:
     return resource_id if "/" in resource_id else f"{directory}/{resource_id}"
 
@@ -557,7 +575,7 @@ class WorkspaceFileAuthorizationResourceFactory:
         artifact_base = request.workspace_file_scope.artifact_base_dir if request.workspace_file_scope else None
         typed_directories = (
             workspace_artifact_default_dir(artifact_base, "documents") != artifact_base
-            if artifact_base else bool(request.workspace_id and request.task_id)
+            if artifact_base else _task_archive_scope(request, arguments)
         )
         direct_directory = cls._DIRECT_GENERATION_DIRECTORIES.get(tool_name)
         if direct_directory is not None:

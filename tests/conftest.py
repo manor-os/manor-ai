@@ -39,6 +39,10 @@ os.environ.setdefault("MANOR_STRICT_EFFECT_CONTRACT", "1")
 # A Task run journal write that collides with an existing seq is a journal
 # write without its own run-row bump: production logs it, tests fail on it.
 os.environ.setdefault("MANOR_TASK_RUN_JOURNAL_STRICT", "1")
+# A designer candidate is drawn in a sandbox only where a test asks for it.
+os.environ.setdefault("WORKSPACE_APP_PAGE_SHOT", "0")
+# A paused run's card is translated with a model call only where a test asks for it.
+os.environ.setdefault("WORKFLOW_CARD_TRANSLATION", "0")
 TEST_EMBEDDING_DIMENSIONS = int(os.getenv("EMBEDDING_DIMENSIONS", "1024") or 1024)
 
 import pytest  # noqa: E402
@@ -375,6 +379,12 @@ def undeclared_effects_allowed(monkeypatch):
     monkeypatch.delenv("MANOR_STRICT_EFFECT_CONTRACT", raising=False)
 
 
+@pytest.fixture
+def cloud(monkeypatch):
+    """Run as Manor Cloud: the credit ledger is Cloud-only, so tests that assert credit rows need it."""
+    monkeypatch.setenv("DEPLOYMENT_MODE", "cloud")
+
+
 @pytest.fixture(autouse=True)
 def _reset_builtin_skill_seed_verification() -> None:
     """Built-in Skill seeding is verified once per process; each test gets a
@@ -382,6 +392,31 @@ def _reset_builtin_skill_seed_verification() -> None:
     from packages.core.services.skill_service import reset_builtin_skill_seed_cache
 
     reset_builtin_skill_seed_cache()
+
+
+@pytest.fixture(autouse=True)
+def _tool_call_log_skips_shared_session_doubles(monkeypatch) -> None:
+    """Every agent loop writes its tool calls in a background task that opens
+    ``database.async_session()`` and commits. In production that is always a
+    fresh session. Many tests replace it with a double that hands back the
+    test's one ``db_session``; the background commit then runs on that session
+    while the code under test is still using it (asyncpg "another operation is
+    in progress", "session is in 'prepared' state") and commits the test's
+    rows. Under such a double the row is not written; tests that check rows use
+    a real session factory (the ``client`` fixture or the default one).
+    """
+    from packages.core import database
+    from packages.core.ai import chat_logger
+    from packages.core.models.base import generate_ulid
+
+    write = chat_logger.schedule_tool_call_log
+
+    def schedule_tool_call_log(**kwargs):
+        if isinstance(database.async_session, async_sessionmaker):
+            return write(**kwargs)
+        return generate_ulid()
+
+    monkeypatch.setattr(chat_logger, "schedule_tool_call_log", schedule_tool_call_log)
 
 
 @pytest.fixture(autouse=True)

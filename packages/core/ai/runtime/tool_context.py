@@ -137,6 +137,7 @@ class RuntimeToolCallContext:
     approved_plan_version: str | None = None
     workflow_effect_deadline_at: str | None = None
     workflow_effect_deadline_action_keys: frozenset[str] = frozenset()
+    workflow_effect_deadline_project_guard: dict[str, Any] | None = None
     performance_run_id: str | None = None
     runtime_run_id: str | None = None
     runtime_tool_call_id: str | None = None
@@ -182,6 +183,40 @@ def runtime_trusted_workspace_id_from_context(
     return str(
         getattr(context.runtime_envelope, "workspace_id", None) or ""
     ).strip() or None
+
+
+_WORKSPACE_SELECTOR_KEYS = ("workspace_id", "target_workspace_id")
+_WORKSPACE_SELECTOR_LIST_KEYS = ("workspace_ids",)
+
+
+def runtime_model_workspace_selectors(kwargs: dict[str, Any]) -> tuple[Any, ...]:
+    """Every Workspace a call names beyond its top-level ``workspace_id``.
+
+    The authorization gate judges the call's one Workspace scope. A Workspace
+    named in ``target_workspace_id``, ``params.workspace_id`` or a
+    ``workspace_ids`` filter is the same choice made one level down, so it
+    joins that scope: it is authorized like a top-level id, and a value that
+    disagrees with the run's Workspace (or with another selector) is a
+    conflict rather than a second, unchecked target.
+    """
+
+    sources: list[dict[str, Any]] = [kwargs]
+    params = kwargs.get("params")
+    if isinstance(params, dict):
+        sources.append(params)
+    selectors: list[Any] = []
+    for index, source in enumerate(sources):
+        for key in _WORKSPACE_SELECTOR_KEYS:
+            if index == 0 and key == "workspace_id":
+                continue  # the top-level id is already one scope value
+            selectors.append(source.get(key))
+        for key in _WORKSPACE_SELECTOR_LIST_KEYS:
+            value = source.get(key)
+            if isinstance(value, str):
+                selectors.append(value)
+            elif isinstance(value, (list, tuple, set, frozenset)):
+                selectors.extend(value)
+    return tuple(value for value in selectors if isinstance(value, str))
 
 
 def _runtime_scope_value(name: str, *values: Any) -> str | None:
@@ -331,6 +366,7 @@ def runtime_tool_call_context_from_kwargs(
             "workspace_id",
             workspace_id,
             kwargs.get("workspace_id"),
+            *runtime_model_workspace_selectors(kwargs),
             *envelope_values("workspace_id"),
         ),
         conversation_id=resolved_conversation_id,
@@ -360,6 +396,10 @@ def runtime_tool_call_context_from_kwargs(
         ),
         workflow_effect_deadline_action_keys=frozenset(
             _string_set(kwargs.get("_workflow_effect_deadline_action_keys_from_context"))
+        ),
+        workflow_effect_deadline_project_guard=(
+            dict(kwargs["_workflow_effect_deadline_project_guard_from_context"])
+            if isinstance(kwargs.get("_workflow_effect_deadline_project_guard_from_context"), dict) else None
         ),
         performance_run_id=(
             str(kwargs.get("_performance_run_id_from_context") or "") or None
@@ -508,6 +548,7 @@ def runtime_injected_tool_context_args(
     runtime_validation_duration_ms: float | None = None,
     workflow_effect_deadline_at: str | None = None,
     workflow_effect_deadline_action_keys: Iterable[str] | None = None,
+    workflow_effect_deadline_project_guard: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     args: dict[str, Any] = {
         "_agent_id_from_context": agent_id,
@@ -558,6 +599,8 @@ def runtime_injected_tool_context_args(
         args["_workflow_effect_deadline_action_keys_from_context"] = list(
             _string_set(workflow_effect_deadline_action_keys)
         )
+    if workflow_effect_deadline_project_guard is not None:
+        args["_workflow_effect_deadline_project_guard_from_context"] = dict(workflow_effect_deadline_project_guard)
     if chrome_interaction_mode == "fast":
         args["_runtime_chrome_interaction_mode_from_context"] = "fast"
     if chrome_sequence_child:

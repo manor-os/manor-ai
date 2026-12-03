@@ -44,10 +44,10 @@ async def preview(db, workspace, source):
                                    current_version="2", source_blueprint_id="builtin:upgrade-test")
 
 
-async def apply_reviewed(db, workspace, source, reviewed=None, *, keep=()):
+async def apply_reviewed(db, workspace, source, reviewed=None, *, keep=(), by_user_id=None):
     reviewed = reviewed or await preview(db, workspace, source)
     return await reconfigure.apply(
-        db, workspace=workspace, payload=source, source_payload=source, by_user_id=None, actor=None,
+        db, workspace=workspace, payload=source, source_payload=source, by_user_id=by_user_id, actor=None,
         current_version="2", source_blueprint_id="builtin:upgrade-test",
         expected_blueprint_fingerprint=reviewed["blueprint_fingerprint"],
         expected_plan_fingerprint=reviewed["plan_fingerprint"],
@@ -150,6 +150,49 @@ async def test_upgrade_and_undo_preserve_identity_history_and_new_local_assets(d
         await reconfigure.revert(db_session, workspace=workspace, by_user_id=None, actor=None)
 
 
+async def test_an_update_and_its_undo_each_log_one_workspace_change_by_the_same_person(db_session):
+    from packages.core.blueprints.release_fence import fence_matches
+    from packages.core.models.automation_revision import AutomationRevision
+
+    async def logged(kind):
+        return list((await db_session.execute(select(AutomationRevision).where(
+            AutomationRevision.workspace_id == workspace.id, AutomationRevision.target_kind == kind,
+            AutomationRevision.source == "blueprint_upgrade",
+        ).order_by(AutomationRevision.revision))).scalars())
+
+    workspace, source = await installed(db_session)
+    owner = generate_ulid()
+    # Nothing about the Workspace itself changes: no row.
+    source["embedded"]["skills"][0]["system_prompt"] = "New writing prompt"
+    await apply_reviewed(db_session, workspace, source, by_user_id=owner)
+    assert await logged("workspace_operation") == []
+
+    source["embedded"]["skills"][0]["system_prompt"] = "Newer writing prompt"
+    source["recipe"]["operating_model"].update(
+        context="New context", services=[{"service_key": "desk", "name": "Front desk"}])
+    source["policy"]["governance"] = {"budget_caps_per_kind": {"llm": 500}}
+    await apply_reviewed(db_session, workspace, source, by_user_id=owner)
+    applied, = await logged("workspace_operation")
+    assert applied.revision == workspace.operation_revision
+    assert [row["name"] for row in applied.after["services"]] == ["Front desk"] and not applied.before["services"]
+    assert applied.before["workspace_settings"] == {"operating_context": "Old context"}
+    assert applied.after["workspace_settings"] == {"operating_context": "New context"}
+    assert applied.after["governance_policy"]["budget_caps_per_kind"] == {"llm": 500}
+    release = (await logged("blueprint_release"))[-1]
+    skill_row = (await logged("skill"))[-1]
+    assert applied.context == release.context == skill_row.context
+    assert {(row.changed_by_kind, row.changed_by_id) for row in (applied, release, skill_row)} == {("user", owner)}
+
+    await reconfigure.revert(db_session, workspace=workspace, by_user_id=None, actor=None)
+    _applied, undone = await logged("workspace_operation")
+    assert (undone.before, undone.after) == (applied.after, applied.before)
+    assert undone.context == applied.context and undone.revision == workspace.operation_revision
+    # Nobody is named as the one who undid it, so it is the system, on every row.
+    undo_rows = [undone, (await logged("blueprint_release"))[-1], (await logged("skill"))[-1]]
+    assert {(row.changed_by_kind, row.changed_by_id) for row in undo_rows} == {("system", None)}
+    assert await fence_matches(db_session, workspace) is True
+
+
 @pytest.mark.parametrize("legacy_receipt", [False, True])
 async def test_reviewed_upgrade_refreshes_guide_and_undo_tracks_only_owned_metadata(db_session, legacy_receipt):
     workspace, source = await installed(db_session)
@@ -197,6 +240,50 @@ async def test_active_task_blocks_apply_without_cancelling_it(db_session):
     assert task.status == "in_progress"
 
 
+async def test_a_run_waiting_for_a_person_does_not_hold_the_upgrade_unless_it_loses_its_workflow(db_session):
+    # Local 2026-11-13: a run paused at its final review held the upgrade for as long as nobody answered.
+    from packages.core.models.workflow import WorkflowDefinition, WorkflowRun
+    from packages.core.services.workflow_run_trace import build_execution_snapshot
+
+    source = payload()
+    source["recipe"]["workflows"] = [{"slug": "make-video", "name": "Make a video", "trigger_type": "manual", "steps": [
+        {"id": "start", "type": "trigger", "config": {}, "next": ["review"]},
+        {"id": "review", "type": "wait", "config": {"wait_type": "approval", "options": ["approve", "reject"]}, "next": []}]}]
+    result = await install_blueprint(db_session, entity_id=generate_ulid(), payload=source,
+                                     mode=InstallMode.LIVE, blueprint_id="builtin:upgrade-test")
+    workspace = await db_session.get(Workspace, result.workspace_id)
+    flow = await db_session.get(WorkflowDefinition, result.workflow_ids[0])
+    waiting = WorkflowRun(entity_id=workspace.entity_id, workspace_id=workspace.id, workflow_id=flow.id,
+                          status="paused", current_step_id="review", execution_snapshot=build_execution_snapshot(flow),
+                          step_results={"review": {"status": "paused"}})
+    db_session.add(waiting)
+    await db_session.flush()
+
+    # An update that changes its Workflow applies; the run keeps waiting with what it started with,
+    # and answering it reads that frozen copy, so the change in the Workflow never refuses the answer.
+    from packages.core.services.workflow_run_trace import execution_snapshot_for_run, workflow_definition_changed
+
+    frozen = waiting.execution_snapshot
+    source["recipe"]["workflows"][0]["steps"][1]["config"]["options"] = ["approve", "revise", "reject"]
+    reviewed = await preview(db_session, workspace, source)
+    assert reviewed["active_runs"] == [] and [run["id"] for run in reviewed["waiting_runs"]] == [waiting.id]
+    await apply_reviewed(db_session, workspace, source, reviewed)
+    await db_session.refresh(waiting)
+    flow = await db_session.get(WorkflowDefinition, flow.id, populate_existing=True)
+    assert next(step for step in flow.steps if step["id"] == "review")["config"]["options"] == ["approve", "revise", "reject"]
+    assert (waiting.status, waiting.current_step_id, waiting.execution_snapshot) == ("paused", "review", frozen)
+    assert execution_snapshot_for_run(flow, waiting) is not None and not workflow_definition_changed(flow, waiting)
+    # Undo may retire Workflows an update added, so it still waits for every open run.
+    with pytest.raises(BlueprintUpgradePlanChangedError, match="active executions"):
+        await reconfigure.revert(db_session, workspace=workspace, by_user_id=None, actor=None)
+    # An update that removes its Workflow waits for it: answering would find no Workflow.
+    source["recipe"]["workflows"] = []
+    removing = await preview(db_session, workspace, source)
+    assert [run["id"] for run in removing["active_runs"]] == [waiting.id] and removing["waiting_runs"] == []
+    with pytest.raises(BlueprintUpgradePlanChangedError, match="active executions"):
+        await apply_reviewed(db_session, workspace, source, removing)
+
+
 async def test_preview_cas_rejects_local_edit_before_any_component_write(db_session):
     workspace, source = await installed(db_session)
     source["embedded"]["skills"][0]["system_prompt"] = "New writing prompt"
@@ -207,6 +294,40 @@ async def test_preview_cas_rejects_local_edit_before_any_component_write(db_sess
         await apply_reviewed(db_session, workspace, source, reviewed)
     skill = (await db_session.execute(select(Skill).where(Skill.slug == "writer"))).scalar_one()
     assert skill.system_prompt == "Old writing prompt"
+
+
+async def test_upgrade_that_removes_an_agent_retires_its_subscription(db_session):
+    """Retiring a removed agent also retires its subscription, which the configuration plan covers too.
+
+    The configuration check runs before that write, so the upgrade applies instead of reporting a change
+    made after review.
+    """
+    from packages.core.models.workspace import Agent, AgentSubscription
+
+    source = payload()
+    source["embedded"]["agents"] = [{
+        "slug": "replier", "name": "Replier", "description": "Drafts replies.", "system_prompt": "Draft replies.",
+    }]
+    source["recipe"]["operating_model"]["services"] = [{"key": "content.reply", "name": "Replies", "description": "Replies."}]
+    source["recipe"]["subscriptions"] = [{"service_key": "content.reply", "agent_slug": "replier"}]
+    result = await install_blueprint(db_session, entity_id=generate_ulid(), payload=source,
+                                     mode=InstallMode.LIVE, blueprint_id="builtin:upgrade-test")
+    workspace = await db_session.get(Workspace, result.workspace_id)
+    subscription = (await db_session.execute(select(AgentSubscription).where(
+        AgentSubscription.workspace_id == workspace.id, AgentSubscription.service_key == "content.reply",
+    ))).scalar_one()
+    assert subscription.status == "active"
+
+    newer = copy.deepcopy(source)
+    newer["embedded"]["agents"] = []
+    newer["recipe"]["operating_model"]["services"] = []
+    newer["recipe"]["subscriptions"] = []
+    await apply_reviewed(db_session, workspace, newer)
+
+    await db_session.refresh(subscription)
+    assert subscription.status == "inactive"
+    agent = await db_session.get(Agent, subscription.agent_id)
+    assert agent.status == "inactive"
 
 
 async def test_failed_configuration_write_rolls_back_components(db_session, monkeypatch):
@@ -502,7 +623,7 @@ async def test_missing_new_variable_preview_retains_saved_and_default_values(mon
     monkeypatch.setattr(routes, "_require_workspace_manage", AsyncMock(return_value=workspace))
     monkeypatch.setattr(routes, "_blueprint_payload_for", AsyncMock(return_value=(source, "2", "builtin:upgrade-test")))
     monkeypatch.setattr(reconfigure, "_state", AsyncMock(return_value=SimpleNamespace(baseline={"known": True}, restore_point={"applied_at": "2026-09-10T01:00:00Z", "to_version": "1"})))
-    monkeypatch.setattr(reconfigure, "active_runs", AsyncMock(return_value=[]))
+    monkeypatch.setattr(reconfigure, "open_runs", AsyncMock(return_value=([], [])))
     monkeypatch.setattr(routes, "_release_choice_fields", AsyncMock(return_value={"available_versions": []}))
     result = await routes._preview_blueprint_reconfiguration(workspace_id="ws", variable_values={}, channel_config_ids={}, user=user, db=None)
     assert result["variables_ready"] is False

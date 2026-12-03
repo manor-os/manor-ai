@@ -26,7 +26,7 @@ Cost flow:
           budget_alert_state machine)
 
   workspace-scoped LLM usage (chat, planner, strategist, worker LLMs)
-    → record_llm_usage(...)
+    → metering.meter_usage(...)
         → accumulate_workspace_ai_cost(...)
         → bumps workspace.monthly_spent_usd
         → fires the same budget alerts

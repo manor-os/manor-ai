@@ -83,7 +83,7 @@ def test_effective_window_is_the_model_window_within_cost_caps(gateway_caches, m
 
 
 @pytest.mark.parametrize("cap", [None, "500000"])
-@pytest.mark.parametrize("bare", ["gpt-5.6-terra", "claude-sonnet-4.6", "gemini-2.5-pro"])
+@pytest.mark.parametrize("bare", ["gpt-5.6-terra", "claude-sonnet-5.5", "gemini-4-argon"])
 def test_native_byok_bare_ids_are_sized_like_their_catalog_ids(gateway_caches, monkeypatch, bare, cap):
     """A native BYOK route calls the provider's bare id; it is the same model."""
     if cap:
@@ -99,6 +99,17 @@ def test_native_byok_bare_ids_are_learnt_from_the_synced_caches(gateway_caches):
     assert model_context_window_tokens("gpt-6.1-sol") == 1_050_000
     assert effective_context_window_tokens("gpt-6.1-sol") == 200_000
     assert model_context_window_tokens("never-seen-model") is None
+
+
+@pytest.mark.parametrize("alias", ["claude-opus-5-5", "Opus-5-5", "gpt-5.5"])
+def test_saved_aliases_are_sized_like_the_model_they_call(gateway_caches, alias):
+    # A BYOK account saved claude-opus-5-5, which every call resolves to anthropic/claude-opus-5.5: its
+    # Product Video Director was budgeted at 128K and summarised its context seven times in one step.
+    from packages.core.ai.llm_client import LLM_MODEL_ALIASES
+
+    resolved = LLM_MODEL_ALIASES[alias.lower()]
+    assert model_context_window_tokens(alias) == model_context_window_tokens(resolved) is not None
+    assert effective_context_window_tokens(alias) == effective_context_window_tokens(resolved) != DEFAULT_CONTEXT_WINDOW_TOKENS
 
 
 def test_models_outside_the_catalog_are_sized_from_the_synced_caches(gateway_caches):
@@ -174,6 +185,9 @@ def _byok_limits(model, window=None, output=None):
     ("acme/unknown-chat", _byok_limits("acme/unknown-chat", 200_000, 120_000), 200_000, 50_000),
     # Only the window declared: output keeps the default.
     ("acme/unknown-chat", _byok_limits("acme/unknown-chat", 400_000), 400_000, 16_384),
+    # Limits saved for an alias apply when the loop calls the model it names:
+    # a window typed for claude-opus-5-5 was ignored and the 200K cap applied.
+    ("anthropic/claude-opus-5.5", _byok_limits("claude-opus-5-5", 1_000_000, 64_000), 1_000_000, 64_000),
     # Limits bound to another model never resize the called catalog model.
     ("anthropic/claude-sonnet-4.6", _byok_limits("acme/unknown-chat", 1_000_000, 100_000), 200_000, 16_384),
 ])

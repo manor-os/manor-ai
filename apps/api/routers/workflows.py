@@ -1,6 +1,7 @@
 """Workflow endpoints — definitions, runs, and step execution."""
 from __future__ import annotations
 
+import base64
 import logging
 import re
 from datetime import datetime, timezone
@@ -8,13 +9,14 @@ from pathlib import PurePosixPath
 from time import perf_counter
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from pydantic import AwareDatetime, BaseModel, Field
 from sqlalchemy import exists, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.core.ai.workflow_failure import user_facing_run_error
 from packages.core.services.decision_recommendation import project_recommendation
+from packages.core.services.viewer_language import card_text_for, card_text_i18n_key
 from packages.core.ai.workflow_import import UnknownWorkflowFormat, import_workflow
 from packages.core.ai.workflow_runner import (
     WorkflowRunner,
@@ -22,6 +24,7 @@ from packages.core.ai.workflow_runner import (
     mark_workflow_terminal_effects_pending,
 )
 from packages.core.database import get_db
+from packages.core.database_runtime import release_read_transaction
 from packages.core.models.document import Document
 from packages.core.models.permission import Capability, ResourceType, Visibility
 from packages.core.models.user import User
@@ -29,6 +32,21 @@ from packages.core.models.workflow import WorkflowDefinition, WorkflowProject, W
 from packages.core.models.workspace import Workspace
 from packages.core.revisions import StaleRevisionError
 from packages.core.services import workflow_service as svc
+from packages.core.services.url_secret_tokens import (
+    UrlSecretTokenInUseError,
+    WeakUrlSecretTokenError,
+)
+from packages.core.services.workflow_project_reschedule import (
+    RescheduleRejected,
+    WorkflowProjectRescheduleDisabled,
+    reschedule_availability,
+    reschedule_workflow_project,
+)
+from packages.core.services.workflow_project_service import (
+    WorkflowProjectConflict,
+    WorkflowProjectNotFound,
+    get_workflow_project,
+)
 from packages.core.services.workflow_service import ScheduledWorkflowInputsError
 from packages.core.services.workspace_workflow_router import WorkflowRunInputError
 from packages.core.services.workflow_run_trace import step_waits_in_background, visible_workflow_tags, workflow_result_outcome
@@ -40,6 +58,7 @@ from packages.core.services.resource_access import (
 )
 from packages.core.services.sensitive_data import sanitize_sensitive_payload
 from packages.core.services.workflow_run_trace import summarize_trace_text
+from packages.core.services.workflow_run_control import superseded_run_id
 from packages.core.services.workspace_access import (
     is_entity_admin_role,
     resolve_workspace_read_access,
@@ -50,7 +69,7 @@ from packages.core.services.workspace_access import (
     user_writable_workspace_ids,
 )
 from apps.api.collaborator_boundary import collaborator_scope
-from apps.api.deps import get_current_user
+from apps.api.deps import get_current_user, request_from_mcp_client
 from apps.api.errors import CodedError
 from packages.core.services.collaborator_scope import (
     require_collaborator_references,
@@ -307,6 +326,11 @@ class RunStartRequest(BaseModel):
     queue: bool = False
 
 
+class WorkflowRunStartRequest(RunStartRequest):
+    # A full record of every tool call and model round, kept 7 days (developer accounts).
+    capture: Literal["summary", "full"] = "summary"
+
+
 class RunResponse(BaseModel):
     id: str
     workflow_id: str
@@ -316,6 +340,8 @@ class RunResponse(BaseModel):
     trigger_source: str | None = None
     status: str
     current_step_id: str | None = None
+    # A run set aside so a change asked at its review is made on the current Workflow: the run that makes it.
+    superseded_by_run_id: str | None = None
     variables: dict = {}
     step_results: dict = {}
     trigger_data: dict = {}
@@ -342,6 +368,9 @@ class RunResponse(BaseModel):
     total_count: int | None = None
     artifact_count: int | None = None
     history_blocker: object | None = None
+    # What the run made, by name (its result's title and summary), in the viewer's language when it has one.
+    result_title: str | None = None
+    result_summary: str | None = None
     publication_receipts: list[dict] = []
 
 
@@ -507,6 +536,7 @@ def _run_to_dict(
         "lineage_status": run.lineage_status,
         "workflow_name": workflow_name,
         "current_step_name": current_step_name,
+        "superseded_by_run_id": superseded_run_id(loaded_trigger_data),
     }
     response_data.update(persisted_history_state)
     if not summary:
@@ -567,23 +597,25 @@ def _run_to_dict(
 
 
 def _in_viewer_language(run, payload: dict) -> dict:
-    """Name the Flow and its steps in the requesting person's language."""
+    """Name the Flow and its steps, and show its cards' text, in the requesting person's language."""
     from packages.core.i18n import get_locale
     from packages.core.services.viewer_language import (
         RUN_DISPLAY_I18N_KEY,
+        localize_card_texts,
         localize_run_names,
         run_names_for,
     )
 
-    translations = getattr(run, "summary_display_i18n", None)
+    translations = run.__dict__.get("summary_display_i18n")
     if not isinstance(translations, dict):
         trigger_data = run.__dict__.get("trigger_data")
         translations = trigger_data.get(RUN_DISPLAY_I18N_KEY) if isinstance(trigger_data, dict) else None
-    return localize_run_names(payload, run_names_for(translations, get_locale()))
+    locale = get_locale()
+    return localize_card_texts(localize_run_names(payload, run_names_for(translations, locale)), locale)
 
 
 def _persisted_workflow_history_state(run) -> dict:
-    summary = getattr(run, "summary_history_state", None)
+    summary = run.__dict__.get("summary_history_state")
     if not isinstance(summary, dict):
         trigger_data = run.__dict__.get("trigger_data")
         trigger_data = trigger_data if isinstance(trigger_data, dict) else {}
@@ -615,7 +647,23 @@ def _persisted_workflow_history_state(run) -> dict:
         ),
         "artifact_count": count("artifact_count"),
         "history_blocker": summary.get("blocker"),
+        # What the run made, by name, so a list of runs tells them apart; in the viewer's language when the result has it.
+        **_summary_headline(summary),
     }
+
+
+def _summary_headline(summary: dict) -> dict:
+    from packages.core.i18n import get_locale
+    from packages.core.services.viewer_language import viewer_locale
+
+    headline = {key: summary.get(key) if isinstance(summary.get(key), str) and summary.get(key) else None
+                for key in ("result_title", "result_summary")}
+    translations = summary.get("result_i18n")
+    language = viewer_locale(get_locale())
+    entry = translations.get(language) if isinstance(translations, dict) and language else None
+    if isinstance(entry, dict):
+        headline.update({key: text for key, text in entry.items() if key in headline and isinstance(text, str) and text})
+    return headline
 
 
 def _run_business_outcome(run) -> str:
@@ -891,6 +939,17 @@ async def _deepest_retryable_subworkflow_run(
             return origin
         current_step_id = str(cursor.current_step_id)
         current_result = (cursor.step_results or {}).get(current_step_id)
+        if not (isinstance(current_result, dict) and current_result.get("subrun_id")):
+            # A run that held its failed child through that step's error route
+            # recovers by retrying the child, not by repeating its hold.
+            from packages.core.services.workflow_retry import handled_subworkflow_failure_step_id
+            from packages.core.services.workflow_run_trace import workflow_execution_view
+
+            view = workflow_execution_view(None, cursor)
+            handled = handled_subworkflow_failure_step_id(list(getattr(view, "steps", None) or []), cursor)
+            if handled is not None:
+                current_step_id = handled
+                current_result = (cursor.step_results or {}).get(handled)
         if not isinstance(current_result, dict):
             return cursor
         child_run_id = str(current_result.get("subrun_id") or "").strip()
@@ -914,12 +973,22 @@ async def _deepest_retryable_subworkflow_run(
             if child is not None and isinstance(child.trigger_data, dict)
             else {}
         )
+        child_parent_id = str(child_trigger.get("parent_run_id") or "")
+        if child_parent_id and child_parent_id != str(cursor.id):
+            # A retry that kept the failed child's receipt (it started after that
+            # step) still recovers through the child an earlier attempt started.
+            child_parent = await db.get(WorkflowRun, child_parent_id)
+            if (child_parent is None or child_parent.entity_id != cursor.entity_id
+                    or str(child_parent.lineage_root_run_id or child_parent.id)
+                    != str(cursor.lineage_root_run_id or cursor.id)):
+                return origin
+            child_parent_id = str(cursor.id)
         if (
             child is None
             or child.status != "failed"
             or child.workspace_id != origin.workspace_id
             or child.lineage_status != "canonical"
-            or str(child_trigger.get("parent_run_id") or "") != str(cursor.id)
+            or child_parent_id != str(cursor.id)
             or str(child_trigger.get("parent_step_id") or "") != current_step_id
             or child_trigger.get("parent_foreach_item_key")
         ):
@@ -983,7 +1052,7 @@ async def _run_waiting_action(db: AsyncSession, run) -> dict | None:
                 .join(Message, Message.conversation_id == Conversation.id)
                 .where(Message.id == action["message_id"])
             ),
-            "prompt": result.get("output"),
+            "prompt": card_text_for(result.get("output"), result.get(card_text_i18n_key("output")), get_locale()),
             "review": result.get("review"),
             "review_title": result.get("review_title"),
         }
@@ -1407,7 +1476,7 @@ async def create_workflow(
         icon=body.icon,
         trigger_type=body.trigger_type,
         trigger_config=body.trigger_config,
-        variables=body.variables,
+        variables=_caller_values(body.variables),
         category=body.category,
         tags=body.tags,
         workspace_id=body.workspace_id,
@@ -1536,7 +1605,7 @@ async def run_node(
             entity_id=user.entity_id,
             user_id=user.id,
             step=body.step,
-            variables=body.variables,
+            variables=_caller_values(body.variables),
         )
     except Exception as exc:  # noqa: BLE001 — surface failures, never 500 the editor
         logger.exception("run-node failed")
@@ -1730,9 +1799,13 @@ async def create_binding(
             name=body.name or wf.name,
             trigger_type=body.trigger_type,
             trigger_config=body.trigger_config,
-            variables=body.variables,
+            variables=_caller_values(body.variables),
             config=body.config,
         )
+    except UrlSecretTokenInUseError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except WeakUrlSecretTokenError as exc:
+        raise HTTPException(400, str(exc)) from exc
     except ValueError as exc:
         if str(exc) == "Workspace not found":
             raise HTTPException(404, "Workspace not found") from exc
@@ -1917,6 +1990,10 @@ async def update_binding(
             user.entity_id,
             **body.model_dump(exclude_unset=True),
         )
+    except UrlSecretTokenInUseError as exc:
+        raise HTTPException(409, str(exc)) from exc
+    except WeakUrlSecretTokenError as exc:
+        raise HTTPException(400, str(exc)) from exc
     except ValueError as exc:
         if str(exc) == "Workspace not found":
             raise HTTPException(404, "Workspace not found") from exc
@@ -1952,8 +2029,8 @@ async def run_binding(
             db,
             binding=binding,
             user=user,
-            variables=body.variables if body else None,
-            trigger_data=body.trigger_data if body and body.trigger_data else None,
+            variables=_caller_values(body.variables) if body else None,
+            trigger_data=_caller_values(body.trigger_data) if body and body.trigger_data else None,
             workspace_scoped=workspace_scoped,
         )
     except WorkflowRunInputError as exc:
@@ -2015,7 +2092,7 @@ async def fire_trigger(
         trigger_type=body.trigger_type,
         event_name=body.event_name,
         workspace_id=body.workspace_id,
-        trigger_data=body.trigger_data,
+        trigger_data=_caller_values(body.trigger_data),
         started_by=user.id,
     )
     await db.commit()
@@ -2023,6 +2100,11 @@ async def fire_trigger(
     for run in runs:
         WorkflowRunner.enqueue(run.id)
     return {"started": len(runs), "runs": [_run_to_dict(r) for r in runs]}
+
+
+def _caller_values(values: dict | None) -> dict | None:
+    """A caller's run variables or trigger payload, without platform-owned names."""
+    return svc.without_platform_run_names(values) if isinstance(values, dict) else values
 
 
 @router.post("/webhook/{token}")
@@ -2043,7 +2125,7 @@ async def inbound_webhook(
     if not isinstance(payload, dict):
         payload = {"body": payload}
 
-    runs = await svc.dispatch_webhook(db, token, payload=payload)
+    runs = await svc.dispatch_webhook(db, token, payload=_caller_values(payload))
     await db.commit()
     # Run inline so a Respond-to-Webhook node can return a synchronous response
     # to the caller (n8n behaviour). The first run that sets ``__response`` wins.
@@ -2066,15 +2148,46 @@ async def inbound_webhook(
 
 # ── Run endpoints (must be before /{workflow_id} to avoid route shadowing) ──
 
+def _encode_run_cursor(run) -> str:
+    raw = f"{run.created_at.isoformat()}|{run.id}".encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+
+
+def _decode_run_cursor(cursor: str) -> tuple[datetime, str]:
+    try:
+        raw = base64.urlsafe_b64decode(cursor + "=" * (-len(cursor) % 4)).decode("utf-8")
+        created, run_id = raw.rsplit("|", 1)
+        when = datetime.fromisoformat(created)
+        if when.tzinfo is None or not re.fullmatch(r"[0-9A-Za-z_-]{1,26}", run_id):
+            raise ValueError("bad cursor")
+        return when.astimezone(timezone.utc), run_id
+    except (ValueError, OverflowError) as exc:
+        raise HTTPException(422, "This page link is not valid; list the runs again.") from exc
+
+
+async def _workspace_devops_enabled(db: AsyncSession, user: User) -> bool:
+    from packages.core.services import feature_flags
+
+    return await feature_flags.is_enabled(
+        db, feature_flags.WORKSPACE_DEVOPS_FLAG, entity_id=user.entity_id, user_id=user.id,
+    )
+
+
 @router.get("/runs")
 async def list_runs(
+    response: Response,
     workspace_id: str | None = Query(None),
     binding_id: str | None = Query(None),
     workflow_id: str | None = Query(None),
     include_unbound: bool = Query(False),
     app_action: str | None = Query(None, max_length=200),
     include_unlabelled: bool = Query(False),
-    status: str | None = Query(None),
+    status: list[str] | None = Query(None, description="One or more run statuses."),
+    since: datetime | None = Query(None, description="Runs created at or after this time."),
+    until: datetime | None = Query(None, description="Runs created at or before this time."),
+    cursor: str | None = Query(None, max_length=200),
+    include_test: bool = Query(False),
+    include_nested: bool = Query(False),
     limit: int = Query(50, ge=1, le=200),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -2083,7 +2196,10 @@ async def list_runs(
 
     ``app_action`` narrows to runs started from that App entry;
     ``include_unlabelled`` also keeps runs no entry claims (Chat, older runs).
+    The body stays a list of runs; when more runs follow, ``X-Next-Cursor``
+    carries the value to pass as ``cursor`` for the next page.
     """
+    after_key = _decode_run_cursor(cursor) if cursor else None
     if include_unbound:
         if not workspace_id or not binding_id or not workflow_id:
             raise HTTPException(422, "Unbound history requires a workspace, binding and workflow")
@@ -2103,21 +2219,35 @@ async def list_runs(
     )
     if workspace_id and workspace_id not in readable_workspace_ids:
         raise HTTPException(404, "Workspace not found")
-    runs = await svc.list_runs(
-        db,
-        user.entity_id,
-        workspace_id=workspace_id,
-        binding_id=binding_id,
-        workflow_id=workflow_id,
-        include_unbound=include_unbound,
-        app_action=app_action,
-        include_unlabelled=include_unlabelled,
-        status=status,
-        limit=limit,
-        readable_workspace_ids=readable_workspace_ids,
-        summary=True,
-        top_level_only=True,
-    )
+    # Test runs are developer data: only a developer account may ask for them.
+    with_test = include_test and await _workspace_devops_enabled(db, user)
+    try:
+        runs, _ = await svc.query_runs(
+            db,
+            user.entity_id,
+            workflow_ids=[workflow_id] if workflow_id else None,
+            workspace_ids=[workspace_id] if workspace_id else None,
+            binding_ids=[binding_id] if binding_id else None,
+            statuses=status,
+            readable_workspace_ids=readable_workspace_ids,
+            created_after=since,
+            created_before=until,
+            summary=True,
+            limit=limit + 1,
+            after_key=after_key,
+            top_level_only=not include_nested,
+            include_unbound=include_unbound,
+            app_action=app_action,
+            include_unlabelled=include_unlabelled,
+            include_test=with_test,
+            include_count=False,
+        )
+    except ValueError as exc:
+        # The only predicate left to fail here is a window that ends before it starts.
+        raise HTTPException(422, "The time window ends before it starts; pick a later end time.") from exc
+    if len(runs) > limit:
+        runs = runs[:limit]
+        response.headers["X-Next-Cursor"] = _encode_run_cursor(runs[-1])
     can_control_by_run_id = await _run_control_capabilities(db, runs, user)
     return [
         _run_to_dict(
@@ -2319,6 +2449,8 @@ async def get_run(
                 and nested_retry_run.status == "failed"
             )
             and workflow_chat_context(intervention_run) is not None
+            # A sub-flow's Chat cards belong to its host, so it never has a retry card of its own.
+            and not workflow_chat_context(intervention_run).get("nested")
             and message_intervention is None
             # Starting a stalled run over does not resume its chat card's frozen state; the card
             # was drawn when it failed, before the Flow changed and made the restart possible.
@@ -2454,12 +2586,13 @@ async def get_run(
 
     from packages.core.i18n import get_locale
     from packages.core.models.workflow import WorkflowDefinition
-    from packages.core.services.workflow_production import workflow_run_production
+    from packages.core.services.workflow_production import run_production_steps, workflow_run_production
 
     workflow_steps = await db.scalar(select(WorkflowDefinition.steps).where(
         WorkflowDefinition.id == run.workflow_id, WorkflowDefinition.entity_id == run.entity_id,
     ))
-    production = workflow_run_production(workflow_steps, run.variables, locale=get_locale())
+    production = workflow_run_production(run_production_steps(run, workflow_steps), run.variables,
+                                         locale=get_locale())
     if production is not None:
         # Units the run family rendered locally (no media job): finished like a generated clip.
         from packages.core.models.workflow import WorkflowRun
@@ -2515,6 +2648,81 @@ async def get_run_family(
         )
         for run in runs
     ]
+
+
+async def _traceable_run(db: AsyncSession, run_id: str, user: User):
+    """The run, for a developer account that may read and control it."""
+    run = await svc.get_run(db, run_id, user.entity_id)
+    if not run:
+        raise HTTPException(404, "Run not found")
+    await _require_run_read(db, run, user)
+    if not await _workspace_devops_enabled(db, user):
+        raise HTTPException(404, "Run not found")
+    await _require_run_control(db, run, user)
+    return run
+
+
+@router.get("/runs/{run_id}/trace")
+async def get_run_trace(
+    run_id: str,
+    step_id: str | None = Query(None, max_length=100),
+    cursor: str | None = Query(None, max_length=200),
+    limit: int = Query(50, ge=1, le=200),
+    calls_limit: int = Query(100, ge=1, le=500),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """A run's steps with the model and tool calls each made (developer accounts, run controllers)."""
+    from packages.core.services.workflow_run_trace_api import TraceCursorError, build_run_trace, with_capture_ids
+
+    run = await _traceable_run(db, run_id, user)
+    entity_id = run.entity_id
+    try:
+        trace = await build_run_trace(
+            db, run, step_id=step_id, cursor=cursor, limit=limit, calls_limit=calls_limit,
+        )
+    except TraceCursorError as exc:
+        raise HTTPException(422, "This page link is not valid; read the trace again.") from exc
+    await release_read_transaction(db)  # object storage must not hold the request's transaction
+    return await with_capture_ids(trace, entity_id=entity_id)
+
+
+@router.get("/runs/{run_id}/trace/captures/{capture_id}")
+async def get_run_capture(
+    run_id: str,
+    capture_id: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """One kept record of a full-record run: a whole tool call or model round (developer accounts, run controllers)."""
+    from packages.core.execution_scope import CAPTURE_TTL
+    from packages.core.services import object_store, run_capture
+    from packages.core.services.workflow_run_trace_api import run_capture_state
+
+    run = await _traceable_run(db, run_id, user)
+    entity_id, run_id, state = run.entity_id, run.id, run_capture_state(run)["state"]
+    await release_read_transaction(db)  # object storage must not hold the request's transaction
+    if state == "expired":
+        raise HTTPException(
+            404, f"Full records are kept for {CAPTURE_TTL.days} days. This run's are no longer kept.",
+        )
+    if state == "none":
+        raise HTTPException(404, "This run was started without full records.")
+    try:
+        record = await run_capture.load_run_capture(entity_id, run_id, capture_id)
+        stored = record is not None or object_store.object_store() is not None
+    except ValueError as exc:
+        # Only the error's type: its text could hold part of the record.
+        logger.warning("run record cannot be opened run=%s: %s", run_id, type(exc).__name__)
+        raise HTTPException(410, "This record was kept, but it can no longer be opened.") from None
+    except Exception as exc:  # noqa: BLE001 - storage or its key service; says nothing about the record
+        logger.warning("run record cannot be read now run=%s: %s", run_id, type(exc).__name__)
+        record, stored = None, False
+    if not stored:
+        raise HTTPException(503, "Full records cannot be read right now. Try again in a few minutes.")
+    if record is None:
+        raise HTTPException(404, "There is no full record of this call, or it is no longer kept.")
+    return record
 
 
 @router.post("/runs/{run_id}/step")
@@ -2683,6 +2891,7 @@ async def resolve_run_runtime_approval(
 @router.post("/runs/{run_id}/resume")
 async def resume_run(
     run_id: str,
+    request: Request,
     body: ResumeRequest | None = None,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
@@ -2693,6 +2902,7 @@ async def resume_run(
     await _require_run_control(db, run, user)
     if run.status != "paused":
         raise HTTPException(400, "Run is not paused")
+    from_agent = request_from_mcp_client(request)
     entity_id = user.entity_id
     resumed_by = user.id
     # Release the request session's read transaction before the runner takes a
@@ -2703,14 +2913,21 @@ async def resume_run(
 
     outcome = await WorkflowRunner.resume(
         run_id,
-        body.variables if body else None,
+        _caller_values(body.variables) if body else None,
         entity_id=entity_id,
         resumed_by=resumed_by,
         expected_step_id=body.expected_step_id if body else None,
         execute=False,
+        # A person answered the wait in the app; an agent never records a verdict.
+        record_verdict=not from_agent,
+        # An agent may only undo a pause someone asked for; approvals and
+        # inputs stay with people.
+        manual_only=from_agent,
     )
     if outcome == "not_found":
         raise HTTPException(404, "Run not found")
+    if outcome == "waits_for_person":
+        raise HTTPException(409, "This step is waiting for a person to decide. Answer it in Manor.")
     if outcome == "not_paused":
         raise HTTPException(409, "Run was already resumed")
     if outcome == "invalid_approval":
@@ -2727,6 +2944,11 @@ async def resume_run(
             "This workflow pause is controlled by an active child continuation",
         )
     await db.refresh(run)
+    if outcome == "revised":
+        # The change is made by the run's next version, on the Workflow as it is now.
+        revised = await svc.get_run(db, superseded_run_id(run.trigger_data) or "", entity_id)
+        if revised is not None:
+            return _run_to_dict(revised)
     return _run_to_dict(run)
 
 
@@ -2736,7 +2958,7 @@ async def _restart_stalled_run(db: AsyncSession, stalled, body: "RetryRunRequest
 
     try:
         run, launched = await svc.restart_stalled_run(
-            db, stalled, user=user, variables=body.variables if body else None,
+            db, stalled, user=user, variables=_caller_values(body.variables) if body else None,
         )
     except ValueError as exc:
         raise HTTPException(404 if "not found" in str(exc).lower() else 409, str(exc)) from exc
@@ -2790,7 +3012,7 @@ async def retry_run(
             entity_id=user.entity_id,
             started_by=user.id,
             from_step_id=body.from_step_id if body else None,
-            variables=body.variables if body else None,
+            variables=_caller_values(body.variables) if body else None,
             owner_run_id=existing_run.id,
             expected_owner_run_id=latest_visible_attempt.id,
             expected_owner_status=latest_visible_attempt.status,
@@ -2848,48 +3070,16 @@ async def revise_run(
     """Make the next version of a finished run's result: from the step its
     Workflow's ``production.revise`` names, with the person's notes and the unit
     versions they picked. The earlier version stays in the run's history."""
-    from sqlalchemy import select
-
-    from packages.core.models.workflow import WorkflowDefinition
-    from packages.core.services.workflow_production import production_revision_inputs, workflow_production_config
-
     run = await svc.get_run(db, run_id, user.entity_id)
     if not run:
         raise HTTPException(404, "Run not found")
     await _require_run_control(db, run, user)
-    if run.status != "completed":
-        raise HTTPException(409, "Only a finished run can be revised")
-    # A later attempt that was cancelled made nothing, so this is still the latest version.
-    latest = await svc.latest_workflow_run_family_attempt(db, run)
-    if latest.id != run.id and latest.status != "cancelled":
-        raise HTTPException(409, "A newer version of this run already exists")
-    steps = await db.scalar(select(WorkflowDefinition.steps).where(
-        WorkflowDefinition.id == run.workflow_id, WorkflowDefinition.entity_id == run.entity_id,
-    ))
-    revise = (workflow_production_config(steps) or {}).get("revise")
-    if not revise:
-        raise HTTPException(400, "This Workflow does not declare how its result is revised")
-    notes = body.notes.strip()
-    versions = {str(unit)[:128]: str(job)[:64] for unit, job in body.unit_versions.items() if str(job).strip()}
-    if not notes and not versions:
-        raise HTTPException(400, "Say what should change, or pick new versions of its units")
-    # The first of the declared steps this run reached; a later version reuses
-    # what came before it on the path the run actually took.
-    reached = run.step_results or {}
-    from_step = next((step for step in revise["from_step"] if step in reached), None)
-    if from_step is None:
-        raise HTTPException(409, "This run did not reach the step its revisions start from")
-    variables = production_revision_inputs(revise, run.variables or {}, notes=notes, unit_versions=versions)
     try:
-        revised = await svc.retry_workflow_run(
-            db, run_id=run.id, entity_id=user.entity_id, started_by=user.id,
-            from_step_id=from_step, variables=variables,
-            owner_run_id=run.id, expected_owner_run_id=latest.id, expected_owner_status=latest.status,
-            definition="current", revision=True,
+        revised = await svc.revise_finished_run(
+            db, run=run, user_id=user.id, notes=body.notes, unit_versions=body.unit_versions,
         )
-    except ValueError as exc:
-        message = str(exc)
-        raise HTTPException(409 if "newer" in message.lower() or "blocked" in message.lower() else 400, message) from exc
+    except svc.WorkflowRevisionError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
     await db.commit()
     if WorkflowRunner.enqueue(revised.id) is False:
         revised.status = "failed"
@@ -3069,21 +3259,32 @@ async def _prime_run_cache(db: AsyncSession, workflow_id: str, exclude_run_id: s
 @router.post("/{workflow_id}/run", status_code=201)
 async def start_run(
     workflow_id: str,
-    body: RunStartRequest | None = None,
+    body: WorkflowRunStartRequest | None = None,
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
     # Running a workflow uses it without altering the definition, so it takes
     # the read path — consistent with invoking a skill.
     await _require_workflow(db, user, workflow_id, Capability.VIEW)
+    capture = body.capture if body else "summary"
+    if capture == "full":
+        from packages.core.services.object_store import object_store
+
+        if not await _workspace_devops_enabled(db, user):
+            raise HTTPException(422, "Full run records are not available for this account.")
+        if object_store() is None:
+            raise HTTPException(
+                422, "This environment has no storage configured, so a full record of the run cannot be kept.",
+            )
     try:
         run = await svc.start_workflow(
             db,
             entity_id=user.entity_id,
             workflow_id=workflow_id,
-            variables=body.variables if body else None,
-            trigger_data=body.trigger_data if body else None,
+            variables=_caller_values(body.variables) if body else None,
+            trigger_data=_caller_values(body.trigger_data) if body else None,
             started_by=user.id,
+            capture=capture,
         )
     except WorkflowRunInputError as e:
         raise HTTPException(422, str(e))
@@ -3135,8 +3336,8 @@ async def start_run_stream(
             db,
             entity_id=user.entity_id,
             workflow_id=workflow_id,
-            variables=body.variables if body else None,
-            trigger_data=body.trigger_data if body else None,
+            variables=_caller_values(body.variables) if body else None,
+            trigger_data=_caller_values(body.trigger_data) if body else None,
             started_by=user.id,
         )
     except WorkflowRunInputError as e:
@@ -3226,3 +3427,113 @@ async def list_workflow_runs(
         )
         for run in runs
     ]
+
+
+# Scheduled items of a Workflow project. Rescheduling is the calendar's
+# person-facing action on an item, so it lives beside the workflow routes.
+project_router = APIRouter(prefix="/api/v1/workflow-projects", tags=["workflows"])
+
+
+class RescheduleWorkflowProjectRequest(BaseModel):
+    expected_revision: int = Field(ge=0)
+    due_at: AwareDatetime
+
+
+class RescheduleWorkflowProjectResponse(BaseModel):
+    project_id: str
+    revision: int
+    due_at: datetime
+    prepare_at: datetime | None
+    publication_deadline_at: datetime | None
+
+
+class RescheduleAvailabilityItem(BaseModel):
+    project_id: str
+    due_at: datetime
+    publication_deadline_at: datetime
+    label: str
+
+
+@project_router.get("/{project_id}/reschedule-availability", response_model=list[RescheduleAvailabilityItem])
+async def reschedule_availability_route(
+    project_id: str,
+    start: AwareDatetime,
+    end: AwareDatetime,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    if end <= start:
+        raise HTTPException(422, "end must be after start")
+    try:
+        project = await get_workflow_project(db, project_id=project_id, entity_id=user.entity_id)
+    except WorkflowProjectNotFound:
+        raise HTTPException(404, "Workflow project not found")
+    if not await user_can_write_workspace_id(
+        db,
+        workspace_id=project.workspace_id,
+        entity_id=user.entity_id,
+        user_id=user.id,
+        role=getattr(user, "role", None),
+    ):
+        raise HTTPException(403, "Workspace write access is required to reschedule")
+    try:
+        return await reschedule_availability(
+            db,
+            project_id=project_id,
+            entity_id=user.entity_id,
+            workspace_id=project.workspace_id,
+            start=start,
+            end=end,
+        )
+    except WorkflowProjectRescheduleDisabled:
+        raise CodedError(403, code="reschedule_disabled",
+                         message="Rescheduling is not turned on for this calendar.")
+
+
+@project_router.post("/{project_id}/reschedule", response_model=RescheduleWorkflowProjectResponse)
+async def reschedule_workflow_project_route(
+    project_id: str,
+    body: RescheduleWorkflowProjectRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    try:
+        project = await get_workflow_project(db, project_id=project_id, entity_id=user.entity_id)
+    except WorkflowProjectNotFound:
+        raise HTTPException(404, "Workflow project not found")
+    if not await user_can_write_workspace_id(
+        db,
+        workspace_id=project.workspace_id,
+        entity_id=user.entity_id,
+        user_id=user.id,
+        role=getattr(user, "role", None),
+    ):
+        raise HTTPException(403, "Workspace write access is required to reschedule")
+    try:
+        updated = await reschedule_workflow_project(
+            db,
+            project_id=project_id,
+            entity_id=user.entity_id,
+            workspace_id=project.workspace_id,
+            user_id=user.id,
+            expected_revision=body.expected_revision,
+            due_at=body.due_at,
+        )
+    except WorkflowProjectNotFound:
+        raise HTTPException(404, "Workflow project not found")
+    except WorkflowProjectRescheduleDisabled:
+        raise CodedError(403, code="reschedule_disabled",
+                         message="Rescheduling is not turned on for this calendar.")
+    except WorkflowProjectConflict:
+        raise CodedError(409, code="stale_revision",
+                         message="This item changed while you were editing it. Refresh and try again.")
+    except RescheduleRejected as exc:
+        raise CodedError(422, code=exc.code, message=exc.message, vars=exc.vars or None)
+    state = updated.state or {}
+    return RescheduleWorkflowProjectResponse(
+        project_id=updated.id,
+        revision=updated.revision,
+        due_at=state["due_at"],
+        prepare_at=state.get("prepare_at"),
+        publication_deadline_at=state.get("publication_deadline_at"),
+    )

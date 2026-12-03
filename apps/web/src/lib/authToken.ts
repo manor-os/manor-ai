@@ -88,6 +88,13 @@ export function decodeAuthTokenClaims(token: string | null | undefined): AuthTok
   }
 }
 
+/** The one Workspace a scoped collaborator session (a customer trial) opens; null for any other token. */
+export function collaboratorSessionWorkspaceId(token: string | null | undefined): string | null {
+  const claims = decodeAuthTokenClaims(token);
+  const workspaceId = claims?.typ === "collaborator_session" ? claims.cs?.workspace_id : null;
+  return typeof workspaceId === "string" && workspaceId ? workspaceId : null;
+}
+
 /** Stable filesystem ownership scope. Authorization context changes within
  * one entity must still serialize writes to the same entity path. */
 export function authEntityKey(token: string | null | undefined): string {

@@ -10,7 +10,7 @@ from sqlalchemy import select, update
 from sqlalchemy.orm.attributes import set_committed_value
 
 from apps.api.routers import oauth_provider as routes
-from packages.core.models.oauth_provider import OAuthAuthorizationCode, OAuthClientApp
+from packages.core.models.oauth_provider import OAuthAuthorizationCode, OAuthClientApp, OAuthRefreshToken
 from packages.core.models.user import User, UserMembership
 from packages.core.services import oauth_provider_service as svc
 from tests.test_oauth_provider_entity_scope import (
@@ -73,7 +73,7 @@ async def test_actual_consent_persists_s256_and_requires_verifier_at_real_token_
         "code": [code], "state": [state], "iss": ["http://test"],
     }
     async with sessions() as db:
-        row = await db.scalar(select(OAuthAuthorizationCode).where(OAuthAuthorizationCode.code == code))
+        row = await db.scalar(select(OAuthAuthorizationCode).where(OAuthAuthorizationCode.code == svc.hash_authorization_code(code)))
         assert (row.code_challenge, row.code_challenge_method) == (CHALLENGE, "S256")
         assert row.entity_id == SELECTED_ENTITY and row.user_id == USER_ID
         # SQLite does not enforce VARCHAR(255); require no relay state at rest.
@@ -83,7 +83,20 @@ async def test_actual_consent_persists_s256_and_requires_verifier_at_real_token_
     assert response.status_code == 200, response.text
     assert response.json()["user"]["entity_id"] == SELECTED_ENTITY
     assert response.json()["user"]["role"] == "member"
-    assert (await http.post("/api/v1/oauth/token", **args)).status_code == 400
+    # Only the code's SHA-256 digest is at rest.
+    async with sessions() as db:
+        assert await db.scalar(select(OAuthAuthorizationCode).where(OAuthAuthorizationCode.code == code)) is None
+    # Replaying a redeemed code is refused and revokes what it issued (RFC 6749 4.1.2).
+    replay = await http.post("/api/v1/oauth/token", **args)
+    assert replay.status_code == 400 and replay.json()["error"] == "invalid_grant"
+    async with sessions() as db:
+        family = (await db.scalars(select(OAuthRefreshToken).where(OAuthRefreshToken.family_id == row.id))).all()
+        assert family and all(token.revoked_at is not None for token in family)
+    renew = await http.post("/api/v1/oauth/token", json={
+        "grant_type": "refresh_token", "refresh_token": response.json()["refresh_token"],
+        "client_id": CLIENT_ID, "client_secret": CLIENT_SECRET,
+    })
+    assert renew.status_code == 400 and renew.json()["error"] == "invalid_grant"
 
 
 @pytest.mark.parametrize("verifier", [None, "", "wrong" * 10, "a" * 42, "a" * 129, "a" * 42 + "=", "a" * 42 + " ", "é" * 43, 42])
@@ -96,7 +109,7 @@ async def test_missing_wrong_or_malformed_verifier_never_mints_or_consumes(pkce_
     assert response.status_code == 400
     assert not minted
     async with sessions() as db:
-        row = await db.scalar(select(OAuthAuthorizationCode).where(OAuthAuthorizationCode.code == code))
+        row = await db.scalar(select(OAuthAuthorizationCode).where(OAuthAuthorizationCode.code == svc.hash_authorization_code(code)))
         assert row.redeemed_at is None
 
 
@@ -116,17 +129,16 @@ async def test_plain_partial_or_malformed_authorization_rejected(pkce_http, chan
         assert len((await db.scalars(select(OAuthAuthorizationCode))).all()) == before
 
 
-async def test_required_client_blocks_legacy_code_and_new_downgrade(pkce_http):
+async def test_required_client_blocks_legacy_code_and_new_downgrade(pkce_http, oauth_db):
     http, sessions = pkce_http
+    _, legacy_code = oauth_db
     async with sessions.begin() as db:
         await db.execute(update(OAuthClientApp).values(require_pkce=True))
     response = await http.get(f"/api/v1/oauth/clients/{CLIENT_ID}")
     assert response.json()["require_pkce"] is True
     no_pkce = {k:v for k,v in authorization().items() if not k.startswith("code_challenge")}
     assert (await http.post("/api/v1/oauth/authorize", json=no_pkce)).status_code == 400
-    async with sessions() as db:
-        legacy = await db.scalar(select(OAuthAuthorizationCode))
-    no_verifier = {k:v for k,v in exchange(legacy.code).items() if k != "code_verifier"}
+    no_verifier = {k:v for k,v in exchange(legacy_code).items() if k != "code_verifier"}
     assert (await http.post("/api/v1/oauth/token", json=no_verifier)).status_code == 400
     code = await issued(http)
     assert (await http.post("/api/v1/oauth/token", json=exchange(code))).status_code == 200

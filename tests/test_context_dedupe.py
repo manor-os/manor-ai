@@ -143,11 +143,11 @@ async def test_automatic_billing_records_the_rounds_prompt_breakdown(monkeypatch
         async def commit(self):
             return None
 
-    async def record(db, **kwargs):
-        recorded.append(kwargs["usage"])
+    async def record(db, event, **kwargs):
+        recorded.append(event)
 
     monkeypatch.setattr("packages.core.database.async_session", lambda: Session())
-    monkeypatch.setattr("packages.core.services.usage_service.record_llm_usage", record)
+    monkeypatch.setattr("packages.core.services.metering.meter_usage", record)
     monkeypatch.setattr(llm_client, "fire_and_forget", lambda factory, **kwargs: scheduled.append(factory) or True)
     billing = llm_client.LLMBillingContext(entity_id="entity", source="worker")
 
@@ -159,9 +159,9 @@ async def test_automatic_billing_records_the_rounds_prompt_breakdown(monkeypatch
     for factory in scheduled:
         await factory()
 
-    assert recorded[0]["context_attribution"] == {"system_tokens": 10, "history_tokens": 5}
-    assert "context_attribution" not in recorded[1]
-    assert recorded[2]["context_attribution"] == {"own": 1}
+    assert recorded[0].context_breakdown == {"system_tokens": 10, "history_tokens": 5}
+    assert recorded[1].context_breakdown is None
+    assert recorded[2].context_breakdown == {"own": 1}
 
 
 @pytest.mark.asyncio

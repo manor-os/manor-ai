@@ -1,5 +1,5 @@
 name: Configure CI package downloads
-description: Avoid the stalled Azure Ubuntu mirror and bound package download retries.
+description: Select a reachable Ubuntu mirror and bound package download retries.
 runs:
   using: composite
   steps:
@@ -7,11 +7,32 @@ runs:
       if: runner.os == 'Linux'
       shell: bash
       run: |
+        # Ubuntu's primary DNS can fail while GitHub and other package hosts
+        # remain reachable. Select a full mirror before any apt installation.
+        mirror=''
+        for candidate in https://archive.ubuntu.com/ubuntu https://mirrors.edge.kernel.org/ubuntu https://mirror.math.princeton.edu/pub/ubuntu; do
+          if curl --fail --silent --show-error --location --output /dev/null \
+            --connect-timeout 5 --max-time 15 "$candidate/dists/noble/InRelease" \
+            && curl --fail --silent --show-error --location --output /dev/null \
+              --connect-timeout 5 --max-time 15 "$candidate/dists/noble-security/InRelease"; then
+            mirror="$candidate"
+            break
+          fi
+        done
+        if [ -z "$mirror" ]; then
+          echo '::error::No Ubuntu package mirror is reachable.'
+          exit 1
+        fi
         # Hosted images also reference Azure through mirror+file lists.
         for source in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources /etc/apt/apt-mirrors.txt /etc/apt/apt-security-mirrors.txt; do
           if [ -f "$source" ]; then
-            sudo sed -i -E 's#https?://azure.archive.ubuntu.com/ubuntu#https://archive.ubuntu.com/ubuntu#g' "$source"
+            sudo sed -i -E "s#https?://(azure.archive|archive|security).ubuntu.com/ubuntu#$mirror#g" "$source"
           fi
         done
+        # Immutable Ubuntu indexes stay consistent with InRelease while a mirror syncs.
+        # Keep the setting on Ubuntu's source rather than unrelated repositories.
+        if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+          sudo sed -i -E '/^By-Hash:/d; /^Types:/a By-Hash: force' /etc/apt/sources.list.d/ubuntu.sources
+        fi
         printf '%s\n' 'Acquire::Retries "3";' 'Acquire::http::Timeout "30";' 'Acquire::https::Timeout "30";' \
           | sudo tee /etc/apt/apt.conf.d/80-ci-network >/dev/null

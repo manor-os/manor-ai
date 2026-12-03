@@ -4,15 +4,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-from packages.core.ai.runtime.planning import runtime_planner_capability_catalog
-from packages.core.ai.runtime.strategist import (
-    runtime_strategist_services_block,
-    runtime_strategist_task_capabilities_block,
-)
 from packages.core.ai.runtime.tool_bindings import RuntimeMCPProviderToolScope
 from packages.core.services.agent_effective_capabilities import (
     AgentEffectiveCapabilityFactory,
-    EffectiveAgentCapabilities,
     _filter_service_provider_actions_to_runtime_scope,
 )
 
@@ -208,26 +202,6 @@ def test_explicit_block_cannot_be_reintroduced_by_provider_wildcard():
     )
     assert actions == {"demo": ["read"]}
     assert specs == {"demo": {"read": {}}}
-
-
-def test_strategist_only_describes_projected_service_capabilities():
-    sub = _subscription("reader")
-    scope = EffectiveAgentCapabilities(
-        "reader", sub.id, sub.agent_id, "Reader",
-        capabilities=runtime_planner_capability_catalog(platform_tools=["web_search"]),
-    )
-    ctx = SimpleNamespace(
-        subscriptions=[sub], allowed_service_keys=["reader"],
-        agents_by_id={"agent": SimpleNamespace(name="Reader", config={}, category="custom", tags=[], system_prompt="Read")},
-        service_capabilities={"reader": scope},
-    )
-    block = runtime_strategist_task_capabilities_block(ctx)
-    assert "web.safe_search" in block
-    assert "file.write" not in block
-    assert '"scope_status": "resolved"' in runtime_strategist_services_block(ctx)
-    ctx.service_capabilities = {}
-    assert "web.safe_search" not in runtime_strategist_task_capabilities_block(ctx)
-    assert '"scope_status":"unknown"' in runtime_strategist_services_block(ctx)
 
 
 @pytest.mark.asyncio

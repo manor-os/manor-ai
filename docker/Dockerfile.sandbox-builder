@@ -1,0 +1,13 @@
+# The image a build machine runs each build in (sandbox-service/sandbox/builder.py).
+#
+# Rootless BuildKit plus manor-shim, the static forwarder that gives a container
+# with no network its proxy channel at 127.0.0.1:3128 (sandbox-service/shim).
+# A build container is created fresh for every build and destroyed after it;
+# it never holds registry credentials (the runner pushes from the host).
+FROM golang:1.23-alpine AS shim
+WORKDIR /src
+COPY sandbox-service/shim/ .
+RUN CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /manor-shim .
+
+FROM moby/buildkit:v0.35.1-rootless
+COPY --from=shim /manor-shim /usr/local/bin/manor-shim

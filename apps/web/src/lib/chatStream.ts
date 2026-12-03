@@ -18,6 +18,7 @@ import { t } from "./i18n";
 import { planLimitOffersUpgrade } from "./planLimit";
 import { normalizeFileRef } from "./fileReferences";
 import { isSiteAttachment } from "./publishedSites";
+import { isRepositoryAttachment } from "./repositoryAttachments";
 import type { ManualSkillReference } from "./manualSkillRefs";
 import { TYPEWRITER_TICK_MS, nextTypewriterSlice } from "./chatTypewriter";
 import { isWebsiteAccessDenied, PUBLIC_WEBSITE_ACCESS_DENIED_MESSAGE } from "./websiteAccessDenied";
@@ -388,6 +389,9 @@ export interface ChatMessage {
     url?: string;
     site_id?: string;
     revision?: number;
+    /** The code project the file belongs to, as the server sent it (lib/projectAttachments). */
+    project?: Record<string, unknown>;
+    change?: string;
   }[];
   mentions?: {
     id: string;
@@ -550,12 +554,237 @@ export interface RuntimeHumanInputState {
   answered?: boolean;
 }
 
+/** One line of what an outside agent (Claude, OpenAI) is doing for a parked turn. */
+export interface RuntimeExternalAgentActivity {
+  kind: string;
+  text?: string;
+  file?: string;
+  at?: string;
+}
+
+/**
+ * One entry of the turn as the outside agent works: a step, or a stretch of
+ * what it says or thinks. `id` stays the same while the entry changes (words
+ * grow, a file being written becomes the file that was written).
+ */
+export interface RuntimeExternalAgentFeedEntry {
+  id: number;
+  kind: string;
+  text?: string;
+  file?: string;
+  chars?: number;
+  /** Words still being produced. */
+  live?: boolean;
+}
+
+/** The outside agent a parked turn waits on, from the run status poll. */
+export interface RuntimeExternalAgentState {
+  engine: string;
+  startedAt?: string;
+  deadlineAt?: string;
+  activity: RuntimeExternalAgentActivity[];
+  /** The whole turn in order. Absent from a server that does not send it. */
+  feed?: RuntimeExternalAgentFeedEntry[];
+  /** Every entry's id in order; a status update carries only the changed entries. */
+  feedIds?: number[];
+  /** Entries before the first one sent. */
+  feedEarlier?: number;
+}
+
+function feedEntriesFromPayload(raw: unknown): RuntimeExternalAgentFeedEntry[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  return raw.flatMap((item) => {
+    if (!item || typeof item !== "object") return [];
+    const entry = item as Record<string, unknown>;
+    const kind = String(entry.kind || "");
+    if (!kind || typeof entry.id !== "number") return [];
+    return [{
+      id: entry.id,
+      kind,
+      text: typeof entry.text === "string" ? entry.text : undefined,
+      file: typeof entry.file === "string" ? entry.file : undefined,
+      chars: typeof entry.chars === "number" ? entry.chars : undefined,
+      live: entry.live === true,
+    }];
+  });
+}
+
+/**
+ * The agent's state after a status update. An update names every feed entry
+ * (`feedIds`) but carries only the ones that changed, so the entries already
+ * held are kept and the ones no longer named are dropped.
+ */
+export function mergeRuntimeExternalAgent(
+  held: RuntimeExternalAgentState | undefined,
+  update: RuntimeExternalAgentState | undefined,
+): RuntimeExternalAgentState | undefined {
+  if (!update || !update.feedIds) return update;
+  const byId = new Map<number, RuntimeExternalAgentFeedEntry>();
+  for (const entry of held?.feed || []) byId.set(entry.id, entry);
+  for (const entry of update.feed || []) byId.set(entry.id, entry);
+  return {
+    ...update,
+    feed: update.feedIds.flatMap((id) => {
+      const entry = byId.get(id);
+      return entry ? [entry] : [];
+    }),
+  };
+}
+
+export function runtimeExternalAgentFromPayload(raw: unknown): RuntimeExternalAgentState | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const value = raw as Record<string, unknown>;
+  const engine = String(value.engine || "").trim();
+  if (!engine) return undefined;
+  const activity = Array.isArray(value.activity) ? value.activity : [];
+  return {
+    engine,
+    startedAt: typeof value.started_at === "string" ? value.started_at : undefined,
+    deadlineAt: typeof value.deadline_at === "string" ? value.deadline_at : undefined,
+    feed: feedEntriesFromPayload(value.feed),
+    feedIds: Array.isArray(value.feed_ids)
+      ? value.feed_ids.filter((id): id is number => typeof id === "number")
+      : undefined,
+    feedEarlier: typeof value.feed_earlier === "number" ? value.feed_earlier : undefined,
+    activity: activity.flatMap((item) => {
+      if (!item || typeof item !== "object") return [];
+      const line = item as Record<string, unknown>;
+      const kind = String(line.kind || "");
+      if (!kind) return [];
+      return [{
+        kind,
+        text: typeof line.text === "string" ? line.text : undefined,
+        file: typeof line.file === "string" ? line.file : undefined,
+        at: typeof line.at === "string" ? line.at : undefined,
+      }];
+    }),
+  };
+}
+
+function externalAgentName(engine: string): string {
+  if (engine === "claude") return t("component.chat_runtime_external_agent.agent_claude");
+  if (engine === "codex") return t("component.chat_runtime_external_agent.agent_codex");
+  if (engine === "gemini") return t("component.chat_runtime_external_agent.agent_gemini");
+  if (engine === "openai") return t("component.chat_runtime_external_agent.agent_openai");
+  return t("component.chat_runtime_external_agent.agent_other");
+}
+
+function wholeMinutes(fromMs: number, toMs: number): number {
+  return Math.max(0, Math.floor((toMs - fromMs) / 60_000));
+}
+
+/** "Claude is working · 3 min · up to 20 min": who works for the user, for how long, and its limit. */
+export function formatRuntimeExternalAgentStatus(state: RuntimeExternalAgentState, nowMs: number = Date.now()): string {
+  const parts = [t("component.chat_runtime_external_agent.working", { agent: externalAgentName(state.engine) })];
+  const startedMs = state.startedAt ? Date.parse(state.startedAt) : NaN;
+  const deadlineMs = state.deadlineAt ? Date.parse(state.deadlineAt) : NaN;
+  if (Number.isFinite(startedMs)) {
+    const elapsed = wholeMinutes(startedMs, nowMs);
+    parts.push(elapsed < 1
+      ? t("component.chat_runtime_external_agent.just_started")
+      : t("component.chat_runtime_external_agent.elapsed", { minutes: elapsed }));
+    if (Number.isFinite(deadlineMs) && deadlineMs > startedMs) {
+      parts.push(t("component.chat_runtime_external_agent.limit", {
+        minutes: Math.max(1, Math.round((deadlineMs - startedMs) / 60_000)),
+      }));
+    }
+  }
+  return parts.join(" · ");
+}
+
+/** One step worded for the viewer; undefined for words (said, thinking) and kinds this client does not know. */
+function externalAgentStepLabel(
+  line: { kind: string; text?: string; file?: string; chars?: number },
+): string | undefined {
+  switch (line.kind) {
+    case "writing_file":
+      if (!line.file) return undefined;
+      return line.chars
+        ? t("component.chat_runtime_external_agent.activity_writing_file_progress", {
+            file: line.file, chars: line.chars.toLocaleString(),
+          })
+        : t("component.chat_runtime_external_agent.activity_writing_file", { file: line.file });
+    case "wrote_file":
+    case "edited_file":
+    case "read_file":
+    case "writing_in_parts":
+      return line.file ? t(`component.chat_runtime_external_agent.activity_${line.kind}`, { file: line.file }) : undefined;
+    case "ran_command":
+      return line.text || t("component.chat_runtime_external_agent.activity_ran_command");
+    case "searched_knowledge":
+      return line.text
+        ? t("component.chat_runtime_external_agent.activity_searched_knowledge_for", { query: line.text })
+        : t("component.chat_runtime_external_agent.activity_searched_knowledge");
+    case "read_page":
+      return line.text
+        ? t("component.chat_runtime_external_agent.activity_read_page_on", { site: line.text })
+        : t("component.chat_runtime_external_agent.activity_read_page");
+    case "pushed_branch":
+    case "push_failed":
+      return line.text ? t(`component.chat_runtime_external_agent.activity_${line.kind}`, { branch: line.text }) : undefined;
+    case "searched":
+    case "wrapping_up":
+    case "retrying":
+    case "read_knowledge":
+    case "looked_up_tools":
+    case "used_manor_tool":
+      return t(`component.chat_runtime_external_agent.activity_${line.kind}`);
+    default:
+      return undefined;
+  }
+}
+
+/** The agent's latest activity as plain sentences, oldest first. Unknown kinds are skipped. */
+export function formatRuntimeExternalAgentActivity(state: RuntimeExternalAgentState): string[] {
+  return state.activity.flatMap((line) => {
+    if (line.kind === "said") return line.text ? [line.text] : [];
+    const label = externalAgentStepLabel(line);
+    return label ? [label] : [];
+  });
+}
+
+/** The turn so far, for the reply's live view: its entries and how many came before them. */
+export interface RuntimeExternalAgentFeed {
+  entries: RuntimeExternalAgentFeedEntry[];
+  earlier: number;
+}
+
+/** A feed step worded for the viewer, with the same words as the latest-activity lines. */
+export function formatRuntimeExternalAgentFeedStep(entry: RuntimeExternalAgentFeedEntry): string | undefined {
+  return externalAgentStepLabel(entry);
+}
+
+/**
+ * What a waiting turn shows on its reply's header: one status line and, when an
+ * outside agent is doing the work, the turn so far (or, from an older server,
+ * its latest activity).
+ */
+export function runtimeWaitPresentation(session: {
+  runtimeStatus?: string;
+  runtimeQueue?: RuntimeQueueState;
+  runtimeExternalAgent?: RuntimeExternalAgentState;
+} | undefined): { status?: string; activity?: string[]; feed?: RuntimeExternalAgentFeed } {
+  if (session?.runtimeQueue) return { status: formatRuntimeQueueStatus(session.runtimeQueue) };
+  if (session?.runtimeExternalAgent) {
+    const agent = session.runtimeExternalAgent;
+    return {
+      status: formatRuntimeExternalAgentStatus(agent),
+      activity: formatRuntimeExternalAgentActivity(agent),
+      feed: agent.feed ? { entries: agent.feed, earlier: agent.feedEarlier || 0 } : undefined,
+    };
+  }
+  if (session?.runtimeStatus === "queued") return { status: t("component.chat_runtime_queue.waiting") };
+  return {};
+}
+
 export interface RuntimeStreamState {
   runId: string;
   status: string;
   /** Why the run waits, e.g. `capability_approval` (parked on an approval). */
   statusReason?: string;
   queue?: RuntimeQueueState;
+  /** Set while the run waits on an outside agent (Claude, OpenAI) doing its task. */
+  externalAgent?: RuntimeExternalAgentState;
   humanInput?: RuntimeHumanInputState;
   pollAfterSeconds: number;
   lastEventId?: string;
@@ -1018,6 +1247,10 @@ function normalizeMessageAttachments(value: unknown): ChatMessage["attachments"]
           revision: typeof item.revision === "number" ? item.revision : undefined,
         };
       }
+      if (isRepositoryAttachment(item)) {
+        // Not a file: kept as the server sent it for its card (lib/repositoryAttachments).
+        return { ...item, name: String(item.name || item.repo || ""), type: "repository" } as NonNullable<ChatMessage["attachments"]>[number];
+      }
       // Persisted rows carry the snake_case FileRef; older rows camelCase.
       const ref = normalizeFileRef(item);
       return {
@@ -1029,6 +1262,10 @@ function normalizeMessageAttachments(value: unknown): ChatMessage["attachments"]
         previewUrl: ref.preview_url,
         openUrl: ref.open_url,
         fsPath: ref.fs_path,
+        ...(item.project && typeof item.project === "object" && !Array.isArray(item.project)
+          ? { project: item.project as Record<string, unknown> }
+          : {}),
+        ...(typeof item.change === "string" ? { change: item.change } : {}),
       };
     })
     .filter((item) => item.name);
@@ -1986,6 +2223,9 @@ export async function processSSEStream(
             statusReason: runtimeStatusReason,
             queue: result.runtimeQueue,
             humanInput,
+            externalAgent: status === "waiting_resource"
+              ? runtimeExternalAgentFromPayload(parsed.external_agent)
+              : undefined,
             pollAfterSeconds,
             lastEventId: currentEventId || result.lastEventId,
           });
@@ -2220,6 +2460,8 @@ export async function processSSEStream(
                     content: parsed.hitl.content,
                     args_preview: parsed.hitl.args_preview,
                     operation: parsed.operation,
+                    review: parsed.hitl.review,
+                    review_read_only: parsed.hitl.review_read_only,
                     options: Array.isArray(parsed.hitl.options) ? parsed.hitl.options : undefined,
                   },
                 ],

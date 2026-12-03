@@ -77,6 +77,15 @@ class DatabaseFailureKind(StrEnum):
         return None
 
 
+# Averaging window of DatabaseAdmission.demand_average(); a hosted deployment's
+# API autoscaler may scale on it.
+ADMISSION_DEMAND_WINDOW_SECONDS = 30.0
+
+
+def _demand_clock() -> float:
+    return time.monotonic()
+
+
 @dataclass(frozen=True)
 class AdmissionPolicy:
     limit: int
@@ -100,10 +109,30 @@ class DatabaseAdmission:
     nested_admissions: int = 0
     semaphore: asyncio.Semaphore = field(init=False)
     holders: dict[object, int] = field(init=False)
+    # Time-weighted average of permits wanted (held + waited for). Autoscaling
+    # reads it every few seconds: the instantaneous counts of a page's burst
+    # last a second or two and are mostly zero whenever they are sampled.
+    _demand_average: float = field(default=0.0, init=False)
+    _demand_measured_at: float = field(default_factory=lambda: _demand_clock(), init=False)
 
     def __post_init__(self):
         self.semaphore = asyncio.Semaphore(self.policy.limit)
         self.holders = {}
+
+    def _account_demand(self) -> None:
+        # Called before every change to active/waiting, so the level that held
+        # since the last call is the current one.
+        now = _demand_clock()
+        elapsed = now - self._demand_measured_at
+        if elapsed > 0:
+            kept = math.exp(-elapsed / ADMISSION_DEMAND_WINDOW_SECONDS)
+            self._demand_average = self._demand_average * kept + (self.active + self.waiting) * (1 - kept)
+            self._demand_measured_at = now
+
+    def demand_average(self) -> float:
+        """Permits held or waited for, averaged over about the last 30 seconds."""
+        self._account_demand()
+        return self._demand_average
 
     def holds(self, owner: object | None) -> bool:
         return owner is not None and self.holders.get(owner, 0) > 0
@@ -129,6 +158,7 @@ class DatabaseAdmission:
             self.queue_full += 1
             raise DatabaseBusyError("Database admission queue is full")
         start = time.monotonic()
+        self._account_demand()
         self.waiting += 1
         if self.semaphore.locked():
             self.peak_waiting = max(self.peak_waiting, self.waiting)
@@ -140,6 +170,7 @@ class DatabaseAdmission:
             self.wait_timeouts += 1
             raise DatabaseBusyError("Database admission wait timed out") from exc
         finally:
+            self._account_demand()
             self.waiting -= 1
             self.max_wait_seconds = max(self.max_wait_seconds, time.monotonic() - start)
         self.active += 1
@@ -154,6 +185,7 @@ class DatabaseAdmission:
                 self.holders[owner] = remaining
             else:
                 self.holders.pop(owner, None)
+        self._account_demand()
         self.active -= 1
         self.semaphore.release()
 
@@ -437,17 +469,17 @@ def _release_admission_group(session) -> None:
         group.release(owner)
 
 
-async def release_read_transaction(db) -> bool:
-    """Explicit snapshot boundary; never commit unknown/flushed writes/locks.
+def is_read_only_transaction(db) -> bool:
+    """Whether ``db`` is in a managed transaction that has provably only read.
 
-    Loaded attributes stay available (the factory uses expire_on_commit=False).
-    Callers must re-read current permission/lifecycle facts before later effects.
-    Unmanaged legacy/test Sessions cannot prove safety and are left untouched.
+    False for unmanaged legacy/test Sessions, savepoints, pending or flushed
+    writes and statements that may write or lock: committing such a
+    transaction could publish someone else's work early.
     """
     session = getattr(db, "sync_session", None)
     if not isinstance(session, DatabaseSession) or not db.in_transaction():
         return False
-    if (
+    return not (
         db.in_nested_transaction()
         or session.new
         or session.deleted
@@ -455,7 +487,35 @@ async def release_read_transaction(db) -> bool:
         # Session.dirty is conservative: same-value setattr marks an instance
         # dirty without a net change, and flush would not emit UPDATE.
         or any(session.is_modified(obj) for obj in tuple(session.dirty))
-    ):
+    )
+
+
+def is_lock_not_available(exc: BaseException) -> bool:
+    """Postgres lock_timeout (SQLSTATE 55P03), however the driver wraps it."""
+    seen: set[int] = set()
+    stack = [exc]
+    while stack:
+        current = stack.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if str(getattr(current, "sqlstate", None) or getattr(current, "pgcode", None) or "") == "55P03":
+            return True
+        stack.extend(
+            nested for nested in (getattr(current, "orig", None), current.__cause__, current.__context__)
+            if isinstance(nested, BaseException)
+        )
+    return False
+
+
+async def release_read_transaction(db) -> bool:
+    """Explicit snapshot boundary; never commit unknown/flushed writes/locks.
+
+    Loaded attributes stay available (the factory uses expire_on_commit=False).
+    Callers must re-read current permission/lifecycle facts before later effects.
+    Unmanaged legacy/test Sessions cannot prove safety and are left untouched.
+    """
+    if not is_read_only_transaction(db):
         return False
     await db.commit()
     return True
@@ -491,6 +551,8 @@ class DatabaseRuntime:
             "max_waiters": self.policy.max_waiters if gate is not None else None,
             "admission_timeout_seconds": self.policy.timeout if gate is not None else None,
             "active_transactions": gate.active if gate is not None else None,
+            # Autoscaling signal: permits held or waited for, ~30s average.
+            "admission_demand_avg": round(gate.demand_average(), 3) if gate is not None else None,
             "waiting": gate.waiting if gate is not None else None,
             "rejected": gate.rejected if gate is not None else None,
             "queue_full": gate.queue_full if gate is not None else None,

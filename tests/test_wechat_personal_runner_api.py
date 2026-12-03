@@ -130,6 +130,36 @@ async def test_wechat_personal_health_flags_missing_runner_callback(monkeypatch:
 
 
 @pytest.mark.asyncio
+async def test_builtin_runner_request_requires_a_session_owned_by_the_company(db_session, monkeypatch):
+    from apps.api.routers import integrations as integrations_router
+    from packages.core.models.integration_session import WechatPersonalSession
+
+    monkeypatch.setattr(integrations_router, "_WECHAT_RUNNER_URL", "https://runner.example")
+    monkeypatch.setattr(integrations_router, "_WECHAT_RUNNER_BEARER", "test-runner-token")
+    session_id = "owned-session"
+    with pytest.raises(HTTPException) as missing:
+        await integrations_router._wechat_runner_request(db_session, {}, session_id, entity_id="company-a")
+    assert missing.value.status_code == 404
+
+    session = WechatPersonalSession(
+        session_id=session_id, entity_id="company-b", owner_user_id="owner-b",
+    )
+    db_session.add(session)
+    await db_session.flush()
+    with pytest.raises(HTTPException) as foreign:
+        await integrations_router._wechat_runner_request(db_session, {}, session_id, entity_id="company-a")
+    assert foreign.value.status_code == 404
+
+    session.entity_id = "company-a"
+    await db_session.flush()
+    url, headers = await integrations_router._wechat_runner_request(
+        db_session, {}, session_id, entity_id="company-a",
+    )
+    assert url == "https://runner.example"
+    assert headers["Authorization"] == "Bearer test-runner-token"
+
+
+@pytest.mark.asyncio
 async def test_finishing_wechat_personal_session_registers_runner_callback(
     client,
     db_session,

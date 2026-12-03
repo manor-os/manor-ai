@@ -18,6 +18,7 @@ import json
 import re
 from typing import Any
 
+import pydantic_core
 from sqlalchemy import event
 
 _UNSTORABLE_CHAR = re.compile("[\x00\ud800-\udfff]")
@@ -63,6 +64,20 @@ def dumps_storable_json(value: Any) -> str:
     if _UNSTORABLE_JSON_ESCAPE.search(text) is None:
         return text
     return json.dumps(storable_json(value))
+
+
+def loads_database_json(value: str) -> Any:
+    """Parse JSON/JSONB read from PostgreSQL: ``json.loads``' result, about twice as fast.
+
+    pydantic-core's parser gives the same values and types. It rejects an
+    unpaired surrogate escape, which JSONB cannot hold but a ``json`` column
+    can; ``json.loads`` keeps reading those.
+    """
+
+    try:
+        return pydantic_core.from_json(value)
+    except ValueError:
+        return json.loads(value)
 
 
 def storable_parameters(parameters: Any) -> Any:

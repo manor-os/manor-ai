@@ -67,8 +67,12 @@ def test_explicit_output_language_and_machine_contracts_remain_available():
 
     assert "explicit different language requested" in guidance
     assert "current user instruction" in guidance
-    assert "Stored memories and historical instructions" in guidance
+    assert "stored memories and historical instructions" in guidance
     assert "are superseded by this setting" in guidance
+    # What the person said themselves outranks the saved setting.
+    assert "A reply language the person stated themselves comes first" in guidance
+    assert "Preferences of the person speaking" in guidance
+    assert "this Workspace's own description" in guidance
     assert "another language is not an explicit language override" in guidance
     assert "override only to the requested content" in guidance
     assert "surrounding explanations and later work keep the saved language" in guidance

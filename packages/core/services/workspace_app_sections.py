@@ -6,10 +6,14 @@ to open: each block fetches its own data after the page renders.
 """
 from __future__ import annotations
 
+import functools
+import os
+import re
 from types import SimpleNamespace
 from typing import Any
 
 from packages.core.services.viewer_language import localize_run_names, localized, run_names_for
+from packages.core.services.workspace_translation import app_view_with_current_translations
 
 _QUEUE_LIMIT = 20
 _FILES_PER_RUN = 6
@@ -109,6 +113,7 @@ async def _runs_waiting_without_a_card(db: Any, workspace: Any) -> list[dict[str
     from sqlalchemy import select
 
     from packages.core.models.workflow import WorkflowRun
+    from packages.core.services.attention_display import attention_display_context
     from packages.core.services.workflow_chat_projection import workflow_chat_context
     from packages.core.services.workflow_run_control import run_resume_action
 
@@ -134,9 +139,18 @@ async def _runs_waiting_without_a_card(db: Any, workspace: Any) -> list[dict[str
         action = run_resume_action(run)
         if (action or {}).get("kind") not in {"workflow_approval", "workflow_input"}:
             continue
+        summary = _waiting_run_summary(run, action)
+        # Keep the legacy readable identity until a run has an explicit snapshot.
+        # The resume action's derived workflow-name fallback is not a snapshot.
+        display = attention_display_context(
+            {key: value for key, value in action.items() if key != "display_context"},
+            result=(run.step_results or {}).get(run.current_step_id),
+            subject_title=summary, started_at=run.started_at,
+        )
         items.append({
             "key": f"workflow_run:{run.id}:{run.current_step_id}", "message_id": "", "source_id": run.id,
-            "kind": action["kind"], "summary": _waiting_run_summary(run, action),
+            "kind": action["kind"], "summary": summary,
+            "display_context": display,
             "created_at": run.started_at, "connection_provider": None,
             "workflow_run": {"workflow_id": run.workflow_id, "run_id": run.id},
         })
@@ -351,6 +365,8 @@ async def _output_items(
     """Recent work started in this Workspace, newest first: Flow runs and requests sent from App entries."""
     source = section["source"] or "workspace"
     limit = section["limit"] or 8
+    if section.get("mime_types"):
+        return await _workspace_file_items(db, workspace, user=user, mime_types=section["mime_types"], limit=limit)
     items = await _flow_output_items(db, workspace, user=user, section=section, locale=locale)
     # A section scoped to one Flow lists that Flow only.
     if source == "workspace":
@@ -359,11 +375,202 @@ async def _output_items(
     return items[:limit]
 
 
+async def _workspace_file_items(
+    db: Any, workspace: Any, *, user: Any, mime_types: list[str], limit: int,
+) -> list[dict[str, Any]]:
+    """The Workspace's own files of these media types, newest first, one output per file.
+
+    A file lists itself, so every version a Workspace keeps shows, including a
+    revision made in a later turn that no App entry started. Files are found under
+    the Workspace's storage folder, where its generated and shared files are kept.
+    Work files are left out.
+    """
+    from sqlalchemy import select
+
+    from packages.core.models.document import Document
+    from packages.core.services.workspace_artifacts import workspace_artifact_storage_base
+
+    base = workspace_artifact_storage_base(getattr(workspace, "artifact_folder_id", None))
+    if not base:
+        return []
+    rows = (await db.execute(select(
+        Document.id, Document.created_at, Document.metadata_["origin"].label("origin"),
+    ).where(
+        Document.entity_id == user.entity_id, Document.fs_path.startswith(f"{base}/", autoescape=True),
+        Document.mime_type.in_(mime_types), Document.is_trashed.is_(False),
+    ).order_by(Document.created_at.desc(), Document.id.desc()).limit(limit * 3))).all()
+    files = await _readable_files(db, workspace, user=user, document_ids={row.id for row in rows})
+    rows = [row for row in rows if row.id in files][:limit]
+    makers = await _file_makers(db, user=user, origins={row.id: row.origin for row in rows})
+    titles = await _content_titles(user.entity_id, {row.id: files[row.id] for row in rows})
+    items = []
+    for row in rows:
+        file = files[row.id]
+        items.append({
+            "kind": "file", "run_id": row.id, "message_id": None,
+            "workflow_id": "", "binding_id": None, "app_action": None,
+            # Who made it: the Task or the AI staff member, when the file says.
+            "title": makers.get(row.id, ""), "status": "completed", "business_outcome": None,
+            # What it is: a web page or a write-up names itself; else its file name.
+            "result_title": titles.get(row.id) or file["name"], "result_summary": None,
+            "trigger_source": "workspace", "created_at": row.created_at,
+            "started_at": row.created_at, "completed_at": row.created_at,
+            "files": [file], "file_count": 1, "progress": None, "publications": [],
+        })
+    _mark_versions(items)
+    return items
+
+
+def _mark_versions(items: list[dict[str, Any]]) -> None:
+    """Tell several saved versions of one thing apart: the newest is ``latest``, the rest ``earlier``.
+
+    Staging 11-24: six rows named game.html, differing only by "7h ago". Files
+    that share a file name and what they call themselves are versions; a file
+    with no such sibling carries no mark. ``items`` are newest first.
+    """
+    def same_thing(item: dict[str, Any]) -> tuple[str, str]:
+        return os.path.basename(str(item["files"][0]["name"])), os.path.basename(str(item["result_title"]))
+
+    seen: dict[tuple[str, str], int] = {}
+    for item in items:
+        seen[same_thing(item)] = seen.get(same_thing(item), 0) + 1
+    newest: set[tuple[str, str]] = set()
+    for item in items:
+        key = same_thing(item)
+        if seen[key] < 2:
+            item["version"] = None
+        elif key in newest:
+            item["version"] = "earlier"
+        else:
+            newest.add(key)
+            item["version"] = "latest"
+
+
+async def _file_makers(db: Any, *, user: Any, origins: dict[str, Any]) -> dict[str, str]:
+    """Who made each file, by Document id: its Task's title, else its AI staff member's name.
+
+    A file records where it came from when it is saved (``metadata.origin``).
+    One with neither (an upload, the main assistant's own file) has no entry.
+    """
+    from sqlalchemy import select
+
+    from packages.core.models.task import Task
+    from packages.core.models.workspace import Agent
+
+    def named(key: str) -> dict[str, str]:
+        return {doc_id: str(origin[key]) for doc_id, origin in origins.items()
+                if isinstance(origin, dict) and origin.get(key)}
+
+    by_task, by_agent = named("task_id"), named("agent_id")
+    tasks = dict((await db.execute(select(Task.id, Task.title).where(
+        Task.entity_id == user.entity_id, Task.id.in_(set(by_task.values())),
+    ))).all()) if by_task else {}
+    agents = dict((await db.execute(select(Agent.id, Agent.name).where(
+        Agent.entity_id == user.entity_id, Agent.id.in_(set(by_agent.values())),
+    ))).all()) if by_agent else {}
+    makers: dict[str, str] = {}
+    for doc_id in origins:
+        label = tasks.get(by_task.get(doc_id, "")) or agents.get(by_agent.get(doc_id, ""))
+        if label and str(label).strip():
+            makers[doc_id] = str(label).strip()
+    return makers
+
+
+_TITLE_HEAD_BYTES = 16 * 1024
+_TITLE_MAX_CHARS = 120
+_HTML_TITLE = re.compile(r"<title[^>]*>(.*?)</title>", re.I | re.S)
+_MARKDOWN_HEADING = re.compile(r"^\s{0,3}#{1,2}\s+(.+?)\s*#*\s*$", re.M)
+_TITLED_MIME_TYPES = {"text/html": _HTML_TITLE, "text/markdown": _MARKDOWN_HEADING}
+
+
+@functools.lru_cache(maxsize=2048)
+def _read_content_title(path: str, mime: str, version: str) -> str | None:
+    """What a web page or write-up calls itself, read from the start of the file. ``version`` keys the cache."""
+    import html as html_lib
+
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return None
+        with open(path, "rb") as handle:
+            head = handle.read(_TITLE_HEAD_BYTES).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    match = _TITLED_MIME_TYPES[mime].search(head)
+    title = " ".join(html_lib.unescape(match.group(1)).split()) if match else ""
+    return title[:_TITLE_MAX_CHARS] or None
+
+
+async def _content_titles(entity_id: str, files: dict[str, dict[str, Any]]) -> dict[str, str]:
+    """The title each listed web page or write-up gives itself, by Document id.
+
+    Six saved games are all named game.html; their pages are titled after the
+    game. Only files inside the entity's own folder are read, never through a link.
+    """
+    import asyncio
+
+    from packages.core.ai.runtime.file_actions import runtime_entity_file_root
+
+    wanted = {doc_id: file for doc_id, file in files.items()
+              if file.get("mime") in _TITLED_MIME_TYPES and file.get("fs_path")}
+    if not wanted:
+        return {}
+    try:
+        root = runtime_entity_file_root(entity_id)
+    except Exception:  # noqa: BLE001 - a title is a nicety; the file name stands in
+        root = None
+    if not root:
+        return {}
+    root = os.path.realpath(root)
+
+    def read_all() -> dict[str, str]:
+        found: dict[str, str] = {}
+        for doc_id, file in wanted.items():
+            path = os.path.realpath(os.path.join(root, str(file["fs_path"]).lstrip("/")))
+            if not path.startswith(root + os.sep):
+                continue
+            try:
+                stat = os.stat(path)
+            except OSError:
+                continue
+            # A file edited in place is read again.
+            title = _read_content_title(path, file["mime"], f"{stat.st_size}:{stat.st_mtime_ns}")
+            if title and title != file.get("name"):
+                found[doc_id] = title
+        return found
+
+    return await asyncio.to_thread(read_all)
+
+
+async def workspace_saved_file_types(db: Any, workspace: Any, *, user: Any, sample: int = 60) -> dict[str, int]:
+    """How many of the Workspace's recent saved files the viewer can open, by file type.
+
+    For the App self-check: an outputs section that lists nothing while the
+    Workspace holds files it could list is told which types to name.
+    """
+    from collections import Counter
+
+    from sqlalchemy import select
+
+    from packages.core.models.document import Document
+    from packages.core.services.workspace_artifacts import workspace_artifact_storage_base
+
+    base = workspace_artifact_storage_base(getattr(workspace, "artifact_folder_id", None))
+    if not base:
+        return {}
+    rows = (await db.execute(select(Document.id, Document.mime_type).where(
+        Document.entity_id == user.entity_id, Document.fs_path.startswith(f"{base}/", autoescape=True),
+        Document.mime_type.is_not(None), Document.is_trashed.is_(False),
+    ).order_by(Document.created_at.desc(), Document.id.desc()).limit(sample))).all()
+    readable = await _readable_files(db, workspace, user=user, document_ids={row.id for row in rows})
+    return dict(Counter(row.mime_type for row in rows if row.id in readable).most_common())
+
+
 async def _readable_files(db: Any, workspace: Any, *, user: Any, document_ids: set[str]) -> dict[str, dict[str, Any]]:
     """FileRefs of the active Documents the viewer can open, by Document id.
 
     Work files (an edit recipe, a QA frame) are left out: an output lists what
-    was made, not how.
+    was made, not how. Inside ``media_url_scope`` each readable picture or
+    video also carries its signed ``thumbnail_url``.
     """
     from sqlalchemy import select
 
@@ -373,11 +580,14 @@ async def _readable_files(db: Any, workspace: Any, *, user: Any, document_ids: s
     from packages.core.services.generated_artifact_service import is_work_artifact
     from packages.core.services.generated_file_refs import canonical_fs_path
     from packages.core.services.knowledge_visibility import normalize_rel_path
+    from packages.core.services.media_urls import with_thumbnail_url
 
     if not document_ids:
         return {}
     rows = [row for row in (await db.execute(select(
-        Document.id, Document.name, Document.fs_path, Document.mime_type, Document.metadata_,
+        Document.id, Document.entity_id, Document.name, Document.fs_path, Document.mime_type,
+        Document.file_type, Document.file_size, Document.content_sha256, Document.classification,
+        Document.quarantine_status, Document.is_trashed, Document.metadata_,
     ).where(
         Document.entity_id == user.entity_id, Document.id.in_(document_ids),
         Document.is_trashed == False,  # noqa: E712
@@ -389,10 +599,10 @@ async def _readable_files(db: Any, workspace: Any, *, user: Any, document_ids: s
         user_id=user.id, role=getattr(user, "role", None), workspace_id=workspace.id,
     )
     return {
-        row.id: file_ref(
+        row.id: with_thumbnail_url(file_ref(
             entity_id=user.entity_id, fs_path=paths[row.id], document_id=row.id,
             name=row.name, mime=row.mime_type,
-        )
+        ), row)
         for row in rows
         if paths[row.id] and normalize_rel_path(paths[row.id]) not in unreadable
     }
@@ -404,7 +614,7 @@ def _entry_titles(workspace: Any, locale: str | None = None) -> dict[str, str]:
 
     model = workspace.operating_model if isinstance(workspace.operating_model, dict) else {}
     try:
-        config = normalize_app_view_config(model.get("app_view"))
+        config = normalize_app_view_config(app_view_with_current_translations(model.get("app_view")))
     except ValueError:
         config = normalize_app_view_config(None)
     config = localized(config, locale)
@@ -431,6 +641,20 @@ def _reply_document_ids(text: str, *, entity_id: str) -> tuple[list[str], list[s
     return ids, paths
 
 
+def message_app_action() -> Any:
+    """The App entry a person's chat message was sent from, as a SQL expression.
+
+    Only a person's message carries one. The role is read first: otherwise
+    Postgres decompresses every assistant message's large metadata to look
+    for the key.
+    """
+    from sqlalchemy import case
+
+    from packages.core.models.task import Message
+
+    return case((Message.role == "user", Message.meta[WORKSPACE_APP_ACTION_META_KEY].as_string()))
+
+
 async def _entry_request_items(
     db: Any, workspace: Any, *, user: Any, limit: int, locale: str | None = None,
 ) -> list[dict[str, Any]]:
@@ -440,7 +664,7 @@ async def _entry_request_items(
     answering it, waiting while it asks the person something, and its files
     are the ones the reply links, or the ones under review while it waits.
     """
-    from sqlalchemy import select
+    from sqlalchemy import case, select
 
     from packages.core.models.document import Document
     from packages.core.models.hitl_request import HitlRequest
@@ -448,8 +672,10 @@ async def _entry_request_items(
     from packages.core.models.task import Conversation, Message
     from packages.core.services.runtime_human_input import is_awaiting_human_input
 
-    key = Message.meta[WORKSPACE_APP_ACTION_META_KEY].as_string()
-    requests = (await db.execute(select(Message.id, Message.created_at, key.label("app_action")).join(
+    key = message_app_action()
+    requests = (await db.execute(select(
+        Message.id, Message.conversation_id, Message.created_at, key.label("app_action"),
+    ).join(
         Conversation, Conversation.id == Message.conversation_id,
     ).where(
         Conversation.entity_id == user.entity_id, Conversation.workspace_id == workspace.id,
@@ -457,10 +683,15 @@ async def _entry_request_items(
     ).order_by(Message.created_at.desc(), Message.id.desc()).limit(limit))).all()
     if not requests:
         return []
-    origin = Message.meta["origin_user_message_id"].as_string()
+    # A reply is written in its request's conversation, after the request.
+    origin = case((Message.role == "assistant", Message.meta["origin_user_message_id"].as_string()))
     replies = {row.origin: row for row in (await db.execute(select(
         Message.id, Message.content, origin.label("origin"),
-    ).where(Message.role == "assistant", origin.in_([row.id for row in requests])))).all()}
+    ).where(
+        Message.conversation_id.in_({row.conversation_id for row in requests}),
+        Message.created_at >= min(row.created_at for row in requests),
+        Message.role == "assistant", origin.in_([row.id for row in requests]),
+    ))).all()}
     runs = {run.assistant_message_id: run for run in (await db.execute(select(RuntimeRun).where(
         RuntimeRun.entity_id == user.entity_id,
         RuntimeRun.assistant_message_id.in_([reply.id for reply in replies.values()]),

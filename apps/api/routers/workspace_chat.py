@@ -70,7 +70,7 @@ from packages.core.models.runtime_run import RuntimeRun, RuntimeRunStatus
 from packages.core.services.runtime_run_service import RuntimeRunNotFoundError
 from packages.core.models.user import User
 from packages.core.models.workspace import Workspace
-from packages.core.services.assistant_blocks import project_browser_display_names, project_skill_display_names, project_workspace_draft_retry_recovery, project_process_outcome
+from packages.core.services.assistant_blocks import project_browser_display_names, project_skill_display_names, project_tool_call_process, project_workspace_draft_retry_recovery, project_process_outcome
 from packages.core.services.web_access_denial_projection import project_web_access_denials
 from packages.core.services.hitl_options import (
     APPROVAL_CHOICE_ALWAYS_APPROVE,
@@ -360,6 +360,10 @@ def _to_message(
         projected_meta["assistant_blocks"] = project_process_outcome(
             projected_meta["assistant_blocks"], raw_meta.get("outcome"),
         )
+    elif public_calls and m.role == "assistant":
+        legacy_process = project_tool_call_process(projected_blocks, public_calls, raw_meta)
+        if legacy_process:
+            projected_meta["assistant_blocks"] = project_browser_display_names(legacy_process, m.tool_calls)
     public_meta = runtime_public_tool_payload(projected_meta)
     if public_meta.get("assistant_blocks"):
         public_meta["assistant_blocks"] = project_skill_display_names(
@@ -390,6 +394,12 @@ def _to_message(
     if getattr(m, "role", None) != "user" and body:
         # Cards stored before the fix carried rule ids; never show them.
         body = strip_internal_rule_mentions(body)
+    from packages.core.i18n import get_locale
+    from packages.core.services.viewer_language import card_text_for, card_text_i18n_key, localize_card_texts
+
+    # A card a run made reads in the viewer's language (translated as it was made).
+    locale = get_locale()
+    body = card_text_for(body, raw_meta.get(card_text_i18n_key("content")), locale)
     return MessageResponse(
         id=m.id,
         conversation_id=m.conversation_id,
@@ -407,9 +417,9 @@ def _to_message(
         author_subscription_id=m.author_subscription_id,
         refs=refs if refs is not None else m.refs,
         attachments=m.attachments,
-        meta=_workspace_chat_public_meta(public_meta),
-        pending_action=pending_action,
-        hitl_requests=project_hitl_entries(_message_hitl_requests(m)),
+        meta=localize_card_texts(_workspace_chat_public_meta(public_meta), locale),
+        pending_action=localize_card_texts(pending_action, locale),
+        hitl_requests=localize_card_texts(project_hitl_entries(_message_hitl_requests(m)), locale),
         resolved_at=m.resolved_at,
         resolution=m.resolution,
         resolved_by_user_id=m.resolved_by_user_id,
@@ -497,9 +507,13 @@ def _is_actionable_workflow_activity(message: Message) -> bool:
 async def _augment_latest_page_with_workflow_runtime(
     db: AsyncSession,
     *,
+    entity_id: str,
     conversation_id: str,
     rows: list[Message],
 ) -> list[Message]:
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.workspace_chat.pending_actions import ended_run_replaced
+
     # Every activity card of the conversation's history is checked, so read only
     # the fields the check needs; full rows load for the actionable few.
     activity_rows = [
@@ -526,6 +540,21 @@ async def _augment_latest_page_with_workflow_runtime(
         for message in actionable_activity
         if (run_id := _message_workflow_run_id(message))
     }
+    if not actionable_run_ids:
+        return rows
+    # An ended run whose Flow has run again since needs nothing (its open cards
+    # were closed as superseded): its status card stays where it is in history
+    # instead of joining every latest page.
+    replaced = set((await db.execute(select(WorkflowRun.id).where(
+        WorkflowRun.entity_id == entity_id,
+        WorkflowRun.id.in_(actionable_run_ids),
+        ended_run_replaced(WorkflowRun),
+    ))).scalars())
+    if replaced:
+        actionable_activity = [
+            message for message in actionable_activity if _message_workflow_run_id(message) not in replaced
+        ]
+        actionable_run_ids -= replaced
     if not actionable_run_ids:
         return rows
 
@@ -1859,6 +1888,7 @@ async def list_chat_messages_page(
     if is_main_view and before_created_at is None:
         response_rows = await _augment_latest_page_with_workflow_runtime(
             db,
+            entity_id=user.entity_id,
             conversation_id=conversation.id,
             rows=ordered_rows,
         )
@@ -1899,6 +1929,14 @@ async def list_chat_messages_page(
     )
 
 
+class AttentionDisplayContextResponse(BaseModel):
+    subject_title: str
+    subject_subtitle: Optional[str] = None
+    action_label: str
+    requested_at: Optional[str] = None
+    time_source: Literal["request", "run_start"]
+
+
 class AttentionReminderResponse(BaseModel):
     key: str
     message_id: str
@@ -1909,6 +1947,7 @@ class AttentionReminderResponse(BaseModel):
     # The waiting run and its host run (a sub-flow's parent), when the card is a run's.
     workflow_run_id: Optional[str] = None
     workflow_host_run_id: Optional[str] = None
+    display_context: Optional[AttentionDisplayContextResponse] = None
 
 
 class AttentionResponse(BaseModel):
@@ -2108,6 +2147,81 @@ async def list_threads(
     ]
 
 
+class ChatCardNoLongerOpen(HTTPException):
+    """What this card asks about is gone or already settled, so no answer to
+    it can ever go through. Refusals a person can fix by trying again stay
+    plain ``HTTPException``.
+
+    ``origin_ended``: the Step or Task the card waited for has moved on, so
+    the card's own request has nothing left to unblock either."""
+
+    def __init__(self, status_code: int, detail: str, *, origin_ended: bool = False):
+        super().__init__(status_code, detail)
+        self.origin_ended = origin_ended
+
+
+async def _close_card_nobody_can_answer(
+    db: AsyncSession,
+    *,
+    workspace_id: str,
+    entity_id: str,
+    message_id: str,
+    reason: str,
+    origin_ended: bool,
+) -> MessageResponse | None:
+    """Close a card whose answer was refused for good.
+
+    Left open it keeps its buttons and its place in the Workspace's count,
+    and every click is refused again. It closes as expired and credits nobody
+    with a choice. When its origin has ended, its still-open request expires
+    with it: a request without a card is counted with nothing to open.
+    Returns None when the card is not in this Workspace."""
+    await db.rollback()
+    card = (
+        select(Message)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(
+            Message.id == message_id,
+            Conversation.workspace_id == workspace_id,
+            Conversation.entity_id == entity_id,
+        )
+    )
+    preview = (await db.execute(card)).scalar_one_or_none()
+    if preview is None:
+        return None
+    request_id = (preview.pending_action or {}).get("approval_request_id")
+    if origin_ended and request_id:
+        # Request before Message, the order every answer path locks in.
+        from packages.core.models.hitl_request import HitlRequest
+        from packages.core.services.task_runtime_approvals import _expire_locked_runtime_request
+
+        request = (await db.execute(
+            select(HitlRequest)
+            .where(
+                HitlRequest.id == str(request_id),
+                HitlRequest.entity_id == entity_id,
+                HitlRequest.workspace_id == workspace_id,
+            )
+            .with_for_update()
+            .execution_options(populate_existing=True)
+        )).scalar_one_or_none()
+        if request is not None:
+            await _expire_locked_runtime_request(db, request, reason="origin_no_longer_waiting")
+    msg = (await db.execute(
+        card.with_for_update(of=Message).execution_options(populate_existing=True)
+    )).scalar_one()
+    if msg.resolved_at is None:
+        await chat_service.resolve_pending_action(
+            db,
+            message_id=msg.id,
+            user_id=None,
+            resolution={"choice": "expired", "reason": reason, "source": "stale_answer"},
+        )
+    await db.commit()
+    await db.refresh(msg)
+    return _to_message(msg)
+
+
 @router.post("/messages/{message_id}/resolve", response_model=MessageResponse)
 async def resolve_chat_action(
     workspace_id: str,
@@ -2117,6 +2231,30 @@ async def resolve_chat_action(
     db: AsyncSession = Depends(get_db),
 ):
     """Resolve a ``pending_action`` (e.g. HITL response, plan approval)."""
+    entity_id = user.entity_id
+    try:
+        return await _answer_chat_action(workspace_id, message_id, req, user, db)
+    except ChatCardNoLongerOpen as exc:
+        closed = await _close_card_nobody_can_answer(
+            db,
+            workspace_id=workspace_id,
+            entity_id=entity_id,
+            message_id=message_id,
+            reason=str(exc.detail),
+            origin_ended=exc.origin_ended,
+        )
+        if closed is None:
+            raise
+        return closed
+
+
+async def _answer_chat_action(
+    workspace_id: str,
+    message_id: str,
+    req: ResolveActionRequest,
+    user: User,
+    db: AsyncSession,
+) -> MessageResponse:
     # A paused workspace only stops the autonomous loop (the strategist is not
     # invoked). Manual operator actions — approving a review card, answering
     # an input request — are still allowed; they are how a paused workspace
@@ -2262,6 +2400,10 @@ async def resolve_chat_action(
             )
         except WorkspaceInputResolutionError as exc:
             await db.rollback()
+            if exc.card_is_dead:
+                raise ChatCardNoLongerOpen(
+                    exc.status_code, exc.detail, origin_ended=exc.origin_ended,
+                ) from exc
             raise HTTPException(exc.status_code, exc.detail) from exc
         queued_learning_ids = []
         if input_result.changed:
@@ -2362,7 +2504,7 @@ async def resolve_chat_action(
             .execution_options(populate_existing=True)
         )).scalar_one_or_none()
         if task_approval_task is None:
-            raise HTTPException(404, "task not found")
+            raise ChatCardNoLongerOpen(404, "task not found", origin_ended=True)
     if kind == PendingActionKind.TASK_RECOVERY and pa.get("task_id"):
         from packages.core.services.workspace_access import lock_workspace_access_boundary
 
@@ -2384,7 +2526,7 @@ async def resolve_chat_action(
             .execution_options(populate_existing=True)
         )).scalar_one_or_none()
         if task_recovery_task is None:
-            raise HTTPException(404, "task not found")
+            raise ChatCardNoLongerOpen(404, "task not found", origin_ended=True)
     if kind == PendingActionKind.GOVERNANCE_APPROVAL and pa.get("step_id"):
         request_id = pa.get("approval_request_id")
         if request_id:
@@ -2544,11 +2686,9 @@ async def resolve_chat_action(
         lease_request is not None
         and lease_request.status != ApprovalStatus.PENDING.value
     ):
-        raise HTTPException(409, "human-input request has already been resolved")
+        raise ChatCardNoLongerOpen(409, "human-input request has already been resolved")
 
     if governance_request is not None:
-        if governance_request.status != ApprovalStatus.PENDING.value:
-            raise HTTPException(409, "approval request has already been resolved")
         if governance_request.origin_kind != ApprovalOriginKind.STEP.value:
             raise HTTPException(409, "approval request origin does not match this card")
         origin_pairs = (
@@ -2573,6 +2713,8 @@ async def resolve_chat_action(
         projected_hitl_type = str(pa.get("hitl_type") or "").strip().lower()
         if projected_hitl_type and projected_hitl_type != request_hitl_type:
             raise HTTPException(409, "approval request type does not match this card")
+        if governance_request.status != ApprovalStatus.PENDING.value:
+            raise ChatCardNoLongerOpen(409, "approval request has already been resolved")
         governance_hitl_type = request_hitl_type
 
     if kind in LEASE_HITL_CLOSEABLE_KINDS and lease_request is None:
@@ -2638,7 +2780,9 @@ async def resolve_chat_action(
             step_id=pa["step_id"],
         )
         if governance_step is None:
-            raise HTTPException(409, "approval request is no longer waiting for a decision")
+            raise ChatCardNoLongerOpen(
+                409, "approval request is no longer waiting for a decision", origin_ended=True,
+            )
 
     if login_started:
         # Opening the login flow is not a human decision. Keep the Message and
@@ -2746,7 +2890,7 @@ async def resolve_chat_action(
         await _resolve_coordinator_lease_before_step_mutation(_lease_decision)
         parked_task = await get_task(db, str(pa["task_id"]), user.entity_id)
         if parked_task is None:
-            raise HTTPException(404, "task not found")
+            raise ChatCardNoLongerOpen(404, "task not found", origin_ended=True)
         applied = await apply_task_input_answer(
             db,
             task=parked_task,
@@ -2765,7 +2909,9 @@ async def resolve_chat_action(
             request_id=str(pa.get("approval_request_id") or "") or None,
         )
         if not applied["resumed"]:
-            raise HTTPException(409, "this task is no longer waiting for an answer")
+            raise ChatCardNoLongerOpen(
+                409, "this task is no longer waiting for an answer", origin_ended=True,
+            )
         task_input_dispatch = (parked_task.id, applied["dispatch_agent_id"])
 
     elif kind == PendingActionKind.HUMAN_INPUT and pa.get("step_id"):
@@ -2805,9 +2951,9 @@ async def resolve_chat_action(
                 )
             )).scalar_one_or_none()
             if commitment is None:
-                raise HTTPException(404, "Commitment not found")
+                raise ChatCardNoLongerOpen(404, "Commitment not found")
             if commitment.status != "waiting":
-                raise HTTPException(409, f"Commitment already {commitment.status}")
+                raise ChatCardNoLongerOpen(409, f"Commitment already {commitment.status}")
             if commitment.participant_id:
                 if commitment.participant_id != user.id:
                     raise HTTPException(
@@ -3082,9 +3228,10 @@ async def resolve_chat_action(
             apply_task_approval_decision,
         )
         from packages.core.services.task_chat_hitl import resolve_task_hitl
+        from packages.core.services.task_state_machine import TERMINAL_STATUSES
         task = task_approval_task
         if task is None:
-            raise HTTPException(409, "task approval card is stale")
+            raise ChatCardNoLongerOpen(409, "task approval card is stale")
         try:
             await apply_task_approval_decision(
                 db,
@@ -3095,6 +3242,8 @@ async def resolve_chat_action(
                 note=req.note,
             )
         except TaskApprovalDecisionError as exc:
+            if exc.status_code == 404 or task.status in TERMINAL_STATUSES:
+                raise ChatCardNoLongerOpen(exc.status_code, exc.detail, origin_ended=True) from exc
             raise HTTPException(exc.status_code, exc.detail) from exc
         await resolve_task_hitl(
             db,
@@ -3117,7 +3266,7 @@ async def resolve_chat_action(
 
         task = task_recovery_task
         if task is None:
-            raise HTTPException(409, "task recovery card is stale")
+            raise ChatCardNoLongerOpen(409, "task recovery card is stale")
         if (
             normalized_choice not in {member.value for member in TaskRecoveryChoice}
         ):
@@ -3132,6 +3281,14 @@ async def resolve_chat_action(
                     note=req.note,
                 )
             except TaskRetryError as exc:
+                # A finished, cancelled or already running Task has nothing
+                # left for this card to retry.
+                if exc.status_code == 404 or task.status in {
+                    TaskStatus.COMPLETED.value,
+                    TaskStatus.CANCELLED.value,
+                    TaskStatus.IN_PROGRESS.value,
+                }:
+                    raise ChatCardNoLongerOpen(exc.status_code, exc.detail, origin_ended=True) from exc
                 raise HTTPException(exc.status_code, exc.detail) from exc
             task = task_retry_result.task
         else:
@@ -3143,7 +3300,7 @@ async def resolve_chat_action(
                 status=TaskStatus.CANCELLED.value,
             )
             if cancelled is None:
-                raise HTTPException(404, "task not found")
+                raise ChatCardNoLongerOpen(404, "task not found", origin_ended=True)
         await resolve_task_hitl(
             db,
             task=task,
@@ -3361,6 +3518,9 @@ async def resolve_chat_action(
         )
         if result is None:
             raise HTTPException(400, "workspace operation review could not be resolved")
+        if result.get("status") == "forbidden":
+            await db.rollback()
+            raise HTTPException(403, result.get("message") or "Workspace owner authority is required.")
         if result.get("status") in {"conflict", "validation_failed", "review_required", "not_found"}:
             await db.rollback()
             raise HTTPException(409, result.get("message") or "Review a fresh operation card.")
@@ -3618,7 +3778,9 @@ async def resolve_chat_action(
         step_decision_expected
         and plan_to_run_after_commit is None
     ):
-        raise HTTPException(409, "execution step is no longer waiting for this decision")
+        raise ChatCardNoLongerOpen(
+            409, "execution step is no longer waiting for this decision", origin_ended=True,
+        )
 
     if (
         lease_request is not None

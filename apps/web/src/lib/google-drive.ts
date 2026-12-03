@@ -1,30 +1,20 @@
 /**
  * Google Drive Picker integration.
  *
- * Uses Google Picker API + Google Identity Services (GIS) to let users
- * select files from their Drive.  The access token is forwarded to the
- * backend so it can download the file server-side.
+ * The Google Picker runs in the browser, but it never asks Google for a
+ * token itself: the caller supplies a short-lived access token that Manor's
+ * server returns for the person's connected Google Drive (connected with the
+ * Authorization Code + PKCE flow). Only the picked file's id goes back to the
+ * server, which downloads it with the same server-held connection.
  */
 
-const GOOGLE_CLIENT_ID =
-  import.meta.env.VITE_GOOGLE_CLIENT_ID || (window as any).__MANOR_ENV__?.VITE_GOOGLE_CLIENT_ID || "";
 const GOOGLE_API_KEY =
   import.meta.env.VITE_GOOGLE_DRIVE_API_KEY || (window as any).__MANOR_ENV__?.VITE_GOOGLE_DRIVE_API_KEY || "";
 
-const SCOPES = [
-  "https://www.googleapis.com/auth/drive.readonly",
-  "https://www.googleapis.com/auth/drive.file",
-].join(" ");
-
 let gapiInited = false;
-let gisInited = false;
 let gapiInitPromise: Promise<void> | null = null;
-let gisInitPromise: Promise<void> | null = null;
-let tokenClient: google.accounts.oauth2.TokenClient | null = null;
-let accessToken: string | null = null;
 
 const GOOGLE_API_SCRIPT = "https://apis.google.com/js/api.js";
-const GOOGLE_IDENTITY_SCRIPT = "https://accounts.google.com/gsi/client";
 const GOOGLE_SCRIPT_TIMEOUT_MS = 15_000;
 const scriptLoadPromises = new Map<string, Promise<void>>();
 
@@ -113,17 +103,13 @@ async function initGapi() {
       await new Promise<void>((resolve, reject) => {
         const fail = () => reject(new GoogleDriveInitializationError());
         try {
-          window.gapi.load("client:picker", {
+          window.gapi.load("picker", {
             callback: () => {
-              window.gapi.client.load(
-                "https://www.googleapis.com/discovery/v1/apis/drive/v3/rest",
-              ).then(() => {
-                if (!window.google?.picker) {
-                  fail();
-                  return;
-                }
-                resolve();
-              }, fail);
+              if (!window.google?.picker) {
+                fail();
+                return;
+              }
+              resolve();
             },
             onerror: fail,
             timeout: GOOGLE_SCRIPT_TIMEOUT_MS,
@@ -142,152 +128,60 @@ async function initGapi() {
   await gapiInitPromise;
 }
 
-async function initGis() {
-  if (gisInited) return;
-  if (!gisInitPromise) {
-    gisInitPromise = loadScript(
-      GOOGLE_IDENTITY_SCRIPT,
-      () => typeof window.google?.accounts?.oauth2?.initTokenClient === "function",
-    ).then(() => {
-      gisInited = true;
-    }).catch((error) => {
-      gisInitPromise = null;
-      throw error;
-    });
-  }
-  await gisInitPromise;
-}
-
-// ---------------------------------------------------------------------------
-// Token handling
-// ---------------------------------------------------------------------------
-
-function requestAccessToken(): Promise<string> {
-  return new Promise((resolve, reject) => {
-    if (!tokenClient) {
-      tokenClient = window.google.accounts.oauth2.initTokenClient({
-        client_id: GOOGLE_CLIENT_ID,
-        scope: SCOPES,
-        callback: () => {},
-        error_callback: (err: any) => reject(err),
-      });
-    }
-
-    tokenClient!.callback = (resp: any) => {
-      if (resp.error) {
-        reject(resp);
-        return;
-      }
-      accessToken = resp.access_token;
-      resolve(accessToken!);
-    };
-    (tokenClient as any).error_callback = (err: any) => reject(err);
-
-    tokenClient!.requestAccessToken({
-      prompt: accessToken ? "" : "consent",
-    });
-  });
-}
-
-// ---------------------------------------------------------------------------
-// File details
-// ---------------------------------------------------------------------------
-
-async function getFileDetails(fileId: string) {
-  const resp = await window.gapi.client.drive.files.get({
-    fileId,
-    fields:
-      "id, name, mimeType, size, modifiedTime, webContentLink",
-  });
-  return resp.result as {
-    id: string;
-    name: string;
-    mimeType: string;
-    size?: string;
-    modifiedTime?: string;
-    webContentLink?: string;
-  };
-}
-
 // ---------------------------------------------------------------------------
 // Public API
 // ---------------------------------------------------------------------------
 
+/** The file the person picked. The server reads its details from Drive again. */
 export interface GoogleDriveFile {
   id: string;
   name: string;
   mimeType: string;
-  size: number;
-  modifiedTime?: string;
-  downloadUrl?: string;
-  accessToken: string;
 }
+
+/** Returns a short-lived access token for the person's connected Google Drive. */
+export type GoogleDrivePickerTokenSource = () => Promise<string>;
 
 export function isConfigured(): boolean {
-  return (
-    !!GOOGLE_CLIENT_ID &&
-    GOOGLE_CLIENT_ID !== "YOUR_CLIENT_ID" &&
-    !!GOOGLE_API_KEY &&
-    GOOGLE_API_KEY !== "YOUR_API_KEY"
-  );
+  return !!GOOGLE_API_KEY && GOOGLE_API_KEY !== "YOUR_API_KEY";
 }
 
-/**
- * Open the Google Drive file picker.
- * Returns null if the user cancels or auth fails.
- */
-export async function pickFile(): Promise<GoogleDriveFile | null> {
-  await Promise.all([initGapi(), initGis()]);
+const PICKER_MIME_TYPES = [
+  "application/pdf",
+  "application/vnd.google-apps.document",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/msword",
+  "text/plain",
+  "text/csv",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.ms-excel",
+  "application/vnd.google-apps.spreadsheet",
+];
 
-  try {
-    await requestAccessToken();
-  } catch {
-    return null;
-  }
+/**
+ * Open the Google Drive file picker with a token from ``getToken``.
+ * Resolves null when the person cancels. Errors from ``getToken`` (for
+ * example "Google Drive is not connected") are passed through unchanged.
+ */
+export async function pickFile(getToken: GoogleDrivePickerTokenSource): Promise<GoogleDriveFile | null> {
+  const [, accessToken] = await Promise.all([initGapi(), getToken()]);
 
   return new Promise((resolve) => {
     const view = new window.google.picker.DocsView(
       window.google.picker.ViewId.DOCS,
     );
-    view.setMimeTypes([
-      "application/pdf",
-      "application/vnd.google-apps.document",
-      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-      "application/msword",
-      "text/plain",
-      "text/csv",
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      "application/vnd.ms-excel",
-      "application/vnd.google-apps.spreadsheet",
-    ].join(","));
+    view.setMimeTypes(PICKER_MIME_TYPES.join(","));
 
     const picker = new window.google.picker.PickerBuilder()
       .addView(view)
-      .setOAuthToken(accessToken!)
+      .setOAuthToken(accessToken)
       .setDeveloperKey(GOOGLE_API_KEY)
-      .setCallback(async (data: any) => {
+      .setCallback((data: any) => {
         if (data.action === window.google.picker.Action.PICKED) {
-          const doc = data.docs[0];
-          try {
-            const details = await getFileDetails(doc.id);
-            resolve({
-              id: details.id,
-              name: details.name,
-              mimeType: details.mimeType,
-              size: Number(details.size) || 0,
-              modifiedTime: details.modifiedTime,
-              downloadUrl: details.webContentLink || undefined,
-              accessToken: accessToken!,
-            });
-          } catch {
-            resolve({
-              id: doc.id,
-              name: doc.name,
-              mimeType: doc.mimeType,
-              size: doc.sizeBytes || 0,
-              accessToken: accessToken!,
-            });
-          }
+          const doc = data.docs?.[0];
+          resolve(doc
+            ? { id: String(doc.id), name: String(doc.name || ""), mimeType: String(doc.mimeType || "") }
+            : null);
         } else if (data.action === window.google.picker.Action.CANCEL) {
           resolve(null);
         }
@@ -296,21 +190,4 @@ export async function pickFile(): Promise<GoogleDriveFile | null> {
       .build();
     picker.setVisible(true);
   });
-}
-
-/**
- * Get current access token (after a successful pick).
- */
-export function getToken(): string | null {
-  return accessToken;
-}
-
-/**
- * Revoke access token.
- */
-export function signOut() {
-  if (accessToken) {
-    window.google.accounts.oauth2.revoke(accessToken, () => {});
-    accessToken = null;
-  }
 }

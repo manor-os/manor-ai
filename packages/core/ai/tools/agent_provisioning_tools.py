@@ -59,7 +59,8 @@ PROVISION_AGENT_SCHEMA = {
                     "description": (
                         "Full system prompt -- 5-10 sentences anchoring "
                         "the agent's role and scope. End with a one-line "
-                        "scope guard."
+                        "scope line that hands other work to the Workspace's "
+                        "other agents, never a refusal."
                     ),
                 },
                 "description": {"type": "string"},

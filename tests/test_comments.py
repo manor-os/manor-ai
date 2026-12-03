@@ -29,7 +29,13 @@ async def _auth(client: AsyncClient, username: str = "commentuser") -> dict:
     return {"Authorization": f"Bearer {resp.json()['access_token']}"}
 
 
-TASK_RESOURCE = {"resource_type": "task", "resource_id": "01JTASK000000000000000000"}
+async def _task_resource(client: AsyncClient, headers: dict) -> dict:
+    """A real Task of the caller's company: comments authorize through their parent."""
+    created = await client.post(
+        "/api/v1/tasks", headers=headers, json={"title": "Comment target"},
+    )
+    assert created.status_code == 201, created.text
+    return {"resource_type": "task", "resource_id": created.json()["id"]}
 
 
 def test_document_comment_filter_uses_the_normalized_resource_index() -> None:
@@ -122,12 +128,13 @@ async def test_legacy_document_alias_remains_visible_and_deletable(db_session):
 @pytest.mark.asyncio
 async def test_create_comment(client: AsyncClient):
     headers = await _auth(client)
+    task_resource = await _task_resource(client, headers)
 
     resp = await client.post(
         "/api/v1/comments",
         headers=headers,
         json={
-            **TASK_RESOURCE,
+            **task_resource,
             "content": "This task looks great!",
         },
     )
@@ -135,7 +142,7 @@ async def test_create_comment(client: AsyncClient):
     data = resp.json()
     assert data["content"] == "This task looks great!"
     assert data["resource_type"] == "task"
-    assert data["resource_id"] == TASK_RESOURCE["resource_id"]
+    assert data["resource_id"] == task_resource["resource_id"]
     assert data["parent_id"] is None
     assert data["is_edited"] is False
     assert data["status"] == "active"
@@ -144,7 +151,7 @@ async def test_create_comment(client: AsyncClient):
     list_resp = await client.get(
         "/api/v1/comments",
         headers=headers,
-        params=TASK_RESOURCE,
+        params=task_resource,
     )
     assert list_resp.status_code == 200
     comments = list_resp.json()
@@ -155,13 +162,14 @@ async def test_create_comment(client: AsyncClient):
 @pytest.mark.asyncio
 async def test_reply_to_comment(client: AsyncClient):
     headers = await _auth(client, "commentuser_reply")
+    task_resource = await _task_resource(client, headers)
 
     # Create parent comment
     parent_resp = await client.post(
         "/api/v1/comments",
         headers=headers,
         json={
-            **TASK_RESOURCE,
+            **task_resource,
             "content": "Parent comment",
         },
     )
@@ -173,7 +181,7 @@ async def test_reply_to_comment(client: AsyncClient):
         "/api/v1/comments",
         headers=headers,
         json={
-            **TASK_RESOURCE,
+            **task_resource,
             "content": "This is a reply",
             "parent_id": parent_id,
         },
@@ -185,7 +193,7 @@ async def test_reply_to_comment(client: AsyncClient):
     list_resp = await client.get(
         "/api/v1/comments",
         headers=headers,
-        params=TASK_RESOURCE,
+        params=task_resource,
     )
     assert list_resp.status_code == 200
     comments = list_resp.json()
@@ -198,13 +206,14 @@ async def test_reply_to_comment(client: AsyncClient):
 @pytest.mark.asyncio
 async def test_edit_comment(client: AsyncClient):
     headers = await _auth(client, "commentuser_edit")
+    task_resource = await _task_resource(client, headers)
 
     # Create
     create_resp = await client.post(
         "/api/v1/comments",
         headers=headers,
         json={
-            **TASK_RESOURCE,
+            **task_resource,
             "content": "Original content",
         },
     )
@@ -225,13 +234,14 @@ async def test_edit_comment(client: AsyncClient):
 @pytest.mark.asyncio
 async def test_delete_comment(client: AsyncClient):
     headers = await _auth(client, "commentuser_del")
+    task_resource = await _task_resource(client, headers)
 
     # Create
     create_resp = await client.post(
         "/api/v1/comments",
         headers=headers,
         json={
-            **TASK_RESOURCE,
+            **task_resource,
             "content": "To be deleted",
         },
     )
@@ -248,7 +258,7 @@ async def test_delete_comment(client: AsyncClient):
     list_resp = await client.get(
         "/api/v1/comments",
         headers=headers,
-        params=TASK_RESOURCE,
+        params=task_resource,
     )
     assert list_resp.status_code == 200
     assert len(list_resp.json()) == 0
@@ -257,12 +267,13 @@ async def test_delete_comment(client: AsyncClient):
 @pytest.mark.asyncio
 async def test_delete_parent_comment_keeps_replies_in_a_redacted_tombstone(client: AsyncClient):
     headers = await _auth(client, "commentuser_delete_thread")
+    task_resource = await _task_resource(client, headers)
 
     parent_resp = await client.post(
         "/api/v1/comments",
         headers=headers,
         json={
-            **TASK_RESOURCE,
+            **task_resource,
             "content": "Parent content must stay hidden",
             "anchor": {"type": "viewer_selection", "quote": "Selected text"},
         },
@@ -274,7 +285,7 @@ async def test_delete_parent_comment_keeps_replies_in_a_redacted_tombstone(clien
         "/api/v1/comments",
         headers=headers,
         json={
-            **TASK_RESOURCE,
+            **task_resource,
             "content": "Reply remains attached",
             "parent_id": parent_id,
         },
@@ -290,7 +301,7 @@ async def test_delete_parent_comment_keeps_replies_in_a_redacted_tombstone(clien
     list_resp = await client.get(
         "/api/v1/comments",
         headers=headers,
-        params=TASK_RESOURCE,
+        params=task_resource,
     )
     assert list_resp.status_code == 200
     comments = list_resp.json()
@@ -309,10 +320,11 @@ async def test_delete_parent_comment_keeps_replies_in_a_redacted_tombstone(clien
 @pytest.mark.asyncio
 async def test_reply_to_deleted_parent_is_rejected(client: AsyncClient):
     headers = await _auth(client, "commentuser_deleted_parent_reply")
+    task_resource = await _task_resource(client, headers)
     parent_resp = await client.post(
         "/api/v1/comments",
         headers=headers,
-        json={**TASK_RESOURCE, "content": "Delete before replying"},
+        json={**task_resource, "content": "Delete before replying"},
     )
     assert parent_resp.status_code == 201
     parent_id = parent_resp.json()["id"]
@@ -327,7 +339,7 @@ async def test_reply_to_deleted_parent_is_rejected(client: AsyncClient):
         "/api/v1/comments",
         headers=headers,
         json={
-            **TASK_RESOURCE,
+            **task_resource,
             "content": "Must not attach after deletion",
             "parent_id": parent_id,
         },
@@ -344,10 +356,11 @@ async def test_parent_delete_serializes_against_reply_creation(
     from packages.core import database as db_module
 
     headers = await _auth(client, "commentuser_delete_reply_race")
+    task_resource = await _task_resource(client, headers)
     parent_resp = await client.post(
         "/api/v1/comments",
         headers=headers,
-        json={**TASK_RESOURCE, "content": "Delete wins the race"},
+        json={**task_resource, "content": "Delete wins the race"},
     )
     assert parent_resp.status_code == 201
     parent_id = parent_resp.json()["id"]
@@ -386,7 +399,7 @@ async def test_parent_delete_serializes_against_reply_creation(
                     "/api/v1/comments",
                     headers=headers,
                     json={
-                        **TASK_RESOURCE,
+                        **task_resource,
                         "content": "Must wait for the deletion transaction",
                         "parent_id": parent_id,
                     },
@@ -424,13 +437,14 @@ async def test_parent_delete_serializes_against_reply_creation(
 @pytest.mark.asyncio
 async def test_reactions(client: AsyncClient):
     headers = await _auth(client, "commentuser_react")
+    task_resource = await _task_resource(client, headers)
 
     # Create
     create_resp = await client.post(
         "/api/v1/comments",
         headers=headers,
         json={
-            **TASK_RESOURCE,
+            **task_resource,
             "content": "React to me!",
         },
     )
@@ -461,11 +475,12 @@ async def test_reactions(client: AsyncClient):
 @pytest.mark.asyncio
 async def test_comment_inputs_are_validated(client: AsyncClient):
     headers = await _auth(client, "commentuser_validation")
+    task_resource = await _task_resource(client, headers)
 
     blank = await client.post(
         "/api/v1/comments",
         headers=headers,
-        json={**TASK_RESOURCE, "content": "   "},
+        json={**task_resource, "content": "   "},
     )
     assert blank.status_code == 422
 
@@ -473,7 +488,7 @@ async def test_comment_inputs_are_validated(client: AsyncClient):
         "/api/v1/comments",
         headers=headers,
         json={
-            **TASK_RESOURCE,
+            **task_resource,
             "content": "Invalid range",
             "anchor": {"type": "text_range", "start": 4},
         },
@@ -484,7 +499,7 @@ async def test_comment_inputs_are_validated(client: AsyncClient):
         "/api/v1/comments",
         headers=headers,
         json={
-            **TASK_RESOURCE,
+            **task_resource,
             "content": "Invalid occurrence",
             "anchor": {"quote": "Repeated", "quote_occurrence": -1},
         },
@@ -494,7 +509,7 @@ async def test_comment_inputs_are_validated(client: AsyncClient):
     created = await client.post(
         "/api/v1/comments",
         headers=headers,
-        json={**TASK_RESOURCE, "content": "  Valid comment  "},
+        json={**task_resource, "content": "  Valid comment  "},
     )
     assert created.status_code == 201
     assert created.json()["content"] == "Valid comment"
@@ -531,3 +546,94 @@ async def test_comment_inputs_are_validated(client: AsyncClient):
         },
     )
     assert oversized_resource_id.status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_task_and_workspace_comments_follow_the_workspace_gate(client: AsyncClient):
+    """A comment is as private as its parent: a members-only Workspace's Task
+    and Workspace comments are hidden from company members outside it, and a
+    Workspace viewer can read them but not write."""
+    from tests.test_workspace_authz_holes import _members_only_with_viewer
+    from packages.core.services.task_service import create_task
+    import packages.core.database as db_module
+
+    seed = await _members_only_with_viewer(client, "commentgate")
+    ws_id = seed["workspace_id"]
+    async with db_module.async_session() as db:
+        task = await create_task(db, seed["entity_id"], title="Private", workspace_id=ws_id)
+        await db.commit()
+        task_id = task.id
+
+    outsider = seed["outsider"]["headers"]
+    viewer = seed["viewer"]["headers"]
+    owner = seed["owner_headers"]
+    for resource in (
+        {"resource_type": "task", "resource_id": task_id},
+        {"resource_type": "Tasks", "resource_id": task_id},  # aliases are checked too
+        {"resource_type": "workspace", "resource_id": ws_id},
+    ):
+        created = await client.post(
+            "/api/v1/comments", headers=owner, json={**resource, "content": "Owner note"},
+        )
+        assert created.status_code == 201, created.text
+        comment_id = created.json()["id"]
+
+        for path in ("/api/v1/comments", "/api/v1/comments/count"):
+            hidden = await client.get(path, headers=outsider, params=resource)
+            assert hidden.status_code == 404, (path, resource, hidden.text)
+        assert (await client.post(
+            "/api/v1/comments", headers=outsider, json={**resource, "content": "x"},
+        )).status_code == 404
+        assert (await client.put(
+            f"/api/v1/comments/{comment_id}", headers=outsider, json={"content": "x"},
+        )).status_code == 404
+        assert (await client.post(
+            f"/api/v1/comments/{comment_id}/reactions", headers=outsider,
+            json={"reaction": "thumbsup"},
+        )).status_code == 404
+
+        listed = await client.get("/api/v1/comments", headers=viewer, params=resource)
+        assert listed.status_code == 200, listed.text
+        assert [c["content"] for c in listed.json()] == ["Owner note"]
+        assert (await client.post(
+            "/api/v1/comments", headers=viewer, json={**resource, "content": "x"},
+        )).status_code == 403
+        await client.delete(f"/api/v1/comments/{comment_id}", headers=owner)
+
+    # A Task of another company is not found, whatever its id.
+    stranger = await _auth(client, "commentgate_stranger")
+    assert (await client.get(
+        "/api/v1/comments", headers=stranger,
+        params={"resource_type": "task", "resource_id": task_id},
+    )).status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_comments_on_types_without_an_authorizable_parent_are_refused(
+    client: AsyncClient,
+):
+    headers = await _auth(client, "commentuser_unknown_type")
+    resource = {"resource_type": "invoice", "resource_id": "01JINVOICE0000000000000000"}
+    assert (await client.post(
+        "/api/v1/comments", headers=headers, json={**resource, "content": "x"},
+    )).status_code == 400
+    assert (await client.get(
+        "/api/v1/comments", headers=headers, params=resource,
+    )).status_code == 400
+
+    # A row an older writer left on such a type is not served by id either.
+    import packages.core.database as db_module
+
+    me = (await client.get("/api/v1/auth/me", headers=headers)).json()
+    async with db_module.async_session() as db:
+        legacy = Comment(
+            entity_id=me["entity_id"], user_id=me.get("user_id") or me.get("id"),
+            content="legacy", mentions=[], anchor={}, reactions={},
+            is_edited=False, status="active", **resource,
+        )
+        db.add(legacy)
+        await db.commit()
+        legacy_id = legacy.id
+    assert (await client.put(
+        f"/api/v1/comments/{legacy_id}", headers=headers, json={"content": "edited"},
+    )).status_code == 404

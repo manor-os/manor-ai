@@ -147,6 +147,9 @@ async def ensure_marketplace_skill_installed(
         )
         db.add(installed)
         await db.flush()
+        from packages.core.revisions import record_created
+
+        await record_created(db, installed, summary=f"Added the skill “{installed.name}” from the Marketplace")
 
     await record_marketplace_resource_link(
         db,

@@ -1,0 +1,48 @@
+<template id="s04-template">
+<div id="s04-root" data-composition-id="s04" data-width="1920" data-height="1080">
+<div id="s04-wrap" class="wrap">
+<div id="s04-backdrop" class="backdrop"><img class="art" src="assets/references/RS-002.png" alt="" style="object-fit:cover;object-position:top center"></div>
+<div class="lens"><div id="s04-cam" class="cam" style="left:0;top:0;width:1060px;height:440px">
+<div id="s04-win" class="win" style="width:1060px;height:440px">
+<div class="win-bar"><i></i><i></i><i></i><span>扣子</span></div>
+<div id="s04-view" class="view" style="width:1060px;height:440px">
+<div id="s04-task_title" class="ui-title" style="left:32px;top:82px;width:996px">读完这 38 份资料</div>
+<div id="s04-completed" class="ui-chat" style="left:32px;top:142px;width:996px;height:196px">
+<div id="s04-completed-0" class="msg m-agent" style="top:0px"><img class="av" src="assets/references/avatar-default.webp" alt="" style="object-fit:cover;object-position:top center"><b>Kimi Agent</b><div class="m-text"><div>资料综述已经完成，趋势、争议点和来源均已整理。</div></div></div>
+<div id="s04-completed-1" class="msg m-result" style="top:72px"><div class="r-thumb"><img class="art" src="assets/references/RS-002.png?v=2" alt="" style="object-fit:contain;object-position:center"></div><div class="r-body"><div class="r-head">成果已交付</div><div class="r-title">38 份行业资料综述.xlsx</div><div class="r-meta">资料综述已经完成，趋势、争议点和来源均已整理。</div></div></div>
+</div>
+<div id="s04-ring" class="ring"></div><div id="s04-ripple" class="ripple"></div>
+<svg id="s04-cursor" class="cursor" width="34" height="40" viewBox="0 0 34 40"><path d="M3 2 L3 32 L11 25 L17 38 L23 35 L17 22 L28 22 Z"/></svg>
+</div></div>
+</div></div>
+<div id="s04-beat" class="beat"><div id="s04-head" class="h2 cjk" style="font-size:132px"><span class="ph"><span class="w"><span class="wi">从</span></span></span><span class="ph"><span class="w"><span class="wi">资</span></span></span><span class="ph"><span class="w"><span class="wi">料</span></span></span><span class="ph"><span class="w"><span class="wi">到</span></span></span><span class="ph"><span class="w"><span class="wi">整</span></span></span><span class="ph"><span class="w"><span class="wi">理</span></span></span><span class="ph"><span class="w"><span class="wi">后</span></span></span><span class="ph"><span class="w"><span class="wi">的</span></span></span><span class="ph"><span class="w"><span class="wi">成</span></span></span><span class="ph"><span class="w"><span class="wi">果</span></span></span></div></div>
+</div>
+<style></style>
+<script>
+(function(){
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+gsap.set('#s04-cam',{transformOrigin:'0px 0px',x:192,y:164,scale:1.450});
+tl.fromTo('#s04-backdrop',{scale:1.08},{scale:1.18,duration:14.00,ease:'none'},0);
+tl.fromTo('#s04-head .wi',{scale:0.9},{scale:1,duration:0.6,ease:'expo.out',stagger:0.05},0);
+tl.to('#s04-beat',{y:-760,duration:0.45,ease:'power2.in'},0.70);
+tl.fromTo('#s04-cam',{y:1064},{y:164,duration:0.9,ease:'expo.out'},1.15);
+tl.fromTo('#s04-task_title',{y:14},{y:0,duration:0.5,ease:'power3.out'},1.15);
+gsap.set('#s04-cursor',{x:657,y:378});
+tl.fromTo('#s04-cursor',{opacity:0},{opacity:1,duration:0.3},1.85);
+tl.to('#s04-cam',{x:121,y:135,scale:1.583,duration:0.85,ease:'power3.inOut'},3.16);
+tl.fromTo('#s04-completed .msg',{opacity:0,y:26},{opacity:1,y:0,duration:0.55,ease:'power3.out',stagger:0.42},1.65);
+tl.fromTo('#s04-completed',{opacity:0},{opacity:1,duration:0.01},1.65);
+tl.to('#s04-cam',{x:73,y:115,scale:1.673,duration:0.85,ease:'power3.inOut'},6.11);
+tl.to('#s04-cursor',{x:988,y:291,duration:0.7,ease:'power2.inOut'},6.26);
+gsap.set('#s04-ring',{left:74,top:207,width:968,height:138});
+tl.fromTo('#s04-ring',{opacity:0,scale:1.08},{opacity:1,scale:1,duration:0.5,ease:'power3.out'},7.11);
+tl.to('#s04-cam',{y:'-=14',duration:6.64,ease:'none'},7.01);
+tl.to('#s04-cursor',{opacity:0,duration:0.3},13.10);
+tl.to('#s04-wrap',{x:-70,duration:0.35,ease:'power2.in'},13.65);
+tl.set('#s04-wrap',{opacity:0},14.00);
+window.__timelines['s04'] = tl;
+})();
+</script>
+</div>
+</template>

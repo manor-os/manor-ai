@@ -34,11 +34,11 @@ _REPLIES = {
         "yes", "y", "ok", "okay", "sure", "approve", "approved", "accept",
         "confirm", "confirmed", "goahead", "doit", "proceed", "continue",
         "是", "是的", "对", "对的", "可以", "确认", "确定", "同意", "批准",
-        "继续", "好", "好的",
+        "继续", "好", "好的", "行", "没问题", "发吧", "可以发",
     }),
     "reject": frozenset({
         "no", "n", "reject", "rejected", "deny", "decline", "cancel", "stop",
-        "dont", "donot", "不", "不是", "否", "不要", "不用", "取消", "拒绝",
+        "dont", "donot", "不", "不是", "否", "不要", "不用", "取消", "拒绝", "不行", "别发",
     }),
     "always_approve": frozenset({
         "alwaysapprove", "approvealways", "alwaysallow", "allowalways",

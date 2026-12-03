@@ -67,6 +67,13 @@ _WORKER_LOST_MESSAGE = (
     "The worker running this request stopped unexpectedly, so the request "
     "did not finish. Please try again."
 )
+# A turn that outlives its worker's time budget is stopped, never restarted:
+# a fresh start would repeat every browser action and send it already made.
+RUNTIME_TIME_LIMIT_EXCEEDED_CODE = "runtime_time_limit_exceeded"
+_TIME_LIMIT_MESSAGE = (
+    "This request ran past its time limit, so it stopped here instead of "
+    "starting over. Send a new message to continue."
+)
 
 
 def runtime_run_failure_message(reason: str | None) -> str:
@@ -86,6 +93,8 @@ def runtime_run_failure_message(reason: str | None) -> str:
         return _HUMAN_INPUT_TIMEOUT_MESSAGE
     if code == "runtime_recovery_exhausted":
         return _WORKER_LOST_MESSAGE
+    if code == RUNTIME_TIME_LIMIT_EXCEEDED_CODE:
+        return _TIME_LIMIT_MESSAGE
     return PUBLIC_REQUEST_FAILURE_MESSAGE
 
 
@@ -369,6 +378,7 @@ async def _push_message_refresh(run: RuntimeRun, message: Any, conversation: Any
 
 __all__ = [
     "RUNTIME_RUN_TERMINAL_NOTICE_EVENT",
+    "RUNTIME_TIME_LIMIT_EXCEEDED_CODE",
     "announce_runtime_run_terminal",
     "finish_runtime_run_out_of_loop",
     "runtime_run_failure_message",

@@ -263,7 +263,6 @@ BUSINESS_SCENARIOS: list[dict[str, Any]] = [
             "description": "Use intake notes and market research to prepare a scoped proposal brief.",
             "owner_service_key": "strategy_delivery",
             "goal_key": "client_deliverables",
-            "required_capabilities": ["web.safe_search", "workspace.search", "file.write"],
         },
     },
     {
@@ -419,7 +418,6 @@ BUSINESS_SCENARIOS: list[dict[str, Any]] = [
             "description": "Use the content pillars to prepare five scripts and review notes.",
             "owner_service_key": "script_storyboard",
             "goal_key": "script_output",
-            "required_capabilities": ["workspace.search", "file.write"],
         },
     },
     {
@@ -584,7 +582,6 @@ BUSINESS_SCENARIOS: list[dict[str, Any]] = [
             "description": "Draft two weeks of posts and identify items that need approval.",
             "owner_service_key": "content_calendar",
             "goal_key": "calendar_coverage",
-            "required_capabilities": ["web.safe_search", "workspace.search", "file.write"],
         },
     },
 ]
@@ -865,7 +862,6 @@ async def test_business_workspace_strategist_review_persists_business_proposal(
                     ),
                     owner_service_key=owner_service_key,
                     delegate_service_keys=[owner_service_key],
-                    required_capabilities=task_spec["required_capabilities"],
                     priority=4,
                     estimated_impact=EstimatedImpact(
                         goal_id=goal_id,
@@ -939,7 +935,8 @@ async def test_business_workspace_strategist_review_persists_business_proposal(
     assert task.delegate_service_keys == [owner_service_key]
     assert task.details["strategist_review_id"] == result["review_id"]
     assert task.details["strategist_task_key"] == "business_next_step"
-    assert task.details["runtime_context"]["required_capabilities"] == task_spec["required_capabilities"]
+    # The Task agent acquires capabilities itself; the proposal names none.
+    assert "required_capabilities" not in (task.details.get("runtime_context") or {})
     assert task.expected_output["required"] == ["brief"]
 
     link = (
@@ -1142,7 +1139,6 @@ async def _assert_task_creation(
             description=task_spec["description"],
             owner_service_key=task_spec["owner_service_key"],
             goal_ids=[goal_id],
-            required_capabilities=task_spec["required_capabilities"],
             runtime_instructions=(
                 "Prepare a review-ready work product, cite workspace knowledge, and pause before any external action."
             ),
@@ -1160,5 +1156,5 @@ async def _assert_task_creation(
     assert task.workspace_id == workspace_id
     assert task.owner_service_key == task_spec["owner_service_key"]
     assert task.owner_subscription_id
-    assert task.details["runtime_context"]["required_capabilities"] == task_spec["required_capabilities"]
+    assert "required_capabilities" not in task.details["runtime_context"]
     assert task.details["goal_ids"] == [goal_id]

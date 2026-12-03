@@ -1372,6 +1372,7 @@ class XaiVideoAdapter(VideoGenerationAdapter):
                 params.get(XAI_BINDING_KEY), entity_id=job.entity_id,
                 model=model, base_url=base_url or "", api_key=api_key,
                 is_byok=params.get("credential_source") == "byok",
+                is_platform_relay=params.get("credential_source") == "platform" and bool(params.get("platform_model_relay")),
             )
         except XaiTransportError as exc:
             return {"error": str(exc)}
@@ -1492,7 +1493,7 @@ def _google_interaction_video(data: Any) -> tuple[str, str]:
 
 
 class GoogleInteractionsVideoAdapter(VideoGenerationAdapter):
-    """Gemini Omni video through the Gemini Interactions API, on the Account's own key.
+    """Gemini Omni video through Interactions with a personal or platform relay key.
 
     POST {base}/v1beta/interactions answers synchronously with the clip as base64
     in steps[].content[]. Videos are kept to 720p, the largest size Google returns
@@ -1576,11 +1577,16 @@ class GoogleInteractionsVideoAdapter(VideoGenerationAdapter):
         # Generation runs inside this one request, so its read timeout is generous.
         timeout = httpx.Timeout(connect=30.0, read=900.0, write=180.0, pool=30.0)
         async with runtime.http_client_cls(timeout=timeout) as client:
-            resp = await client.post(
-                url,
-                json=payload,
-                headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
-            )
+            try:
+                resp = await client.post(
+                    url,
+                    json=payload,
+                    headers={"x-goog-api-key": api_key, "Content-Type": "application/json"},
+                )
+            except (httpx.ConnectError, httpx.ConnectTimeout) as exc:
+                # No connection was made, so the provider never saw the job: the submit is retried.
+                # A connection dropped after the request was sent is not, since it may already be paid.
+                raise ProviderSubmitUnavailable(f"Gemini video generation could not connect: {exc}") from exc
         try:
             data = resp.json()
         except Exception:
@@ -1619,9 +1625,10 @@ def select_video_generation_adapter(
     model: str,
     provider: str,
     api_key: str,
+    is_platform_relay: bool = False,
 ) -> VideoGenerationAdapter | None:
     selected_provider = (provider or catalog_video_provider(model)).lower()
-    if model == "bytedance/seedance-2.5" and (selected_provider == "vercel" or (api_key or "").startswith("sk-or-")):
+    if model == "bytedance/seedance-2.5" and (selected_provider == "vercel" or ((api_key or "").startswith("sk-or-") and not is_platform_relay)):
         return None
     # Atlas models exist only on Atlas — never route them through OpenRouter,
     # even when the resolved key is an OpenRouter key.
@@ -1634,7 +1641,7 @@ def select_video_generation_adapter(
         return GoogleInteractionsVideoAdapter()
     if selected_provider == "vercel":
         return VercelGatewayVideoAdapter()
-    if (api_key or "").startswith("sk-or-"):
+    if (api_key or "").startswith("sk-or-") and not is_platform_relay:
         return OpenRouterVideoAdapter()
     if selected_provider == "bytedance":
         return VolcengineSeedanceAdapter()
@@ -1656,8 +1663,8 @@ def video_adapter_by_name(name: str) -> VideoGenerationAdapter | None:
     return adapters.get(str(name or "").strip())
 
 
-def video_adapter_metadata(model: str, provider: str, api_key: str) -> dict[str, Any]:
-    adapter = select_video_generation_adapter(model=model, provider=provider, api_key=api_key)
+def video_adapter_metadata(model: str, provider: str, api_key: str, *, is_platform_relay: bool = False) -> dict[str, Any]:
+    adapter = select_video_generation_adapter(model=model, provider=provider, api_key=api_key, is_platform_relay=is_platform_relay)
     if not adapter:
         return {
             "video_provider": provider or catalog_video_provider(model),

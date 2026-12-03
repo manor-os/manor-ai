@@ -57,8 +57,11 @@ def _user(user_id: str, entity_id: str, status: str = "active"):
     return SimpleNamespace(id=user_id, entity_id=entity_id, status=status)
 
 
-def _oauth_client(restricted_entity_id: str | None = None):
-    return SimpleNamespace(client_id=CLIENT_ID, restricted_entity_id=restricted_entity_id, active=True)
+def _oauth_client(restricted_entity_id: str | None = None, *, client_secret_hash: str | None = "bcrypt-hash"):
+    return SimpleNamespace(
+        client_id=CLIENT_ID, restricted_entity_id=restricted_entity_id, active=True,
+        client_secret_hash=client_secret_hash,
+    )
 
 
 def _gateway_route(*, model: str = "openai/gpt-4o-mini", byok: bool = True):
@@ -256,6 +259,17 @@ async def test_bad_client_secret_is_401(gw, monkeypatch, billing_calls):
     _install_fake_completion(monkeypatch, billing_calls)
     headers = {**CLIENT_HEADERS, "X-Manor-Client-Secret": "wrong"}
     resp = await gw.post("/api/v1/llm/chat/completions", headers=headers, json=BODY)
+    assert resp.status_code == 401
+    assert billing_calls["completions"] == []
+
+
+async def test_self_registered_public_client_cannot_spend(gw, gateway_app, monkeypatch, billing_calls):
+    # Anyone may register a public (secretless) client; it must not name a payer.
+    _install_fake_completion(monkeypatch, billing_calls)
+    gateway_app.state.gateway_test.oauth_client = _oauth_client(client_secret_hash=None)
+
+    resp = await gw.post("/api/v1/llm/chat/completions", headers=CLIENT_HEADERS, json=BODY)
+
     assert resp.status_code == 401
     assert billing_calls["completions"] == []
 

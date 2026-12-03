@@ -102,8 +102,8 @@ _AGENT_EAGER_CAPABILITY_TOOLS = {
     # Every surface can stop and ask the user; the durable loop resumes on the
     # answer, other loops end the turn on the question.
     "human.input": ("request_input",),
-    # Facts, preferences and corrections are saved when they are said.
-    "memory.write": ("remember",),
+    # Facts, preferences, corrections and verdicts on files are saved when they are said.
+    "memory.write": ("remember", "review_file"),
 }
 
 # Server-owned grants every internal Agent holds without an explicit binding
@@ -169,6 +169,7 @@ _WORKSPACE_AGENT_CONTEXTUAL_CAPABILITY_TOOLS = {
     "automation.manage": (
         "query_entity_agents",
         "create_scheduled_job",
+        "update_scheduled_job",
         "list_scheduled_jobs",
         "query_scheduled_jobs",
         "cancel_scheduled_job",
@@ -193,6 +194,7 @@ _WORKSPACE_AGENT_CONTEXTUAL_CAPABILITY_TOOLS = {
         "cancel_workflow_run",
         "resume_workflow_run",
         "retry_workflow_run",
+        "revise_workflow_result",
         "import_workflow",
     ),
     "workflow.run": (
@@ -202,6 +204,7 @@ _WORKSPACE_AGENT_CONTEXTUAL_CAPABILITY_TOOLS = {
         "cancel_workflow_run",
         "resume_workflow_run",
         "retry_workflow_run",
+        "revise_workflow_result",
     ),
     "communication.notify": ("find_team_members", "notify_user"),
 }

@@ -151,18 +151,6 @@ async def disable_feature(
     return True
 
 
-# ── Package assignment ──────────────────────────────────────────────────
-
-async def assign_package(db: AsyncSession, entity_id: str, package_id: str) -> None:
-    """Assign a feature package to an entity by updating Entity.plan_id."""
-    result = await db.execute(select(Entity).where(Entity.id == entity_id))
-    entity = result.scalar_one_or_none()
-    if not entity:
-        raise ValueError(f"Entity {entity_id} not found")
-    entity.plan_id = package_id
-    await db.flush()
-
-
 # ── Limits ──────────────────────────────────────────────────────────────
 
 async def get_entity_limits(db: AsyncSession, entity_id: str) -> dict:

@@ -21,8 +21,10 @@ This MCP authenticates with stored IMAP/SMTP **credentials** (no OAuth). If a to
 - `list_folders` — enumerate mailbox folders (IMAP has folders, not Gmail-style labels). Run this first when the user names a folder.
 - `list_messages` — list messages (optionally scoped to a folder). Returns message **UIDs**, not bodies.
 - `get_message` — one message by `uid`: sender, recipients, subject, date, body as text and `attachments`. A long body arrives in pages: while `next_offset` is set, call again with `offset=<next_offset>` and read every page before summarizing or archiving the email.
-- `list_attachments` / `download_attachment` — inspect and fetch received MIME attachments as raw base64.
-- `save_attachment_to_workspace` — download one attachment, save it at the current Workspace root (or Knowledge root without a Workspace), project it to Knowledge, and return extracted text plus a `document_id`/viewer link.
+- `list_attachments` — attachment metadata for one message.
+- `read_attachment` — read one attachment's text (PDF, Word, PowerPoint, Excel, text) without saving anything. Use it whenever an attachment only needs to be read, including when the user does not want it kept.
+- `save_attachment_to_workspace` — keep one attachment: save it at the current Workspace root (or Knowledge root without a Workspace), project it to Knowledge, and return extracted text plus a `document_id`/viewer link. Only when the file should be kept.
+- `download_attachment` — raw base64 bytes, only when a later tool needs the bytes themselves. Never use it to read a file: large results are cut in the conversation.
 - `list_threads` / `get_thread` — reconstruct conversations from `Message-ID`, `In-Reply-To`, and `References`. Pass `search_folders` including Sent when both sides of a conversation are needed.
 - `send_email` — required: `to`, `subject`, `body`; supports HTML, Cc/Bcc, raw base64 MIME attachments, or authorized Workspace files by `document_id`.
 - `reply_to_message` / `reply_all` — send an RFC-threaded response by message UID. `reply_all` excludes the connected account from recipients.
@@ -46,8 +48,8 @@ This MCP authenticates with stored IMAP/SMTP **credentials** (no OAuth). If a to
 **Review and reply to a conversation**
 1. Locate the anchor message with `list_messages`, then call `get_thread`.
 2. Include the Sent folder in `search_folders` when the conversation may span Inbox and Sent.
-3. Inspect relevant attachments with `list_attachments` / `download_attachment`.
-4. Use `save_attachment_to_workspace` when the attachment must remain available to the Workspace or its readable contents are needed for analysis.
+3. Read relevant attachments with `read_attachment`.
+4. Use `save_attachment_to_workspace` only when the attachment must remain available to the Workspace.
 5. Show the proposed body and recipients; after confirmation use `reply_to_message` or `reply_all`.
 
 **File or clean up**

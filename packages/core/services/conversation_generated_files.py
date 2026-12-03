@@ -18,7 +18,7 @@ from packages.core.services.workspace_layout import WorkspaceArtifactDir
 
 
 _FOLDER_META_KEY = "generated_file_folder_id"
-_ROOT_NAME = "Chat sessions"
+CHAT_SESSIONS_ROOT = "Chat sessions"
 _DEFAULT_STORAGE_DIRS = WorkspaceArtifactDir.values() | {"video", "subtitles"}
 
 
@@ -28,14 +28,14 @@ def is_default_chat_output_path(rel_path: str) -> bool:
     return parent == "." or parent in _DEFAULT_STORAGE_DIRS
 
 
-def _folder_title(title: str | None) -> str:
+def folder_title(title: str | None) -> str:
     # Folder names are one logical Knowledge segment, not filesystem paths.
     clean = re.sub(r"[/\\\x00-\x1f\x7f]+", " ", title or "")
     name = re.sub(r"\s+", " ", clean).strip(" .")[:180] or "Untitled"
-    return name if is_user_visible_folder_path(f"{_ROOT_NAME}/{name}") else f"Session {name}"
+    return name if is_user_visible_folder_path(f"{CHAT_SESSIONS_ROOT}/{name}") else f"Session {name}"
 
 
-def _is_ordinary_chat(conv: Conversation, *, entity_id: str, user_id: str) -> bool:
+def is_ordinary_chat(conv: Conversation, *, entity_id: str, user_id: str) -> bool:
     return (
         conv.entity_id == entity_id
         and conv.user_id == user_id
@@ -101,10 +101,10 @@ async def ensure_conversation_generated_folder(
         Conversation.entity_id == entity_id,
         Conversation.user_id == user_id,
     ).with_for_update())).scalar_one_or_none()
-    if conv is None or not _is_ordinary_chat(conv, entity_id=entity_id, user_id=user_id):
+    if conv is None or not is_ordinary_chat(conv, entity_id=entity_id, user_id=user_id):
         return None
 
-    root_id = await ensure_folder_path(entity_id, _ROOT_NAME, owner_id=user_id, db=db)
+    root_id = await ensure_folder_path(entity_id, CHAT_SESSIONS_ROOT, owner_id=user_id, db=db)
     if root_id is None:
         raise RuntimeError("Could not create Chat sessions Knowledge folder")
     # Serialize same-name sessions before selecting an available child name.
@@ -119,13 +119,13 @@ async def ensure_conversation_generated_folder(
     if folder is not None and folder.parent_id == root_id:
         return folder.id
 
-    title = _folder_title(conv.title)
+    title = folder_title(conv.title)
     name = await _available_name(
         db, entity_id=entity_id, owner_id=user_id, parent_id=root_id,
         title=title, conversation_id=conv.id,
     )
     folder_id = await ensure_folder_path(
-        entity_id, f"{_ROOT_NAME}/{name}", owner_id=user_id, db=db,
+        entity_id, f"{CHAT_SESSIONS_ROOT}/{name}", owner_id=user_id, db=db,
     )
     if folder_id is None:
         raise RuntimeError("Could not create conversation Knowledge folder")
@@ -138,7 +138,7 @@ async def rename_conversation_generated_folder(
     db: AsyncSession, conv: Conversation,
 ) -> None:
     """Follow a user rename without creating a folder for chats without files."""
-    if not conv.user_id or not _is_ordinary_chat(
+    if not conv.user_id or not is_ordinary_chat(
         conv, entity_id=conv.entity_id, user_id=conv.user_id,
     ):
         return
@@ -149,14 +149,14 @@ async def rename_conversation_generated_folder(
         DocumentFolder.id == folder.parent_id,
         DocumentFolder.entity_id == conv.entity_id,
         DocumentFolder.owner_id == conv.user_id,
-        DocumentFolder.name == _ROOT_NAME,
+        DocumentFolder.name == CHAT_SESSIONS_ROOT,
     ).with_for_update())).scalar_one_or_none()
     if parent is None:
         return
     folder = await _linked_folder(db, conv, owner_id=conv.user_id)
     if folder is None or folder.parent_id != parent.id:
         return
-    title = _folder_title(conv.title)
+    title = folder_title(conv.title)
     folder.name = await _available_name(
         db, entity_id=conv.entity_id, owner_id=conv.user_id,
         parent_id=parent.id, title=title, conversation_id=conv.id,

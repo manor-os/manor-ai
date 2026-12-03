@@ -84,6 +84,8 @@ class BlueprintInstallRequirementKind(str, Enum):
     INTEGRATION = "integration"
     CHANNEL = "channel"
     BROWSER_SESSION = "browser_session"
+    # The company's plan or rules must allow what the Blueprint runs (its own database, service or server).
+    RUNTIME = "runtime"
 
 
 def installed_blueprint_job_id(job_id: object, workspace_id: object) -> str:

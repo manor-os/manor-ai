@@ -71,7 +71,7 @@ class ConcurrentDocker:
     def release(self, command: str) -> None:
         self._events(command)[1].set()
 
-    def __call__(self, args, *, input_data=None, timeout=120, allow_failure=False):
+    def __call__(self, args, *, input_data=None, timeout=120, allow_failure=False, deadline=None, on_activity=None):
         with self.lock:
             self.calls.append(list(args))
         verb = args[1]

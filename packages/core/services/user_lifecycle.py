@@ -35,6 +35,8 @@ from sqlalchemy import delete as sa_delete, func, or_, select, update as sa_upda
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from packages.core.models.user import Entity, OAuthAccount, User
+from packages.core.models.audit import AuditLog
+from packages.core.services.audit_service import log_action
 
 logger = logging.getLogger(__name__)
 
@@ -43,12 +45,13 @@ USER_PURGE_GRACE_DAYS = int(os.getenv("USER_PURGE_GRACE_DAYS", "30"))
 
 # Sentinel string columns get this when a user is purged.
 DELETED_USER_SENTINEL = "__deleted_user__"
+_OWNED_KNOWLEDGE_DELETE_ACTION = "account.delete_with_owned_knowledge"
 
 
 # ── Soft-delete + restore ───────────────────────────────────────────────────
 
 async def soft_delete_user(
-    db: AsyncSession, user_id: str,
+    db: AsyncSession, user_id: str, *, delete_owned_knowledge: bool = False,
 ) -> dict:
     """Mark a user account as deleted and trigger immediate side
     effects: revoke OAuth tokens, cancel Stripe subscription if this
@@ -75,7 +78,19 @@ async def soft_delete_user(
     # Workspace locks precede the User and grant writes below; derived
     # membership/seat rows are cleared while user_id is still on the grant.
     access_grant_ids = await lock_access_grant_workspaces(db, *grant_conditions)
+    # Re-read the primary identity, not the selected-company overlay on the
+    # request's ORM object. Serialize duplicate requests and their consent.
+    user = await db.get(User, user_id, populate_existing=True, with_for_update=True)
+    if not user or user.deleted_at is not None:
+        return {"user_id": user_id, "entity_cascaded": False, "oauth_revoked": 0}
     user.deleted_at = now
+    if delete_owned_knowledge:
+        # A system receipt, with the account as its subject. Client-created
+        # audit entries always carry an actor id and cannot authorize purge.
+        await log_action(
+            db, user.entity_id, _OWNED_KNOWLEDGE_DELETE_ACTION, "user", user_id,
+            details={"deleted_at": now.isoformat()},
+        )
     await db.execute(sa_update(WorkspaceCollaboration).where(or_(*grant_conditions))
         .values(status="revoked", snapshot={}))
     await sync_access_grants(db, access_grant_ids)
@@ -108,6 +123,7 @@ async def restore_user(
     """
     result = await db.execute(
         select(User).where(User.id == user_id, User.deleted_at.is_not(None))
+        .with_for_update().execution_options(populate_existing=True)
     )
     user = result.scalar_one_or_none()
     if not user:
@@ -154,7 +170,59 @@ async def list_users_due_for_purge(
 
 # ── Hard purge ──────────────────────────────────────────────────────────────
 
-async def purge_user(db: AsyncSession, user_id: str) -> bool:
+async def _erase_authored_room_messages(db: AsyncSession, user_id: str) -> None:
+    from packages.core.models.chat_room import ChatRoom, ChatRoomAgentRun, ChatRoomFile, ChatRoomMessage, ChatRoomToolApproval
+    from packages.core.models.notification import Notification
+    from packages.core.services.conversation_transcript import discard_room_transcripts
+    from packages.core.services.realtime import queue_chat_room_change_after_commit
+
+    # Use the same room lock as posting/retraction. Keep empty tombstones for
+    # replies and for clients refreshing previously rendered messages.
+    rooms = await db.scalars(select(ChatRoom.id).where(ChatRoom.id.in_(
+        select(ChatRoomMessage.room_id).where(ChatRoomMessage.sender_user_id == user_id)
+    )).order_by(ChatRoom.id).with_for_update())
+    for room_id in rooms:
+        authored = (ChatRoomMessage.room_id == room_id, ChatRoomMessage.sender_user_id == user_id)
+        ids = select(ChatRoomMessage.id).where(*authored)
+        await db.execute(sa_update(ChatRoomMessage).where(*authored).values(
+            content="", mentioned_user_ids=[], deleted_at=func.coalesce(ChatRoomMessage.deleted_at, func.now()),
+        ))
+        # The attachment owns its inline/chunked bytes, not the source Knowledge document.
+        await db.execute(sa_delete(ChatRoomFile).where(ChatRoomFile.message_id.in_(ids)))
+        await db.execute(sa_delete(Notification).where(
+            Notification.meta["chat_room_message_id"].astext.in_(ids),
+        ))
+        # A peer's later checkpoint can contain a copy of the author's history.
+        # Older runs, published peer messages and peer attachments are independent.
+        first_post = select(func.min(ChatRoomMessage.created_at)).where(*authored).scalar_subquery()
+        later_sources = select(ChatRoomMessage.id).where(
+            ChatRoomMessage.room_id == room_id, ChatRoomMessage.created_at >= first_post,
+        )
+        affected_runs = list(await db.scalars(select(ChatRoomAgentRun.id).where(
+            ChatRoomAgentRun.room_id == room_id,
+            or_(ChatRoomAgentRun.source_message_id.in_(ids),
+                ChatRoomAgentRun.source_message_id.in_(later_sources) & or_(
+                    func.jsonb_typeof(ChatRoomAgentRun.checkpoint) == "object",
+                    ChatRoomAgentRun.status == "running",
+                )),
+        ).order_by(ChatRoomAgentRun.id).with_for_update()))
+        if affected_runs:
+            affected = ChatRoomAgentRun.id.in_(affected_runs)
+            await db.execute(sa_update(ChatRoomAgentRun).where(affected).values(checkpoint=None, assistant_blocks=None))
+            await db.execute(sa_update(ChatRoomAgentRun).where(
+                affected, ChatRoomAgentRun.status.in_(("pending", "running", "waiting_approval")),
+            ).values(status="interrupted", error_code="source_retracted", completed_at=func.now()))
+            await db.execute(sa_update(ChatRoomToolApproval).where(
+                ChatRoomToolApproval.run_id.in_(affected_runs),
+                ChatRoomToolApproval.status.in_(("pending", "approved")),
+            ).values(status="invalidated", finished_at=func.now()))
+        await discard_room_transcripts(db, room_id)
+        queue_chat_room_change_after_commit(db, room_id, kind="retracted")
+
+
+async def purge_user(
+    db: AsyncSession, user_id: str, *, expected_deleted_at: datetime | None = None,
+) -> bool:
     """Hard-delete a user and their attribution. Anonymizes content
     rows (so team history is preserved), drops OAuth tokens, then
     deletes the user row itself.
@@ -164,8 +232,8 @@ async def purge_user(db: AsyncSession, user_id: str) -> bool:
     entity's workspaces. Entity rows themselves get hard-deleted
     here when no active users remain.
     """
-    user = await db.get(User, user_id)
-    if not user:
+    user = await db.get(User, user_id, populate_existing=True, with_for_update=True)
+    if not user or (expected_deleted_at is not None and user.deleted_at != expected_deleted_at):
         return False
 
     entity_id = user.entity_id
@@ -183,31 +251,24 @@ async def purge_user(db: AsyncSession, user_id: str) -> bool:
     ))).scalar_one() or 0
     entity = await db.get(Entity, entity_id)
     deleting_entity = remaining_active == 0 and entity is not None and entity.deleted_at is not None
-    # A user account must not disappear while recoverable personal Knowledge
-    # still points at it. Entity owners/global transfer managers first move the
-    # content to entity ownership through the explicit offboarding action.
-    # The only exception is a fully deleted entity, whose data is being purged
-    # as one lifecycle unit.
     from packages.core.models.document import Document, DocumentFolder
-
-    document_owner_query = select(func.count(Document.id)).where(
-        Document.owner_id == user_id,
-    )
-    folder_owner_query = select(func.count(DocumentFolder.id)).where(
-        DocumentFolder.owner_id == user_id,
-    )
-    if deleting_entity:
-        document_owner_query = document_owner_query.where(Document.entity_id != entity_id)
-        folder_owner_query = folder_owner_query.where(DocumentFolder.entity_id != entity_id)
-    owned_document_count = (await db.execute(document_owner_query)).scalar_one() or 0
-    owned_folder_count = (await db.execute(folder_owner_query)).scalar_one() or 0
-    if owned_document_count or owned_folder_count:
-        logger.warning(
-            "Deferring user purge for %s: %d documents and %d folders still require ownership transfer",
-            user_id,
-            owned_document_count,
-            owned_folder_count,
+    owned_entities = set(await db.scalars(
+        select(Document.entity_id).where(Document.owner_id == user_id).union(
+            select(DocumentFolder.entity_id).where(DocumentFolder.owner_id == user_id)
         )
+    ))
+    # Consent belongs to one specific deletion request. A restored account,
+    # an older client and administrative offboarding cannot inherit it.
+    consent = user.deleted_at is not None and await db.scalar(select(AuditLog.id).where(
+        AuditLog.entity_id == entity_id, AuditLog.user_id.is_(None),
+        AuditLog.resource_type == "user", AuditLog.resource_id == user_id,
+        AuditLog.action == _OWNED_KNOWLEDGE_DELETE_ACTION,
+        AuditLog.details["deleted_at"].astext == user.deleted_at.astimezone(timezone.utc).isoformat(),
+    ).limit(1)) is not None
+    if consent and user.deleted_at > datetime.now(timezone.utc) - timedelta(days=USER_PURGE_GRACE_DAYS):
+        return False
+    if not consent and owned_entities - ({entity_id} if deleting_entity else set()):
+        logger.info("Deferring legacy user purge pending Knowledge transfer: %s", user_id)
         return False
     if deleting_entity:
         collection_entities.add(entity_id)
@@ -216,6 +277,17 @@ async def purge_user(db: AsyncSession, user_id: str) -> bool:
             db, entity_id=collection_entity_id,
             user_id=None if deleting_entity and collection_entity_id == entity_id else user_id,
         ):
+            return False
+    if consent:
+        from packages.core.services.workspace_artifact_purge import purge_personal_knowledge
+        await _erase_authored_room_messages(db, user_id)
+        for owned_entity in sorted(owned_entities):
+            await purge_personal_knowledge(db, owned_entity, user_id)
+    elif owned_entities:
+        # The legacy exception applies only while the entity is still being
+        # deleted. It may have been restored during billing reconciliation.
+        terminal_entity = await db.get(Entity, entity_id, populate_existing=True, with_for_update=True)
+        if not terminal_entity or terminal_entity.deleted_at is None:
             return False
     from packages.core.models.chat_feedback import ChatMessageFeedback
     from packages.core.models.channel import TwilioVoiceCallSession
@@ -328,14 +400,15 @@ async def purge_user(db: AsyncSession, user_id: str) -> bool:
 # ── OAuth revocation ────────────────────────────────────────────────────────
 
 async def _revoke_user_oauth_tokens(
-    db: AsyncSession, user_id: str,
+    db: AsyncSession, user_id: str, *, provider: str | None = None,
 ) -> int:
     """Best-effort revoke at each provider. Failures are logged but
     don't block the soft-delete — the row is also deleted on hard
     purge regardless."""
-    accounts = list((await db.execute(
-        select(OAuthAccount).where(OAuthAccount.user_id == user_id)
-    )).scalars().all())
+    query = select(OAuthAccount).where(OAuthAccount.user_id == user_id)
+    if provider:
+        query = query.where(OAuthAccount.provider == provider)
+    accounts = list((await db.execute(query)).scalars())
     if not accounts:
         return 0
 
@@ -569,11 +642,9 @@ async def _anonymize_user_references(
         fk_columns.append((AgentMemory, "user_id"))
     except ImportError:
         pass
-    try:
-        from packages.core.models.notification import Notification
-        fk_columns.append((Notification, "user_id"))
-    except ImportError:
-        pass
+    from packages.core.models.notification import Notification
+    # Inbox entries belong to their recipient; outbox and delivery rows cascade.
+    await db.execute(sa_delete(Notification).where(Notification.user_id == user_id))
     try:
         from packages.core.models.favorite import Favorite
         fk_columns.append((Favorite, "user_id"))

@@ -442,6 +442,7 @@ def test_generate_image_projection_matches_generate_file_image():
     [
         ("merge_videos", "merge", "video"),
         ("still_to_video", "render", "video"),
+        ("apply_demo_effects", "demo", "video"),
         ("normalize_audio_loudness", "normalize", "audio"),
         ("align_subtitles", "subtitle", "subtitle"),
     ],

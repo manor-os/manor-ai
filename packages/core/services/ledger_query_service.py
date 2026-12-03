@@ -62,6 +62,54 @@ _LEDGER_RUNTIME_TOOLS = {
 }
 
 
+# What an App page may show of a Ledger row (a ``ledger_records`` source): the
+# row's own business fields and anything under ``payload``. Row and Workspace
+# ids, provenance and identity bookkeeping never reach a page; the same names
+# are refused anywhere in a ``payload`` path too.
+LEDGER_APP_FORBIDDEN_FIELDS = frozenset({
+    "entity_id", "workspace_id", "source_task_id", "source_workflow_run_id",
+    "identity_fingerprint", "event_id", "entry_id", "idempotency_key",
+    "identity_aliases", "identity_conflicts", "evidence_refs",
+    # Same bookkeeping under the other contracts' names.
+    "record_fingerprint", "reservation_id", "run_key", "contact_keys",
+    "reverses_entry_id", "supersedes_entry_id",
+})
+LEDGER_APP_READABLE_FIELDS: dict[str, frozenset[str]] = {
+    CONTENT_LEDGER_CONTRACT_ID: frozenset({
+        "identity_key", "content_kind", "file_type", "status", "event", "recorded_at",
+    }),
+    FINANCE_LEDGER_CONTRACT_ID: frozenset({
+        "entry_type", "status", "direction", "occurred_at", "recorded_at", "amount_minor", "currency",
+        "tax_minor", "fee_minor", "account_ref", "counterparty_ref", "invoice_ref", "payment_ref",
+        "source_system", "source_record_id", "memo",
+    }),
+    RECRUITING_LEDGER_CONTRACT_ID: frozenset({
+        "record_key", "subject_type", "display_name", "role_title", "department", "location",
+        "manager_ref", "stage", "status", "event", "channel", "occurred_at", "recorded_at",
+    }),
+    RELATIONSHIP_LEDGER_CONTRACT_ID: frozenset({
+        "identity_key", "subject_type", "display_name", "relationship_type", "status", "stage",
+        "event", "channel", "occurred_at", "recorded_at",
+    }),
+}
+
+
+def ledger_app_field_error(contract_id: str, path: Iterable[str]) -> str | None:
+    """Why an App page may not read ``path`` of a Ledger row, or ``None`` when it may."""
+
+    parts = [str(part) for part in path]
+    readable = LEDGER_APP_READABLE_FIELDS.get(contract_id, frozenset())
+    forbidden = [part for part in parts if part in LEDGER_APP_FORBIDDEN_FIELDS]
+    if forbidden:
+        return f"{'.'.join(parts)} is Ledger bookkeeping ({forbidden[0]}), which an App page never shows"
+    if parts[:1] == ["payload"] and len(parts) > 1:
+        return None
+    if len(parts) == 1 and parts[0] in readable:
+        return None
+    return (f"{'.'.join(parts)} is not a field an App page reads from this Ledger: use "
+            f"{', '.join(sorted(readable))} or a payload.<name> path")
+
+
 def _query_rows_with_channel_alias(
     rows: Iterable[Mapping[str, Any]],
 ) -> list[dict[str, Any]]:
@@ -455,8 +503,11 @@ async def query_installed_workspace_ledger(
 
 
 __all__ = [
+    "LEDGER_APP_FORBIDDEN_FIELDS",
+    "LEDGER_APP_READABLE_FIELDS",
     "LedgerQueryError",
     "QUERYABLE_LEDGER_CONTRACTS",
+    "ledger_app_field_error",
     "query_content_ledger",
     "query_finance_ledger",
     "query_installed_workspace_ledger",

@@ -32,6 +32,7 @@ import time
 from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from copy import deepcopy
+from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from types import SimpleNamespace
@@ -74,6 +75,14 @@ from packages.core.constants.workflow import (
 )
 from packages.core.database import async_session
 from packages.core.database_runtime import release_read_transaction
+from packages.core.execution_scope import (
+    bind_scope,
+    current_scope,
+    run_context_for_capture,
+    run_mode_columns,
+    scope_for_run,
+    scoped,
+)
 from packages.core.i18n import t, text_locale
 from packages.core.models.base import generate_ulid
 from packages.core.models.workflow import WorkflowDefinition, WorkflowRun
@@ -91,6 +100,7 @@ from packages.core.services.workflow_run_execution_claim import (
     commit_fenced_execution_boundary,
     expired_workflow_run_claim_token,
     workflow_run_execution_claim,
+    workflow_run_interrupted_without_owner,
 )
 from packages.core.worker_drain import worker_drain_requested
 from packages.core.services.workflow_claim_recovery import (
@@ -172,6 +182,18 @@ _INLINE_WAIT_CAP_SECS = 90.0
 # Async media (video/audio) jobs: how often a paused node re-checks its job.
 _MEDIA_JOB_RECHECK_SECS = 15.0
 _MEDIA_URL_KEY = {"video": "video_url", "audio": "audio_url", "image": "image_url"}
+_MEDIA_REFERENCE_ARGS = ("reference_url", "reference_urls", "image_url", "first_frame_url", "last_frame_url")
+
+
+def _media_step_references(args: dict[str, Any]) -> list[str]:
+    """The reference files a media node's resolved config names, each once."""
+    found: list[str] = []
+    for key in _MEDIA_REFERENCE_ARGS:
+        value = args.get(key)
+        for item in value if isinstance(value, (list, tuple)) else [value]:
+            if isinstance(item, str) and item.strip() and item.strip() not in found:
+                found.append(item.strip())
+    return found
 
 
 async def _load_media_job_state(job_id: str, entity_id: str) -> dict[str, Any] | None:
@@ -186,7 +208,8 @@ async def _load_media_job_state(job_id: str, entity_id: str) -> dict[str, Any] |
         )).scalar_one_or_none()
         if job is None:
             return None
-        return {"status": job.status, "result_url": job.result_url, "error": job.error}
+        return {"status": job.status, "result_url": job.result_url, "error": job.error,
+                "document_id": str((job.params or {}).get("result_document_id") or "")}
 _WORKFLOW_HTTP_MAX_REDIRECTS = 5
 _BLOCKED_WORKFLOW_HTTP_HOST_SUFFIXES = (".internal", ".local", ".localhost")
 
@@ -292,6 +315,9 @@ class _StageRunProxy:
             "workspace_id",
             "started_by",
             "trigger_source",
+            "execution_mode",
+            "test_run_id",
+            "capture_expires_at",
             "attempt_number",
             "retry_of_run_id",
             "retry_from_step_id",
@@ -314,6 +340,34 @@ class _StageRunProxy:
         self.effective_attempt_number = parent.effective_attempt_number
 
 
+_PERSON_WAIT_TYPES = frozenset({"approval", "input", "human_input"})
+
+
+async def _with_card_translations(result: dict[str, Any], run: WorkflowRun) -> dict[str, Any]:
+    """A wait that asks a person keeps its card text in each language a viewer may read.
+
+    The card mixes the Flow's text with what code and agents wrote, so it is
+    translated as made (``viewer_language.card_text_for`` picks one per viewer).
+    The run continues untranslated when translation cannot run.
+    """
+    if (
+        not isinstance(result, dict)
+        or result.get("status") != "paused"
+        or str(result.get("wait_type") or "") not in _PERSON_WAIT_TYPES
+        or not isinstance(result.get("output"), str)
+    ):
+        return result
+    from packages.core.services.viewer_language import card_text_i18n_key
+    from packages.core.services.workspace_translation import card_text_translations
+
+    translations = await card_text_translations(
+        result["output"], entity_id=run.entity_id, workspace_id=run.workspace_id,
+    )
+    if translations:
+        result[card_text_i18n_key("output")] = translations
+    return result
+
+
 def _stage_operation_checkpoint(result: dict[str, Any]) -> dict[str, Any]:
     """Keep only the control metadata required to resume an internal graph."""
     retained_fields = (
@@ -333,6 +387,7 @@ def _stage_operation_checkpoint(result: dict[str, Any]) -> dict[str, Any]:
         "approved",
         "approved_by",
         "approved_at",
+        "review_written",
         "attempts",
         "step_id",
         "fingerprint",
@@ -358,6 +413,33 @@ def _workflow_sandbox_configured() -> bool:
 _CODE_NODE_MEMORY_MIB = (128, 512, 4096)  # min, default, max
 _CODE_NODE_PIDS = (64, 512, 1024)
 _CODE_NODE_CPUS = (0.25, 1.0, 4.0)
+
+
+async def _run_code_command(
+    client: Any, *, sandbox_id: str, command: str, timeout: int, workdir: str | None, queue: dict[str, Any],
+) -> Any:
+    """Run a code step's command; returns how it ended (stdout, stderr, exit_code, outcome_detail, error).
+
+    Where the runner ends a command only once it has gone quiet, the command
+    is started and waited for for as long as it runs: ``timeout`` is then how
+    long the code may show no sign of work, not how long it may take. An
+    older runner runs it in one request and ends it ``timeout`` seconds after
+    it began.
+    """
+
+    from packages.core.ai.runtime.bash_sandbox import runtime_await_sandbox_execution, runtime_command_wait_budget
+    from packages.core.services.sandbox_session_service import new_execution_id
+
+    if await runtime_command_wait_budget(sandbox_id, float(timeout)) is not None:
+        return await client.exec(sandbox_id=sandbox_id, command=command, timeout=timeout, workdir=workdir, **queue)
+    execution_id = new_execution_id()
+    first = await client.start_exec(
+        sandbox_id=sandbox_id, command=command, timeout=timeout, workdir=workdir, execution_id=execution_id, **queue,
+    )
+    final, _ = await runtime_await_sandbox_execution(
+        client, sandbox_id=sandbox_id, execution_id=execution_id, first=first, budget_seconds=None,
+    )
+    return final
 
 
 def _code_node_resources(config: dict) -> dict[str, Any]:
@@ -1852,7 +1934,9 @@ def _with_output_contract(
 def _runtime_loop_failure_fields(result: Any) -> dict[str, Any]:
     """The loop's own error code and outage flag, for step-level resilience."""
     if isinstance(result, dict):
-        error, detail = result.get("error"), result.get("error_detail")
+        # A Skill response carries the loop's detail as ``limit_detail``.
+        error = result.get("error")
+        detail = result.get("error_detail") or result.get("limit_detail")
     else:
         error, detail = getattr(result, "error", None), getattr(result, "error_detail", None)
     fields: dict[str, Any] = {}
@@ -2091,7 +2175,7 @@ def _set_trusted_workflow_context(run: WorkflowRun, **values: Any) -> None:
 
 
 def _child_workflow_context(run: WorkflowRun, seed: dict[str, Any]) -> dict[str, Any]:
-    trusted = _trusted_workflow_context(run)
+    trusted = run_context_for_capture(_trusted_workflow_context(run), scope_for_run(run).capture)
     for key in (
         "workflow_project_id",
         "workflow_project_root",
@@ -2409,7 +2493,8 @@ def _workflow_agent_resume_prompt(
             "The production index lists the units earlier attempts already finished (units_made, each with "
             "the Document ID of its clip) and the units still to make (units_to_make). Use each finished clip "
             "by its Document ID as it is and make only units_to_make; never pay to make a finished unit again "
-            "unless the step's own check of that clip finds a concrete defect. "
+            "unless the step's instructions ask to change that unit (a revision naming it) or the step's own "
+            "check of that clip finds a concrete defect. "
         )
         # Clip identities are what a retry needs to avoid paying twice: they
         # stay outside the bounded evidence so no budget split can cut them.
@@ -2553,6 +2638,23 @@ def _no_runnable_steps_error(steps: list[dict], run: WorkflowRun) -> str:
 _HANDLED_INPUT_MISSING = object()
 
 
+#: Reserved variable: what the run's selected media models can make. A step
+#: that names it (``{{_media_limits.video.image_to_video.max_seconds}}``, or
+#: ``inputs["_media_limits"]`` in code) receives it when it runs.
+MEDIA_LIMITS_VARIABLE = "_media_limits"
+
+
+async def workflow_media_limits(user_id: str, entity_id: str) -> dict[str, Any]:
+    """The selected models' generation limits, or {} when they cannot be read."""
+    from packages.core.ai.tools.extended_tools import selected_video_duration_limits
+
+    try:
+        return {"video": await selected_video_duration_limits(user_id, entity_id)}
+    except Exception:
+        logger.warning("Workflow media limits unavailable", exc_info=True)
+        return {}
+
+
 def _step_variable_scope(step: dict, run: WorkflowRun) -> dict:
     """Overlay a routed predecessor's branch-local output for this step."""
     variables = dict(run.variables or {})
@@ -2591,6 +2693,9 @@ def _continue_failed_result(
         return False
     config = step.get("config") or {}
     result["continued"] = True
+    # Handled failures expose the same declared alias as successful results,
+    # including a child that fails inline before ever pausing.
+    result.setdefault("output_var", config.get("output_var"))
     current_input = _handled_failure_input(step, run)
     policy = str(config.get("on_error") or "").strip().lower()
     if policy == "continue_error":
@@ -3032,6 +3137,8 @@ async def _run_billed_workflow_loop(loop_kwargs: dict[str, Any], *, step: dict, 
     billing_handle = runtime_set_callback_settled_billing_context(
         entity_id,
         source=RUNTIME_WORKFLOW_AGENT_BILLING_SOURCE,
+        # Media a tool in the step pays for is tied to the run, as the step's model calls are.
+        operation_id=run_id,
         # A run started from a Task bills its agent steps to that Task.
         task_id=str(runtime_context.get("task_id") or "").strip() or None,
         **billing_scope,
@@ -3194,6 +3301,25 @@ class WorkflowRunner:
                     workflow_run_id,
                     expired_claim_token=expired_token,
                 )
+            try:
+                ownerless = await workflow_run_interrupted_without_owner(workflow_run_id)
+            except Exception:
+                logger.debug(
+                    "WorkflowRunner: ownerless-node probe failed for run %s",
+                    workflow_run_id,
+                    exc_info=True,
+                )
+                ownerless = False
+            if ownerless:
+                # 2026-11-12: a process time limit ended the owner, its exit
+                # released the lease, and the unclaimed-dispatch sweep
+                # republished the run as if no worker had ever started it.
+                logger.warning(
+                    "WorkflowRunner: run %s has a node left running with no "
+                    "owner; recovering before executing",
+                    workflow_run_id,
+                )
+                return await self._recover_and_report(workflow_run_id)
         lost_claim_token: str | None = None
         try:
             async with workflow_run_execution_claim(
@@ -3323,6 +3449,7 @@ class WorkflowRunner:
             return WORKFLOW_RUN_EXECUTION_RESUMED_ELSEWHERE
         return "executed"
 
+    @scoped
     async def _run_claimed(
         self,
         workflow_run_id: str,
@@ -3355,6 +3482,9 @@ class WorkflowRunner:
             if not run:
                 logger.warning("WorkflowRunner: run %s not found", workflow_run_id)
                 return
+            # Everything this run does from here (its steps, its settlement) is attributed
+            # to this row; ``@scoped`` restores the caller's scope however it returns.
+            bind_scope(**asdict(scope_for_run(run)))
             if run.status in WORKFLOW_RUN_TERMINAL_STATUSES:
                 if after_terminal_commit is not None:
                     after_terminal_commit()
@@ -3414,6 +3544,11 @@ class WorkflowRunner:
                 run.status = "running"
                 run.started_at = run.started_at or _utc_now()
                 await db.commit()
+            from packages.core.ledger.adapters import record_workflow_run_started
+
+            # Every claim: child and foreach runs are created running and never pass "pending".
+            await record_workflow_run_started(db, run)
+            await db.commit()
             if (run.trigger_data or {}).get(WORKFLOW_EXECUTION_DRIVER_TRIGGER_FIELD):
                 # The full runner now drives this run; claim-loss recovery must
                 # hand it to a worker instead of waiting for a manual step.
@@ -3482,10 +3617,28 @@ class WorkflowRunner:
             await stop_open_media_jobs_for_run(db, entity_id=run.entity_id, run_id=str(run.id))
             await db.commit()
         if terminal:
+            await self._refresh_usage_summary(run, db)
             await self._propagate_subworkflow_result(run, db)
             run.terminal_effects_completed_at = _utc_now()
             run.terminal_effects_next_attempt_at = None
             await db.commit()
+
+    @staticmethod
+    async def _refresh_usage_summary(run: WorkflowRun, db) -> None:
+        """Write the run's usage summary before its parent wakes; a failure never blocks settlement."""
+        from packages.core.services.workflow_run_usage import refresh_run_usage_summary
+        from packages.core.services.workflow_service import NODE_TEST_TRIGGER_SOURCE
+
+        if run.trigger_source == NODE_TEST_TRIGGER_SOURCE:
+            return
+        try:
+            await refresh_run_usage_summary(db, run)
+            await db.commit()
+        except Exception:  # noqa: BLE001 - the trace computes it live when it is missing
+            logger.warning("usage summary failed run=%s", run.id, exc_info=True)
+            await db.rollback()
+            await db.refresh(run)
+
 
     @staticmethod
     async def _release_failed_run_leases(run: WorkflowRun, db) -> None:
@@ -3985,20 +4138,32 @@ class WorkflowRunner:
                 WorkflowRun.entity_id == child.entity_id,
             )
         )).scalar_one_or_none()
+        from packages.core.services.workflow_service import (
+            latest_workflow_run_family_attempt,
+            retry_workflow_run,
+        )
+
+        if parent is not None:
+            # The parent may have been retried since (from a later step) and still
+            # carry this failed child: that latest attempt is the one to continue.
+            # An attempt this reconciliation made names the attempt it replaced.
+            latest = await latest_workflow_run_family_attempt(db, parent)
+            reconciled = (latest.trigger_data or {}).get("_subworkflow_retry_reconciliation")
+            if isinstance(reconciled, dict) and reconciled.get("successful_child_run_id") == str(child.id):
+                parent = await db.get(WorkflowRun, reconciled.get("failed_parent_run_id")) or parent
+            elif latest.id != parent.id:
+                parent = latest
+        prior_result = (parent.step_results or {}).get(parent_step_id) if parent is not None else None
         if (
             parent is None
             or parent.lineage_status != "canonical"
             or parent.status != WorkflowRunStatus.FAILED
             or parent.workspace_id != child.workspace_id
-            or parent.current_step_id != parent_step_id
-        ):
-            return
-        prior_result = (parent.step_results or {}).get(parent_step_id)
-        if (
-            not isinstance(prior_result, dict)
+            or not isinstance(prior_result, dict)
             or str(prior_result.get("subrun_id") or "") != str(origin.id)
             or prior_result.get("status")
             not in {WorkflowRunStatus.FAILED, WorkflowRunStatus.CANCELLED}
+            or (parent.current_step_id != parent_step_id and prior_result.get("continued") is not True)
         ):
             return
 
@@ -4043,6 +4208,15 @@ class WorkflowRunner:
             or target_reference not in valid_origin_references
         ):
             return
+        # The parent stopped at the child, or went on through the step's error
+        # route (a hold) and ended there; a parent that failed later for another
+        # reason is retried by a person, not by its child's success.
+        from packages.core.services.workflow_retry import error_route_step_ids
+
+        if parent.current_step_id != parent_step_id and parent.current_step_id not in error_route_step_ids(
+            parent_execution_workflow.steps, step,
+        ):
+            return
 
         marker = {
             "failed_parent_run_id": str(parent.id),
@@ -4050,11 +4224,6 @@ class WorkflowRunner:
             "origin_child_run_id": str(origin.id),
             "successful_child_run_id": str(child.id),
         }
-        from packages.core.services.workflow_service import (
-            latest_workflow_run_family_attempt,
-            retry_workflow_run,
-        )
-
         try:
             parent_retry = await retry_workflow_run(
                 db,
@@ -4386,12 +4555,13 @@ class WorkflowRunner:
             """Nothing later runs: no approval or delivery of work that was never done."""
             run.current_step_id = step_id
             if (run.trigger_data or {}).get("parent_run_id"):
-                # A parent reads a child's outcome from its status, so it stops here too.
+                # A parent reads a child's outcome from its status, so it stops here too; the
+                # declared outcome still tells every surface it waits for a person, not a fault.
                 run.status = "failed"
                 run.error = str((result.get("needs_person") or {}).get("missing") or "")
             else:
                 run.status = "completed"
-                run.variables = {**(run.variables or {}), "__result": needs_input_run_result(result)}
+            run.variables = {**(run.variables or {}), "__result": needs_input_run_result(result)}
             run.completed_at = _utc_now()
             from packages.core.services.workflow_chat_projection import (
                 project_workflow_run_status,
@@ -4462,82 +4632,42 @@ class WorkflowRunner:
                 await _commit_terminal()
                 return
 
-            if worker_drain_requested():
-                # The worker is shutting down and will be killed when its
-                # grace runs out. Never start a node it could interrupt
-                # mid-effect; another worker continues from this boundary.
-                await db.commit()
-                return _WORKER_DRAIN_HANDOFF
-
-            # A run and its AsyncSession are stateful. Keep a fan-out frontier
-            # ordered so branches never issue concurrent ORM operations on the
-            # same session or race updates to the shared run JSON fields.
-            if len(runnable) > 1:
-                for step in runnable:
-                    await _emit(step, "running")
-                # Persist the running frontier before executing side effects so
-                # a concurrent Pause/Stop request has a durable node boundary.
-                await db.commit()
-                if await self._externally_paused_or_cancelled(
-                    run,
-                    db,
-                    terminal_commit=_commit_terminal,
-                ):
-                    return
-                batch = []
-                for step in runnable:
-                    result = await self._settle_failure(
-                        step,
-                        self._defer_transient_failure(step, await self._execute_step_safe(step, run, db), run),
-                        run,
-                        db,
-                    )
-                    batch.append((step, result))
-                    if result.get("code") == "runtime_approval_required" or result.get("needs_person"):
-                        # A native approval or host stop parks this frontier.
-                        # Later siblings must not overtake its gate.
-                        break
-                for step, result in batch:
-                    _continue_failed_result(step, result, run)
-                    self._record_step_result(step, result, run)
-                for step, result in batch:
-                    await _emit(
-                        step,
-                        "skipped" if result.get("skipped") else result.get("status"),
-                        result,
-                    )
-                # A control request may arrive while a node is in flight. Save
-                # every completed receipt, then honor the remote state before
-                # evaluating routes or starting another node.
-                await db.commit()
-                if await self._externally_paused_or_cancelled(
-                    run,
-                    db,
-                    terminal_commit=_commit_terminal,
-                ):
-                    return
-                for step, result in batch:
-                    if result.get("status") == "paused":
-                        await _pause_for_result(step, result)
+            # A run and its AsyncSession are stateful. A fan-out frontier runs
+            # its branches one at a time so they never issue concurrent ORM
+            # operations on the same session. Each branch crosses its own
+            # durable boundary: marked running only when it starts, its
+            # receipt committed before the next branch starts. A branch must
+            # not hold the run row's write lock while it waits on a model or
+            # a tool, whose effect-intent journal updates that row from
+            # another session. A failure, an approval or a stop for a person
+            # ends the frontier at once; an ordinary wait lets the other
+            # branches run first and parks the run after them.
+            held_pause: tuple[dict, dict] | None = None
+            for step in runnable:
+                if worker_drain_requested():
+                    if held_pause is not None:
+                        # The wait is a durable boundary of its own.
+                        await _pause_for_result(*held_pause)
                         return
-                    if result.get("status") == "failed" and not _continues_on_error(step):
-                        run.current_step_id = step["id"]
-                        run.status = "failed"
-                        run.error = workflow_run_failure_headline(step, result)
-                        run.completed_at = _utc_now()
-                        from packages.core.services.workflow_chat_projection import project_workflow_run_status
-
-                        await project_workflow_run_status(db, run=run)
-                        await _commit_terminal()
-                        return
-            else:
-                step = runnable[0]
+                    # The worker is shutting down and will be killed when its
+                    # grace runs out. Never start a node it could interrupt
+                    # mid-effect; another worker continues from this boundary.
+                    await db.commit()
+                    return _WORKER_DRAIN_HANDOFF
                 await _emit(step, "running")
                 await db.commit()
+
+                async def _commit_unstarted(step=step) -> None:
+                    # Paused or stopped before the node ran: close its trace
+                    # entry, or a later delivery would take the node for one
+                    # its owner was interrupted in.
+                    append_execution_trace(run, node=step, status=str(run.status))
+                    await _commit_terminal()
+
                 if await self._externally_paused_or_cancelled(
                     run,
                     db,
-                    terminal_commit=_commit_terminal,
+                    terminal_commit=_commit_unstarted,
                 ):
                     return
                 result = await self._settle_failure(
@@ -4560,10 +4690,19 @@ class WorkflowRunner:
                     terminal_commit=_commit_terminal,
                 ):
                     return
+                gate = result.get("code") == "runtime_approval_required" or result.get("needs_person")
                 if result.get("status") == "paused":
-                    await _pause_for_result(step, result)
-                    return
+                    if gate:
+                        await _pause_for_result(*(held_pause or (step, result)))
+                        return
+                    held_pause = held_pause or (step, result)
+                    continue
                 if result.get("status") == "failed" and not _continues_on_error(step):
+                    if held_pause is not None:
+                        # An earlier branch's wait came first; this failure
+                        # is applied when that branch resumes.
+                        await _pause_for_result(*held_pause)
+                        return
                     run.current_step_id = step["id"]
                     run.status = "failed"
                     run.error = workflow_run_failure_headline(step, result)
@@ -4585,6 +4724,13 @@ class WorkflowRunner:
                     await project_workflow_run_status(db, run=run)
                     await _commit_terminal()
                     return
+                if gate:
+                    # A native approval or host stop parks this frontier.
+                    # Later siblings must not overtake its gate.
+                    break
+            if held_pause is not None:
+                await _pause_for_result(*held_pause)
+                return
 
             await db.commit()
 
@@ -4714,6 +4860,7 @@ class WorkflowRunner:
             logger.debug("Workflow failure locale unavailable", exc_info=True)
             return None
 
+    @scoped
     async def _execute_step_safe(
         self,
         step: dict,
@@ -4721,9 +4868,17 @@ class WorkflowRunner:
         db,
         *,
         execution_node_id: str | None = None,
+        attribute_step: bool = False,
     ) -> dict:
-        """Execute a step with timeout and error handling."""
+        """Execute a step with timeout and error handling.
+
+        The step's usage and tool calls are attributed to it. A node's inner
+        operation (a stage proxy, a loop iteration) keeps its node's step;
+        a parallel group's sub-step (``attribute_step``) gets its own id.
+        """
         step_id = step["id"]
+        if attribute_step or current_scope().step_id is None:
+            bind_scope(step_id=str(step_id))
         run.current_step_id = step_id
         from packages.core.services.workflow_connection_wait import recheck_connection_wait
 
@@ -4938,10 +5093,12 @@ class WorkflowRunner:
                 # The failed attempt may already have taken effect; another
                 # automatic try could repeat it (publish twice, pay twice).
                 break
-            if step.get("type") == "agent" and result.get("effect_state") != "none":
+            if (step.get("type") == "agent" and result.get("effect_state") != "none"
+                    and result.get("effect_scope") != "workspace"):
                 # Agent failures retry only when the Runtime receipt ledger
-                # explicitly proves no effect. A timeout or bare exception
-                # cannot safely be treated as a no-effect result.
+                # proves no effect, or that every effect stayed in the
+                # Workspace. A timeout or bare exception cannot safely be
+                # treated as a no-effect result.
                 break
             if attempt + 1 < max_tries and wait_secs > 0:
                 await asyncio.sleep(wait_secs)
@@ -5037,6 +5194,10 @@ class WorkflowRunner:
         runtime_context["workflow_step_id"] = str(step.get("id") or "") or None
         if execution_node_id is not None:
             runtime_context["workflow_execution_node_id"] = execution_node_id
+        if MEDIA_LIMITS_VARIABLE in json.dumps(step.get("config") or {}, default=str):
+            # A planner sizes its work to what the selected models can make,
+            # read when the step runs (the Account may change models between runs).
+            variables[MEDIA_LIMITS_VARIABLE] = await workflow_media_limits(user_id, entity_id)
         if (refusal := await self._collaborator_step_refusal(step_type, step, variables, run, db)) is not None:
             return refusal
         if (refusal := await self._production_storage_refusal(step, variables, run, db)) is not None:
@@ -5066,7 +5227,9 @@ class WorkflowRunner:
                 output_field_reads=self._output_field_reads_for(run, step),
                 output_field_types=self._output_field_types_for(run, step),
                 approval_reviewed=self._approval_reviewed(run, step),
-                may_stop_for_person=True,
+                # A review or critique step sets may_stop_for_person false: it judges what it is given and must
+                # not end the run (a live quality review stopped a rendered video to ask for a file).
+                may_stop_for_person=(step.get("config") or {}).get("may_stop_for_person") is not False,
             )
         elif step_type == "tool":
             previous_result = (run.step_results or {}).get(step.get("id"))
@@ -5089,7 +5252,7 @@ class WorkflowRunner:
         elif step_type == "condition":
             return await self._execute_condition_step(step, variables, run)
         elif step_type == "wait":
-            return await self._execute_wait_step(step, run, db)
+            return await _with_card_translations(await self._execute_wait_step(step, run, db), run)
         elif step_type == "parallel":
             return await self._execute_parallel_step(step, variables, entity_id, run, db)
         elif step_type == "transform":
@@ -5177,12 +5340,16 @@ class WorkflowRunner:
         elif step_type == "http":
             return await self._execute_http_step(step, variables)
         elif step_type in ("media", "image", "video", "audio"):
+            # With the run, an async video or audio job pauses the node and is
+            # re-checked until its file exists; without it the next step would
+            # read a pending receipt as if it were the file.
             return await self._execute_media_step(
                 step,
                 variables,
                 entity_id,
                 user_id,
                 runtime_context,
+                run=run,
             )
         elif step_type == "code":
             return await self._execute_code_step(step, variables, run=run, runtime_context=runtime_context)
@@ -5561,6 +5728,10 @@ class WorkflowRunner:
                     node=trace_node(operation),
                     status="running",
                 )
+                # Like a top-level node: an operation must not hold the run
+                # row's write lock while it waits on a model or a tool.
+                if db is not None:
+                    await db.commit()
 
                 result = await self._settle_failure(
                     operation, await self._execute_step_safe(operation, proxy, db), proxy, db,
@@ -5787,6 +5958,7 @@ class WorkflowRunner:
         Retry runs a stopped step again, which could repeat what it sent or
         published, so that case fails without replay for someone to look at.
         """
+        from packages.core.ai.runtime.outcome import replay_fields_from_result
         from packages.core.contracts.step_execution import StepExpectation
         from packages.core.services.workflow_step_needs_person import step_needs_person_result
 
@@ -5794,12 +5966,15 @@ class WorkflowRunner:
         control = getattr(loop_result, "control", None)
         control = control if isinstance(control, dict) else {}
         effect_state = (evidence.get("effect_state") if isinstance(evidence, dict) else None) or control.get("effect_state")
+        replay = replay_fields_from_result(loop_result)
         fields = {
             "usage": getattr(loop_result, "usage", None),
             "tools_used": getattr(loop_result, "tool_calls_made", None),
             "rounds": getattr(loop_result, "rounds", None),
         }
-        if (effect_state == "unconfirmed" or control.get("do_not_replay") is True
+        # Work that stayed in the Workspace (generated files, drafts) is safe
+        # to run again, so the person is asked and the step goes on.
+        if (replay.get("do_not_replay") is True
                 or (isinstance(evidence, dict) and _ledger_meets_expectation([evidence], StepExpectation.EFFECTS))):
             return {
                 **fields,
@@ -5808,6 +5983,7 @@ class WorkflowRunner:
                 "do_not_replay": True,
                 "retry_blocked": True,
                 "effect_state": str(effect_state or "unknown"),
+                **({"effect_scope": replay["effect_scope"]} if replay.get("effect_scope") else {}),
             }
         return step_needs_person_result(str(step.get("id") or ""), request, **fields)
 
@@ -5881,6 +6057,8 @@ class WorkflowRunner:
         Config keys:
           - skill: skill ID or slug to invoke via Runtime skill boundary
           - prompt / input: text prompt (supports {{var}} templates)
+          - person_decisions: decisions this step leaves to a person; only these,
+            a missing connection or unobtainable source material may stop it
           - system_prompt: override system prompt for the agentic loop
           - tools: list of tool names to make available
           - max_rounds: agentic loop iterations per budget (default 20); a step
@@ -5890,6 +6068,9 @@ class WorkflowRunner:
             (see :func:`_agent_work_left_at_round_limit`)
           - temperature: LLM temperature (default 0.7)
           - model: LLM model override
+          - reasoning_effort: cap on how long the model reasons per tool call
+            (none, minimal, low, medium, high, xhigh, max); the nearest level the
+            model accepts is used, and a model without effort levels ignores it
         """
         config = step.get("config", {})
         runtime_context = runtime_context or {}
@@ -6428,25 +6609,30 @@ class WorkflowRunner:
         # A step with no tools only writes text: it stays on the plain model call.
         if may_stop_for_person and tool_schemas:
             from packages.core.services.workflow_step_needs_person import (
-                STEP_NEEDS_PERSON_GUIDANCE,
                 STEP_NEEDS_PERSON_TERMINAL_POLICY,
                 STEP_NEEDS_PERSON_TOOL,
                 STEP_NEEDS_PERSON_TOOL_NAME,
+                step_needs_person_guidance,
+                step_needs_person_refusal,
                 step_needs_person_request,
+                step_person_decisions,
             )
 
+            # Only what the step declares may stop it; the model's own judgement never does.
+            person_decisions = step_person_decisions(config)
+
             async def stop_step_needs_person(args: dict) -> str:
-                request = step_needs_person_request(args)
-                if request is None:
-                    return json.dumps({"error": "Say what is missing and what the person should do."})
-                person_requests.append(request)
+                refusal = step_needs_person_refusal(args, person_decisions)
+                if refusal is not None:
+                    return json.dumps({"error": refusal})
+                person_requests.append(step_needs_person_request(args))
                 return json.dumps({"ok": True, "status": "stopped"})
 
             tool_schemas = [*tool_schemas, STEP_NEEDS_PERSON_TOOL]
             if allowed_tool_names is not None:
                 allowed_tool_names = {*allowed_tool_names, STEP_NEEDS_PERSON_TOOL_NAME}
             recovery_handlers[STEP_NEEDS_PERSON_TOOL_NAME] = stop_step_needs_person
-            system_prompt = f"{system_prompt}\n\n{STEP_NEEDS_PERSON_GUIDANCE}"
+            system_prompt = f"{system_prompt}\n\n{step_needs_person_guidance(person_decisions)}"
             needs_person_kwargs["terminal_tool_result_policy"] = STEP_NEEDS_PERSON_TERMINAL_POLICY
 
         assessment_contract = None
@@ -6482,6 +6668,10 @@ class WorkflowRunner:
             temperature=temperature,
             max_tokens=agent_config.max_tokens or node_config.max_tokens,
             model=agent_config.model or node_config.model,
+            **(
+                {"metadata": {"_reasoning_effort": str(config["reasoning_effort"]).strip().lower()}}
+                if str(config.get("reasoning_effort") or "").strip() else {}
+            ),
             runtime_tool_context=runtime_workflow_tool_context_args(runtime_context),
             # Every model call of this step is written against its run.
             billing_operation_id=runtime_context.get("workflow_run_id") or None,
@@ -6694,22 +6884,56 @@ class WorkflowRunner:
         from packages.core.ai.runtime.billing import runtime_llm_billing_context
         from packages.core.ai.runtime.harness import RUNTIME_WORKFLOW_AGENT_BILLING_SOURCE
 
-        async with runtime_llm_billing_context(
-            entity_id,
-            user_id=user_id or None,
-            workspace_id=runtime_context.get("workspace_id"),
-            conversation_id=runtime_context.get("conversation_id"),
-            source=RUNTIME_WORKFLOW_AGENT_BILLING_SOURCE,
-            operation_id=str(runtime_context.get("workflow_run_id") or "").strip() or None,
-            task_id=str(runtime_context.get("task_id") or "").strip() or None,
-        ):
-            tool_step_result = await runtime_execute_workflow_tool_step(
-                request=runtime_request,
-                tool_name=tool_name,
-                arguments=rendered_args,
-                active_user_message=str(config.get("prompt") or config.get("input") or step.get("name") or ""),
-                workflow_context=runtime_context,
-            )
+        from packages.core.ai.chat_logger import (
+            WORKFLOW_TOOL_STEP_SOURCE,
+            ToolCallLogTarget,
+            schedule_loop_tool_call_log,
+        )
+        from packages.core.ai.runtime.streams import RUNTIME_TOOL_ERROR_PREFIX
+
+        tool_started = time.monotonic()
+
+        def _log_tool_step(output: Any) -> None:
+            try:
+                schedule_loop_tool_call_log(
+                    ToolCallLogTarget(
+                        entity_id=entity_id,
+                        source=WORKFLOW_TOOL_STEP_SOURCE,
+                        workspace_id=runtime_context.get("workspace_id") or None,
+                        user_id=user_id or None,
+                        conversation_id=runtime_context.get("conversation_id") or None,
+                    ),
+                    name=tool_name,
+                    result=output,
+                    duration_ms=(time.monotonic() - tool_started) * 1000,
+                    args=rendered_args,
+                    round_num=None,
+                )
+            except Exception:  # noqa: BLE001 - observability never fails the step
+                logger.debug("tool step log failed", exc_info=True)
+
+        try:
+            async with runtime_llm_billing_context(
+                entity_id,
+                user_id=user_id or None,
+                workspace_id=runtime_context.get("workspace_id"),
+                conversation_id=runtime_context.get("conversation_id"),
+                source=RUNTIME_WORKFLOW_AGENT_BILLING_SOURCE,
+                operation_id=str(runtime_context.get("workflow_run_id") or "").strip() or None,
+                task_id=str(runtime_context.get("task_id") or "").strip() or None,
+            ):
+                tool_step_result = await runtime_execute_workflow_tool_step(
+                    request=runtime_request,
+                    tool_name=tool_name,
+                    arguments=rendered_args,
+                    active_user_message=str(config.get("prompt") or config.get("input") or step.get("name") or ""),
+                    workflow_context=runtime_context,
+                )
+        except Exception as exc:
+            # The call failed: its row records the error, then the step fails as before.
+            _log_tool_step(f"{RUNTIME_TOOL_ERROR_PREFIX}{type(exc).__name__}: {exc}")
+            raise
+        _log_tool_step(tool_step_result.output)
 
         from packages.core.ai.runtime.human_gate import runtime_detect_blocking_human_gate
         control = runtime_detect_blocking_human_gate(tool_name, rendered_args, tool_step_result.output)
@@ -7045,13 +7269,20 @@ class WorkflowRunner:
             "name": step.get("name"),
             "config": {"tool": "generate_file", "args": args, "output_var": output_var},
         }
-        result = await self._execute_tool_step(
-            tool_step,
-            variables,
-            entity_id,
-            user_id,
-            runtime_context,
-        )
+        # The node's own config names its reference media (an upstream step's
+        # file, a run input): the Flow chose them, no model picked them from a
+        # message. They are this step's dependencies, so the media tools'
+        # "the person did not select this file" guard does not drop them.
+        from packages.core.ai.runtime.artifacts import runtime_artifact_tracking_scope
+
+        with runtime_artifact_tracking_scope(dependency_artifact_urls=_media_step_references(args)):
+            result = await self._execute_tool_step(
+                tool_step,
+                variables,
+                entity_id,
+                user_id,
+                runtime_context,
+            )
         output = result.get("output") if isinstance(result, dict) else None
         if isinstance(output, str):
             try:
@@ -7107,6 +7338,8 @@ class WorkflowRunner:
                     **pending_output,
                     "status": "completed",
                     _MEDIA_URL_KEY.get(kind, "url"): state["result_url"],
+                    # The saved file itself, so a later step or the run's result can name it.
+                    **({"document_id": state["document_id"]} if state.get("document_id") else {}),
                 },
                 "output_var": output_var,
             }
@@ -7506,6 +7739,7 @@ class WorkflowRunner:
                     parent_state_key=str(config.get("parent_state_key") or "parent_project_id"),
                     limit=int(config.get("limit") or 100),
                     after_id=str(_resolve_binding(config.get("after_id", ""), variables) or "") or None,
+                    newest=bool(config.get("newest")),
                 )
                 for row in rows:
                     checked = validated_state(deepcopy(row.state or {}))
@@ -7518,6 +7752,8 @@ class WorkflowRunner:
             elif operation == "lease_due":
                 if not project_type:
                     raise ValueError("Workflow project lease_due requires project_type")
+                if "project_id" in config and (not project_id or "{{" in project_id):
+                    raise ValueError("Targeted workflow project lease_due requires project_id")
                 stages = {str(value) for value in (_resolve_structure(config.get("pending_stages", []), variables) or [])}
                 async with db.begin_nested():
                     project = await lease_due_workflow_project(
@@ -7527,6 +7763,7 @@ class WorkflowRunner:
                         due_path=str(config.get("due_path") or "due_at"), lease_path=str(config.get("lease_path") or "lease"),
                         pending_stages=stages or None, lease_seconds=int(config.get("lease_seconds") or 900),
                         recovery=str(config.get("recovery") or "reclaim"), limit=int(config.get("limit") or 100),
+                        project_id=project_id if "project_id" in config else None,
                     )
                     if project is not None:
                         if project.schema_version != int(config.get("schema_version") or 1):
@@ -7662,10 +7899,35 @@ class WorkflowRunner:
                 if not project_id or not project_type:
                     raise ValueError("Workflow project delete requires project_id and project_type")
                 children = []
+                listed_children = []
+                cancel_open_runs_types = set()
                 for child in config.get("children") or []:
-                    if not isinstance(child, dict) or not child.get("project_type") or not child.get("parent_state_key"):
-                        raise ValueError("Workflow project delete children need project_type and parent_state_key")
-                    children.append((str(child["project_type"]), str(child["parent_state_key"])))
+                    # A child either names its parent in a state key or is listed by id
+                    # (posts that point at their campaign, deleted with their publish time).
+                    if (not isinstance(child, dict) or not child.get("project_type")
+                            or bool(child.get("parent_state_key")) == ("project_ids" in child)):
+                        raise ValueError("Workflow project delete children need project_type and either "
+                                         "parent_state_key or project_ids")
+                    if child.get("cancel_open_runs", False) not in (True, False):
+                        raise ValueError("Workflow project delete child cancel_open_runs must be true or false")
+                    if "project_ids" in child:
+                        listed = _resolve_structure(child["project_ids"], variables)
+                        if not isinstance(listed, list) or any(not isinstance(item, str) or not item for item in listed):
+                            raise ValueError("Workflow project delete child project_ids must be a list of ids")
+                        listed_children.append((str(child["project_type"]), listed))
+                    else:
+                        children.append((str(child["project_type"]), str(child["parent_state_key"])))
+                    if child.get("cancel_open_runs") is True:
+                        # Work still running for this kind of child (a video being made) stops with it.
+                        cancel_open_runs_types.add(str(child["project_type"]))
+                if config.get("cancel_open_runs", False) not in (True, False):
+                    raise ValueError("Workflow project delete cancel_open_runs must be true or false")
+                remove_jobs = _resolve_structure(config.get("remove_jobs"), variables)
+                if remove_jobs is not None and (
+                        not isinstance(remove_jobs, dict) or set(remove_jobs) - {"owner_project_id", "keys", "keys_containing"}
+                        or not isinstance(remove_jobs.get("owner_project_id"), str)
+                        or any(not isinstance(remove_jobs.get(key, []), list) for key in ("keys", "keys_containing"))):
+                    raise ValueError("Workflow project delete remove_jobs takes owner_project_id, keys and keys_containing")
                 from packages.core.services.workflow_project_service import (
                     WorkflowProjectInUse,
                     delete_workflow_project,
@@ -7677,7 +7939,9 @@ class WorkflowRunner:
                     deleted = await delete_workflow_project(
                         db, project_id=project_id, entity_id=run.entity_id, workspace_id=run.workspace_id,
                         project_type=project_type, children=children, run_id=run.id,
-                        expected_child_ids=expected_child_ids,
+                        expected_child_ids=expected_child_ids, cancel_open_runs_types=cancel_open_runs_types,
+                        actor_id=run.started_by, listed_children=listed_children,
+                        cancel_root_runs=config.get("cancel_open_runs") is True, remove_jobs=remove_jobs,
                     )
                 except WorkflowProjectInUse as exc:
                     return {"status": "failed", "error": str(exc), "code": "workflow_project_in_use"}
@@ -7706,11 +7970,24 @@ class WorkflowRunner:
                         validate_workflow_execution_youtube_upload_preparation,
                     )
 
+                    from packages.core.services.planned_action_grants import PLANNED_ACTION_GRANT_TYPE
+
                     existing_grant = await db.get(
                         WorkflowActionGrant,
                         existing_grant_id,
                     )
                     if (
+                        existing_grant is not None
+                        and existing_grant.grant_type == PLANNED_ACTION_GRANT_TYPE
+                        and existing_grant.entity_id == run.entity_id
+                        and existing_grant.workspace_id == run.workspace_id
+                        and existing_grant.project_id == project.id
+                        and existing_grant.revoked_at is None
+                    ):
+                        # The grant is spent call by call at the tool gate, which
+                        # re-checks the item's QA state; keep it attached here.
+                        action_grant_id = existing_grant.id
+                    elif (
                         existing_grant is not None
                         and existing_grant.grant_type
                         == YOUTUBE_PUBLICATION_GRANT_TYPE
@@ -7825,6 +8102,7 @@ class WorkflowRunner:
         from packages.core.ai.runtime.effect_deadline import (
             normalize_effect_action_keys,
             normalize_effect_deadline,
+            normalize_effect_project_guard,
         )
 
         config = step.get("config") if isinstance(step.get("config"), dict) else {}
@@ -7835,21 +8113,29 @@ class WorkflowRunner:
             action_keys = normalize_effect_action_keys(
                 _resolve_structure(config.get("action_keys"), variables)
             )
+            project_guard = normalize_effect_project_guard(
+                _resolve_structure(config.get("project_guard"), variables)
+            )
         except ValueError as exc:
             return {"status": "failed", "error": str(exc)}
         trusted = _trusted_workflow_context(run)
         existing_deadline = trusted.get("workflow_effect_deadline_at")
         existing_keys = trusted.get("workflow_effect_deadline_action_keys")
+        existing_guard = trusted.get("workflow_effect_deadline_project_guard")
         if existing_deadline is not None or existing_keys is not None:
-            if existing_deadline != deadline_at or existing_keys != list(action_keys):
+            if (existing_deadline != deadline_at or existing_keys != list(action_keys)
+                    or existing_guard != project_guard):
                 return {"status": "failed", "error": "workflow effect deadline is immutable for a run"}
         else:
             _set_trusted_workflow_context(
                 run,
                 workflow_effect_deadline_at=deadline_at,
                 workflow_effect_deadline_action_keys=list(action_keys),
+                workflow_effect_deadline_project_guard=project_guard,
             )
         output = {"deadline_at": deadline_at, "action_keys": list(action_keys)}
+        if project_guard is not None:
+            output["project_guard"] = project_guard
         return {"status": "completed", "output": output, "output_var": config.get("output_var")}
 
     async def _execute_workflow_action_grant_step(
@@ -7864,6 +8150,12 @@ class WorkflowRunner:
             create_workflow_execution_youtube_publication_grant,
             revoke_current_workflow_action_grant,
             revoke_workflow_action_grant,
+        )
+        from packages.core.services.planned_action_grants import (
+            PLANNED_ACTION_GRANT_TYPE,
+            STANDING_GRANT_TYPE,
+            find_planned_action_grant,
+            find_standing_consent,
         )
         from packages.core.services.workflow_project_service import get_workflow_project
 
@@ -7904,6 +8196,39 @@ class WorkflowRunner:
                     entity_id=run.entity_id,
                     workspace_id=run.workspace_id,
                 )
+            elif operation == "attach":
+                project_id = str(_resolve_binding(config.get("project_id", ""), variables) or "").strip()
+                if not project_id:
+                    raise ValueError("Workflow action grant attach requires project_id")
+                await get_workflow_project(
+                    db, project_id=project_id, entity_id=run.entity_id, workspace_id=run.workspace_id,
+                )
+                found = await find_planned_action_grant(
+                    db, entity_id=run.entity_id, workspace_id=run.workspace_id,
+                    project_id=project_id, granted_by=str(run.started_by),
+                )
+                _set_trusted_workflow_context(
+                    run, workflow_project_id=project_id,
+                    workflow_action_grant_id=found.id if found else None,
+                )
+                return {"status": "completed", "output_var": output_var, "output": {
+                    "attached": found is not None, "grant_id": found.id if found else None,
+                    "project_id": project_id,
+                    "expires_at": found.expires_at.isoformat() if found else None,
+                }}
+            elif operation == "find_standing":
+                standing = await find_standing_consent(
+                    db, entity_id=run.entity_id, workspace_id=run.workspace_id,
+                    granted_by=str(run.started_by),
+                )
+                return {"status": "completed", "output_var": output_var, "output": {
+                    "grant_id": standing.id if standing else "", "active": standing is not None,
+                    "expires_at": standing.expires_at.isoformat() if standing else None,
+                }}
+            elif operation == "create" and str(
+                _resolve_binding(config.get("grant_type", ""), variables) or ""
+            ).strip() in {PLANNED_ACTION_GRANT_TYPE, STANDING_GRANT_TYPE}:
+                return await self._create_planned_action_grants(config, variables, run, db, output_var=output_var)
             elif operation == "create":
                 declaration = _resolve_structure(config.get("declaration"), variables)
                 if isinstance(declaration, dict) and declaration.get("kind") == "youtube_publication_v1" and declaration.get("source") == "workflow_execution":
@@ -8005,6 +8330,115 @@ class WorkflowRunner:
                 "code": "workflow_action_grant_failed",
                 "error": str(exc),
             }
+
+    async def _create_planned_action_grants(
+        self, config: dict, variables: dict, run: WorkflowRun, db, *, output_var,
+    ) -> dict:
+        """Create ``planned_action_v1`` grants (one per approved item) or the standing consent.
+
+        Consent comes from exactly one source, stored in each grant's scope:
+        an approved wait in this run, the owner's own chat message
+        (``consent_message_id``), or a live standing consent (``standing_grant_id``).
+        """
+        from packages.core.services.planned_action_grants import (
+            STANDING_GRANT_TYPE,
+            create_planned_action_grant,
+            create_standing_consent_grant,
+            find_standing_consent,
+            normalize_planned_action_scope,
+            verify_owner_request_consent,
+        )
+        from packages.core.services.workflow_project_service import get_workflow_project
+
+        grant_type = str(_resolve_binding(config.get("grant_type", ""), variables) or "").strip()
+        consent_message_id = str(_resolve_binding(config.get("consent_message_id", ""), variables) or "").strip()
+        standing_grant_id = str(_resolve_binding(config.get("standing_grant_id", ""), variables) or "").strip()
+        approval_step_id = str(config.get("approval_step_id") or "").strip()
+        if grant_type == STANDING_GRANT_TYPE and (consent_message_id or standing_grant_id):
+            raise ValueError("Standing consent needs an approved decision")
+
+        consent: dict[str, Any]
+        if consent_message_id and standing_grant_id:
+            raise ValueError("Planned action grants take one consent source")
+        if not consent_message_id and not standing_grant_id:
+            approval = (run.step_results or {}).get(approval_step_id) or {}
+            if not (
+                approval_step_id
+                and approval.get("status") == "completed"
+                and approval.get("resumed") is True
+                and approval.get("wait_type") == "approval"
+                and approval.get("approved") is True
+                and approval.get("approved_by") == run.started_by
+            ):
+                raise ValueError("Workflow action grant requires an explicit approved decision")
+            consent = {"kind": "approval", "step_id": approval_step_id}
+
+        if grant_type == STANDING_GRANT_TYPE:
+            accounts = _resolve_structure(config.get("accounts"), variables)
+            if not isinstance(accounts, list):
+                raise ValueError("Standing consent needs the list of connected accounts it covers")
+            grant = await create_standing_consent_grant(
+                db, entity_id=run.entity_id, workspace_id=run.workspace_id, workflow_run_id=run.id,
+                granted_by=str(run.started_by), accounts=accounts,
+            )
+            return {"status": "completed", "output_var": output_var, "output": {
+                "grant_id": grant.id, "grant_type": grant.grant_type, "scope": deepcopy(grant.scope or {}),
+                "granted_by": grant.granted_by, "expires_at": grant.expires_at.isoformat(), "revoked_at": None,
+            }}
+
+        batch = config.get("scopes") is not None
+        resolved = (_resolve_structure(config.get("scopes"), variables) if batch
+                    else [_resolve_structure(config.get("scope", {}), variables)])
+        if not isinstance(resolved, list) or not resolved or len(resolved) > 50:
+            raise ValueError("Planned action grants need 1-50 scopes")
+        scopes = [normalize_planned_action_scope(item_scope) for item_scope in resolved]
+        if not batch:
+            project_id = str(_resolve_binding(config.get("project_id", ""), variables) or "").strip()
+            if not project_id or scopes[0]["item_project_id"] != project_id:
+                raise ValueError("Planned action grant must name the project it is created for")
+        for item_scope in scopes:
+            # A scope can never name another Workspace's project.
+            await get_workflow_project(
+                db, project_id=item_scope["item_project_id"], entity_id=run.entity_id,
+                workspace_id=run.workspace_id,
+            )
+
+        if consent_message_id:
+            latest = max(datetime.fromisoformat(item["window"]["not_after"]) for item in scopes)
+            consent = await verify_owner_request_consent(
+                db, message_id=consent_message_id, entity_id=run.entity_id,
+                workspace_id=run.workspace_id, user_id=str(run.started_by),
+                item_count=len(scopes), latest_not_after=latest,
+            )
+        elif standing_grant_id:
+            standing = await find_standing_consent(
+                db, entity_id=run.entity_id, workspace_id=run.workspace_id, granted_by=str(run.started_by),
+            )
+            allowed = set((standing.scope or {}).get("accounts") or []) if standing else set()
+            if (standing is None or standing.id != standing_grant_id
+                    or any(action["account_id"] not in allowed for item in scopes for action in item["actions"])):
+                raise ValueError("Standing consent is missing, revoked or does not cover these accounts")
+            consent = {"kind": "standing", "grant_id": standing.id}
+
+        created = [
+            await create_planned_action_grant(
+                db, entity_id=run.entity_id, workspace_id=run.workspace_id, workflow_run_id=run.id,
+                scope=item_scope, granted_by=str(run.started_by), consent=consent,
+            )
+            for item_scope in scopes
+        ]
+        if batch:
+            return {"status": "completed", "output_var": output_var, "output": {
+                "grant_ids": [grant.id for grant in created], "count": len(created),
+                "project_ids": [grant.project_id for grant in created], "consent": consent,
+            }}
+        grant = created[0]
+        _set_trusted_workflow_context(run, workflow_project_id=grant.project_id, workflow_action_grant_id=grant.id)
+        return {"status": "completed", "output_var": output_var, "output": {
+            "grant_id": grant.id, "project_id": grant.project_id, "grant_type": grant.grant_type,
+            "scope": deepcopy(grant.scope or {}), "granted_by": grant.granted_by,
+            "expires_at": grant.expires_at.isoformat(), "revoked_at": None,
+        }}
 
     async def _execute_browser_effect_step(self, step: dict, variables: dict) -> dict:
         from packages.core.ai.runtime.browser_effects import (
@@ -8109,6 +8543,17 @@ class WorkflowRunner:
             variables,
         )
 
+        def attention_snapshot() -> dict:
+            from packages.core.services.attention_display import normalize_attention_context
+
+            # Missing optional display data must never prevent answering a wait.
+            try:
+                context = _resolve_structure(config.get("attention_context"), variables)
+            except UnresolvedWorkflowReference:
+                context = None
+            return {"attention_requested_at": _utc_now().isoformat(),
+                    "attention_context": normalize_attention_context(context)}
+
         if wait_type == "approval":
             trigger_decision = preapproved_wait_decision(config, step_id=str(step.get("id") or ""), variables=variables)
             if trigger_decision is not None:
@@ -8203,6 +8648,7 @@ class WorkflowRunner:
                 "collection_fields": requested,
                 "collection_values": collected,
                 "collection_round": int(previous.get("collection_round") or 0) + 1,
+                **attention_snapshot(),
             }
 
         if wait_type == "input":
@@ -8238,6 +8684,7 @@ class WorkflowRunner:
                 "wait_type": wait_type,
                 "response_variable": response_variable,
                 "input_schema": _bind_schema_defaults(input_schema, variables),
+                **attention_snapshot(),
             }
 
         if wait_type == "approval" and config.get("allow_always"):
@@ -8310,6 +8757,7 @@ class WorkflowRunner:
             "status": "paused",
             "output": message,
             "wait_type": wait_type,
+            **(attention_snapshot() if wait_type == "approval" else {}),
         }
         if config.get("review") is not None:
             result["review"] = _resolve_structure(config["review"], variables)
@@ -8421,7 +8869,7 @@ class WorkflowRunner:
         results = []
         for sub in sub_steps:
             sub.setdefault("id", f"{step['id']}_sub_{len(results)}")
-            result = await self._execute_step_safe(sub, run, db)
+            result = await self._execute_step_safe(sub, run, db, attribute_step=True)
             results.append(result)
             if result.get("code") == "runtime_approval_continuation_unavailable":
                 # An inline group has no native-approval continuation. Keep
@@ -8543,14 +8991,18 @@ class WorkflowRunner:
                 "output_var": config.get("output_var"),
             }
         updated_vars = dict(run.variables or {})
+        set_values: dict[str, Any] = {}
         for key, value in transforms.items():
             resolved = _bound_value(value, variables)
             if resolved is _UNRESOLVED:
                 updated_vars.pop(key, None)
             else:
                 updated_vars[key] = resolved
+                set_values[key] = resolved
         run.variables = updated_vars
-        return {"status": "completed", "output": updated_vars}
+        # The step's own variable holds what it set, not a copy of the whole run: each copy
+        # also held the earlier ones, and a long Flow's variables outgrew their size limit.
+        return {"status": "completed", "output": set_values}
 
     # ── Switch step ──────────────────────────────────────────────────────
 
@@ -8931,24 +9383,33 @@ class WorkflowRunner:
         sandbox_id = admitted.sandbox_id
         try:
             async with await sandbox_client_for(sandbox_id, timeout=float(code_timeout) + 60.0) as client:
-                executed = await client.exec(
+                executed = await _run_code_command(
+                    client,
                     sandbox_id=sandbox_id,
                     command=command,
                     timeout=code_timeout,
                     workdir=admitted.workdir,
-                    **sandbox_exec_queue_params(work_area=f"workflow-run:{binding.workflow_run_id}", skill=bundle.skill_name),
+                    queue=sandbox_exec_queue_params(work_area=f"workflow-run:{binding.workflow_run_id}", skill=bundle.skill_name),
                 )
 
             if executed.exit_code != 0:
                 # The runner names why it killed a command (out of memory, process
                 # limit, disk); a bare "status 137" hides which limit to raise.
                 killed = str(getattr(executed, "outcome_detail", "") or "").strip()
+                # No exit code: the runner ended it (it had gone quiet) or lost it.
+                ended = str(getattr(executed, "error", "") or "").strip() if executed.exit_code is None else ""
+                if "without any activity" in ended.lower():
+                    ended = (
+                        f"Code was stopped: for {code_timeout}s it showed no sign of work (it printed nothing, "
+                        "used no CPU and read or wrote nothing). Code that is working is never stopped for "
+                        "taking long; raise the step's timeout if it has to wait in silence for longer."
+                    )
                 return {
                     "status": "failed",
                     "error": (
                         f"Code was stopped by the sandbox: {killed}"
                         if killed
-                        else executed.stderr or f"Code exited with status {executed.exit_code}"
+                        else ended or executed.stderr or f"Code exited with status {executed.exit_code}"
                     ),
                     "output": executed.stdout,
                     "stderr": executed.stderr,
@@ -9516,6 +9977,7 @@ class WorkflowRunner:
                 workflow_id=target.id,
                 entity_id=run.entity_id,
                 workspace_id=run.workspace_id,
+                **run_mode_columns(run),
                 lineage_root_run_id=sub_id,
                 lineage_is_legacy=False,
                 attempt_number=1,
@@ -9895,6 +10357,7 @@ class WorkflowRunner:
                     workflow_id=target.id,
                     entity_id=run.entity_id,
                     workspace_id=run.workspace_id,
+                    **run_mode_columns(run),
                     lineage_root_run_id=child_run_id,
                     lineage_is_legacy=False,
                     attempt_number=1,
@@ -10532,17 +10995,30 @@ class WorkflowRunner:
         execute: bool = True,
         continuation_token: str | None = None,
         session_factory: WorkflowSessionFactory | None = None,
+        record_verdict: bool = False,
+        manual_only: bool = False,
     ) -> str:
         """Atomically resume a paused run and continue after its wait node.
 
-        Returns ``"resumed"``, ``"not_found"``, or ``"not_paused"``. Keeping
+        Returns ``"resumed"``, ``"not_found"``, or ``"not_paused"``; an
+        approval turned down (``workflow_choice_declines``) cancels the run and
+        returns ``"declined"``. Keeping
         the wait node as ``current_step_id`` while changing its recorded result
         to completed lets the normal graph traversal follow every outgoing edge
         (including fan-out) without special resume-only routing logic.
+
+        ``record_verdict`` keeps an approval's decision on the reviewed files;
+        only a caller where a person decided passes it. An agent tool resumes
+        under its owner's ``resumed_by`` without anyone having looked.
+
+        ``manual_only`` only undoes a pause someone asked for: a run paused at
+        a wait stays there and ``"waits_for_person"`` is returned.
         """
         factory = session_factory or _default_workflow_session_factory()
         async with factory() as db:
             from sqlalchemy import select
+
+            from packages.core.services.workflow_run_control import is_manually_paused
 
             stmt = select(WorkflowRun).where(WorkflowRun.id == workflow_run_id)
             if entity_id:
@@ -10551,6 +11027,10 @@ class WorkflowRunner:
             run = result.scalar_one_or_none()
             if not run:
                 return "not_found"
+            # Under the lock: a run the caller saw paused by hand may have been
+            # resumed since and reached a wait.
+            if manual_only and run.status == "paused" and not is_manually_paused(run):
+                return "waits_for_person"
             if expected_step_id is not None and run.current_step_id != expected_step_id:
                 return "wait_changed"
             requested_token = str(continuation_token or "").strip() or None
@@ -10669,6 +11149,8 @@ class WorkflowRunner:
                 if blocked_partial and not manual_resume:
                     return "continuation_required"
                 approval_metadata: dict[str, Any] = {}
+                approval_note: str | None = None
+                review_written: dict[str, Any] = {}
                 if is_approval:
                     from packages.core.services.workflow_chat_approvals import (
                         _review_variable,
@@ -10676,6 +11158,7 @@ class WorkflowRunner:
                         workflow_review_matches_original,
                         workflow_review_revision_field,
                         workflow_review_revision_note,
+                        workflow_review_written_record,
                     )
 
                     actor_id = str(resumed_by or "").strip()
@@ -10693,6 +11176,13 @@ class WorkflowRunner:
                     decision = str(decision_value or "").strip()
                     if not decision:
                         return "invalid_approval"
+                    from packages.core.services.workflow_contracts import workflow_choice_declines
+
+                    if workflow_choice_declines(decision, current_config):
+                        # The person turned the work down: the run stops here,
+                        # as it does when the same card is answered in chat.
+                        await cls._decline_approval(db, run, actor_id=actor_id)
+                        return "declined"
                     revising = workflow_review_is_revision_choice(decision)
                     if isinstance(response_value, dict) and "review" in response_value:
                         review_variable = _review_variable(current_config)
@@ -10709,6 +11199,7 @@ class WorkflowRunner:
                             **dict(variables or {}),
                             review_variable: submitted_review,
                         }
+                        review_written = workflow_review_written_record(current_config, submitted_review)
                         if revising:
                             revision_note = workflow_review_revision_note(
                                 current_config, submitted_review,
@@ -10745,6 +11236,34 @@ class WorkflowRunner:
                         )
                     except ValueError:
                         return "invalid_approval"
+                    if isinstance(response_value, dict):
+                        approval_note = str(response_value.get("note") or "").strip() or None
+                    if revising:
+                        from packages.core.services.workflow_service import revise_review_on_current_workflow
+
+                        # A run on an older Workflow makes its next version on the current one.
+                        revised = await revise_review_on_current_workflow(
+                            db, run=run, step_id=str(current_step_id or ""), choice=decision,
+                            note=response_value.get("note") if isinstance(response_value, dict) else None,
+                            user_id=actor_id,
+                        )
+                        if revised is not None:
+                            if record_verdict:
+                                from packages.core.services.workflow_review_files import (
+                                    record_workflow_review_verdict,
+                                )
+
+                                # The round sent back is still the person's verdict on its files.
+                                await record_workflow_review_verdict(
+                                    db, run=run, approval_metadata=approval_metadata, note=approval_note,
+                                    actor_id=str(resumed_by or ""),
+                                    review=current_result.get("review") if isinstance(current_result, dict) else None,
+                                    wait_key=str(current_step_id or "") + (
+                                        f".{stage_wait_context[0]}" if stage_wait_context is not None else ""
+                                    ),
+                                )
+                            await cls._start_revised_run(db, superseded=run, revised=revised)
+                            return "revised"
                 input_value: dict[str, Any] | None = None
                 input_response_variable = ""
                 if is_input_wait:
@@ -10777,7 +11296,7 @@ class WorkflowRunner:
                         run,
                         current_step,
                         stage_wait_context,
-                        metadata=approval_metadata,
+                        metadata={**review_written, **approval_metadata},
                     )
                 elif current_step_id and not manual_resume and not reexecute_current_step:
                     step_results = dict(run.step_results or {})
@@ -10789,6 +11308,7 @@ class WorkflowRunner:
                             "resumed": True,
                             "resumed_at": completed_at,
                             "completed_at": completed_at,
+                            **review_written,
                             **approval_metadata,
                         }
                     )
@@ -10801,6 +11321,17 @@ class WorkflowRunner:
                         node=current_step or {"id": current_step_id},
                         status="completed",
                         result=previous,
+                    )
+                if record_verdict and approval_metadata and current_step_id:
+                    from packages.core.services.workflow_review_files import record_workflow_review_verdict
+
+                    await record_workflow_review_verdict(
+                        db, run=run, approval_metadata=approval_metadata, note=approval_note,
+                        actor_id=str(resumed_by or ""),
+                        review=current_result.get("review") if isinstance(current_result, dict) else None,
+                        wait_key=current_step_id + (
+                            f".{stage_wait_context[0]}" if stage_wait_context is not None else ""
+                        ),
                     )
 
                 resume_token = current_token or generate_ulid()
@@ -10834,6 +11365,39 @@ class WorkflowRunner:
                 session_factory=factory,
             )
         return "resumed"
+
+    @staticmethod
+    async def _decline_approval(db, run: WorkflowRun, *, actor_id: str) -> None:
+        """Cancel a run whose approval was turned down, closing its open cards."""
+        from packages.core.constants.task import CancelSource
+        from packages.core.services.workflow_chat_projection import project_workflow_run_status
+        from packages.core.services.workflow_run_control import cancel_run
+        from packages.core.services.workflow_run_execution_claim import revoke_workflow_run_execution_claims
+
+        cancel_run(run, actor_id=actor_id, source=CancelSource.USER)
+        await revoke_workflow_run_execution_claims(db, [run.id])
+        mark_workflow_terminal_effects_pending(run)
+        await project_workflow_run_status(db, run=run)
+        await db.commit()
+        await finalize_workflow_terminal_effects_best_effort(run, db, context="approval declined")
+
+    @classmethod
+    async def _start_revised_run(cls, db, *, superseded: WorkflowRun, revised: WorkflowRun) -> None:
+        """Commit a run set aside for its next version (``revise_review_on_current_workflow``) and queue that version."""
+        from packages.core.services.workflow_chat_projection import project_workflow_run_status
+
+        await project_workflow_run_status(db, run=superseded)
+        await db.commit()
+        if cls.enqueue(revised.id) is False:
+            revised.status = "failed"
+            revised.error = "Workflow could not be queued. Please retry this run."
+            revised.completed_at = _utc_now()
+            mark_workflow_terminal_effects_pending(revised)
+            await project_workflow_run_status(db, run=revised)
+            await db.commit()
+        await finalize_workflow_terminal_effects_best_effort(
+            superseded, db, runner=cls(), context="review sent to the current Workflow",
+        )
 
     @staticmethod
     async def _defer_published_continuation(

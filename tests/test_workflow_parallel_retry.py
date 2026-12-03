@@ -141,6 +141,58 @@ async def test_failure_pointer_survives_successful_batch_siblings(monkeypatch, f
 
 
 @pytest.mark.asyncio
+async def test_fan_out_branch_commits_its_receipt_and_stops_later_siblings(monkeypatch):
+    # Production stall: a failed first branch let the next one start while
+    # the failure (and the run row lock) waited for the whole frontier.
+    runner = WorkflowRunner()
+    run = WorkflowRun(id="initial", entity_id="entity", workflow_id="workflow", status="running",
+                      variables={}, step_results={}, execution_trace=[], trigger_data={})
+    committed = []
+
+    class CommitLog(RunDb):
+        async def commit(self):
+            committed.append(set(run.step_results or {}))
+
+    calls = []
+
+    async def execute(step, run, db):
+        calls.append(step["id"])
+        if step["id"] == "b":
+            assert "a" in committed[-1], "a's receipt was not committed before b started"
+            return {"status": "failed", "error": "provider stream ended"}
+        return {"status": "completed", "output": step["id"]}
+
+    monkeypatch.setattr(runner, "_execute_step", execute)
+    await runner._run_loop(SimpleNamespace(steps=graph()), run, CommitLog())
+    assert calls == ["start", "a", "b"]
+    assert (run.status, run.current_step_id) == ("failed", "b")
+    assert "c" not in {entry.get("node_id") for entry in run.execution_trace}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failed", ["a", "c"])
+async def test_retry_after_an_early_stop_runs_each_unstarted_sibling_once(monkeypatch, failed):
+    runner = WorkflowRunner()
+    calls = []
+    initial = WorkflowRun(id="initial", entity_id="entity", workflow_id="workflow", status="running",
+                          variables={}, step_results={}, execution_trace=[], trigger_data={})
+
+    async def execute(step, run, db):
+        calls.append(step["id"])
+        if step["id"] == failed and calls.count(failed) == 1:
+            return {"status": "failed", "error": "timed out"}
+        return {"status": "completed", "output": {"document_id": f"doc-{step['id']}"},
+                "output_var": (step.get("config") or {}).get("output_var")}
+
+    monkeypatch.setattr(runner, "_execute_step", execute)
+    await runner._run_loop(SimpleNamespace(steps=graph()), initial, RunDb())
+    workflow, retry = recovered_run(graph(), initial.step_results, target=failed)
+    await runner._run_loop(workflow, retry, RunDb())
+    assert retry.status == "completed"
+    assert [calls.count(key) for key in "abc"] == [2 if key == failed else 1 for key in "abc"]
+
+
+@pytest.mark.asyncio
 async def test_failed_then_retried_graph_never_repeats_successful_producers(monkeypatch):
     runner = WorkflowRunner()
     calls = []
@@ -465,3 +517,19 @@ async def test_retry_refuses_a_second_attempt_while_the_first_retry_runs(client,
         select(WorkflowRun.id).where(WorkflowRun.retry_of_run_id == original_id)
     )).all()
     assert attempts == [retry_id]
+
+
+@pytest.mark.parametrize(("change", "reusable"), [
+    ({"name": "Renamed", "next": ["elsewhere"], "config": {"prompt": "Draft", "error_next": ["handle"]}}, True),
+    ({"config": {"prompt": "Draft it shorter"}}, False),
+    ({"config": {"prompt": "Draft", "output_schema": {"type": "object"}}}, False),
+])
+def test_a_result_is_reused_only_for_the_step_that_made_it(change, reusable):
+    from packages.core.services.workflow_retry import receipt_reusable
+
+    made_by = {"id": "draft", "type": "agent", "config": {"prompt": "Draft"}, "next": ["check"]}
+    assert receipt_reusable(made_by, {**made_by, **change}) is reusable
+    # A start step's result is the run's inputs; an unknown maker is a legacy attempt.
+    start = {"id": "start", "type": "trigger", "config": {"run_inputs": []}}
+    assert receipt_reusable(start, {**start, "config": {"run_inputs": [{"key": "topic"}]}})
+    assert receipt_reusable(None, made_by)

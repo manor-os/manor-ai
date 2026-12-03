@@ -147,7 +147,8 @@ async def test_event_and_notification_queues_share_capacity(db_session, limited_
     started, release = asyncio.Event(), asyncio.Event()
 
     async def slow_event(*args, **kwargs):
-        assert runtime.checked_out == 1
+        # The delivery slot is shared; no connection is held during the provider call.
+        assert runtime.checked_out == 0
         started.set()
         await release.wait()
 

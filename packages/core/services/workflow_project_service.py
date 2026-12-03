@@ -131,8 +131,13 @@ async def list_workflow_projects(
     db: AsyncSession, *, entity_id: str, workspace_id: str, project_type: str,
     stages: set[str] | None = None, parent_id: str | None = None,
     parent_state_key: str = "parent_project_id", limit: int = 100, after_id: str | None = None,
+    newest: bool = False,
 ) -> tuple[list[WorkflowProject], str | None]:
-    """Bounded Workspace-local project lookup for declarative workflows."""
+    """Bounded Workspace-local project lookup for declarative workflows.
+
+    Oldest first, or ``newest`` first: a report reading what was entered lately
+    would otherwise reach today's records only while there are fewer than ``limit``.
+    """
     if not project_type or not 1 <= limit <= 100:
         raise ValueError("project_type and a limit from 1 to 100 are required")
     filters = [
@@ -144,9 +149,9 @@ async def list_workflow_projects(
     if parent_id is not None:
         filters.append(WorkflowProject.state[parent_state_key].astext == parent_id)
     if after_id:
-        filters.append(WorkflowProject.id > after_id)
+        filters.append(WorkflowProject.id < after_id if newest else WorkflowProject.id > after_id)
     rows = list((await db.execute(select(WorkflowProject).where(*filters)
-        .order_by(WorkflowProject.id).limit(limit + 1))).scalars())
+        .order_by(WorkflowProject.id.desc() if newest else WorkflowProject.id).limit(limit + 1))).scalars())
     return rows[:limit], (rows[limit - 1].id if len(rows) > limit else None)
 
 
@@ -155,7 +160,7 @@ async def lease_due_workflow_project(
     run_id: str, parent_id: str | None = None, parent_state_key: str = "parent_project_id",
     due_path: str = "due_at", lease_path: str = "lease", pending_stages: set[str] | None = None,
     lease_seconds: int = 900, recovery: str = "reclaim", limit: int = 100,
-    now: datetime | None = None,
+    now: datetime | None = None, project_id: str | None = None,
 ) -> WorkflowProject | None:
     if (recovery not in {"reclaim", "verification_required"}
             or not 1 <= lease_seconds <= 86400 or not 1 <= limit <= 100
@@ -172,6 +177,12 @@ async def lease_due_workflow_project(
         WorkflowProject.project_type == project_type,
         WorkflowProject.current_stage.in_(pending_stages | {"leased"}),
     ]
+    # A targeted wake must never consume another due item in the same queue.
+    # Keep all scope, stage, time and recovery fences used by queue consumers.
+    if project_id is not None:
+        if not isinstance(project_id, str) or not project_id.strip():
+            raise ValueError("targeted lease requires a nonempty project_id")
+        filters.append(WorkflowProject.id == project_id)
     if parent_id is not None:
         filters.append(WorkflowProject.state[parent_state_key].astext == parent_id)
 
@@ -491,6 +502,11 @@ async def delete_workflow_project(
     children: list[tuple[str, str]] = (),
     run_id: str | None = None,
     expected_child_ids: list[str] | None = None,
+    cancel_open_runs_types: frozenset[str] | set[str] = frozenset(),
+    actor_id: str | None = None,
+    listed_children: list[tuple[str, list[str]]] = (),
+    cancel_root_runs: bool = False,
+    remove_jobs: dict[str, Any] | None = None,
 ) -> list[str]:
     """Permanently delete a project, its listed child projects and the jobs they own.
 
@@ -501,8 +517,18 @@ async def delete_workflow_project(
     deleted; the caller's own run does not count. ``expected_child_ids`` is the
     set the caller listed and cleaned up files for: if the children differ, the
     delete is refused, so nothing is removed that the caller did not clean up.
-    Run history, files and Stats stay with their own owners. Returns the
-    deleted project ids; the caller commits, and a refusal changes nothing.
+    A child kind in ``cancel_open_runs_types`` is not waited for: the runs still
+    working for it (every attempt of its last writer, their open sub-workflows
+    and those sub-workflows' retries) are cancelled with it, since nothing they
+    make can land once it is gone. ``listed_children`` adds projects of a kind
+    by id, for children that point at another parent (a publish time's posts,
+    which name their campaign); ``cancel_root_runs`` cancels the project's own
+    open runs the same way. ``remove_jobs`` also removes jobs a surviving owner
+    keeps for these projects: ``{owner_project_id, keys, keys_containing}``
+    picks that owner's jobs by exact idempotency key or by a part of it (the
+    projects' own ids, or the time a publish time is keyed by). Run history,
+    files and Stats stay with their own owners. Returns the deleted project ids;
+    the caller commits, and a refusal changes nothing.
     """
     from sqlalchemy import delete as sql_delete
 
@@ -527,15 +553,30 @@ async def delete_workflow_project(
             WorkflowProject.project_type == child_type,
             WorkflowProject.state[parent_key].as_string() == project.id,
         ).with_for_update())).scalars())
+    for child_type, child_ids in list(listed_children)[:DELETE_CHILD_KINDS_MAX]:
+        if not child_ids:
+            continue
+        listed = list((await db.execute(select(WorkflowProject).where(
+            WorkflowProject.entity_id == entity_id,
+            WorkflowProject.workspace_id == workspace_id,
+            WorkflowProject.project_type == child_type,
+            WorkflowProject.id.in_(list(child_ids)),
+        ).with_for_update())).scalars())
+        if len(listed) != len(set(child_ids)):
+            raise WorkflowProjectInUse("some of the listed projects no longer exist; nothing was deleted, try again")
+        rows += [row for row in listed if row.id not in {item.id for item in rows}]
     ids = [row.id for row in rows]
     if expected_child_ids is not None and {row.id for row in rows[1:]} != set(expected_child_ids):
         raise WorkflowProjectInUse(
             "the projects under this one changed since they were listed; nothing was deleted, try again"
         )
+    cancellable = ([project] if cancel_root_runs else []) + [
+        row for row in rows[1:] if row.project_type in cancel_open_runs_types]
+    cancellable_ids = {row.id for row in cancellable}
     busy = (await db.execute(select(WorkflowProject.id).join(
         WorkflowRun, WorkflowRun.id == WorkflowProject.last_run_id,
     ).where(
-        WorkflowProject.id.in_(ids),
+        WorkflowProject.id.in_([item for item in ids if item not in cancellable_ids]),
         WorkflowRun.status.in_(WORKFLOW_RUN_OPEN_STATUSES),
         *([WorkflowRun.id != run_id] if run_id else []),
     ))).scalars().all()
@@ -543,12 +584,26 @@ async def delete_workflow_project(
         raise WorkflowProjectInUse(
             f"{len(busy)} of these projects are still being worked on by another run; try again when it finishes"
         )
+    await _cancel_project_runs(
+        db, cancellable, entity_id=entity_id, workspace_id=workspace_id, keep_run_id=run_id, actor_id=actor_id,
+    )
     jobs = (await db.execute(select(ScheduledJob.id).where(
         ScheduledJob.entity_id == entity_id,
         ScheduledJob.workspace_id == workspace_id,
         ScheduledJob.owner_project_id.in_(ids),
     ))).scalars().all()
-    for job_id in jobs:
+    if remove_jobs and remove_jobs.get("owner_project_id"):
+        keys = {str(key) for key in remove_jobs.get("keys") or [] if str(key or "").strip()}
+        parts = [str(part) for part in remove_jobs.get("keys_containing") or [] if str(part or "").strip()]
+        if keys or parts:
+            owned = (await db.execute(select(ScheduledJob.id, ScheduledJob.idempotency_key).where(
+                ScheduledJob.entity_id == entity_id,
+                ScheduledJob.workspace_id == workspace_id,
+                ScheduledJob.owner_project_id == str(remove_jobs["owner_project_id"]),
+            ))).all()
+            jobs = [*jobs, *(job_id for job_id, key in owned if key and (
+                key in keys or any(part in key for part in parts)))]
+    for job_id in dict.fromkeys(jobs):
         await delete_scheduled_job(db, job_id, entity_id, allow_agent_initiative_driver=True)
     await db.execute(sql_delete(WorkflowActionGrant).where(
         WorkflowActionGrant.entity_id == entity_id, WorkflowActionGrant.project_id.in_(ids),
@@ -556,6 +611,50 @@ async def delete_workflow_project(
     await db.execute(sql_delete(WorkflowProject).where(WorkflowProject.id.in_(ids)))
     await db.flush()
     return ids
+
+
+async def _cancel_project_runs(
+    db: AsyncSession, rows: list[WorkflowProject], *, entity_id: str, workspace_id: str,
+    keep_run_id: str | None, actor_id: str | None,
+) -> list[str]:
+    """Cancel the open runs working for these projects, as a person's Cancel would."""
+    from sqlalchemy import func, or_
+
+    from packages.core.ai.workflow_runner import mark_workflow_terminal_effects_pending
+    from packages.core.constants.task import CancelSource
+    from packages.core.services.workflow_run_control import active_subworkflow_descendant_ids, cancel_run
+    from packages.core.services.workflow_run_execution_claim import revoke_workflow_run_execution_claims
+
+    writer_ids = {row.last_run_id for row in rows if row.last_run_id}
+    if not writer_ids:
+        return []
+    roots = {str(root) for root in (await db.execute(
+        select(func.coalesce(WorkflowRun.lineage_root_run_id, WorkflowRun.id)).where(
+            WorkflowRun.entity_id == entity_id, WorkflowRun.id.in_(writer_ids),
+        )
+    )).scalars()}
+    # Every attempt of the last writer: a retry can still be working after the first one failed.
+    family = list((await db.execute(select(WorkflowRun).where(
+        WorkflowRun.entity_id == entity_id, WorkflowRun.workspace_id == workspace_id,
+        or_(WorkflowRun.id.in_(roots), WorkflowRun.lineage_root_run_id.in_(roots)),
+    ))).scalars())
+    open_ids = [run.id for run in family if run.status in WORKFLOW_RUN_OPEN_STATUSES]
+    for run in family:
+        # A child it started, and that child's own retries, name it as their parent.
+        open_ids += await active_subworkflow_descendant_ids(db, run)
+    open_ids = [run_id for run_id in dict.fromkeys(open_ids) if run_id != keep_run_id]
+    if not open_ids:
+        return []
+    # Wait for each row rather than skip it: its ancestors failed rather than
+    # being cancelled, so a skipped run would never learn it should stop.
+    runs = (await db.execute(select(WorkflowRun).where(
+        WorkflowRun.id.in_(open_ids), WorkflowRun.status.in_(WORKFLOW_RUN_OPEN_STATUSES),
+    ).with_for_update())).scalars().all()
+    for run in runs:
+        cancel_run(run, actor_id=actor_id or "system", source=CancelSource.SYSTEM)
+        mark_workflow_terminal_effects_pending(run)
+    await revoke_workflow_run_execution_claims(db, [run.id for run in runs])
+    return [run.id for run in runs]
 
 
 async def patch_workflow_project(

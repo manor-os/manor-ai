@@ -5,7 +5,7 @@ to the operators and recovered without asking anyone.
 """
 from __future__ import annotations
 
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,6 +19,10 @@ from packages.core.models.task import Task, TaskLog
 # What the Task agent loop records when the agent itself reports it cannot go
 # on without something (task_agent_loop._block, "blocked_by": "agent").
 _AGENT_REPORTED_BLOCK = "agent_loop_reported_blocked"
+# A completed claim the host could not confirm and that delivered nothing
+# verified: blocked for a person to check (task_agent_loop W1a).
+_UNCONFIRMED_DELIVERY_BLOCK = "agent_loop_completed_non_success"
+_PERSON_BLOCKS = frozenset({_AGENT_REPORTED_BLOCK, _UNCONFIRMED_DELIVERY_BLOCK})
 _OPEN_STATUSES = (
     TaskStatus.PENDING,
     TaskStatus.IN_PROGRESS,
@@ -32,10 +36,24 @@ def _one_line(value: object, limit: int = 160) -> str:
     return " ".join(str(value or "").split())[:limit]
 
 
-class WorkBlockedWatcher:
-    """A Task the agent stopped because it needs something from a person.
+def _as_time(value: object) -> datetime | None:
+    if isinstance(value, datetime):
+        return value
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except (TypeError, ValueError):
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
 
-    Moves up a stage at the same ages as a waiting card's reminders.
+
+class WorkBlockedWatcher:
+    """A blocked Task only a person can move.
+
+    The agent stopped because it needs something from a person, its delivery
+    could not be confirmed, or an earlier Task it waits for did not finish.
+    Each has no card of its own, so this is where people see it before the
+    stale-work sweep closes it. Moves up a stage at the same ages as a waiting
+    card's reminders.
     """
 
     key = "work_blocked"
@@ -64,16 +82,41 @@ class WorkBlockedWatcher:
             latest.setdefault(log.task_id, log)
 
         items: list[DesiredItem] = []
+        for task in tasks.values():
+            if task.id in latest:
+                continue
+            task_details = task.details if isinstance(task.details, dict) else {}
+            if task_details.get("dependency_status") != "blocked":
+                continue
+            since = _as_time(task_details.get("dependency_blocked_at")) or task.status_changed_at or task.updated_at
+            items.append(DesiredItem(
+                entity_id=task.entity_id,
+                workspace_id=task.workspace_id,
+                kind=AttentionKind.WORK_BLOCKED.value,
+                subject_type="task",
+                subject_id=task.id,
+                urgency=AttentionUrgency.ACT_TODAY.value,
+                title=f"Blocked: {task.title}",
+                summary="An earlier task it waits for did not finish.",
+                opened_at=since,
+                stage=stage_for_age(since, now, REMINDER_STAGE_HOURS),
+                evidence={"label": task.title, "task_id": task.id},
+                assignee_user_id=task.assignee_id,
+            ))
         for task_id, log in latest.items():
             meta = log.meta if isinstance(log.meta, dict) else {}
-            if meta.get("error") != _AGENT_REPORTED_BLOCK:
+            if meta.get("error") not in _PERSON_BLOCKS:
                 continue
             outcome = meta.get("coordinator_outcome") if isinstance(meta.get("coordinator_outcome"), dict) else {}
             details = outcome.get("details") if isinstance(outcome.get("details"), dict) else {}
             if details.get("blocked_by") not in (None, "agent"):
                 continue
             submission = details.get("submission") if isinstance(details.get("submission"), dict) else {}
-            reason = _one_line(submission.get("blocked_reason") or log.content)
+            if meta.get("error") == _UNCONFIRMED_DELIVERY_BLOCK:
+                # Say what was delivered; the host's confirmation detail stays in the Task.
+                reason = _one_line(submission.get("summary") or log.content)
+            else:
+                reason = _one_line(submission.get("blocked_reason") or log.content)
             task = tasks[task_id]
             items.append(DesiredItem(
                 entity_id=task.entity_id,
@@ -118,6 +161,8 @@ class WorkOverdueWatcher:
                 urgency=AttentionUrgency.ACT_TODAY.value,
                 title=f"Overdue: {task.title}",
                 opened_at=task.deadline,
+                # Still late a day, then four days on: reminded, and looked at again.
+                stage=stage_for_age(task.deadline, now, REMINDER_STAGE_HOURS),
                 evidence={
                     "label": task.title, "task_id": task.id,
                     "deadline": task.deadline.isoformat(), "status": str(task.status),

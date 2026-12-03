@@ -63,12 +63,12 @@ _MCP_CATALOG: list[tuple[str, str, str, str, str, str, str | None]] = [
      "https://www.googleapis.com/auth/drive.file,"
      "https://www.googleapis.com/auth/drive.readonly"),
     ("linkedin", "LinkedIn (Posting & Analytics)",
-     "✅ Compliant official LinkedIn API for posting and analytics. "
-     "Post to LinkedIn (text, images, video, documents, carousels), "
-     "manage your own posts and comments, publish on company pages "
-     "you admin, and see engagement stats on your posts. "
-     "People/company search, third-party profile reads, jobs, DMs, "
-     "and feed browsing are not available through LinkedIn's official API.",
+     ("✅ Compliant official LinkedIn API: post (text, images, video, "
+     "documents, carousels), manage your own posts and comments, publish "
+     "on company pages you admin, and see engagement stats on your posts. "
+     "It cannot read connections, invitations, profiles, messages, "
+     "people/company search, jobs or the feed."
+     ),
      "builtin", "packages.core.ai.mcp.linkedin", "oauth2",
      "w_member_social,openid,profile,email"),
     ("github", "GitHub",

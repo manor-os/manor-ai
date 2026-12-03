@@ -17,8 +17,10 @@ VIDEO_EDIT_SESSION_EVENT_LIMIT = 100
 VIDEO_EDIT_SESSION_RECORD_VERSION = 2
 _SESSION_PREFIX = "video-edit:session:"
 _CONVERSATION_PREFIX = "video-edit:conversation:"
-# The owner's current session: one Video Edit session per owner, so a start
-# anywhere replaces it and an older record can never revive its container.
+# A slot's current session: one Video Edit session per slot (see
+# ``video_edit_slot_key``), so a start replaces the slot's session and an
+# older record can never revive its container. A chat slot keeps the owner
+# key, the key every record used before slots existed.
 _OWNER_PREFIX = "video-edit:owner:"
 
 # Redis is the cross-worker source of truth in the normal Manor stack.  The
@@ -32,9 +34,10 @@ _LOCAL_OWNERS: dict[str, str] = {}
 def video_edit_owner_key(*, entity_id: str | None, user_id: str | None, task_key: str | None) -> str:
     """Who owns a Video Edit session: the user, or (user-less) the entity's task.
 
-    A user owns one session across all their conversations; a user-less run
-    (scheduled work, workflows) is owned per task or run by its workspace.
-    Empty when no owner can be named: such a caller owns nothing.
+    A user owns their sessions across all their conversations and runs (one
+    per slot, ``video_edit_slot_key``); a user-less run (scheduled work,
+    workflows) is owned per task or run by its workspace. Empty when no owner
+    can be named: such a caller owns nothing.
     """
 
     entity = str(entity_id or "").strip()
@@ -43,6 +46,29 @@ def video_edit_owner_key(*, entity_id: str | None, user_id: str | None, task_key
     if not entity or not (user or task):
         return ""
     return f"{entity}:user:{user}" if user else f"{entity}:task:{task}"
+
+
+def video_edit_slot_key(owner_key: str | None, work_key: str | None = None) -> str:
+    """Which of an owner's sessions a start replaces: one per owner and work.
+
+    A user's chat work, in any of their conversations, shares the owner's one
+    slot. Each workflow run or task the user runs (``work_key``) has a slot of
+    its own, so two runs at the same time never replace each other's session.
+    A user-less owner is one run already and has no ``work_key``. Ownership --
+    who may use a session -- stays the owner's in every slot.
+    """
+
+    owner = str(owner_key or "").strip()
+    work = str(work_key or "").strip()
+    if not owner:
+        return ""
+    return f"{owner}:work:{work}" if work else owner
+
+
+def video_edit_session_slot(state: dict[str, Any]) -> str:
+    """The slot a session record was started in (its owner's chat slot for older records)."""
+
+    return str(state.get("slot_key") or "") or str(state.get("owner_key") or "")
 
 
 def new_video_edit_session(
@@ -55,13 +81,16 @@ def new_video_edit_session(
     project_path: str,
     workspace_id: str | None = None,
     legacy_external_authoring: bool = False,
+    work_key: str | None = None,
 ) -> dict[str, Any]:
     """A session record owned by the user (or, user-less, the entity's task).
 
     ``conversation_id`` (the run's sandbox binding key: the conversation of a
     chat run, the synthetic key of a task run) and ``agent_id`` record where
     and by whom it was started: attribution, not ownership -- except that a
-    user-less session's task key is its owner."""
+    user-less session's task key is its owner. ``work_key`` names the
+    workflow run or task of a user's run: the session's slot
+    (``video_edit_slot_key``), not its owner."""
 
     owner_key = video_edit_owner_key(entity_id=entity_id, user_id=user_id, task_key=conversation_id)
     if not owner_key:
@@ -76,6 +105,8 @@ def new_video_edit_session(
         "conversation_id": str(conversation_id or ""),
         "agent_id": str(agent_id or ""),
         "owner_key": owner_key,
+        "work_key": str(work_key or ""),
+        "slot_key": video_edit_slot_key(owner_key, work_key),
         "workspace_id": str(workspace_id or ""),
         "project_path": project_path,
         "legacy_external_authoring": bool(legacy_external_authoring),
@@ -180,29 +211,29 @@ async def save_video_edit_session(state: dict[str, Any]) -> None:
 
 
 async def make_current_video_edit_session(state: dict[str, Any]) -> None:
-    """Point the owner at this (newly started) session.
+    """Point the session's slot at this (newly started) session.
 
     Only a start moves the pointer. ``save_video_edit_session`` never does, so
     touching an older record cannot make it current again.
     """
 
     session_id = str(state.get("session_id") or "")
-    owner_key = str(state.get("owner_key") or "")
-    if not session_id or not owner_key:
+    slot_key = video_edit_session_slot(state)
+    if not session_id or not slot_key:
         return
-    _LOCAL_OWNERS[owner_key] = session_id
+    _LOCAL_OWNERS[slot_key] = session_id
     try:
         from packages.core.cache import cache
 
-        await cache.set(f"{_OWNER_PREFIX}{owner_key}", {"session_id": session_id}, ttl=VIDEO_EDIT_SESSION_TTL)
+        await cache.set(f"{_OWNER_PREFIX}{slot_key}", {"session_id": session_id}, ttl=VIDEO_EDIT_SESSION_TTL)
     except Exception:
         pass
 
 
-async def current_video_edit_session_id(owner_key: str) -> str | None:
-    """The owner's current session id, or None when it is unknown."""
+async def current_video_edit_session_id(slot_key: str) -> str | None:
+    """The slot's current session id, or None when it is unknown."""
 
-    normalized = str(owner_key or "").strip()
+    normalized = str(slot_key or "").strip()
     if not normalized:
         return None
     try:
@@ -216,10 +247,10 @@ async def current_video_edit_session_id(owner_key: str) -> str | None:
     return _LOCAL_OWNERS.get(normalized)
 
 
-async def load_owner_video_edit_session(owner_key: str) -> dict[str, Any] | None:
-    """The owner's current session record, if it is still alive."""
+async def load_current_video_edit_session(slot_key: str) -> dict[str, Any] | None:
+    """The slot's current session record, if it is still alive."""
 
-    session_id = await current_video_edit_session_id(owner_key)
+    session_id = await current_video_edit_session_id(slot_key)
     return await load_video_edit_session(session_id) if session_id else None
 
 
@@ -268,7 +299,7 @@ _CLOSED_PREFIX = "video-edit:closed:"
 _LOCAL_CLOSED: dict[str, dict[str, Any]] = {}
 _CLOSED_FIELDS = (
     "version", "session_id", "entity_id", "user_id", "conversation_id", "owner_key",
-    "workspace_id", "project_path", "last_review_sha256",
+    "work_key", "slot_key", "workspace_id", "project_path", "last_review_sha256",
 )
 
 
@@ -320,12 +351,12 @@ async def load_closed_video_edit_session(session_id: str) -> dict[str, Any] | No
 async def delete_video_edit_session(state: dict[str, Any]) -> None:
     session_id = str(state.get("session_id") or "")
     conversation_id = str(state.get("conversation_id") or "")
-    owner_key = str(state.get("owner_key") or "")
+    slot_key = video_edit_session_slot(state)
     _LOCAL_SESSIONS.pop(session_id, None)
     if conversation_id and _LOCAL_CONVERSATIONS.get(conversation_id) == session_id:
         _LOCAL_CONVERSATIONS.pop(conversation_id, None)
-    if owner_key and _LOCAL_OWNERS.get(owner_key) == session_id:
-        _LOCAL_OWNERS.pop(owner_key, None)
+    if slot_key and _LOCAL_OWNERS.get(slot_key) == session_id:
+        _LOCAL_OWNERS.pop(slot_key, None)
     try:
         from packages.core.cache import cache
 
@@ -335,9 +366,9 @@ async def delete_video_edit_session(state: dict[str, Any]) -> None:
             current = await cache.get(f"{_CONVERSATION_PREFIX}{conversation_id}")
             if isinstance(current, dict) and current.get("session_id") == session_id:
                 await cache.delete(f"{_CONVERSATION_PREFIX}{conversation_id}")
-        if owner_key:
-            current = await cache.get(f"{_OWNER_PREFIX}{owner_key}")
+        if slot_key:
+            current = await cache.get(f"{_OWNER_PREFIX}{slot_key}")
             if isinstance(current, dict) and current.get("session_id") == session_id:
-                await cache.delete(f"{_OWNER_PREFIX}{owner_key}")
+                await cache.delete(f"{_OWNER_PREFIX}{slot_key}")
     except Exception:
         pass

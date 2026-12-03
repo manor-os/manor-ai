@@ -3,19 +3,25 @@ from __future__ import annotations
 
 from hashlib import sha256
 
-from sqlalchemy import and_, case, exists, func, or_, select, text
+from sqlalchemy import and_, case, exists, literal_column, or_, select, text
 from sqlalchemy.orm import aliased
 
 from packages.core.constants.approvals import ApprovalStatus
 from packages.core.constants.pending_actions import PendingActionKind
 
-from packages.core.constants.execution import COORDINATOR_CHILD_PARAM_KEY
+from packages.core.constants.execution import COORDINATOR_CHILD_PARAM_KEY, STEP_TERMINAL_STATUSES
 from packages.core.governance.approvals import is_coordinator_owned_nested_approval
 from packages.core.models.execution import ExecutionStep
 from packages.core.models.hitl_request import HitlRequest
 from packages.core.models.participant import HumanCommitment
 from packages.core.models.proposal import ProposalRecord
-from packages.core.models.task import MESSAGE_OPEN_CARD_CONDITION, Conversation, Message
+from packages.core.models.task import (
+    MESSAGE_OPEN_CARD_FILTER,
+    MESSAGE_RUNTIME_INPUT_QUESTION_CONDITION,
+    MESSAGE_RUNTIME_INPUT_REQUEST_ID,
+    Conversation,
+    Message,
+)
 from packages.core.models.workflow import WorkflowRun
 from packages.core.models.workspace import WorkspaceOperationDraft
 from packages.core.services.workflow_chat_projection import _workflow_business_state
@@ -84,7 +90,7 @@ async def pending_actions_by_workspace(
         ).join(Conversation, Conversation.id == Message.conversation_id).where(
             Conversation.entity_id == entity_id,
             Conversation.workspace_id.in_(workspace_ids),
-            text(MESSAGE_OPEN_CARD_CONDITION),
+            text(MESSAGE_OPEN_CARD_FILTER),
         )
     )).all()
     candidates = [
@@ -127,6 +133,15 @@ async def pending_actions_by_workspace(
             WorkflowRun.status.in_(tuple(ENDED_RUN_STATUSES)),
         ))).scalars())
         suppressed |= {request_id for request_id, run_id in approval_runs.items() if run_id in ended_runs}
+    # Likewise a request whose Step has finished: nothing is left to unblock.
+    step_ids = {request.origin_step_id for request in requests.values() if request.origin_step_id}
+    if step_ids:
+        finished_steps = set((await db.execute(select(ExecutionStep.id).where(
+            ExecutionStep.entity_id == entity_id,
+            ExecutionStep.id.in_(step_ids),
+            ExecutionStep.step_status.in_(tuple(STEP_TERMINAL_STATUSES)),
+        ))).scalars())
+        suppressed |= {request.id for request in requests.values() if request.origin_step_id in finished_steps}
     # Likewise a request whose Task was cancelled (a failed Task keeps its
     # recovery card, a completed one its review).
     task_ids = {request.origin_task_id for request in requests.values() if request.origin_task_id}
@@ -149,13 +164,13 @@ async def pending_actions_by_workspace(
         and (request.workspace_id, request.id) not in represented
     }
     if unmirrored:
-        question_of = Message.meta["runtime_input_request_id"].as_string()
+        question_of = literal_column(MESSAGE_RUNTIME_INPUT_REQUEST_ID)
         for message_id, wid, request_id in (await db.execute(
             select(Message.id, Conversation.workspace_id, question_of)
             .join(Conversation, Conversation.id == Message.conversation_id).where(
                 Conversation.entity_id == entity_id, Conversation.workspace_id.in_(workspace_ids),
                 question_of.in_(list(unmirrored)),
-                Message.meta["runtime_input_role"].as_string() == "question",
+                text(MESSAGE_RUNTIME_INPUT_QUESTION_CONDITION),
             )
         )).all():
             request = unmirrored[request_id]
@@ -194,19 +209,10 @@ async def pending_actions_by_workspace(
     owners["workflow_run_id"] = await _workflow_run_owners(db, entity_id, {
         action["workflow_run_id"] for _, _, action, _ in candidates if action.get("workflow_run_id")
     })
-    run_ids = set(owners["workflow_run_id"])
-    retry_parent = func.coalesce(
-        WorkflowRun.retry_of_run_id, WorkflowRun.trigger_data["retry_of_run_id"].as_string(),
-    )
-    superseded_runs = set((await db.execute(select(retry_parent).where(
-        WorkflowRun.entity_id == entity_id,
-        WorkflowRun.workspace_id.in_(workspace_ids),
-        retry_parent.in_(run_ids),
-    ))).scalars()) if run_ids else set()
-    if run_ids:
-        superseded_runs |= set((await db.execute(select(WorkflowRun.id).where(
-            WorkflowRun.entity_id == entity_id, WorkflowRun.id.in_(run_ids), ended_run_replaced(WorkflowRun),
-        ))).scalars())
+    # A retried run is one of these too: only an ended run can be retried, and
+    # its retry is a later run of the same Flow from the same entry. Looking
+    # retries up by their parent instead read every run of the Workspaces.
+    superseded_runs = {run_id for run_id, run in owners["workflow_run_id"].items() if run.superseded}
 
     for message_id, wid, action, request_id in candidates:
         request = requests.get(request_id)
@@ -280,7 +286,11 @@ def ended_run_replaced(run):
 
 
 async def _workflow_run_owners(db, entity_id: str, ids: set[str]) -> dict:
-    """Read the fields behind Workflow cards from one run snapshot."""
+    """Read the fields behind Workflow cards from one run snapshot.
+
+    ``superseded`` says whether a later run of the same Flow replaced an
+    ended one (``ended_run_replaced``), read in the same statement.
+    """
     if not ids:
         return {}
     rows = (await db.execute(select(
@@ -290,6 +300,7 @@ async def _workflow_run_owners(db, entity_id: str, ids: set[str]) -> dict:
         WorkflowRun.current_step_id,
         case((WorkflowRun.status == "completed", WorkflowRun.variables)).label("variables"),
         case((WorkflowRun.status.in_(("completed", "paused")), WorkflowRun.step_results)).label("step_results"),
+        ended_run_replaced(WorkflowRun).label("superseded"),
     ).where(WorkflowRun.entity_id == entity_id, WorkflowRun.id.in_(ids)))).all()
     return {row.id: row for row in rows}
 

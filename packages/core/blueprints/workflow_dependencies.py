@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import re
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from packages.core.services.reusable_resource_locks import is_reusable_resource_local_id
 
@@ -57,7 +57,21 @@ class WorkflowSkillDependencyFactory:
 
 
 class WorkflowDocumentDependencyFactory:
-    """Map exact Knowledge IDs to included starter keys without copying row IDs."""
+    """Map exact Knowledge IDs to included starter keys without copying row IDs.
+
+    A string that is exactly the address of an included Knowledge document (a
+    Flow variable such as ``menu_path``, a step argument) travels the same way,
+    as ``{"knowledge_document_address": key, "form": ...}``, and installs as
+    the address of the installing Workspace's own copy. Carried as a package
+    asset instead, it pointed at a frozen snapshot the Workspace never edits
+    (local install 2026-11-29: a plan gate kept checking the menu, photo index
+    and accounts as they were on the day of export).
+    """
+
+    ADDRESS_FIELD = "knowledge_document_address"
+    #: How the address was written: ``/api/v1/fs/<entity>/<path>``,
+    #: ``/documents/<id>`` or ``/viewer/<id>``.
+    ADDRESS_FORMS = frozenset({"fs", "documents", "viewer"})
 
     @classmethod
     def local_ids(cls, node: Any) -> set[str]:
@@ -75,6 +89,15 @@ class WorkflowDocumentDependencyFactory:
         if not isinstance(node, dict):
             return set()
         keys = set()
+        if cls.ADDRESS_FIELD in node:
+            key = node[cls.ADDRESS_FIELD]
+            if (
+                not isinstance(key, str) or not key.strip()
+                or set(node) - {cls.ADDRESS_FIELD, "form"}
+                or node.get("form", "fs") not in cls.ADDRESS_FORMS
+            ):
+                raise WorkflowDependencyError("Workflow Knowledge address reference is invalid")
+            return {key}
         if "knowledge_document_key" in node:
             key = node["knowledge_document_key"]
             if not isinstance(key, str) or not key.strip() or "document_id" in node or "path" in node:
@@ -83,12 +106,23 @@ class WorkflowDocumentDependencyFactory:
         return keys | set().union(*(cls.portable_keys(value) for value in node.values()))
 
     @classmethod
-    def to_portable(cls, node: Any, *, document_key_by_id: Mapping[str, str]) -> Any:
+    def to_portable(
+        cls, node: Any, *, document_key_by_id: Mapping[str, str],
+        document_key_by_address: Mapping[str, tuple[str, str]] | None = None,
+    ) -> Any:
+        """``document_key_by_address``: exact address -> (starter key, form)."""
         if isinstance(node, list):
-            return [cls.to_portable(item, document_key_by_id=document_key_by_id) for item in node]
+            return [cls.to_portable(
+                item, document_key_by_id=document_key_by_id, document_key_by_address=document_key_by_address,
+            ) for item in node]
+        if isinstance(node, str) and document_key_by_address and node.strip() in document_key_by_address:
+            key, form = document_key_by_address[node.strip()]
+            return {cls.ADDRESS_FIELD: key, "form": form}
         if not isinstance(node, dict):
             return deepcopy(node)
-        result = {key: cls.to_portable(value, document_key_by_id=document_key_by_id) for key, value in node.items()}
+        result = {key: cls.to_portable(
+            value, document_key_by_id=document_key_by_id, document_key_by_address=document_key_by_address,
+        ) for key, value in node.items()}
         document_id = node.get("document_id")
         if (
             isinstance(document_id, str)
@@ -109,13 +143,26 @@ class WorkflowDocumentDependencyFactory:
         return result
 
     @classmethod
-    def to_runtime(cls, node: Any, *, document_id_by_key: Mapping[str, str]) -> Any:
+    def to_runtime(
+        cls, node: Any, *, document_id_by_key: Mapping[str, str],
+        document_address: Callable[[str, str], str] | None = None,
+    ) -> Any:
+        """``document_address(key, form)``: the installed document's address."""
         cls.portable_keys(node)
         if isinstance(node, list):
-            return [cls.to_runtime(item, document_id_by_key=document_id_by_key) for item in node]
+            return [cls.to_runtime(
+                item, document_id_by_key=document_id_by_key, document_address=document_address,
+            ) for item in node]
         if not isinstance(node, dict):
             return deepcopy(node)
-        result = {key: cls.to_runtime(value, document_id_by_key=document_id_by_key) for key, value in node.items()}
+        if cls.ADDRESS_FIELD in node:
+            key = node[cls.ADDRESS_FIELD]
+            if key not in document_id_by_key or document_address is None:
+                raise WorkflowDependencyError("Workflow Knowledge starter is missing from this installed Workspace")
+            return document_address(key, str(node.get("form") or "fs"))
+        result = {key: cls.to_runtime(
+            value, document_id_by_key=document_id_by_key, document_address=document_address,
+        ) for key, value in node.items()}
         if "knowledge_document_key" in result:
             key = result.pop("knowledge_document_key")
             if key not in document_id_by_key:

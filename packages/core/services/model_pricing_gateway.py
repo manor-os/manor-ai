@@ -143,6 +143,10 @@ def image_call_cost_usd(model: str, usage: Any, size: str = "1024x1024") -> tupl
     return model_pricing.image_call_cost_usd(model, usage, size=size)
 
 
+def image_usage_details(usage: Any) -> dict[str, int] | None:
+    return model_pricing.image_usage_details(usage)
+
+
 def estimate_audio_cost_usd(model: str, *, purpose: str = "", characters: int | None = None) -> float:
     return model_pricing.estimate_audio_cost_usd(model, purpose=purpose, characters=characters)
 

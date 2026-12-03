@@ -6,17 +6,17 @@ import logging
 from typing import Any, Awaitable, Callable
 
 from apps.api.mcp.manor_api import ManorApiError
-from apps.api.mcp.registry import Tool, ToolContext, ToolError, obj, require, string
+from apps.api.mcp.registry import Tool, ToolContext, ToolError, obj, require, route, string
 from packages.core.models.base import generate_ulid
 
 logger = logging.getLogger(__name__)
 
-_WS = "/api/v1/workspaces"
-_DRAFTS = "/api/v1/workspace-drafts"
+_WS = route("/api/v1/workspaces")
+_DRAFTS = route("/api/v1/workspace-drafts")
 
 _CREATE_FIELDS = ("description", "category", "kind", "primary_work", "operating_context")
 _WORKSPACE_KEYS = ("id", "name", "description", "kind", "category", "status", "can_manage", "created_at")
-_DRAFT_KEYS = ("status", "ready", "working", "build_progress", "missing", "suggested_blueprint",
+_DRAFT_KEYS = ("status", "ready", "working", "plan", "build_progress", "missing", "suggested_blueprint",
                "applied_blueprint_id", "finalized_workspace_id", "updated_at")
 _DEFAULT_WAIT_SECONDS = 30
 _MAX_WAIT_SECONDS = 90
@@ -62,9 +62,27 @@ def _next_step(draft_id: str, draft: dict) -> str:
     if messages and messages[-1].get("role") == "user":
         return ("The Architect stopped before answering the latest message. To go on, send a message "
                 f"with continue_workspace_draft (draft_id={draft_id}); it sees the conversation so far.")
+    if (draft.get("plan") or {}).get("trying"):
+        return ("The plan is built and Manor is trying its Workflows with sample values before it creates the "
+                f"Workspace. Call get_workspace_draft with draft_id={draft_id} until finalized_workspace_id is set.")
     if draft.get("ready"):
         return (f"The draft is ready. Review it with get_workspace_draft, then call "
                 f"finalize_workspace_draft with draft_id={draft_id} to create the Workspace.")
+    plan = draft.get("plan") or {}
+    if plan.get("phase") == "plan" and plan.get("ready"):
+        return ("The plan is complete and nothing is built yet. Review it with get_workspace_draft "
+                "(fields._build_spec), change it with continue_workspace_draft, or confirm it with "
+                f"finalize_workspace_draft (draft_id={draft_id}): Manor then builds it and creates the Workspace.")
+    if plan.get("phase") == "building":
+        if plan.get("delayed"):
+            return ("The build is taking longer than expected and the team running Manor has been told; the plan "
+                    "is saved and there is nothing to do now. Check back with get_workspace_draft later, or "
+                    "change the plan with continue_workspace_draft.")
+        if _question(draft):
+            return ("The Architect needs an answer before it can go on building: answer with "
+                    "continue_workspace_draft (question.options are suggested answers).")
+        return ("Manor goes on building the confirmed plan by itself. Call get_workspace_draft with "
+                f"draft_id={draft_id} until finalized_workspace_id is set.")
     return ("Answer the Architect (question.options are suggested answers) or ask for changes "
             "with continue_workspace_draft.")
 
@@ -119,13 +137,14 @@ async def start_workspace_draft(ctx: ToolContext, args: dict) -> Any:
 async def continue_workspace_draft(ctx: ToolContext, args: dict) -> Any:
     draft_id = require(args, "draft_id")
     body = {"message": require(args, "message"), **_document_ids(args)}
-    return await _run_turn(draft_id, lambda: ctx.api.post(f"{_DRAFTS}/{draft_id}/messages", body), args)
+    path = route(_DRAFTS + "/{draft_id}/messages", args)  # refused here, not in the turn's own task
+    return await _run_turn(draft_id, lambda: ctx.api.post(path, body), args)
 
 
 async def get_workspace_draft(ctx: ToolContext, args: dict) -> Any:
     draft_id = args.get("draft_id")
     if draft_id:
-        draft = await ctx.api.get(f"{_DRAFTS}/{draft_id}") or {}
+        draft = await ctx.api.get(route(_DRAFTS + "/{draft_id}", args)) or {}
         return {**draft, "draft_id": draft_id, "reply": _reply(draft), "question": _question(draft),
                 "next_step": _next_step(draft_id, draft)}
     drafts = await ctx.api.get(_DRAFTS, status=args.get("status"))
@@ -133,28 +152,69 @@ async def get_workspace_draft(ctx: ToolContext, args: dict) -> Any:
              **{key: draft.get(key) for key in _DRAFT_KEYS}} for draft in drafts or []]
 
 
+async def preview_workspace_draft_page(ctx: ToolContext, args: dict) -> Any:
+    """The page a planned draft gives its person, read with sample records; trimmed to what a reviewer reads."""
+    draft_id = require(args, "draft_id")
+    read = await ctx.api.get(route(_DRAFTS + "/{draft_id}/page-preview", args)) or {}
+    view = read.get("view") or {}
+    return {
+        "draft_id": draft_id,
+        "title": view.get("title"), "description": view.get("description"), "layout": (view.get("config") or {}).get("layout"),
+        "theme": (view.get("config") or {}).get("theme"),
+        "actions": [{"title": row.get("title"), "kind": row.get("kind")} for row in view.get("actions") or []],
+        "sections": read.get("sections") or {},
+        "views": {key: {"contexts": (listed.get("items") or [])[:5]} for key, listed in (read.get("contexts") or {}).items()},
+        "data": read.get("data") or {},
+        "sampled": read.get("sampled") or [],
+        "note": ("Sample records stand in for the person's. This is the page Create approves with the plan; to "
+                 "change it, ask the Architect with continue_workspace_draft."),
+    }
+
+
 async def list_workspace_recommendations(ctx: ToolContext, args: dict) -> Any:
-    return await ctx.api.get(f"{_DRAFTS}/recommendations")
+    return await ctx.api.get(route(_DRAFTS + "/recommendations"))
 
 
 async def update_workspace_draft_fields(ctx: ToolContext, args: dict) -> Any:
     fields = require(args, "fields")
     if not isinstance(fields, dict):
         raise ToolError("'fields' must be an object of draft fields")
-    draft = await ctx.api.patch(f"{_DRAFTS}/{require(args, 'draft_id')}/fields", fields)
+    draft = await ctx.api.patch(route(_DRAFTS + "/{draft_id}/fields", args), fields)
     return {"draft_id": draft.get("id"), "fields": draft.get("fields"),
             **{key: draft.get(key) for key in _DRAFT_KEYS}}
 
 
 async def apply_blueprint_to_workspace_draft(ctx: ToolContext, args: dict) -> Any:
-    draft = await ctx.api.post(f"{_DRAFTS}/{require(args, 'draft_id')}/apply-blueprint",
+    draft = await ctx.api.post(route(_DRAFTS + "/{draft_id}/apply-blueprint", args),
                                {"blueprint_id": require(args, "blueprint_id")})
     return {"draft_id": draft.get("id"), "name": (draft.get("fields") or {}).get("name"),
             **{key: draft.get(key) for key in _DRAFT_KEYS}}
 
 
 async def finalize_workspace_draft(ctx: ToolContext, args: dict) -> Any:
-    result = await ctx.api.post(f"{_DRAFTS}/{require(args, 'draft_id')}/finalize")
+    draft_id = require(args, "draft_id")
+    draft = await ctx.api.get(route(_DRAFTS + "/{draft_id}", args)) or {}
+    phase = (draft.get("plan") or {}).get("phase")
+    if phase == "building":
+        # Already confirmed: Manor builds it on by itself, so there is nothing to confirm again.
+        return {"draft_id": draft_id, **{key: draft.get(key) for key in _DRAFT_KEYS},
+                "note": _next_step(draft_id, draft)}
+    if phase == "plan":
+        # A plan is confirmed, then built in the background; the Workspace follows with no further call.
+        try:
+            draft = await ctx.api.post(route(_DRAFTS + "/{draft_id}/build", args)) or {}
+        except ManorApiError as exc:
+            if exc.status_code == 409 and isinstance(exc.detail, dict) and exc.detail.get("code") == "plan_not_ready":
+                raise ToolError(f"{exc.detail.get('message')}. Go on with continue_workspace_draft.") from exc
+            raise
+        if draft.get("status") != "finalized":
+            return {"draft_id": draft_id, **{key: draft.get(key) for key in _DRAFT_KEYS},
+                    "note": ("Plan confirmed; Manor is building it and creates the Workspace when it is done. Call "
+                             f"get_workspace_draft with draft_id={draft_id} until finalized_workspace_id is set "
+                             "(working and build_progress show it going).")}
+        return {"workspace_id": draft.get("finalized_workspace_id"),
+                "note": "Read it with get_workspace; refine it with the stage_workspace_* tools."}
+    result = await ctx.api.post(route(_DRAFTS + "/{draft_id}/finalize", args))
     return {"workspace_id": result.get("workspace_id"),
             "note": "Read it with get_workspace; refine it with the stage_workspace_* tools."}
 
@@ -181,19 +241,20 @@ TOOLS = [
     Tool("start_workspace_draft", "Start Workspace draft",
          "Describe the Workspace you want; Manor's Workspace Architect drafts its services, agents, "
          "workflows, goals and rules and replies, often with a question (question.options are the "
-         "suggested answers). Answer with continue_workspace_draft until ready is true, then "
-         "finalize_workspace_draft creates it. A turn often takes a few minutes, a larger Workspace "
-         "longer while its parts are designed in parallel: this waits up to wait_seconds, then returns "
-         "status working with the draft_id while the turn goes on; read the reply with "
-         "get_workspace_draft once working is false (build_progress shows each part meanwhile). "
-         "next_step says what to do next. Nothing is created until finalize.",
+         "suggested answers). Answer with continue_workspace_draft until ready is true, or until "
+         "plan.ready is true for a draft that is planned first (plan is set: the Architect writes the "
+         "plan, fields._build_spec, and builds nothing before you confirm it); then "
+         "finalize_workspace_draft creates it. A turn often takes a few minutes: this waits up to "
+         "wait_seconds, then returns status working with the draft_id while the turn goes on; read "
+         "the reply with get_workspace_draft once working is false (build_progress shows each part "
+         "meanwhile). next_step says what to do next. Nothing is created until finalize.",
          start_workspace_draft,
          properties={"brief": string("What the Workspace should do, for whom, in the customer's words."),
                      "document_ids": _DOCUMENT_IDS, "wait_seconds": _WAIT_SECONDS},
          required=("brief",)),
     Tool("continue_workspace_draft", "Continue Workspace draft",
          "Send the next message to the Workspace Architect (an answer to its question or a change) and "
-         "read its reply, readiness (ready, missing) and any new question. Waits up to wait_seconds; "
+         "read its reply, readiness (ready, missing, plan) and any new question. Waits up to wait_seconds; "
          "status working means the turn goes on: poll get_workspace_draft until working is false "
          "(build_progress shows each part being designed: pending, candidate, accepted, skipped). "
          "While a turn is running the draft is busy and a new message is refused, not queued.",
@@ -203,26 +264,49 @@ TOOLS = [
          required=("draft_id", "message")),
     Tool("list_workspace_recommendations", "List recommended Workspaces",
          "Workspaces worth creating for the signed-in user, from their memories, Workspaces, "
-         "connected integrations and public information about their company. Each item has a "
-         "blueprint_id (null when no Blueprint fits), title, reason and a brief to pass to "
-         "start_workspace_draft. status pending means the first result is still being prepared.",
+         "connected integrations, public information about their company and the goal they picked. "
+         "Marketplace Blueprints come first, then at most one Workspace to build from scratch. "
+         "Each item has a blueprint_id (null for one to build), title, reason, a brief to pass to "
+         "start_workspace_draft, and may have an outline (work, crew, know, ask: how it would run). "
+         "business is a guess at what the user's business is (category, label, detail, and an "
+         "unfinished first-person prompt), or null without evidence. goal is the goal the user "
+         "picked for their business (empty when unset) and goal_options are goals to offer them. "
+         "status pending means suggestions are still being prepared, for a first result or for a "
+         "newly picked goal.",
          list_workspace_recommendations,
          read_only=True, idempotent=True),
     Tool("get_workspace_draft", "Get Workspace draft",
          "One draft with its full proposed configuration (fields), conversation, the Architect's "
          "reply to the latest message and its question (none when it stopped before answering; "
-         "next_step says how to go on), readiness, working (a turn is still running), build_progress "
-         "(each part of a larger build: pending, candidate, accepted, skipped, lead) and next_step; "
-         "or, without draft_id, your drafts.",
+         "next_step says how to go on), readiness, working (a turn is still running), plan (set for a "
+         "draft planned first: phase plan, building, built or created; trying while a built plan's Workflows are "
+         "tried with sample values before the Workspace is created; ready when the plan can be "
+         "confirmed; missing what it still needs (page while its App page is being designed); page, the "
+         "App page shown beside the plan: version, changes from the last one, from_build when the build had to "
+         "change the page that was approved; delayed when a build ran out of attempts), build_progress (each part of a larger build: "
+         "pending, candidate, accepted, skipped, lead), activity (while a turn runs: its steps so far, one row per "
+         "Architect tool call and one per part designer with what it is doing now) and next_step; or, without "
+         "draft_id, your drafts.",
          get_workspace_draft,
          properties={"draft_id": _DRAFT_ID,
                      "status": {"enum": ["active", "ready", "finalized", "abandoned"],
                                 "description": "Without draft_id: only drafts in this status."}},
          read_only=True, idempotent=True),
+    Tool("preview_workspace_draft_page", "Preview a draft's App page",
+         "The App page a planned draft gives its person, read the way the App page reads itself with sample "
+         "records standing in for theirs (nothing is created or kept): its title, actions, sections and the "
+         "first rows each view shows. The page is designed with the plan's Workflows before the plan is "
+         "confirmed, and confirming the plan approves this page. Read it once plan.page is set.",
+         preview_workspace_draft_page,
+         properties={"draft_id": _DRAFT_ID}, required=("draft_id",),
+         read_only=True, idempotent=True),
     Tool("update_workspace_draft_fields", "Update Workspace draft fields",
          "Set top-level fields of a draft directly (e.g. name, heartbeat_enabled, "
          "knowledge_attachments approvals) as the setup screen does; only the keys you pass change. "
-         "Returns the updated fields and readiness.",
+         "`strategist` is the planning policy the Workspace's own reviews plan from: business_model "
+         "(model_type, primary_signal, anti_signals), priors (situations to react to and the limits a "
+         "response keeps), do_not_propose, proposal_shape, voice; it replaces the draft's previous "
+         "policy. Returns the updated fields and readiness.",
          update_workspace_draft_fields,
          properties={"draft_id": _DRAFT_ID,
                      "fields": obj("Field values by name, as returned in get_workspace_draft fields.")},
@@ -238,8 +322,11 @@ TOOLS = [
          required=("draft_id", "blueprint_id"), destructive=True),
     Tool("finalize_workspace_draft", "Create Workspace from draft",
          "Create the Workspace a ready draft describes: its services, agents, workflows, Knowledge "
-         "and schedules. If the draft turns on autonomous mode, the Workspace starts working right "
-         "away. Counts against the team's Workspace limit.",
+         "and schedules. For a draft planned first (plan.phase plan with plan.ready true) this confirms "
+         "the plan instead: Manor builds it in the background, which takes several minutes and spends "
+         "credits, and creates the Workspace when the build is done; poll get_workspace_draft until "
+         "finalized_workspace_id is set. If the draft turns on autonomous mode, the Workspace starts "
+         "working right away. Counts against the team's Workspace limit.",
          finalize_workspace_draft,
          properties={"draft_id": _DRAFT_ID},
          required=("draft_id",), open_world=True),

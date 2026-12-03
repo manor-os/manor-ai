@@ -22,11 +22,13 @@ from packages.core.ai.runtime import (
     runtime_public_failure_payload,
     runtime_skill_binding_ref,
 )
+from packages.core.ai.runtime.capability_bindings import runtime_binding_has_owner, runtime_binding_service_key
 from packages.core.ai.runtime.sandbox_toolset import sandbox_toolset_summary
 from packages.core.database_runtime import release_read_transaction
 from packages.core.models.base import generate_ulid
 from packages.core.models.permission import Visibility
 from packages.core.models.skill import Skill, AgentSkillBinding
+from packages.core.services.agent_access_log import note_agent_access
 from packages.core.services.reusable_resource_locks import (
     lock_agent_skill_binding_references,
 )
@@ -811,7 +813,7 @@ async def list_skills(
     return list(result.scalars().all())
 
 
-async def _workspace_operation_skill_ids(
+async def workspace_operation_skill_ids_for_agent(
     db: AsyncSession,
     *,
     entity_id: str,
@@ -875,6 +877,7 @@ async def _workspace_operation_skill_ids(
     is_master = is_master_agent(agent_id, None)
 
     refs: set[str] = set()
+    key_refs: set[str] = set()
     for binding in bindings:
         if runtime_binding_owner_matches(
             binding,
@@ -894,14 +897,25 @@ async def _workspace_operation_skill_ids(
             ref = runtime_skill_binding_ref(binding)
             if ref:
                 refs.add(ref)
-    if not refs:
+            elif key := str(binding.get("skill_key") or "").strip():
+                # A Blueprint binds catalog Skills by key, spelled with hyphens
+                # where the slug often has underscores; workspace_bound_skills
+                # reads them the same way.
+                key_refs.update({key, key.replace("-", "_"), key.replace("_", "-")})
+    if not refs and not key_refs:
         return set()
 
     rows = list((await db.execute(
         select(Skill).where(
             Skill.status == "active",
             or_(Skill.entity_id == entity_id, Skill.entity_id.is_(None)),
-            or_(Skill.id.in_(refs), Skill.slug.in_(refs), Skill.name.in_(refs)),
+            or_(
+                Skill.id.in_(refs), Skill.slug.in_(refs), Skill.name.in_(refs),
+                and_(
+                    or_(Skill.slug.in_(key_refs), Skill.name.in_(key_refs)),
+                    or_(Skill.workspace_id.is_(None), Skill.workspace_id == workspace_id),
+                ),
+            ),
         )
     )).scalars().all())
     return {skill.id for skill in rows}
@@ -935,7 +949,7 @@ async def list_skills_for_agent(
         )
     )
     bound_ids = set(bound_result.scalars().all())
-    bound_ids.update(await _workspace_operation_skill_ids(
+    bound_ids.update(await workspace_operation_skill_ids_for_agent(
         db,
         entity_id=entity_id,
         agent_id=agent_id,
@@ -984,6 +998,7 @@ async def get_skill(db: AsyncSession, skill_id: str) -> Skill | None:
 
 async def get_skill_by_slug(
     db: AsyncSession, slug: str, entity_id: Optional[str] = None,
+    *, workspace_id: Optional[str] = None,
 ) -> Skill | None:
     """Get a skill by slug, preferring entity-owned skills over built-ins.
 
@@ -991,6 +1006,10 @@ async def get_skill_by_slug(
     with the same slug as a platform skill, and older seeders may leave
     duplicate active rows. Runtime invocation must choose deterministically
     instead of raising MultipleResultsFound in the middle of a plan.
+
+    With ``workspace_id`` only a Skill whose home is that Workspace counts:
+    each Workspace of a company may keep its own Skill under one slug, and
+    neither a company-wide Skill nor a built-in stands in for it.
     """
     requested_slug = _normalize_requested_slug(slug)
     if not requested_slug:
@@ -1001,7 +1020,12 @@ async def get_skill_by_slug(
         Skill.status == "active",
     ]
     exact_priority = case((Skill.slug == requested_slug, 0), else_=1)
-    if entity_id:
+    if workspace_id:
+        if not entity_id:
+            return None
+        conditions.extend((Skill.entity_id == entity_id, Skill.workspace_id == workspace_id))
+        priority = case((Skill.workspace_id == workspace_id, 0), else_=1)
+    elif entity_id:
         conditions.append(
             or_(Skill.entity_id == entity_id, Skill.entity_id.is_(None))
         )
@@ -1130,6 +1154,9 @@ async def create_skill(
     db.add(skill)
     await db.flush()
     await db.refresh(skill)
+    from packages.core.revisions import record_created
+
+    await record_created(db, skill, summary=f"Created the skill “{skill.name}”")
 
     # Save files to MinIO for entity-owned skills (platform skills stay DB-only)
     if entity_id:
@@ -1210,9 +1237,9 @@ async def update_skill(
     from packages.core.revisions import (
         SKILL_CONTENT_REVISION_FIELDS,
         bump_revision,
-        content_patch_for,
+        content_change_for,
     )
-    content_patch = content_patch_for(skill, kwargs, SKILL_CONTENT_REVISION_FIELDS)
+    content_before, content_patch = content_change_for(skill, kwargs, SKILL_CONTENT_REVISION_FIELDS)
 
     changed = False
     for key, value in kwargs.items():
@@ -1223,7 +1250,10 @@ async def update_skill(
         skill.edit_version = int(skill.edit_version or 1) + 1
 
     if content_patch:
-        await bump_revision(db, skill, patch=content_patch)
+        await bump_revision(
+            db, skill, patch=content_patch, before=content_before,
+            summary=f"Changed the skill “{skill.name}”",
+        )
 
     # Auto-update slug if name changed
     if name_changed and "slug" not in kwargs:
@@ -1256,6 +1286,9 @@ async def delete_skill(db: AsyncSession, skill_id: str, entity_id: str) -> bool:
     skill = await get_skill(db, skill_id)
     if not skill or skill.entity_id != entity_id:
         return False
+    from packages.core.revisions import record_deleted
+
+    await record_deleted(db, skill, summary=f"Deleted the skill “{skill.name}”")
     await db.delete(skill)
     await db.flush()
 
@@ -1828,6 +1861,27 @@ async def _task_grants_skill(
     return eligible
 
 
+_CHROME_RUNTIME_STATE_KEY = "chrome_runtime_contract_v1"
+
+
+def _metadata_with_child_chrome_state(metadata: Optional[dict], child_envelope: Any) -> Optional[dict]:
+    """The child loop's metadata, carrying the Chrome state of its own envelope.
+
+    A fresh Chrome Skill invocation starts a new Chrome turn: its envelope's copy
+    of the state no longer says ``finalized``. The loop and its tool executor
+    read the same state from their metadata, which is copied from the parent and
+    still says ``finalized`` after an earlier invocation in the turn; reading it,
+    the loop withholds every Chrome tool. Both must read the one state the
+    child's Chrome tools write to. The parent's metadata is left untouched.
+    """
+    child_state = (getattr(child_envelope, "metadata", None) or {}).get(_CHROME_RUNTIME_STATE_KEY)
+    if not isinstance(metadata, dict) or not isinstance(child_state, dict):
+        return metadata
+    if _CHROME_RUNTIME_STATE_KEY not in metadata:
+        return metadata
+    return {**metadata, _CHROME_RUNTIME_STATE_KEY: child_state}
+
+
 def _skill_invocation_stack_error(skill: Skill, bound_skill_id: str) -> dict | None:
     """Refuse re-entering a running Skill or invoking one the parent Skill does not list."""
     stack = _running_skill_invocations.get()
@@ -2392,6 +2446,8 @@ async def invoke_skill(
         if tool_surface.harness is not None
         else runtime_envelope
     )
+    if fresh_chrome_task:
+        metadata = _metadata_with_child_chrome_state(metadata, skill_runtime_envelope)
 
     # A skill is real work — generating documents, running scripts,
     # iterating on errors — and cutting it off mid-task produces worse
@@ -2403,6 +2459,9 @@ async def invoke_skill(
     # more (or less).
     max_rounds = config.get("max_rounds", DEFAULT_SKILL_MAX_ROUNDS)
     temperature = config.get("temperature", 0.7)
+    # The child loop and the tools it calls run on one model: a nested
+    # ``invoke_skill`` inherits it like a top-level one inherits the parent's.
+    child_model = config.get("model") or model
 
     skill_tool_executor = runtime_prompt_skill_tool_executor(
         harness=tool_surface.harness,
@@ -2426,6 +2485,8 @@ async def invoke_skill(
                 "_runtime_parent_skill_from_context": (skill.slug or skill.name or ""),
             },
             execution_contract=execution_contract,
+            llm_model=child_model,
+            llm_metadata=metadata,
         ),
         read_bundle_file=lambda tool_args: _try_read_skill_bundle_file(
             skill_extra_files,
@@ -2502,7 +2563,7 @@ async def invoke_skill(
             tool_executor=skill_tool_executor,
             max_rounds=max_rounds,
             temperature=temperature,
-            model=config.get("model") or model,
+            model=child_model,
             metadata=metadata,
             on_tool_start=on_sub_tool_start,
             on_tool_end=observe_tool_end,
@@ -2570,6 +2631,52 @@ async def invoke_skill(
 
 
 # ── Agent Skill Bindings ──
+
+async def workspace_bound_skills(db: AsyncSession, workspace: Any) -> list[tuple[Skill, str | None, dict[str, Any]]]:
+    """The Skills this Workspace binds: (Skill, owner service or None, binding row).
+
+    One reading for every caller that asks what Skills a Workspace has. A
+    catalog key (``skill_key``) is spelled with hyphens, its Skill slug often
+    with underscores. Only bindings some agent can run are listed: a row with
+    no owner, a Task owner, or a service owner without a service key matches no
+    one in ``runtime_binding_owner_matches``, so offering it would route work
+    to an agent that never sees the Skill.
+    """
+    operating_model = getattr(workspace, "operating_model", None)
+    bindings = [
+        dict(row) for row in ((operating_model if isinstance(operating_model, dict) else {}).get("skill_bindings") or [])
+        if isinstance(row, dict) and row.get("enabled") is not False and runtime_binding_has_owner(row)
+    ]
+    skill_ids = [str(row["skill_id"]) for row in bindings if row.get("skill_id")]
+    skill_keys = sorted({
+        spelling
+        for row in bindings if row.get("skill_key") and not row.get("skill_id")
+        for spelling in (str(row["skill_key"]), str(row["skill_key"]).replace("-", "_"),
+                         str(row["skill_key"]).replace("_", "-"))
+    })
+    if not skill_ids and not skill_keys:
+        return []
+    found = list((await db.execute(select(Skill).where(
+        or_(Skill.id.in_(skill_ids), Skill.slug.in_(skill_keys), Skill.name.in_(skill_keys)),
+        Skill.status == "active",
+        or_(Skill.entity_id == workspace.entity_id, Skill.entity_id.is_(None)),
+        or_(Skill.workspace_id.is_(None), Skill.workspace_id == workspace.id),
+    ))).scalars().all())
+    by_id = {str(skill.id): skill for skill in found}
+
+    def _key(value: Any) -> str:
+        return re.sub(r"[\s_\-]+", "-", str(value or "").strip().lower())
+
+    by_key = {_key(name): skill for skill in found for name in (skill.slug, skill.name) if name}
+    bound: list[tuple[Skill, str | None, dict[str, Any]]] = []
+    for row in bindings:
+        skill = by_id.get(str(row["skill_id"])) if row.get("skill_id") else by_key.get(_key(row.get("skill_key")))
+        if skill is None:
+            continue
+        service = runtime_binding_service_key(row) or None if row.get("owner_scope") == "service" else None
+        bound.append((skill, service, row))
+    return bound
+
 
 async def list_agent_skill_bindings(
     db: AsyncSession, agent_id: str, entity_id: str,
@@ -2646,9 +2753,12 @@ async def bind_skill_to_agent(
     )
     binding = existing.scalar_one_or_none()
     if binding:
+        was_active = binding.status == "active"
         binding.status = "active"
         binding.config = _merge_agent_skill_binding_config(binding.config, config)
         await db.flush()
+        if not was_active:
+            await note_agent_access(db, agent_id, "skills", bound=[skill_id])
         return binding
 
     binding = AgentSkillBinding(
@@ -2660,6 +2770,7 @@ async def bind_skill_to_agent(
     )
     db.add(binding)
     await db.flush()
+    await note_agent_access(db, agent_id, "skills", bound=[skill_id])
     return binding
 
 
@@ -2676,6 +2787,9 @@ async def unbind_skill_from_agent(
     binding = result.scalar_one_or_none()
     if not binding:
         return False
+    was_active = binding.status == "active"
     await db.delete(binding)
     await db.flush()
+    if was_active:
+        await note_agent_access(db, agent_id, "skills", unbound=[skill_id])
     return True

@@ -7,6 +7,10 @@ visible documents, newest first, bounded by a document count and a time
 budget, with extracted text cached per file version. It needs no queue work
 and no index, and it honours the same Document ACL as every other read.
 
+The budget bounds the caller, not the parsing: a file still being parsed when
+it runs out finishes in the background and is cached for the next search. A
+PDF with no text layer is not OCR'd here and is found by its name only.
+
 Ranking is lexical: Latin words and numbers as terms, Chinese runs split into
 bigrams (a Chinese question is one unbroken run, so whole-run matching never
 hits), scored by how many query terms a document contains.
@@ -31,6 +35,19 @@ _SNIPPET_CHARS = 600
 
 _CACHE_ENTRIES = 512
 _text_cache: OrderedDict[tuple[str, float, int], str] = OrderedDict()
+# Reads still running after the search that started them returned.
+_background_reads: set[asyncio.Future] = set()
+
+
+def _finish_in_background(reading: asyncio.Future) -> None:
+    _background_reads.add(reading)
+
+    def done(future: asyncio.Future) -> None:
+        _background_reads.discard(future)
+        if not future.cancelled():
+            future.exception()  # retrieved, so a failure is not reported as unhandled
+
+    reading.add_done_callback(done)
 
 _LATIN_RE = re.compile(r"[a-z0-9][a-z0-9_.\-]*")
 _CJK_RUN_RE = re.compile(r"[㐀-鿿]+")
@@ -61,6 +78,31 @@ def query_terms(query: str) -> list[str]:
             if not (_FUNCTION_CHARS & set(run[i:i + 2]))
         )
     return [term for term in dict.fromkeys(terms) if term not in _STOP_TERMS]
+
+
+# pg_trgm cannot use its index for a LIKE pattern shorter than this.
+_ANCHOR_CHARS = 3
+_FUNCTION_SPLIT_RE = re.compile(f"[{re.escape(''.join(sorted(_FUNCTION_CHARS)))}]")
+
+
+def anchor_terms(query: str, *, limit: int = 12) -> list[str]:
+    """Terms a trigram index can filter on: Latin words longest first, then Chinese windows.
+
+    A Chinese run has no spaces, so it gives its three-character windows
+    between function characters.
+    """
+    text = (query or "").lower()
+    latin: list[str] = []
+    for token in _LATIN_RE.findall(text):
+        token = token.strip("._-")
+        if len(token) >= _ANCHOR_CHARS and token not in _STOP_TERMS:
+            latin.append(token)
+    windows: list[str] = []
+    for run in _CJK_RUN_RE.findall(text):
+        for piece in _FUNCTION_SPLIT_RE.split(run):
+            windows.extend(piece[i:i + _ANCHOR_CHARS] for i in range(len(piece) - _ANCHOR_CHARS + 1))
+    latin = sorted(dict.fromkeys(latin), key=len, reverse=True)
+    return list(dict.fromkeys([*latin, *windows]))[:limit]
 
 
 def score_text(terms: list[str], name: str, text: str) -> tuple[float, list[str]]:
@@ -127,8 +169,11 @@ async def _document_text(entity_root: str, doc: Any) -> str:
         _text_cache.move_to_end(key)
         return cached
     try:
+        # No OCR here: a scanned PDF counts as having no text and is matched by
+        # its name. Its OCR would take longer than the whole search budget.
         text = await extract_text(
             path, mime_type=getattr(doc, "mime_type", None), file_type=getattr(doc, "file_type", None),
+            ocr=False,
         )
     except Exception:
         text = ""
@@ -195,11 +240,16 @@ async def search_knowledge_content(
             if remaining <= 0:
                 timed_out = True
                 return None
-            try:
-                return doc, await asyncio.wait_for(_document_text(entity_root, doc), timeout=remaining)
-            except asyncio.TimeoutError:
+            reading = asyncio.ensure_future(_document_text(entity_root, doc))
+            done, _ = await asyncio.wait({reading}, timeout=remaining)
+            if not done:
+                # Cancelling would not stop the parse already running on its
+                # thread, only discard its result. Let it finish into the cache
+                # so the next search does not parse the same file again.
                 timed_out = True
+                _finish_in_background(reading)
                 return None
+            return doc, reading.result()
 
     read_results = await asyncio.gather(*(read(doc) for doc in docs))
     matches = []

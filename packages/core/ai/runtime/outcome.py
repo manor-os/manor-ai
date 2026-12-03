@@ -6,8 +6,11 @@ outcome = host ``effect_state`` x model ``disposition``
 * ``disposition`` is what the model declared (success / non-success) or
   ``undeclared`` when it produced no valid declaration.
 
-An unconfirmed effect is never reported as success and is never replayed
-automatically (``do_not_replay``); every retry path must honour that flag.
+An unconfirmed effect is never reported as success. One that may reach
+outside the Workspace is never replayed automatically (``do_not_replay``);
+every retry path must honour that flag. When every effect stays inside the
+Workspace (``effect_scope == "workspace"``) a repeat only adds versions
+there, so retrying is the system's own recovery.
 """
 
 from __future__ import annotations
@@ -112,6 +115,9 @@ def attempt_forbids_replay(result: Any) -> bool:
         return False
     if result.get("do_not_replay") is True:
         return True
+    if result.get("effect_scope") == "workspace":
+        # Every effect stays in the Workspace: a repeat only adds versions there.
+        return False
     return result.get("effect_state") in {
         EffectState.CONFIRMED.value,
         EffectState.UNCONFIRMED.value,
@@ -160,16 +166,31 @@ def replay_fields_from_result(result: Any) -> dict[str, Any]:
     The control covers tool errors and outcome decisions; the ledger covers
     stops that carry no outcome control (``max_rounds``, calls without an
     output schema) but still left an unconfirmed effect behind.
-    ``do_not_replay`` is only ever raised here, never lowered.
+
+    ``effect_scope`` says where the ledger's effects can be. When all of them
+    stay in the Workspace, the outcome's own "do not replay" is lowered: a
+    repeat can only add Workspace versions, never send or publish twice. A
+    tool's own ``do_not_replay`` (not the outcome's) is always kept.
     """
     if result is None:
         return {}
+    from packages.core.ai.runtime.tool_evidence import EFFECT_SCOPE_WORKSPACE, runtime_effect_scope
+
     control = getattr(result, "control", None)
     evidence = getattr(result, "tool_evidence", None)
     if isinstance(result, dict):
         control = control or result.get("control")
         evidence = evidence or result.get("tool_evidence")
+    scope = runtime_effect_scope(evidence) if isinstance(evidence, dict) else None
     out = replay_fields_from_control(control)
+    if scope is not None:
+        out["effect_scope"] = scope
+    outcome_control = isinstance(control, dict) and (
+        control.get("kind") == "outcome"
+        or (isinstance(control.get("control"), dict) and control["control"].get("kind") == "outcome")
+    )
+    if scope == EFFECT_SCOPE_WORKSPACE and outcome_control:
+        out.pop("do_not_replay", None)
     control_effect_state = _ledger_effect_state({"effect_state": out.get("effect_state")})
     ledger_effect_state = _ledger_effect_state(evidence)
     if control_effect_state is not None and ledger_effect_state is not None:
@@ -179,6 +200,7 @@ def replay_fields_from_result(result: Any) -> dict[str, Any]:
     if effect_state is not None:
         out["effect_state"] = effect_state
     if _ledger_is_unconfirmed(evidence):
-        out["do_not_replay"] = True
+        if scope != EFFECT_SCOPE_WORKSPACE:
+            out["do_not_replay"] = True
         out["effect_state"] = EffectState.UNCONFIRMED.value
     return out

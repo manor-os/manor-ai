@@ -77,23 +77,6 @@ def _as_clean_list(values: Any) -> list[str]:
     return out
 
 
-def _task_required_capability_values(params: dict[str, Any]) -> Any:
-    return (
-        params.get("required_capabilities")
-        or params.get("business_capabilities")
-        or params.get("runtime_capabilities")
-        or params.get("capability_ids")
-    )
-
-
-def _task_required_capability_errors(values: Any) -> list[dict[str, str]]:
-    if not values:
-        return []
-    from packages.core.ai.runtime.task_requirements import task_runtime_capability_validation_errors
-
-    return task_runtime_capability_validation_errors(values)
-
-
 def _rule_key(description: str) -> str:
     text = re.sub(r"[^a-zA-Z0-9]+", "_", str(description or "").lower()).strip("_")
     return (text[:48] or "workspace_rule").strip("_")
@@ -144,7 +127,6 @@ def _merge_runtime_context(
     required_refs: Any,
     rules: Any,
     knowledge_query: str | None,
-    required_capabilities: Any = None,
     replace: bool = False,
     conversation_id: str | None = None,
     user_id: str | None = None,
@@ -164,15 +146,6 @@ def _merge_runtime_context(
     if query:
         runtime["knowledge_query"] = query if replace else "\n".join(
             part for part in [str(runtime.get("knowledge_query") or "").strip(), query] if part
-        )
-
-    if required_capabilities:
-        from packages.core.ai.runtime.task_requirements import merge_task_runtime_capabilities
-
-        runtime = merge_task_runtime_capabilities(
-            runtime,
-            required_capabilities,
-            replace=replace,
         )
 
     new_rules = _normalise_rules(rules)
@@ -291,6 +264,58 @@ async def _load_workspace(db: Any, *, entity_id: str, workspace_id: str) -> Any:
             Workspace.deleted_at.is_(None),
         )
     )).scalar_one_or_none()
+
+
+def _skill_ref_key(value: Any) -> str:
+    return re.sub(r"[\s_\-]+", "-", str(value or "").strip().lower())
+
+
+async def _bound_skills(db: Any, workspace: Any) -> list[tuple[str, str | None, set[str], str, str]]:
+    """This Workspace's bound Skills: (Skill id, owner service, name keys, label, description)."""
+    from packages.core.services.skill_service import workspace_bound_skills
+
+    available: list[tuple[str, str | None, set[str], str, str]] = []
+    for skill, service, row in await workspace_bound_skills(db, workspace):
+        binding_key = str(row.get("binding_key") or "")
+        names = {skill.id, skill.slug, skill.name, getattr(skill, "display_name", None), row.get("skill_key"),
+                 binding_key, binding_key.removeprefix("skill:")}
+        available.append((
+            str(skill.id), service, {_skill_ref_key(n) for n in names if n},
+            str(skill.name or skill.slug or skill.id),
+            " ".join(str(getattr(skill, "description", "") or "").split()),
+        ))
+    return available
+
+
+_WORKSPACE_SKILLS_LISTED = 12
+_WORKSPACE_SKILL_DESCRIPTION_CHARS = 220
+
+
+async def render_workspace_bound_skills(db: Any, workspace: Any) -> str | None:
+    """The Workspace agent's view of this Workspace's own Skills.
+
+    Local runs 2026-11-28: asked "帮我把店铺建档做了", Manor AI in Workspace chat
+    did a short profile itself or wrote its own Task brief, three times in four.
+    The setup Skill was bound to a service, whose Agent prompt Manor AI never
+    reads, and the general Skill list leaves service-bound Skills to search, so
+    the chat agent did not know the Workspace had a procedure for the request.
+    """
+    available = await _bound_skills(db, workspace)
+    if not available:
+        return None
+    lines = [
+        "## This Workspace's Skills",
+        "Each holds the steps and scope for its kind of work in this Workspace. When a request is "
+        "that work, however briefly the person puts it, start it as a Task owned by the Skill's "
+        "service; that service's agent finds the Skill and runs it. Title the Task for what the "
+        "person wants and keep runtime_instructions to what they said. Do not do that work "
+        "yourself in chat, and do not write your own stages for it.",
+    ]
+    for _stored, service, _names, label, description in available[:_WORKSPACE_SKILLS_LISTED]:
+        if len(description) > _WORKSPACE_SKILL_DESCRIPTION_CHARS:
+            description = description[:_WORKSPACE_SKILL_DESCRIPTION_CHARS - 1].rstrip() + "…"
+        lines.append(f"- `{label}`" + (f" ({service})" if service else "") + (f": {description}" if description else ""))
+    return "\n".join(lines)
 
 
 async def _resolve_owner_binding(
@@ -505,13 +530,6 @@ async def runtime_workspace_create_task_action(
             or raw_params.get("dependency_task_ids")
             or raw_params.get("predecessor_task_ids")
         )
-        required_capabilities = _task_required_capability_values(raw_params)
-        capability_errors = _task_required_capability_errors(required_capabilities)
-        if capability_errors:
-            return _dumps({
-                "error": "invalid_required_capabilities",
-                "details": capability_errors,
-            })
         goal_refs = _as_clean_list(
             raw_params.get("goal_ids")
             or raw_params.get("goal_keys")
@@ -632,7 +650,6 @@ async def runtime_workspace_create_task_action(
                 required_refs=raw_params.get("required_refs"),
                 rules=raw_params.get("rules"),
                 knowledge_query=raw_params.get("knowledge_query"),
-                required_capabilities=required_capabilities,
                 replace=True,
                 conversation_id=conversation_id or None,
                 user_id=creator_user_id,
@@ -649,7 +666,26 @@ async def runtime_workspace_create_task_action(
                     str(raw_params.get("knowledge_query") or ""),
                 ]),
             )
+            if dependency_task_ids:
+                # Predecessors are model-chosen ids: like update_task_runtime,
+                # accept only Tasks of this Workspace.
+                from packages.core.models.task import Task as _PredecessorTask
+
+                known = set((await db.execute(select(_PredecessorTask.id).where(
+                    _PredecessorTask.id.in_(dependency_task_ids),
+                    _PredecessorTask.entity_id == entity_id,
+                    _PredecessorTask.workspace_id == workspace_id,
+                ))).scalars().all())
+                unknown = [item for item in dependency_task_ids if item not in known]
+                if unknown:
+                    return _dumps({"error": "unknown_predecessor_tasks", "task_ids": unknown})
             details = {"created_from": "workspace_agent"}
+            if runtime_tool_is_chat_turn(raw_params, entity_id=entity_id):
+                from packages.core.ai.response_language import written_language
+
+                # The Task reports back in the language the person asked in.
+                if request_locale := written_language(runtime_active_user_message_from_context(raw_params)):
+                    details["request_locale"] = request_locale
             if customer_context:
                 details["customer_context"] = customer_context
             if dependency_task_ids:
@@ -851,7 +887,8 @@ async def runtime_workspace_create_task_action(
                 "owner_service_key": task.owner_service_key,
                 "owner_subscription_id": task.owner_subscription_id,
                 **({"unowned": (
-                    "No owner_service_key was given, so the Workspace Agent runs this Task itself. "
+                    "No owner_service_key was given, so the Agent of the Workspace's first service "
+                    "key (in alphabetical order) runs this Task and hands parts to the other Agents. "
                     "If the user named an Agent for this or later stages, pass its owner_service_key "
                     "when creating them."
                 ), "available_service_keys": available_service_keys}
@@ -869,7 +906,7 @@ async def runtime_workspace_create_task_action(
 
 _UPDATE_TASK_RUNTIME_FIELDS = (
     "runtime_instructions", "required_refs", "rules", "knowledge_query",
-    "required_capabilities", "start", "depends_on_task_ids",
+    "start", "depends_on_task_ids",
 )
 
 
@@ -921,14 +958,6 @@ async def runtime_workspace_update_task_runtime_action(
             if not task:
                 return _dumps({"error": "task not found in this workspace"})
 
-            required_capabilities = _task_required_capability_values(raw_params)
-            capability_errors = _task_required_capability_errors(required_capabilities)
-            if capability_errors:
-                return _dumps({
-                    "error": "invalid_required_capabilities",
-                    "details": capability_errors,
-                })
-
             details = dict(task.details or {})
             runtime = _merge_runtime_context(
                 details.get("runtime_context") or {},
@@ -936,7 +965,6 @@ async def runtime_workspace_update_task_runtime_action(
                 required_refs=raw_params.get("required_refs"),
                 rules=raw_params.get("rules"),
                 knowledge_query=raw_params.get("knowledge_query"),
-                required_capabilities=required_capabilities,
                 replace=bool(raw_params.get("replace")),
                 conversation_id=conversation_id or None,
                 user_id=user_id or None,

@@ -8,6 +8,7 @@ import { create } from "zustand";
 import { processSSEStream, settlePendingAssistantProcess } from "../lib/chatStream";
 import type {
   ChatMessage,
+  RuntimeExternalAgentState,
   RuntimeHumanInputState,
   RuntimeQueueState,
   RuntimeStreamState,
@@ -15,7 +16,7 @@ import type {
   SetConvId,
   StreamProcessResult,
 } from "../lib/chatStream";
-import { runtimeHumanInputFromPayload } from "../lib/chatStream";
+import { mergeRuntimeExternalAgent, runtimeExternalAgentFromPayload, runtimeHumanInputFromPayload } from "../lib/chatStream";
 import { t } from "../lib/i18n";
 import { requestInputAnswerText } from "../lib/requestInputForm";
 import { getAuthToken } from "../lib/authToken";
@@ -80,6 +81,8 @@ export interface ChatStreamSession {
   /** Why a waiting run waits; `capability_approval` = parked on an approval. */
   runtimeStatusReason?: string;
   runtimeQueue?: RuntimeQueueState;
+  /** Set while the run waits on an outside agent: who it is and what it is doing now. */
+  runtimeExternalAgent?: RuntimeExternalAgentState;
   /** Set while the run is parked on a `request_input` question. */
   runtimeHumanInput?: RuntimeHumanInputState;
   runtimePollAfterSeconds?: number;
@@ -386,6 +389,10 @@ function runtimeStateFromStatus(payload: Record<string, any>): RuntimeStreamStat
     status,
     statusReason: typeof payload.status_reason === "string" ? payload.status_reason : undefined,
     pollAfterSeconds,
+    externalAgent:
+      status === "waiting_resource"
+        ? runtimeExternalAgentFromPayload(payload.external_agent)
+        : undefined,
     humanInput:
       status === "waiting_resource"
         ? runtimeHumanInputFromPayload(payload.human_input)
@@ -773,6 +780,10 @@ export const useChatStreamStore = create<ChatStreamState>((set, get) => ({
             runtimeStatusReason: runtimeStatus === "waiting_resource" ? runtimeState.statusReason : undefined,
             runtimeQueue:
               runtimeStatus === "waiting_resource" ? runtimeState.queue : undefined,
+            runtimeExternalAgent:
+              runtimeStatus === "waiting_resource"
+                ? mergeRuntimeExternalAgent(existing.runtimeExternalAgent, runtimeState.externalAgent)
+                : undefined,
             runtimeHumanInput:
               runtimeStatus === "waiting_resource" ? runtimeState.humanInput : undefined,
             runtimePollAfterSeconds: runtimeState.pollAfterSeconds,
@@ -1034,6 +1045,7 @@ export const useChatStreamStore = create<ChatStreamState>((set, get) => ({
           runtimeStatus: runtimeRunId && !TERMINAL_RUNTIME_STATUSES.has(existing.runtimeStatus || "")
             ? "cancel_requested" : existing.runtimeStatus,
           runtimeQueue: undefined,
+          runtimeExternalAgent: undefined,
           runtimeHumanInput: undefined,
           messages: closePendingHitlRequests(settlePendingAssistantProcess(existing.messages)),
         },

@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQueryClient } from "@tanstack/react-query";
 import { api, translateApiError } from "../../lib/api";
 import { t } from "../../lib/i18n";
 import Button from "../ui/Button";
@@ -8,22 +8,27 @@ import Textarea from "../ui/Textarea";
 import { formatDateLong } from "../../lib/format";
 import { IconRefresh } from "../icons";
 import WorkflowRunIntervention from "./WorkflowRunIntervention";
-import { integrationCatalogQueryOptions } from "../../lib/integrationCatalog";
+import { useIntegrationReady } from "../../lib/integrationCatalog";
 import IntegrationConnectRow from "../integrations/IntegrationConnectRow";
 import { WorkflowSchemaFields, parseWorkflowSchemaDraft, setWorkflowValueAtPath } from "./WorkflowSchemaFields";
 import { workflowRetrySchemaIsCompatible, type WorkflowHistoryRun } from "./workflowRunDisplay";
 import { PageLoading } from "../ui/Skeleton";
 
-export default function WorkflowRunRetryControl({ runId, workspaceId, bindingId, workflowId, businessOutcome, disabled, title, reviewRequired = false, size = "md", onRetried }: {
+export default function WorkflowRunRetryControl({ runId, workspaceId, bindingId, workflowId, businessOutcome, connectionProvider: stoppedOnProvider = "", connectionLabel: stoppedOnLabel = "", disabled, title, reviewRequired = false, size = "md", variant = "primary", onRetried }: {
   runId: string;
   workspaceId?: string | null;
   bindingId?: string;
   workflowId?: string;
   businessOutcome?: string;
+  /** The integration the run stopped on because it was not connected (the run's own record), and its name. */
+  connectionProvider?: string;
+  connectionLabel?: string;
   disabled?: boolean;
   title?: string;
   reviewRequired?: boolean;
   size?: "sm" | "md" | "lg";
+  /** A row in a list of many uses "outline": a page keeps one primary action. */
+  variant?: "primary" | "outline";
   onRetried: (run: WorkflowHistoryRun) => void;
 }) {
   const queryClient = useQueryClient();
@@ -136,11 +141,11 @@ export default function WorkflowRunRetryControl({ runId, workspaceId, bindingId,
   const action = detail?.intervention;
   // A step that stopped because its integration is not connected: connect it
   // here (over this page), then continue from that step.
-  const connectionProvider = action?.kind === "workflow_retry" ? action.connection_provider || "" : "";
-  const catalog = useQuery(integrationCatalogQueryOptions(Boolean(connectionProvider)));
-  const connectionReady = Boolean(catalog.data?.find((server) => server.server_key === connectionProvider)?.agent_can_use);
+  // Before its controls load, the run's own record names the integration it stopped on.
+  const connectionProvider = detail ? (action?.kind === "workflow_retry" ? action.connection_provider || "" : "") : stoppedOnProvider;
+  const connectionReady = useIntegrationReady(connectionProvider);
   const needsConnection = Boolean(connectionProvider) && !connectionReady;
-  const connectionLabel = action?.connection_label || connectionProvider;
+  const connectionLabel = (detail ? action?.connection_label : stoppedOnLabel) || connectionProvider;
   const [justConnected, setJustConnected] = useState("");
   const retryStep = action?.retry_from_step_id || action?.step_id || detail?.current_step_id || "";
   // The compact run omits the definition snapshot; the action names its own resume step.
@@ -149,14 +154,18 @@ export default function WorkflowRunRetryControl({ runId, workspaceId, bindingId,
     || (detail?.current_step_id === retryStep ? detail.current_step_name : undefined)
     || retryStep
     || t("component.workflow_run.continue_fields");
-  const needsInput = detail ? detail.status === "completed" && detail.business_outcome === "needs_input" : businessOutcome === "needs_input";
+  const needsInput = detail ? ["completed", "failed"].includes(detail.status) && detail.business_outcome === "needs_input" : businessOutcome === "needs_input";
   const effectReview = action?.kind === "workflow_effect_review" && action.options?.some((option) => option === "review" || option === "review_applied");
   const appliedReview = effectReview && reviewDecision === "applied";
   const blocked = Boolean(detail && !effectReview && !(action?.kind === "workflow_retry" && action.options?.includes("retry")));
-  const actionLabel = t((detail ? effectReview : reviewRequired) ? "component.workflow_run_history.review_retry" : needsInput ? "component.workflow_run.action.provide_input" : "component.workflow_run.action.retry");
+  // The button names what answering takes: connecting the account the run stopped on,
+  // reviewing an effect, input in general, or else a retry.
+  const actionLabel = (detail ? effectReview : reviewRequired) ? t("component.workflow_run_history.review_retry")
+    : needsConnection ? t("component.workflow_run.action.connect", { provider: connectionLabel })
+      : t(needsInput ? "component.workflow_run.action.provide_input" : "component.workflow_run.action.retry");
   return <>
-    <Button variant="primary" size={size} disabled={disabled} loading={busy} title={title} aria-haspopup="dialog" onClick={() => void openReview()}>
-      {!busy && !needsInput && <IconRefresh size={16} aria-hidden="true" />}{actionLabel}
+    <Button variant={variant} size={size} disabled={disabled} loading={busy} title={title} aria-haspopup="dialog" onClick={() => void openReview()}>
+      {!busy && !needsInput && !needsConnection && <IconRefresh size={16} aria-hidden="true" />}{actionLabel}
     </Button>
     <Modal
       open={open}

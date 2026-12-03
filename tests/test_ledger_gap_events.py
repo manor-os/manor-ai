@@ -423,6 +423,8 @@ async def test_workflow_definition_content_update_bumps_revision_with_audit(db_s
                 select(AutomationRevision).where(
                     AutomationRevision.target_kind == "workflow_definition",
                     AutomationRevision.target_id == wf.id,
+                    # Creating the flow writes its own "create" row.
+                    AutomationRevision.operation == "update",
                 )
             )
         )
@@ -456,6 +458,8 @@ async def test_workflow_definition_cosmetic_or_noop_update_does_not_bump(db_sess
                 select(AutomationRevision).where(
                     AutomationRevision.target_kind == "workflow_definition",
                     AutomationRevision.target_id == wf.id,
+                    # Creating the flow writes its own "create" row.
+                    AutomationRevision.operation == "update",
                 )
             )
         )

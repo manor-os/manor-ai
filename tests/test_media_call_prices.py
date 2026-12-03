@@ -23,6 +23,9 @@ def test_gemini_image_output_tokens_bill_at_the_image_rate(usage):
     # 20 input tokens at $0.50/M + 1,120 image tokens at $60/M, not the $3/M text rate.
     assert cost == pytest.approx((20 * 0.50 + 1120 * 60.0) / 1_000_000)
     assert basis == "official_tokens"
+    details = model_pricing.image_usage_details(usage)
+    assert details["text_in"] == 20
+    assert details["image_out"] == 1120
 
 
 def test_gateway_camel_case_tokens_are_read_for_every_image():
@@ -30,6 +33,9 @@ def test_gateway_camel_case_tokens_are_read_for_every_image():
 
     assert cost == pytest.approx((50 * 5.0 + 4160 * 30.0) / 1_000_000)
     assert basis == "official_tokens"
+    details = model_pricing.image_usage_details({"inputTokens": 50, "outputTokens": 4160})
+    assert details["text_in"] == 50
+    assert details["image_out"] == 4160
 
 
 def test_reference_images_bill_at_the_image_input_rate():

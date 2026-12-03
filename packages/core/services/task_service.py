@@ -576,6 +576,7 @@ async def update_task(
     require_nonterminal: bool = False,
     log_locale: str | None = None,
     cancel_source: str | None = None,
+    wake_strategist: bool = True,
     **fields,
 ) -> Optional[Task]:
     task = await get_task(db, task_id, entity_id)
@@ -855,6 +856,7 @@ async def update_task(
                     db,
                     task,
                     trigger_source="task_service.update_task",
+                    wake_strategist=wake_strategist,
                 )
             except Exception:
                 logger.warning(

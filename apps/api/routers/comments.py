@@ -20,6 +20,8 @@ from packages.core.services.document_access import (
     user_can_read_document,
 )
 from packages.core.services.document_service import get_document_for_update
+from packages.core.services.entity_service import get_workspace
+from packages.core.services.task_service import get_task
 from packages.core.services.comment_service import (
     create_comment,
     list_comments,
@@ -29,7 +31,11 @@ from packages.core.services.comment_service import (
     get_comment_count,
     normalize_comment_resource_type,
 )
-from apps.api.deps import get_current_user
+from apps.api.deps import (
+    get_current_user,
+    require_workspace_readable,
+    require_workspace_writable,
+)
 
 router = APIRouter(prefix="/api/v1/comments", tags=["comments"])
 
@@ -286,8 +292,46 @@ async def count_comments(
 
 # ── Helpers ──
 
+_TASK_RESOURCE = "task"
+_WORKSPACE_RESOURCE = "workspace"
+
+
 def _is_document_resource(resource_type: str) -> bool:
     return normalize_comment_resource_type(resource_type) == ResourceType.DOCUMENT
+
+
+async def _readable_parent_workspace_id(
+    db: AsyncSession,
+    user: User,
+    *,
+    resource_type: str,
+    resource_id: str,
+) -> str | None:
+    """The Workspace a Task or Workspace comment belongs to, when ``user`` may read it.
+
+    An unreadable parent answers 404, the same as one that does not exist. A
+    Task outside any Workspace is a company-level Task: readable by the
+    company, as on the Tasks API.
+    """
+    if resource_type == _TASK_RESOURCE:
+        task = await get_task(db, resource_id, user.entity_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Task not found")
+        workspace_id = task.workspace_id
+        not_found = "Task not found"
+    else:
+        workspace = await get_workspace(
+            db, resource_id, user.entity_id, initialize_artifact_folder=False,
+        )
+        if workspace is None:
+            raise HTTPException(status_code=404, detail="Workspace not found")
+        workspace_id = workspace.id
+        not_found = "Workspace not found"
+    try:
+        await require_workspace_readable(db, user, workspace_id)
+    except HTTPException as exc:
+        raise HTTPException(status_code=404, detail=not_found) from exc
+    return workspace_id
 
 
 async def _user_is_document_manager(
@@ -310,11 +354,27 @@ async def _require_resource_access(
     resource_id: str,
     require_comment: bool,
 ) -> None:
-    """Enforce document ACLs for generic comments while leaving other
-    resource types on their existing behavior.
+    """Authorize a comment read or write through the parent resource.
+
+    A comment is as private as what it is about. Documents use the document
+    ACL (read to see, the comment capability to write); Tasks and Workspaces
+    use the Workspace gate (read to see, write to comment). Any other type has
+    no parent the server can check, so it is refused instead of being open to
+    the whole company.
     """
-    if not _is_document_resource(resource_type):
+    resource_type = normalize_comment_resource_type(resource_type)
+    if resource_type in (_TASK_RESOURCE, _WORKSPACE_RESOURCE):
+        workspace_id = await _readable_parent_workspace_id(
+            db, user, resource_type=resource_type, resource_id=resource_id,
+        )
+        if require_comment:
+            await require_workspace_writable(db, user, workspace_id)
         return
+    if not _is_document_resource(resource_type):
+        raise HTTPException(
+            status_code=400,
+            detail="Comments are supported on documents, tasks and workspaces only",
+        )
 
     if require_comment:
         # Document hard-delete paths take this same row lock before removing
@@ -373,7 +433,10 @@ async def _require_comment_resource_access(
         )
     )
     comment = result.scalar_one_or_none()
-    if not comment:
+    if not comment or normalize_comment_resource_type(comment.resource_type) not in (
+        ResourceType.DOCUMENT, _TASK_RESOURCE, _WORKSPACE_RESOURCE,
+    ):
+        # A comment on a type without an authorizable parent is not served.
         raise HTTPException(status_code=404, detail="Comment not found")
     await _require_resource_access(
         db,

@@ -52,7 +52,7 @@ async def test_native_input_wait_is_actionable_without_a_chat_message(client, co
     assert action["kind"] == ("workflow_approval" if approval else "workflow_input")
     assert action["workflow_run_id"] == run_id
     assert action["step_id"] == "details"
-    assert action["options"] == (["approve", "hold"] if approval else ["submit"])
+    assert action["options"] == (["approve", "hold", "reject"] if approval else ["submit"])
     assert "message_id" not in action
     assert "step_results" not in compact
     detail = (await client.get(path, headers=headers)).json()

@@ -300,8 +300,9 @@ async def test_managed_image_generation_uses_vercel_v4_protocol(monkeypatch, mod
 
 
 @pytest.mark.asyncio
-async def test_managed_gif_with_references_sends_files_and_gif_options(monkeypatch):
-    """The managed route carries the same GIF fields and reference images the native edit request does."""
+async def test_gif_with_reference_pictures_assembles_frames_the_gateway_can_make(monkeypatch):
+    # Catches: the gateway receiving GIF options on the edit protocol (its 400 on providerOptions), or a
+    # reference GIF returning one frame, frames out of order, or tokens dropped from the billing usage.
     from packages.core.ai.tools import extended_tools
     from packages.core.services import vercel_ai_gateway
 
@@ -319,42 +320,59 @@ async def test_managed_gif_with_references_sends_files_and_gif_options(monkeypat
             source="official", source_detail="test",
         )
 
-    encoded = io.BytesIO()
-    frames = [Image.new("RGB", (32, 32), color) for color in ("red", "blue")]
-    frames[0].save(encoded, format="GIF", save_all=True, append_images=frames[1:], duration=200, loop=0)
-    captured = {}
+    reference = io.BytesIO()
+    Image.new("RGB", (32, 32), "white").save(reference, format="PNG")
+
+    async def references(*_args, **_kwargs):
+        return [("character.png", reference.getvalue(), "image/png"), ("style.png", reference.getvalue(), "image/png")]
+
+    calls = []
+    colors = ("red", "green", "blue")
 
     async def gateway_post(**kwargs):
-        captured.update(kwargs)
-        return {"images": [base64.b64encode(encoded.getvalue()).decode("ascii")], "usage": {}}
+        calls.append(kwargs["payload"])
+        frame = io.BytesIO()
+        Image.new("RGB", (32, 32), colors[len(calls) - 1]).save(frame, format="PNG")
+        return {"images": [base64.b64encode(frame.getvalue()).decode("ascii")],
+                "usage": {"inputTokens": 100, "outputTokens": 200}}
 
-    async def refs(_urls, *_args, **_kwargs):
-        return [("character.png", b"character", "image/png"), ("style.png", b"style", "image/png")]
+    captured = {}
 
     async def save(**kwargs):
         captured["saved"] = kwargs
         return extended_tools._carry_saved_image_details(
-            "/api/v1/fs/entity/images/vercel.gif", document_id="document-gif",
+            "/api/v1/fs/entity/images/vercel.gif", document_id="document-image",
         )
 
     monkeypatch.setattr(extended_tools, "_resolve_user_media_credentials", credentials)
     monkeypatch.setattr(extended_tools, "_resolve_user_image_model", model)
     monkeypatch.setattr(extended_tools, "_resolve_official_model_route", route)
-    monkeypatch.setattr(extended_tools, "_load_image_references_for_upload", refs)
+    monkeypatch.setattr(extended_tools, "_load_image_references_for_upload", references)
     monkeypatch.setattr(vercel_ai_gateway, "vercel_gateway_post", gateway_post)
     monkeypatch.setattr(extended_tools, "_save_generated_image_bytes", save)
 
     result = json.loads(await extended_tools._generate_image_handler(
-        prompt="The character waves in this style.", output_format="gif", frame_count=2,
-        frame_duration_ms=200, size="32x32", reference_urls=["characters/cat.png", "styles/ink.png"],
+        prompt="A small character waves and hops", output_format="gif", size="32x32",
+        reference_urls=["/api/v1/fs/entity/character.png"], frame_count=3, frame_duration_ms=200,
     ))
 
-    assert captured["payload"]["providerOptions"] == {"openai": {
-        "outputFormat": "gif", "frameCount": 2, "frameDurationMs": 200, "quality": "medium",
-    }}
-    assert [file["mediaType"] for file in captured["payload"]["files"]] == ["image/png", "image/png"]
-    assert captured["saved"]["mime"] == "image/gif"
-    assert result["document_id"] == "document-gif" and result["output_format"] == "gif"
+    assert result.get("error") is None, result
+    assert len(calls) == 3
+    for index, payload in enumerate(calls):
+        # Frames are drawn above the gateway's minimum pixel budget; the GIF itself keeps the requested size.
+        assert payload["size"] == "1024x1024"
+        assert "outputFormat" not in json.dumps(payload.get("providerOptions", {}))
+        assert [file["mediaType"] for file in payload["files"]] == ["image/png", "image/png"]
+        assert f"Frame {index + 1} of 3" in payload["prompt"]
+    saved = captured["saved"]
+    assert saved["mime"] == "image/gif"
+    assert saved["usage"]["input_tokens"] == 300 and saved["usage"]["output_tokens"] == 600
+    gif = Image.open(io.BytesIO(saved["image_bytes"]))
+    assert gif.n_frames == 3
+    assert gif.size == (32, 32)
+    gif.seek(0)
+    assert gif.convert("RGB").getpixel((0, 0))[0] > 200  # first frame is red
+    assert result["output_format"] == "gif" and result["frame_count"] == 3
 
 
 

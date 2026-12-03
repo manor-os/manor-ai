@@ -143,7 +143,7 @@ function MediaTile({ file, className, video = false }: { file: { name: string; u
   const documentId = target && "documentId" in target ? target.documentId : null;
   const thumbnail = useDocumentThumbnail(documentId, file.name, { enabled: Boolean(documentId) });
   return <CardLink href={file.url} className={className}>
-    {thumbnail.src ? <img src={thumbnail.src} alt={file.name} loading="lazy" /> : <span>{file.name}</span>}
+    {thumbnail.src ? <img src={thumbnail.src} alt={file.name} loading="lazy" onError={thumbnail.onError} /> : <span>{file.name}</span>}
     {video ? <svg className="response-card__play" width="28" height="28" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M5.5 4v8l6.5-4z" /></svg> : null}
   </CardLink>;
 }

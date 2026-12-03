@@ -544,3 +544,32 @@ async def test_reasoning_retry_keeps_format_diagnostic_when_preserving_original_
     )
     assert usage["response_format_fallback"] == diagnostic
     assert not llm_client._REASONING_EFFORT_REJECTED_ROUTES
+
+
+@pytest.mark.parametrize("with_tools", [False, True])
+async def test_requested_effort_reaches_native_messages_alongside_the_schema(transport, monkeypatch, with_tools):
+    # A requested effort (a Workflow step's reasoning_effort) was dropped on native
+    # Anthropic routes: the Messages request carried no output_config.effort.
+    from packages.core.services import model_pricing
+
+    monkeypatch.setattr(model_pricing, "cached_reasoning_efforts", lambda _model: ["none", "low", "medium", "high"])
+    transport.provider = "anthropic"
+    transport.install(lambda request, _payload: httpx.Response(
+        200, request=request, json=_provider_response(True, with_tools),
+    ))
+    kwargs = {"model": "anthropic/claude-sonnet-4.6", "max_tokens": 128, "response_format": _FORMAT,
+              "metadata": {"_reasoning_effort": "high"}}
+    if with_tools:
+        await llm_client.chat_completion_with_tools(_MESSAGES, _TOOLS, **kwargs)
+    else:
+        await llm_client.chat_completion(_MESSAGES, **kwargs)
+
+    assert transport.requests[-1]["payload"]["output_config"] == {
+        "format": {"type": "json_schema", "schema": _FORMAT["json_schema"]["schema"]},
+        "effort": "high",
+    }
+
+
+def test_catalog_none_effort_is_not_sent_as_a_messages_effort():
+    assert llm_client._anthropic_output_effort("none") is None
+    assert llm_client._anthropic_output_effort("XHigh") == "xhigh"

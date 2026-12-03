@@ -1587,3 +1587,94 @@ async def test_workspace_goal_manual_cadence_does_not_install_schedule(client: A
     row = (await db_session.execute(select(Goal).where(Goal.id == body["id"]))).scalar_one()
     jobs = (await db_session.execute(select(ScheduledJob).where(ScheduledJob.job_id == f"gm:{row.id}"))).scalars().all()
     assert jobs == []
+
+
+@pytest.mark.asyncio
+async def test_weekly_goal_is_judged_per_week_and_stays_active(client: AsyncClient, db_session):
+    """A recurring Goal counts this week's work, reports a missed week as off
+    pace, and reaching one week's target never ends the Goal."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import select, update
+
+    from packages.core.attention.watchers.workspace_state import GoalOffPaceWatcher
+    from packages.core.goals.measurement import _measure_workspace_internal
+    from packages.core.goals.service import record_measurement
+    from packages.core.models.goal import Goal, GoalTaskLink
+    from packages.core.models.task import Task
+    from packages.core.models.workspace import Workspace
+
+    headers = await _auth(client, "goal_weekly_period")
+    workspace = await client.post("/api/v1/workspaces", headers=headers, json={"name": "Weekly Practice"})
+    workspace_id = workspace.json()["id"]
+    created = await client.post("/api/v1/goals", headers=headers, json={
+        "title": "Weekly coding questions", "metric_key": "coding_questions_completed",
+        "target_value": 15, "workspace_id": workspace_id, "period": "week",
+    })
+    assert created.status_code == 201, created.text
+    assert created.json()["period"] == "week"
+    goal_id = created.json()["id"]
+    rejected = await client.post("/api/v1/goals", headers=headers, json={
+        "title": "Fortnightly", "target_value": 1, "workspace_id": workspace_id, "period": "fortnight",
+    })
+    assert rejected.status_code == 422
+
+    ws = (await db_session.execute(select(Workspace).where(Workspace.id == workspace_id))).scalar_one()
+    contract = {g["goal_key"]: g for g in ws.operating_model["goals"]}
+    assert contract[created.json()["goal_key"]]["period"] == "week"
+
+    tuesday = datetime(2026, 11, 17, 12, tzinfo=timezone.utc)  # 21% into the week
+    last_week = tuesday - timedelta(days=6)
+    completions = [(last_week, 6), (tuesday - timedelta(hours=1), 3)]
+    for completed_at, impact in completions:
+        task = await client.post("/api/v1/tasks", headers=headers, json={
+            "title": f"Practice {impact}", "workspace_id": workspace_id,
+        })
+        task_id = task.json()["id"]
+        await db_session.execute(update(Task).where(Task.id == task_id).values(
+            status="completed", completed_at=completed_at,
+        ))
+        db_session.add(GoalTaskLink(goal_id=goal_id, task_id=task_id, actual_impact=Decimal(impact)))
+    await db_session.commit()
+
+    async def measure(at):
+        goal = (await db_session.execute(select(Goal).where(Goal.id == goal_id))).scalar_one()
+        internal = await _measure_workspace_internal(db_session, goal, now=at)
+        await record_measurement(
+            db_session, goal, value=internal["value"], source="workspace_internal",
+            measured_at=at,
+            previous_period_value=Decimal(str(internal["meta"]["previous_period_value"])),
+        )
+        await db_session.commit()
+        return goal
+
+    # Early in the week the missed last week (6 of 15) speaks for the Goal.
+    goal = await measure(tuesday)
+    assert goal.current_value == Decimal("3")
+    assert goal.pace_status == "at_risk"
+    desired = await GoalOffPaceWatcher().desired(db_session, now=tuesday)
+    assert [item.subject_id for item in desired if item.subject_id == goal_id] == [goal_id]
+
+    # Past mid-week this week's own pace decides: 7 of 15 at 64% elapsed.
+    friday = tuesday + timedelta(days=3)
+    task = await client.post("/api/v1/tasks", headers=headers, json={"title": "More", "workspace_id": workspace_id})
+    await db_session.execute(update(Task).where(Task.id == task.json()["id"]).values(
+        status="completed", completed_at=friday - timedelta(hours=2),
+    ))
+    db_session.add(GoalTaskLink(goal_id=goal_id, task_id=task.json()["id"], actual_impact=Decimal(4)))
+    await db_session.commit()
+    goal = await measure(friday)
+    assert goal.current_value == Decimal("7")
+    assert goal.pace_status == "behind"
+
+    # Reaching this week's target is this week's achievement, not the Goal's end.
+    task = await client.post("/api/v1/tasks", headers=headers, json={"title": "Last", "workspace_id": workspace_id})
+    await db_session.execute(update(Task).where(Task.id == task.json()["id"]).values(
+        status="completed", completed_at=friday - timedelta(hours=1),
+    ))
+    db_session.add(GoalTaskLink(goal_id=goal_id, task_id=task.json()["id"], actual_impact=Decimal(8)))
+    await db_session.commit()
+    goal = await measure(friday + timedelta(minutes=1))
+    assert goal.pace_status == "achieved"
+    assert goal.status == GoalStatus.ACTIVE.value
+    assert goal.achieved_at is None

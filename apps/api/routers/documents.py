@@ -24,7 +24,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Literal
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, UploadFile, File, Form
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request, UploadFile, File, Form
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, model_validator
 from sqlalchemy import select, text
@@ -79,6 +79,7 @@ from packages.core.services.version_service import (
     trash_document, restore_document, list_trash, empty_trash,
 )
 from packages.core.services.document_metadata import merge_document_metadata
+from packages.core.services.document_review import review_badge
 from packages.core.services.media_urls import MediaUrlSigner, signer_for_request
 from packages.core.services.entity_fs import (
     EntityFilesystemBusyError,
@@ -93,9 +94,6 @@ from packages.core.services.knowledge_hot_cache import (
     document_hot_cache_key,
     get_cached_document_blob,
     get_cached_document_text,
-)
-from packages.core.services.stickman_topic_ledger import (
-    topic_ledger_workspace_id_for_document,
 )
 from packages.core.services.actor_authorization import AuthenticatedUserCredential
 from packages.core.services.permission_gate import (
@@ -164,10 +162,14 @@ class DocumentResponse(BaseModel):
     # What the file is, in one line, when its name may not say: the prompt that made it or what
     # media analysis heard or saw in it.
     hint: str | None = None
+    # A person's verdict on the file and what replaced it, in one line (services/document_review).
+    review: str | None = None
     # Signed manor-media URL of the ``thumb`` variant; only on browser-session
     # list responses (services/media_urls). Absent means use /thumbnail.
     thumbnail_url: str | None = None
     current_user_capabilities: list[str] = Field(default_factory=list)
+    # Set while browsing a home several owners have (``_home_owner``).
+    home_owner: dict[str, str] | None = None
 
 
 class DocumentListResponse(BaseModel):
@@ -315,6 +317,7 @@ def _doc_resp(
         editor_recipe_path=artifact_meta.get("editor_recipe_path") or generation_meta.get("editor_recipe_path"),
         editor_recipe_name=artifact_meta.get("editor_recipe_name") or generation_meta.get("editor_recipe_name"),
         hint=_document_hint(meta),
+        review=review_badge(meta, getattr(d, "__dict__", {}).get("content_sha256")),
         thumbnail_url=media_signer.thumbnail_url(d) if media_signer is not None else None,
         current_user_capabilities=_ordered_capabilities(current_user_capabilities or set()),
     )
@@ -1676,64 +1679,87 @@ async def _render_video_thumbnail(source_path: str, target_path: str) -> None:
 async def _download_remote_thumbnail_source(file_url: str, target_path: str) -> None:
     import aiofiles
     import httpx
+    from packages.core.services.web_fetch import FetchSizeError, stream_url
 
     if not file_url.startswith(("http://", "https://")):
         raise HTTPException(404, "Remote file URL is not fetchable for thumbnail generation")
 
     max_bytes = settings.MANOR_MAX_UPLOAD_MB * 1024 * 1024
     total = 0
+    opened_output = False
+    completed = False
     try:
-        async with httpx.AsyncClient(timeout=60, follow_redirects=True) as client:
-            async with client.stream("GET", file_url) as response:
-                if response.status_code >= 400:
-                    raise HTTPException(response.status_code, "Remote file is not fetchable for thumbnail generation")
-                async with aiofiles.open(target_path, "wb") as fh:
-                    async for chunk in response.aiter_bytes(1024 * 256):
-                        if not chunk:
-                            continue
-                        total += len(chunk)
-                        if total > max_bytes:
-                            raise HTTPException(413, f"Remote file too large. Max {settings.MANOR_MAX_UPLOAD_MB}MB")
-                        await fh.write(chunk)
+        async with stream_url(file_url, timeout=60, max_bytes=max_bytes) as response:
+            async with aiofiles.open(target_path, "wb") as fh:
+                opened_output = True
+                async for chunk in response.chunks:
+                    total += len(chunk)
+                    await fh.write(chunk)
+        if total <= 0 or not os.path.exists(target_path) or os.path.getsize(target_path) == 0:
+            raise HTTPException(404, "Remote file is empty")
+        completed = True
+    except FetchSizeError as exc:
+        raise HTTPException(413, f"Remote file too large. Max {settings.MANOR_MAX_UPLOAD_MB}MB") from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(exc.response.status_code, "Remote file is not fetchable for thumbnail generation") from exc
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(502, "Remote file is not fetchable for thumbnail generation") from exc
-
-    if total <= 0 or not os.path.exists(target_path) or os.path.getsize(target_path) == 0:
-        raise HTTPException(404, "Remote file is empty")
+    finally:
+        if opened_output and not completed:
+            try:
+                os.unlink(target_path)
+            except FileNotFoundError:
+                pass
 
 
 async def _remote_document_stream_response(file_url: str, *, filename: str, media_type: str | None) -> StreamingResponse:
+    import anyio
     import httpx
+    from packages.core.services.web_fetch import FetchSizeError, stream_url
 
     if not file_url.startswith(("http://", "https://")):
         raise HTTPException(404, "Remote file URL is not fetchable")
 
-    client = httpx.AsyncClient(timeout=60, follow_redirects=True)
+    upstream = stream_url(file_url, timeout=60, max_bytes=settings.MANOR_MAX_UPLOAD_MB * 1024 * 1024)
     try:
-        request = client.build_request("GET", file_url)
-        response = await client.send(request, stream=True)
+        response = await upstream.__aenter__()
+    except FetchSizeError as exc:
+        raise HTTPException(413, f"Remote file too large. Max {settings.MANOR_MAX_UPLOAD_MB}MB") from exc
+    except httpx.HTTPStatusError as exc:
+        raise HTTPException(exc.response.status_code, "Remote file is not fetchable") from exc
     except Exception as exc:
-        await client.aclose()
         raise HTTPException(502, "Remote file is not fetchable") from exc
-
-    if response.status_code >= 400:
-        await response.aclose()
-        await client.aclose()
-        raise HTTPException(response.status_code, "Remote file is not fetchable")
 
     safe_name = filename or "download"
     encoded_name = urllib.parse.quote(safe_name)
+    closed = False
+
+    async def close_upstream():
+        nonlocal closed
+        if not closed:
+            # Starlette's older ASGI disconnect path cancels a task group;
+            # cleanup must survive that scope before marking upstream closed.
+            with anyio.CancelScope(shield=True):
+                await upstream.__aexit__(None, None, None)
+                closed = True
 
     async def iterator():
         try:
-            async for chunk in response.aiter_bytes(1024 * 256):
-                if chunk:
-                    yield chunk
+            async for chunk in response.chunks:
+                yield chunk
         finally:
-            await response.aclose()
-            await client.aclose()
+            await close_upstream()
+
+    class RemoteDocumentStreamingResponse(StreamingResponse):
+        async def __call__(self, scope, receive, send):
+            try:
+                await super().__call__(scope, receive, send)
+            finally:
+                # A failed response.start occurs before iterator() starts, and
+                # send failures bypass Starlette's background task execution.
+                await close_upstream()
 
     headers = {
         "Content-Disposition": f"attachment; filename*=UTF-8''{encoded_name}",
@@ -1742,11 +1768,15 @@ async def _remote_document_stream_response(file_url: str, *, filename: str, medi
     content_length = response.headers.get("content-length")
     if content_length:
         headers["Content-Length"] = content_length
-    return StreamingResponse(
-        iterator(),
-        media_type=media_type or response.headers.get("content-type") or "application/octet-stream",
-        headers=headers,
-    )
+    try:
+        return RemoteDocumentStreamingResponse(
+            iterator(),
+            media_type=media_type or response.headers.get("content-type") or "application/octet-stream",
+            headers=headers,
+        )
+    except BaseException:
+        await close_upstream()
+        raise
 
 
 # ── List + search (no path param — must be before /{doc_id}) ──
@@ -2408,6 +2438,49 @@ async def _validate_idempotent_document_upload(
     return document
 
 
+class DocumentMediaUrlsRequest(BaseModel):
+    document_ids: list[str] = Field(min_length=1, max_length=100)
+
+
+@router.post("/media-urls")
+async def document_media_urls(
+    body: DocumentMediaUrlsRequest,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Batch display-only thumbnail grants for first-party web/mobile components.
+
+    Deliberately not an MCP tool: bearer-free display grants must not enter
+    agent results. Unreadable and unavailable IDs have the same response.
+    """
+    ids = list(dict.fromkeys(body.document_ids))
+    signer = signer_for_request(request, user)
+    if signer is None:
+        return {"items": [], "unavailable": ids}
+    documents = list((await db.scalars(select(Document).where(
+        Document.entity_id == user.entity_id, Document.id.in_(ids), Document.is_trashed.is_(False),
+    ))).all())
+    authorized = await ResourcePermissionGate.authorize_document_batch_read(
+        db, credential=AuthenticatedUserCredential.from_user(user), documents=documents,
+        allow_redacted=False,
+    )
+    if authorized is None:
+        raise HTTPException(404, "Documents not available")
+    items = []
+    for document in authorized.documents:
+        scope = authorized.access_context.collaborator_scope
+        if scope is not None and not authorized.access_context.document_workspace_ids(document) & scope:
+            continue
+        if authorized.access_context.effective_document_policy(document)[0] == "restricted":
+            continue
+        url = signer.thumbnail_url(document)
+        if url:
+            items.append({"document_id": document.id, "url": url, "expires_at": signer.expires})
+    issued = {item["document_id"] for item in items}
+    return {"items": items, "unavailable": [ident for ident in ids if ident not in issued]}
+
+
 @router.get("/upload-receipts/{idempotency_key}", response_model=DocumentResponse)
 async def get_document_upload_receipt(
     idempotency_key: str,
@@ -2430,6 +2503,26 @@ async def get_document_upload_receipt(
         raise HTTPException(404, "Upload receipt not found")
     await _require_idempotent_document_upload_visible(db, document)
     return await _doc_resp_for_user(db, document, user)
+
+
+async def _require_upload_folder_access(
+    db: AsyncSession,
+    user: User,
+    folder_id: str | None,
+) -> None:
+    if not folder_id:
+        return
+    _, folder_by_id = await _load_document_folders(db, user.entity_id)
+    folder = folder_by_id.get(folder_id)
+    if not folder:
+        raise HTTPException(404, "Folder not found")
+    await _require_folder_capability(
+        db,
+        user,
+        folder,
+        {Capability.UPLOAD_TO, Capability.EDIT},
+        "Only the folder owner or a user with global management or upload/edit access can upload to this folder",
+    )
 
 
 @router.post("/upload", response_model=DocumentResponse, status_code=201)
@@ -2489,18 +2582,7 @@ async def upload_document(
     requested_visibility = visibility
     requested_classification = classification
     requested_client_visible = client_visible
-    if folder_id:
-        _, folder_by_id = await _load_document_folders(db, user.entity_id)
-        folder = folder_by_id.get(folder_id)
-        if not folder:
-            raise HTTPException(404, "Folder not found")
-        await _require_folder_capability(
-            db,
-            user,
-            folder,
-            {Capability.UPLOAD_TO, Capability.EDIT},
-            "Only the folder owner or a user with global management or upload/edit access can upload to this folder",
-        )
+    await _require_upload_folder_access(db, user, folder_id)
 
     # RFC §13.3: when uploading into a folder, the folder's classification
     # is a floor and its visibility is a ceiling for the new document.
@@ -2875,6 +2957,440 @@ async def upload_document(
                 pass
 
     return await _doc_resp_for_user(db, doc, user)
+
+
+# ── Chunked upload ───────────────────────────────────────────────────────────
+# A proxy in front of the API can refuse a request body far below
+# MANOR_MAX_UPLOAD_MB (Cloudflare: 100 MiB), and a browser reports that refusal
+# only after sending the whole body. A client sends a larger file as parts,
+# one request each, then asks for them to be stored through ``upload_document``
+# under the upload key as its Idempotency-Key, so the receipt and
+# reconciliation contract of a single-request upload still holds.
+
+
+class ChunkedUploadBeginRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=1024)
+    size: int = Field(ge=1)
+    folder_id: str | None = None
+
+
+class ChunkedUploadCompleteRequest(BaseModel):
+    filename: str = Field(min_length=1, max_length=1024)
+    size: int = Field(ge=1)
+    content_type: str | None = Field(default=None, max_length=255)
+
+
+class ChunkedUploadStateResponse(BaseModel):
+    # Every part is ``part_size`` bytes except the last, which holds the rest.
+    part_size: int
+    part_count: int
+    # Parts already staged with the expected size; the client skips them.
+    received_parts: list[int]
+    # The file was stored by an earlier attempt: go straight to complete.
+    completed: bool = False
+
+
+class ChunkedUploadPartResponse(BaseModel):
+    part_number: int
+    size: int
+
+
+class ChunkedUploadFailure(BaseModel):
+    """The answer a failed completion gave: its HTTP status and ``detail``."""
+
+    status: int
+    detail: Any = None
+
+
+class ChunkedUploadOutcomeResponse(BaseModel):
+    """What became of an upload after ``complete`` was called."""
+
+    document: DocumentResponse | None = None
+    error: ChunkedUploadFailure | None = None
+    # A completion was received and has not answered yet.
+    storing: bool = False
+
+
+def _require_chunked_upload_key(upload_key: str) -> str:
+    key = _normalize_upload_idempotency_key(upload_key)
+    if key is None:
+        raise HTTPException(400, "Upload key is required")
+    return key
+
+
+def _require_chunked_upload_storage() -> None:
+    if not settings.MANOR_FS_ENABLED:
+        # Parts must be visible to every API replica; without the shared
+        # entity filesystem a client keeps to the single-request route.
+        raise CodedError(
+            409,
+            code="document_chunked_upload_unavailable",
+            message="Chunked upload is not available on this deployment",
+        )
+    _require_document_filesystem_ready()
+
+
+def _chunked_upload_layout(size: int) -> tuple[int, dict[int, int]]:
+    """Part size and the expected byte count of each part of a ``size`` file."""
+    from packages.core.services.document_upload_parts import upload_part_bytes
+
+    if size > settings.MANOR_MAX_UPLOAD_MB * 1024 * 1024:
+        raise CodedError(
+            413,
+            code="page.knowledge.file_too_large_max_mb",
+            message=f"File too large. Max {settings.MANOR_MAX_UPLOAD_MB}MB",
+            vars={"max": settings.MANOR_MAX_UPLOAD_MB},
+        )
+    part_size = upload_part_bytes()
+    part_count = -(-size // part_size)
+    expected = {number: part_size for number in range(1, part_count)}
+    expected[part_count] = size - part_size * (part_count - 1)
+    return part_size, expected
+
+
+async def _require_chunked_upload_capacity(db: AsyncSession, entity_id: str, pending_bytes: int) -> None:
+    from packages.core.services.document_service import StorageLimitExceeded
+    from packages.core.services.plan_gate import check
+
+    gate = await check(
+        db, entity_id, "storage_mb", use_cache=False,
+        amount=pending_bytes / (1024 * 1024),
+    )
+    if not gate.allowed:
+        raise StorageLimitExceeded(
+            gate.message or "Knowledge base storage limit reached. Upgrade for more.",
+            plan=gate.plan, limit=gate.limit, current=gate.current,
+        )
+
+
+@router.post("/chunked-uploads/{upload_key}", response_model=ChunkedUploadStateResponse)
+async def begin_chunked_document_upload(
+    upload_key: str,
+    body: ChunkedUploadBeginRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Admit a file before any of its bytes are sent, and report staged parts.
+
+    Calling it again with the same key resumes: parts listed in
+    ``received_parts`` need not be sent a second time.
+    """
+    from packages.core.services.document_upload_parts import staged_bytes, staged_parts
+    from packages.core.services.upload_security import (
+        UploadSecurityError,
+        require_supported_upload_extension,
+    )
+
+    key = _require_chunked_upload_key(upload_key)
+    _require_chunked_upload_storage()
+    await _require_document_upload(db, user)
+    try:
+        require_supported_upload_extension(_safe_visible_filename(body.filename, "upload"))
+    except UploadSecurityError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    part_size, expected = _chunked_upload_layout(body.size)
+    receipt = await _find_idempotent_document_upload(
+        db,
+        entity_id=user.entity_id,
+        owner_id=user.id,
+        idempotency_key=key,
+    )
+    if receipt is not None:
+        return ChunkedUploadStateResponse(
+            part_size=part_size,
+            part_count=len(expected),
+            received_parts=[],
+            completed=True,
+        )
+    await _require_upload_folder_access(db, user, body.folder_id)
+    async with _document_filesystem_mutation(user.entity_id):
+        pending = await asyncio.to_thread(staged_bytes, user.entity_id)
+        staged = await asyncio.to_thread(staged_parts, user.entity_id, user.id, key)
+        await _require_chunked_upload_capacity(
+            db, user.entity_id, pending - sum(staged.values()) + body.size,
+        )
+    return ChunkedUploadStateResponse(
+        part_size=part_size,
+        part_count=len(expected),
+        received_parts=sorted(
+            number for number, size in expected.items() if staged.get(number) == size
+        ),
+    )
+
+
+@router.put(
+    "/chunked-uploads/{upload_key}/parts/{part_number}",
+    response_model=ChunkedUploadPartResponse,
+)
+async def upload_chunked_document_part(
+    upload_key: str,
+    part_number: int,
+    request: Request,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Stage one part; the request body is the part's raw bytes."""
+    import aiofiles
+    from packages.core.services.document_upload_parts import (
+        staged_bytes, staged_parts, store_part, upload_part_bytes,
+    )
+    from packages.core.services.entity_fs import EntityFileWriteLockMode
+
+    key = _require_chunked_upload_key(upload_key)
+    _require_chunked_upload_storage()
+    await _require_document_upload(db, user)
+    part_size = upload_part_bytes()
+    max_parts = -(-(settings.MANOR_MAX_UPLOAD_MB * 1024 * 1024) // part_size)
+    if not 1 <= part_number <= max_parts:
+        raise HTTPException(400, "Invalid part number")
+    declared_length = request.headers.get("content-length", "")
+    if declared_length.isdigit() and int(declared_length) > part_size:
+        raise HTTPException(413, f"Part too large. Max {part_size} bytes")
+    entity_id = user.entity_id
+    owner_id = user.id
+    # The body can take minutes on a slow link; do not hold a database
+    # connection while it arrives.
+    await release_read_transaction(db)
+
+    fd, tmp_path = tempfile.mkstemp(prefix="manor-doc-upload-part-", suffix=".tmp")
+    os.close(fd)
+    received = 0
+    try:
+        async with aiofiles.open(tmp_path, "wb") as target:
+            async for chunk in request.stream():
+                received += len(chunk)
+                if received > part_size:
+                    raise HTTPException(413, f"Part too large. Max {part_size} bytes")
+                await target.write(chunk)
+        if received == 0:
+            raise HTTPException(400, "Part is empty")
+        try:
+            async with _document_filesystem_mutation(entity_id):
+
+                async def persist_part():
+                    # Begin is advisory: a client can call PUT directly. Recheck
+                    # the shared budget under the same lock as the atomic copy,
+                    # including other uploaders and excluding the replaced part.
+                    pending = await asyncio.to_thread(staged_bytes, entity_id)
+                    previous = await asyncio.to_thread(staged_parts, entity_id, owner_id, key)
+                    projected = pending - previous.get(part_number, 0) + received
+                    await _require_chunked_upload_capacity(db, entity_id, projected)
+                    await release_read_transaction(db)
+                    await asyncio.to_thread(
+                        store_part, entity_id, owner_id, key, part_number, tmp_path,
+                        size=received, lock_mode=EntityFileWriteLockMode.ALREADY_HELD,
+                    )
+
+                # Do not release the lock or remove the source while a cancelled
+                # request's copy is still running in its worker thread.
+                await _finish_document_filesystem_mutation(persist_part())
+        except EntityFilesystemBusyError as exc:
+            raise HTTPException(
+                423, "Entity filesystem is busy with another mutation; retry shortly",
+            ) from exc
+        except EntityFilesystemError as exc:
+            raise HTTPException(
+                503, f"Document storage is temporarily unavailable: {exc}",
+            ) from exc
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+    return ChunkedUploadPartResponse(part_number=part_number, size=received)
+
+
+@router.post(
+    "/chunked-uploads/{upload_key}/complete",
+    response_model=DocumentResponse,
+    status_code=201,
+)
+async def complete_chunked_document_upload(
+    upload_key: str,
+    body: ChunkedUploadCompleteRequest,
+    folder_id: str | None = Query(None, description="Folder to upload into"),
+    visibility: str | None = Query(None, description="private | workspace | entity | public"),
+    classification: str | None = Query(None, description="public | internal | confidential | restricted"),
+    client_visible: bool | None = Query(None, description="Show in client portal"),
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Store the staged parts as one Knowledge document.
+
+    The upload key is the document's Idempotency-Key: an ambiguous answer is
+    settled through ``GET /upload-receipts/{upload_key}``, and completing a
+    stored upload again returns the same document.
+    """
+    from starlette.datastructures import Headers
+    from packages.core.services.document_service import StorageLimitExceeded
+    from packages.core.services.document_upload_parts import (
+        StagedPartsReader,
+        record_completion,
+        remove_parts,
+        staged_parts,
+    )
+    from packages.core.services.entity_fs import EntityFileWriteLockMode
+
+    key = _require_chunked_upload_key(upload_key)
+    _require_chunked_upload_storage()
+    await _require_document_upload(db, user)
+    entity_id = user.entity_id
+    owner_id = user.id
+
+    async def discard_parts() -> None:
+        try:
+            await asyncio.to_thread(remove_parts, entity_id, owner_id, key)
+        except (EntityFilesystemError, OSError):
+            # The expiry sweep removes what this request could not.
+            logger.warning("Could not remove staged upload parts for %s", key, exc_info=True)
+
+    receipt = await _find_idempotent_document_upload(
+        db,
+        entity_id=entity_id,
+        owner_id=owner_id,
+        idempotency_key=key,
+    )
+    if receipt is not None:
+        # Stored by an earlier attempt, whose parts are gone; the key alone
+        # identifies the upload.
+        await _require_idempotent_document_upload_visible(db, receipt)
+        response = await _doc_resp_for_user(db, receipt, user)
+        await discard_parts()
+        return response
+
+    async def store_parts() -> DocumentResponse:
+        _, expected = _chunked_upload_layout(body.size)
+        staged = await asyncio.to_thread(staged_parts, entity_id, owner_id, key)
+        missing = [number for number, size in expected.items() if staged.get(number) != size]
+        if missing:
+            raise CodedError(
+                409,
+                code="document_upload_parts_incomplete",
+                message="Some parts of this upload are missing; send them again",
+                vars={"missing_parts": missing[:100]},
+            )
+
+        reader = StagedPartsReader(entity_id, owner_id, key, len(expected))
+        try:
+            return await upload_document(
+                file=UploadFile(
+                    file=reader,  # type: ignore[arg-type]
+                    filename=body.filename,
+                    size=body.size,
+                    headers=Headers({"content-type": body.content_type or "application/octet-stream"}),
+                ),
+                folder_id=folder_id,
+                visibility=visibility,
+                classification=classification,
+                client_visible=client_visible,
+                idempotency_key=key,
+                user=user,
+                db=db,
+            )
+        except EntityFilesystemBusyError as exc:
+            raise HTTPException(
+                423, "Entity filesystem is busy with another mutation; retry shortly",
+            ) from exc
+        except EntityFilesystemError as exc:
+            # A part changed or vanished while it was read. The parts stay staged
+            # so the client can complete again.
+            raise HTTPException(
+                503, f"Document storage is temporarily unavailable: {exc}",
+            ) from exc
+        finally:
+            await asyncio.to_thread(reader.close)
+
+    async def keep_completion(state: dict[str, object]) -> None:
+        async with _document_filesystem_mutation(entity_id):
+            # Do not release the lock while a cancelled request's write is
+            # still running in its worker thread.
+            await _finish_document_filesystem_mutation(asyncio.to_thread(
+                record_completion, entity_id, owner_id, key, state,
+                lock_mode=EntityFileWriteLockMode.ALREADY_HELD,
+            ))
+
+    async def keep_failure(status: int, detail: object) -> None:
+        try:
+            await keep_completion({"status": status, "detail": detail})
+        except (HTTPException, EntityFilesystemError, OSError):
+            logger.warning("Could not record the failed upload completion for %s", key, exc_info=True)
+
+    # Storing a large file can outlast the time a proxy waits for this answer,
+    # so the outcome route reports that the file is being stored, and then the
+    # stored document or this failure. After a failure the parts stay staged:
+    # the client may complete again.
+    try:
+        await keep_completion({"storing": True})
+    except (EntityFilesystemError, OSError) as exc:
+        raise HTTPException(503, f"Document storage is temporarily unavailable: {exc}") from exc
+    try:
+        response = await store_parts()
+    except HTTPException as exc:
+        await keep_failure(exc.status_code, exc.detail)
+        raise
+    except StorageLimitExceeded as exc:
+        await keep_failure(402, exc.plan_limit_detail())
+        raise
+    except Exception:
+        await keep_failure(500, "This upload could not be stored")
+        raise
+    await discard_parts()
+    return response
+
+
+@router.get("/chunked-uploads/{upload_key}", response_model=ChunkedUploadOutcomeResponse)
+async def get_chunked_document_upload_outcome(
+    upload_key: str,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Report what became of a completed upload.
+
+    A client that stopped waiting for the answer of ``complete``, or lost it,
+    asks here until it gets the stored document or the reason it was refused.
+    """
+    from packages.core.services.document_upload_parts import recorded_completion
+
+    key = _require_chunked_upload_key(upload_key)
+    # A read of the uploader's own attempt, like the upload receipt: it stays
+    # answerable if the upload permission changed while the file was stored.
+    document = await _find_idempotent_document_upload(
+        db,
+        entity_id=user.entity_id,
+        owner_id=user.id,
+        idempotency_key=key,
+    )
+    if document is not None:
+        await _require_idempotent_document_upload_visible(db, document)
+        return ChunkedUploadOutcomeResponse(document=await _doc_resp_for_user(db, document, user))
+    if not settings.MANOR_FS_ENABLED:
+        return ChunkedUploadOutcomeResponse()
+    try:
+        state = await asyncio.to_thread(recorded_completion, user.entity_id, user.id, key) or {}
+    except (EntityFilesystemError, OSError) as exc:
+        raise HTTPException(503, f"Document storage is temporarily unavailable: {exc}") from exc
+    if isinstance(state.get("status"), int):
+        return ChunkedUploadOutcomeResponse(
+            error=ChunkedUploadFailure(status=state["status"], detail=state.get("detail")),
+        )
+    return ChunkedUploadOutcomeResponse(storing=state.get("storing") is True)
+
+
+@router.delete("/chunked-uploads/{upload_key}", status_code=204)
+async def abort_chunked_document_upload(
+    upload_key: str,
+    user: User = Depends(get_current_user),
+):
+    """Drop the staged parts of an upload the user cancelled."""
+    from packages.core.services.document_upload_parts import remove_parts
+
+    key = _require_chunked_upload_key(upload_key)
+    if settings.MANOR_FS_ENABLED:
+        try:
+            await asyncio.to_thread(remove_parts, user.entity_id, user.id, key)
+        except (EntityFilesystemError, OSError):
+            logger.warning("Could not remove staged upload parts for %s", key, exc_info=True)
+    return Response(status_code=204)
 
 
 _CLASS_RANK = {"public": 0, "internal": 1, "confidential": 2, "restricted": 3}
@@ -3516,14 +4032,62 @@ async def _generate_ai_draft_content(
 # ── Google Drive ──
 
 
+_GOOGLE_DRIVE_BROWSER_TOKEN_RETIRED = (
+    "Google Drive files are now read with your connected Google Drive account, "
+    "so a browser access token is no longer accepted. Reload the page and try again."
+)
+
+
+def _reject_google_drive_browser_token(data: Any) -> Any:
+    from pydantic_core import PydanticCustomError
+
+    if isinstance(data, dict) and "access_token" in data:
+        raise PydanticCustomError(
+            "google_drive_browser_token_retired",
+            _GOOGLE_DRIVE_BROWSER_TOKEN_RETIRED,
+        )
+    return data
+
+
 class GoogleDriveUploadRequest(BaseModel):
+    """Import one Drive file with the caller's connected Google Drive.
+
+    The file's name, type, size and modification time are read from Drive
+    with the server-held credential. ``name``, ``mime_type``, ``file_size``
+    and ``modified_time`` are still accepted from older clients and ignored.
+    """
+
     file_id: str
-    name: str
+    folder_id: str | None = None
+    connection_id: str | None = Field(default=None, max_length=64)
+    name: str | None = None
     mime_type: str | None = None
     file_size: int | None = None
     modified_time: str | None = None
-    access_token: str
-    folder_id: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_browser_token(cls, data: Any) -> Any:
+        return _reject_google_drive_browser_token(data)
+
+
+class GoogleDriveSyncRequest(BaseModel):
+    """Optional body for a Drive re-sync; the document's stored file id is used.
+
+    ``file_id``, when sent, must match the document's Drive file.
+    """
+
+    file_id: str | None = None
+    connection_id: str | None = Field(default=None, max_length=64)
+    name: str | None = None
+    mime_type: str | None = None
+    file_size: int | None = None
+    modified_time: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_browser_token(cls, data: Any) -> Any:
+        return _reject_google_drive_browser_token(data)
 
 
 GOOGLE_EXPORT_MIMES: dict[str, str] = {
@@ -3538,6 +4102,324 @@ EXPORT_EXTENSIONS: dict[str, str] = {
     "application/vnd.openxmlformats-officedocument.presentationml.presentation": ".pptx",
 }
 
+_GOOGLE_DRIVE_FILES_URL = "https://www.googleapis.com/drive/v3/files/"
+# Drive file ids are URL-safe base64-style tokens (letters, digits, "-" and
+# "_"). Anything else is refused before it reaches a Google API URL.
+_GOOGLE_DRIVE_FILE_ID_RE = re.compile(r"[A-Za-z0-9_-]{10,128}")
+_GOOGLE_DRIVE_MAX_REDIRECTS = 3
+_GOOGLE_NATIVE_MIME_PREFIX = "application/vnd.google-apps."
+
+
+@dataclass(frozen=True)
+class _GoogleDriveFile:
+    file_id: str
+    name: str
+    mime_type: str
+    modified_time: str | None
+    size: int | None
+
+
+@dataclass(frozen=True)
+class _GoogleDriveImport:
+    file: _GoogleDriveFile
+    filename: str
+    content: bytes
+    mime_type: str
+
+
+def _require_google_drive_file_id(raw: str | None) -> str:
+    value = str(raw or "").strip()
+    if not _GOOGLE_DRIVE_FILE_ID_RE.fullmatch(value):
+        raise HTTPException(400, "Invalid Google Drive file id")
+    return value
+
+
+def _google_drive_http_client():
+    import httpx
+
+    # Redirects are followed by ``_google_drive_send`` only onto Google API
+    # and Google content hosts; the bearer token goes to Google API hosts only.
+    return httpx.AsyncClient(timeout=60, follow_redirects=False)
+
+
+def _google_drive_host_kind(url) -> Literal["api", "content"] | None:
+    """``api`` for https googleapis.com hosts, ``content`` for googleusercontent.com.
+
+    Anything else (another host, scheme or port) is None and is never fetched.
+    """
+    if url.scheme != "https" or url.port not in (None, 443):
+        return None
+    host = (url.host or "").lower().rstrip(".")
+    if host == "googleapis.com" or host.endswith(".googleapis.com"):
+        return "api"
+    if host.endswith(".googleusercontent.com"):
+        return "content"
+    return None
+
+
+async def _google_drive_send(client, url: str, *, access_token: str, params: dict[str, str]):
+    """GET a Google Drive API URL as a stream; the caller closes the response.
+
+    At most ``_GOOGLE_DRIVE_MAX_REDIRECTS`` redirects are followed, each only
+    to an https Google API or Google content host. The Authorization header
+    is sent to googleapis.com hosts only; a googleusercontent.com hop (a
+    Drive download URL) is fetched without it, like Google's own clients do.
+    """
+    import httpx
+
+    def build(target, *, query: dict[str, str] | None = None):
+        kind = _google_drive_host_kind(target)
+        if kind is None:
+            raise HTTPException(502, "Google Drive redirected outside Google hosts")
+        headers = {"Authorization": f"Bearer {access_token}"} if kind == "api" else {}
+        return client.build_request("GET", target, params=query, headers=headers)
+
+    request = build(httpx.URL(url), query=params)
+    for _ in range(_GOOGLE_DRIVE_MAX_REDIRECTS + 1):
+        try:
+            response = await client.send(request, stream=True)
+        except httpx.HTTPError as exc:
+            raise HTTPException(502, "Failed to reach Google Drive") from exc
+        if not response.is_redirect:
+            return response
+        location = response.headers.get("location")
+        await response.aclose()
+        if not location:
+            raise HTTPException(502, "Google Drive returned an invalid redirect")
+        request = build(request.url.join(location))
+    raise HTTPException(502, "Google Drive redirected too many times")
+
+
+def _raise_google_drive_status(status_code: int, *, connection_id: str) -> None:
+    if status_code == 401:
+        raise CodedError(
+            409,
+            code="integrations.error.oauth_reconnect_required",
+            message="This connection needs to be connected again before it can be used.",
+            vars={"provider": "google_drive", "connection_id": connection_id},
+        )
+    if status_code == 404:
+        raise HTTPException(404, "Google Drive file not found or not available to this connection")
+    raise HTTPException(502, f"Failed to download from Google Drive: {status_code}")
+
+
+def _google_drive_file_too_large() -> CodedError:
+    return CodedError(
+        413,
+        code="page.knowledge.file_too_large_max_mb",
+        message=f"File too large. Max {settings.MANOR_MAX_UPLOAD_MB}MB",
+        vars={"max": settings.MANOR_MAX_UPLOAD_MB},
+    )
+
+
+async def _fetch_google_drive_file(
+    client, file_id: str, *, access_token: str, connection_id: str,
+) -> _GoogleDriveFile:
+    response = await _google_drive_send(
+        client,
+        f"{_GOOGLE_DRIVE_FILES_URL}{file_id}",
+        access_token=access_token,
+        params={
+            "fields": "id,name,mimeType,size,modifiedTime,trashed",
+            "supportsAllDrives": "true",
+        },
+    )
+    try:
+        if response.status_code != 200:
+            _raise_google_drive_status(response.status_code, connection_id=connection_id)
+        body = await response.aread()
+    finally:
+        await response.aclose()
+    try:
+        meta = json.loads(body)
+    except ValueError as exc:
+        raise HTTPException(502, "Google Drive returned invalid file details") from exc
+    if not isinstance(meta, dict) or meta.get("id") != file_id:
+        raise HTTPException(502, "Google Drive returned invalid file details")
+    if meta.get("trashed") is True:
+        raise HTTPException(404, "Google Drive file not found or not available to this connection")
+    name = meta.get("name")
+    mime_type = meta.get("mimeType")
+    if not isinstance(name, str) or not name.strip() or not isinstance(mime_type, str):
+        raise HTTPException(502, "Google Drive returned invalid file details")
+    size: int | None = None
+    try:
+        size = int(meta["size"]) if meta.get("size") is not None else None
+    except (TypeError, ValueError):
+        size = None
+    modified_time = meta.get("modifiedTime")
+    return _GoogleDriveFile(
+        file_id=file_id,
+        name=name,
+        mime_type=mime_type,
+        modified_time=modified_time if isinstance(modified_time, str) else None,
+        size=size,
+    )
+
+
+async def _download_google_drive_bytes(
+    client,
+    drive_file: _GoogleDriveFile,
+    *,
+    access_token: str,
+    connection_id: str,
+) -> bytes:
+    max_bytes = settings.MANOR_MAX_UPLOAD_MB * 1024 * 1024
+    if drive_file.size is not None and drive_file.size > max_bytes:
+        raise _google_drive_file_too_large()
+    export_mime = GOOGLE_EXPORT_MIMES.get(drive_file.mime_type)
+    if export_mime:
+        url = f"{_GOOGLE_DRIVE_FILES_URL}{drive_file.file_id}/export"
+        params = {"mimeType": export_mime}
+    elif drive_file.mime_type.startswith(_GOOGLE_NATIVE_MIME_PREFIX):
+        # Forms, drawings, folders and shortcuts have no file to import.
+        raise HTTPException(400, f"Unsupported upload file type: {drive_file.mime_type}")
+    else:
+        url = f"{_GOOGLE_DRIVE_FILES_URL}{drive_file.file_id}"
+        params = {"alt": "media", "supportsAllDrives": "true"}
+    response = await _google_drive_send(
+        client, url, access_token=access_token, params=params,
+    )
+    chunks: list[bytes] = []
+    total = 0
+    try:
+        if response.status_code != 200:
+            _raise_google_drive_status(response.status_code, connection_id=connection_id)
+        async for chunk in response.aiter_bytes():
+            total += len(chunk)
+            if total > max_bytes:
+                raise _google_drive_file_too_large()
+            chunks.append(chunk)
+    finally:
+        await response.aclose()
+    return b"".join(chunks)
+
+
+def _google_drive_filename(drive_file: _GoogleDriveFile, export_mime: str | None) -> str:
+    import mimetypes
+
+    from packages.core.services.upload_security import ALLOWED_UPLOAD_EXTENSIONS
+
+    filename = _safe_visible_filename(drive_file.name, "google-drive-file")
+    if export_mime:
+        suffix = EXPORT_EXTENSIONS.get(export_mime, ".pdf")
+        if not filename.lower().endswith(suffix):
+            filename += suffix
+    elif not os.path.splitext(filename)[1]:
+        # Drive names often have no extension; name the file after its Drive
+        # type so the upload allowlist and signature checks can apply.
+        guessed = mimetypes.guess_extension(drive_file.mime_type.split(";", 1)[0].strip())
+        if guessed and guessed.lower() in ALLOWED_UPLOAD_EXTENSIONS:
+            filename += guessed.lower()
+    return _safe_visible_filename(filename, "google-drive-file")
+
+
+async def _inspect_google_drive_bytes(
+    content: bytes, *, filename: str, declared_content_type: str | None,
+) -> tuple[bytes, str]:
+    """Same gate as ``POST /documents/upload``: allowlist, signatures, AV scan."""
+    from packages.core.services.image_metadata import (
+        ImageMetadataStripError,
+        strip_image_metadata,
+    )
+    from packages.core.services.upload_security import (
+        UploadSecurityError,
+        inspect_upload_content,
+    )
+
+    if not content:
+        raise HTTPException(400, "Google Drive returned an empty file")
+    try:
+        mime_type = await inspect_upload_content(
+            content,
+            filename=filename,
+            declared_content_type=declared_content_type,
+        )
+        stripped = await asyncio.to_thread(
+            strip_image_metadata, content, media_type=mime_type,
+        )
+    except ImageMetadataStripError as exc:
+        raise CodedError(exc.status_code, code=exc.code, message=str(exc)) from exc
+    except UploadSecurityError as exc:
+        raise HTTPException(exc.status_code, str(exc)) from exc
+    return (stripped if stripped is not None else content), mime_type
+
+
+async def _google_drive_access_token(
+    db: AsyncSession, user: User, *, connection_id: str | None,
+):
+    from packages.core.services.oauth_access_tokens import (
+        OAuthAccessTokenUnavailable,
+        lease_fresh_oauth_access_token,
+    )
+
+    try:
+        token = await lease_fresh_oauth_access_token(
+            db,
+            user_id=user.id,
+            entity_id=user.entity_id,
+            provider="google_drive",
+            connection_id=connection_id,
+            reason="oauth.google_drive.knowledge_import",
+        )
+    except OAuthAccessTokenUnavailable as exc:
+        await _rollback_database_best_effort(db)
+        raise CodedError(
+            exc.status_code, code=exc.code, message=exc.message, vars=exc.vars,
+        ) from None
+    # Release the account row lock before the Drive download.
+    await db.commit()
+    return token
+
+
+async def _import_google_drive_file(
+    db: AsyncSession,
+    user: User,
+    *,
+    file_id: str,
+    connection_id: str | None,
+    filename: str | None = None,
+    stored_modified_time: str | None = None,
+) -> _GoogleDriveImport | None:
+    """Read one Drive file with the caller's connection and run the upload gate.
+
+    ``filename`` overrides the Drive name (a re-sync keeps the document's
+    name). Returns None, without downloading, when Drive reports the same
+    ``modifiedTime`` as ``stored_modified_time``.
+    """
+    token = await _google_drive_access_token(db, user, connection_id=connection_id)
+    async with _google_drive_http_client() as client:
+        drive_file = await _fetch_google_drive_file(
+            client,
+            file_id,
+            access_token=token.access_token,
+            connection_id=token.connection_id,
+        )
+        if (
+            stored_modified_time is not None
+            and drive_file.modified_time == stored_modified_time
+        ):
+            return None
+        raw = await _download_google_drive_bytes(
+            client,
+            drive_file,
+            access_token=token.access_token,
+            connection_id=token.connection_id,
+        )
+    export_mime = GOOGLE_EXPORT_MIMES.get(drive_file.mime_type)
+    final_name = filename or _google_drive_filename(drive_file, export_mime)
+    content, mime_type = await _inspect_google_drive_bytes(
+        raw,
+        filename=final_name,
+        declared_content_type=export_mime or drive_file.mime_type,
+    )
+    return _GoogleDriveImport(
+        file=drive_file,
+        filename=final_name,
+        content=content,
+        mime_type=mime_type,
+    )
+
 
 @router.post("/from-google-drive", response_model=DocumentResponse, status_code=201)
 async def upload_from_google_drive(
@@ -3546,10 +4428,14 @@ async def upload_from_google_drive(
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Download a file from Google Drive using the user's access token and store it."""
-    import httpx
+    """Import a Google Drive file with the caller's connected Google Drive.
 
+    The file is read with the caller's own ``google_drive`` connection (owned
+    or shared through a use grant), never a browser-supplied token, and goes
+    through the same upload gate as ``POST /documents/upload``.
+    """
     await _require_document_upload(db, user)
+    file_id = _require_google_drive_file_id(body.file_id)
     if body.folder_id:
         _, folder_by_id = await _load_document_folders(db, user.entity_id)
         folder = folder_by_id.get(body.folder_id)
@@ -3564,34 +4450,18 @@ async def upload_from_google_drive(
         )
 
     settings = get_settings()
-    headers = {"Authorization": f"Bearer {body.access_token}"}
-
-    # Google Workspace native formats must be exported
-    export_mime = GOOGLE_EXPORT_MIMES.get(body.mime_type or "")
-    if export_mime:
-        url = f"https://www.googleapis.com/drive/v3/files/{body.file_id}/export?mimeType={export_mime}"
-    else:
-        url = f"https://www.googleapis.com/drive/v3/files/{body.file_id}?alt=media"
-
-    async with httpx.AsyncClient(timeout=60) as client:
-        resp = await client.get(url, headers=headers, follow_redirects=True)
-        if resp.status_code != 200:
-            raise HTTPException(502, f"Failed to download from Google Drive: {resp.status_code}")
-
-    content = resp.content
-    if len(content) > settings.MANOR_MAX_UPLOAD_MB * 1024 * 1024:
-        raise HTTPException(413, f"File too large. Max {settings.MANOR_MAX_UPLOAD_MB}MB")
-
-    filename = _safe_visible_filename(body.name, "google-drive-file")
-    # For native Google formats, append the right extension
-    if export_mime:
-        ext_suffix = EXPORT_EXTENSIONS.get(export_mime, ".pdf")
-        if not filename.lower().endswith(ext_suffix):
-            filename += ext_suffix
-    filename = _safe_visible_filename(filename, "google-drive-file")
-
+    imported = await _import_google_drive_file(
+        db,
+        user,
+        file_id=file_id,
+        connection_id=body.connection_id,
+    )
+    if imported is None:  # only a re-sync passes a stored modified time
+        raise HTTPException(502, "Google Drive file could not be read")
+    content = imported.content
+    filename = imported.filename
     ext = os.path.splitext(filename)[1].lstrip(".")
-    actual_mime = export_mime or body.mime_type
+    actual_mime = imported.mime_type
 
     fs_path = None
     workspace_binding = await _workspace_storage_for_folder(
@@ -3604,8 +4474,8 @@ async def upload_from_google_drive(
         origin={"workspace_id": workspace_binding.workspace_id} if workspace_binding else None,
         external={
             "google_drive": {
-                "file_id": body.file_id,
-                "modified_time": body.modified_time,
+                "file_id": file_id,
+                "modified_time": imported.file.modified_time,
             }
         },
     )
@@ -3702,13 +4572,17 @@ async def upload_from_google_drive(
 @router.post("/{doc_id}/sync-google-drive", status_code=200)
 async def sync_google_drive_document(
     doc_id: str,
-    body: GoogleDriveUploadRequest,
+    body: GoogleDriveSyncRequest | None = Body(default=None),
     user: User = Depends(get_current_user),
     db: AsyncSession = Depends(get_db),
 ):
-    """Re-download a Google Drive document if it has changed."""
-    import httpx
+    """Re-download a Google Drive document if Drive reports a newer version.
 
+    Uses the document's stored Drive file id and the caller's own connected
+    Google Drive; the new bytes pass the same upload gate as
+    ``POST /documents/upload`` before they replace the stored file.
+    """
+    body = body or GoogleDriveSyncRequest()
     doc = await get_visible_document(
         db,
         doc_id,
@@ -3728,7 +4602,6 @@ async def sync_google_drive_document(
     if doc.source != "google_drive":
         raise HTTPException(400, "Not a Google Drive document")
 
-    # Check if modified time changed
     doc_meta = doc.metadata_ if isinstance(doc.metadata_, dict) else {}
     external_meta = doc_meta.get("external")
     external_meta = external_meta if isinstance(external_meta, dict) else {}
@@ -3736,28 +4609,26 @@ async def sync_google_drive_document(
     legacy_google_meta = legacy_google_meta if isinstance(legacy_google_meta, dict) else {}
     gd_meta = external_meta.get("google_drive") or legacy_google_meta
     gd_meta = gd_meta if isinstance(gd_meta, dict) else {}
+    file_id = _require_google_drive_file_id(gd_meta.get("file_id"))
+    if body.file_id is not None and body.file_id != file_id:
+        raise HTTPException(400, "file_id does not match this document's Google Drive file")
     observed_modified_time = gd_meta.get("modified_time")
     observed_updated_at = doc.updated_at
-    if body.modified_time is not None and observed_modified_time == body.modified_time:
-        return {"status": "up_to_date"}
+    document_name = doc.name
 
     settings = get_settings()
-    headers = {"Authorization": f"Bearer {body.access_token}"}
-
-    export_mime = GOOGLE_EXPORT_MIMES.get(body.mime_type or "")
-    if export_mime:
-        url = f"https://www.googleapis.com/drive/v3/files/{body.file_id}/export?mimeType={export_mime}"
-    else:
-        url = f"https://www.googleapis.com/drive/v3/files/{body.file_id}?alt=media"
-
-    async with httpx.AsyncClient(timeout=60) as client:
-        resp = await client.get(url, headers=headers, follow_redirects=True)
-        if resp.status_code != 200:
-            raise HTTPException(502, f"Failed to download from Google Drive: {resp.status_code}")
-
-    content = resp.content
-    if len(content) > settings.MANOR_MAX_UPLOAD_MB * 1024 * 1024:
-        raise HTTPException(413, f"File too large. Max {settings.MANOR_MAX_UPLOAD_MB}MB")
+    imported = await _import_google_drive_file(
+        db,
+        user,
+        file_id=file_id,
+        connection_id=body.connection_id,
+        filename=document_name,
+        stored_modified_time=observed_modified_time,
+    )
+    if imported is None:
+        return {"status": "up_to_date"}
+    content = imported.content
+    new_modified_time = imported.file.modified_time
 
     async def current_document_for_sync() -> tuple[Document, bool]:
         current = await db.scalar(
@@ -3800,7 +4671,7 @@ async def sync_google_drive_document(
             current_google_meta if isinstance(current_google_meta, dict) else {}
         )
         current_modified_time = current_google_meta.get("modified_time")
-        if body.modified_time is not None and current_modified_time == body.modified_time:
+        if new_modified_time is not None and current_modified_time == new_modified_time:
             return current, True
         if (
             current_modified_time != observed_modified_time
@@ -3845,8 +4716,8 @@ async def sync_google_drive_document(
                         current.metadata_,
                         external={
                             "google_drive": {
-                                "file_id": body.file_id,
-                                "modified_time": body.modified_time,
+                                "file_id": file_id,
+                                "modified_time": new_modified_time,
                             }
                         },
                     )
@@ -3879,8 +4750,8 @@ async def sync_google_drive_document(
             current.metadata_,
             external={
                 "google_drive": {
-                    "file_id": body.file_id,
-                    "modified_time": body.modified_time,
+                    "file_id": file_id,
+                    "modified_time": new_modified_time,
                 }
             },
         )
@@ -5112,10 +5983,11 @@ async def _generate_image_thumbnail(source_path: str, target_path: str) -> None:
 
 def _thumbnail_variant_source(doc):
     """The fields that name a Document's display-media version, detached from its session."""
-    if not getattr(doc, "fs_path", None):
+    if not (getattr(doc, "fs_path", None) or getattr(doc, "file_url", None)):
         return None
     return SimpleNamespace(
         id=doc.id, entity_id=doc.entity_id, name=doc.name, fs_path=doc.fs_path, file_size=doc.file_size,
+        file_url=doc.file_url,
         file_type=doc.file_type, mime_type=doc.mime_type, content_sha256=doc.content_sha256,
         metadata_=dict(doc.metadata_ or {}),
     )
@@ -5151,7 +6023,9 @@ async def _backfill_thumbnail_variant(doc, entity_id: str, thumb_path: str | Non
                     await asyncio.to_thread(publish_variant_file, thumb_path, target)
             except OSError:
                 logger.info("thumbnail variant backfill failed for %s", doc.id, exc_info=True)
-    schedule_display_variants(doc)
+    # Remote cache misses may already have a failed backfill record. The bytes
+    # just published by this authorized request are now available for recording.
+    schedule_display_variants(doc, check=bool(doc.fs_path))
 
 
 async def _cache_thumbnail_file_response(doc, response: FileResponse) -> FileResponse:
@@ -5278,7 +6152,7 @@ async def document_thumbnail(
         )
         image_response = await _cache_thumbnail_file_response(doc, image_response)
         # Read before revalidation, which rolls back and expires the row.
-        variant_source = _thumbnail_variant_source(doc) if not remote_source_path else None
+        variant_source = _thumbnail_variant_source(doc)
         variant_entity_id = str(user.entity_id)
         await _revalidate_thumbnail_response(db, document=doc, user=user)
         if variant_source is not None:
@@ -5408,7 +6282,7 @@ async def document_thumbnail(
         },
     )
     video_response = await _cache_thumbnail_file_response(doc, video_response)
-    variant_source = _thumbnail_variant_source(doc) if not remote_source_path else None
+    variant_source = _thumbnail_variant_source(doc)
     variant_entity_id = str(user.entity_id)
     await _revalidate_thumbnail_response(db, document=doc, user=user)
     if variant_source is not None:
@@ -5687,13 +6561,13 @@ async def _document_read_response(
     # Reload policy afterwards; keep physical bytes stable through the response
     # snapshot, and hold Workspace -> folder -> document locks while reading DB
     # content. Never wait for the filesystem lock with policy locks held.
-    doc_id, entity_id = str(doc.id), str(user.entity_id)
+    doc_id, entity_id, reader_id = str(doc.id), str(user.entity_id), str(user.id)
     credential = AuthenticatedUserCredential.from_user(user)
     had_file = bool(doc.fs_path)
     cache_kind = "content" if text_content else "download"
     cache_key = document_hot_cache_key(doc, cache_kind)
     cached_content = None
-    if topic_ledger_workspace_id_for_document(doc) is None:
+    if not _has_live_document_content(doc):
         if text_content:
             cached_content = await get_cached_document_text(doc)
         elif _download_is_hot_cacheable(doc):
@@ -5704,6 +6578,13 @@ async def _document_read_response(
     try:
         for _attempt in range(2):
             doc = await get_document_for_read(db, doc_id, entity_id)
+            if doc is None:
+                from packages.core.services.approval_staged_outputs import reviewable_pending_document
+
+                # A file waiting on approval plays for whoever decides that approval.
+                doc = await reviewable_pending_document(
+                    db, document_id=doc_id, entity_id=entity_id, user_id=reader_id,
+                )
             if doc is None:
                 raise HTTPException(404, "Document not found")
             try:
@@ -5719,12 +6600,12 @@ async def _document_read_response(
                 entity_id=authorized.actor.entity_id,
                 role=authorized.actor.role,
             )
-            is_live_topic_ledger = topic_ledger_workspace_id_for_document(doc) is not None
-            if is_live_topic_ledger or cache_key != document_hot_cache_key(doc, cache_kind):
+            live_content = _has_live_document_content(doc)
+            if live_content or cache_key != document_hot_cache_key(doc, cache_kind):
                 cached_content = None
             source_path = (
                 _document_full_path(doc, entity_id)
-                if cached_content is None and doc.fs_path and not is_live_topic_ledger else None
+                if cached_content is None and doc.fs_path and not live_content else None
             )
             if source_path and not os.path.isfile(source_path):
                 source_path = None
@@ -5754,7 +6635,7 @@ async def _document_read_response(
                 )
                 if content is None:
                     raise HTTPException(404, "Document not found or no content")
-                stored = not is_live_topic_ledger and await cache_document_text(doc, content)
+                stored = not live_content and await cache_document_text(doc, content)
                 cache_status = "miss-stored" if stored else "miss-bypass"
             result = JSONResponse(
                 {"content": content}, headers={"X-Knowledge-Cache": cache_status},
@@ -5774,12 +6655,16 @@ async def _document_read_response(
             await read_boundary.__aexit__(None, None, None)
 
 
+def _has_live_document_content(doc: Document) -> bool:
+    return False
+
+
 async def _authorized_document_file_response(
     doc: Document, user: User, db: AsyncSession, *, cached_download, read_boundary,
     source_path: str | None,
 ):
-    is_live_topic_ledger = topic_ledger_workspace_id_for_document(doc) is not None
-    hot_cacheable_download = _download_is_hot_cacheable(doc) and not is_live_topic_ledger
+    live_content = _has_live_document_content(doc)
+    hot_cacheable_download = _download_is_hot_cacheable(doc) and not live_content
     if cached_download is not None:
         encoded_name = urllib.parse.quote(doc.name or "download")
         return Response(
@@ -5814,7 +6699,7 @@ async def _authorized_document_file_response(
         )
 
     # Fallback to file_url (e.g. S3 / external storage)
-    if doc.file_url and not is_live_topic_ledger:
+    if doc.file_url and not live_content:
         return await _remote_document_stream_response(
             doc.file_url,
             filename=doc.name,
@@ -6089,6 +6974,40 @@ async def trash_one_document(
     return {"trashed": True}
 
 
+class DocumentReviewRequest(BaseModel):
+    status: str
+    reason: str = ""
+    supersedes: list[str] = Field(default_factory=list)
+
+
+@router.post("/{doc_id}/review", response_model=DocumentResponse)
+async def review_one_document(
+    doc_id: str,
+    body: DocumentReviewRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Record a person's verdict on one document: accepted, or rejected with their reason."""
+    from packages.core.services.document_review import DocumentReviewRefused, record_document_review
+
+    entity_id = str(user.entity_id)
+    if not await get_visible_document(db, doc_id, entity_id, user_id=user.id, role=user.role):
+        raise HTTPException(404, "Document not found")
+    try:
+        # A verdict given through the documents route, outside a chat turn.
+        await record_document_review(
+            db, entity_id=entity_id, document_ids=[doc_id], status=body.status, reason=body.reason,
+            supersedes=body.supersedes, actor_id=user.id, source_kind="api", check_access=True,
+        )
+    except DocumentReviewRefused as refused:
+        raise HTTPException(400, str(refused)) from refused
+    await db.commit()
+    doc = await get_visible_document(db, doc_id, entity_id, user_id=user.id, role=user.role)
+    if not doc:
+        raise HTTPException(404, "Document not found")
+    return await _doc_resp_for_user(db, doc, user)
+
+
 @router.post("/{doc_id}/restore", status_code=200)
 async def restore_one_document(
     doc_id: str,
@@ -6207,6 +7126,11 @@ class FolderResponse(BaseModel):
     # True for a Workspace artifact root and every folder holding one. The
     # delete endpoint refuses these, so clients must not offer deletion.
     delete_blocked_by_workspace: bool = False
+    # The member a folder belongs to, when that is not the viewer (an account
+    # Owner is shown every member's folders).
+    owner_name: str | None = None
+    # Set while browsing a home several owners have (``_home_owner``).
+    home_owner: dict[str, str] | None = None
 
 
 class DocumentBrowseResponse(DocumentListResponse):
@@ -6249,28 +7173,36 @@ def _folder_resp(
 async def _workspace_delete_blocked_folder_ids(
     db: AsyncSession,
     entity_id: str,
+    *,
+    access_context: DocumentAccessContext | None = None,
 ) -> set[str]:
     """Folders ``delete_folder`` refuses: Workspace roots and their ancestors.
 
     Mirrors the guard in ``delete_folder``, which checks every Workspace row
-    (soft-deleted ones included) against the folder's whole subtree.
+    (soft-deleted ones included) against the folder's whole subtree. An
+    access context holding every folder of the entity already has both.
     """
     from packages.core.models.document import DocumentFolder
     from packages.core.models.workspace import Workspace
 
-    root_ids = set((await db.execute(
-        select(Workspace.artifact_folder_id).where(
-            Workspace.entity_id == entity_id,
-            Workspace.artifact_folder_id.isnot(None),
-        )
-    )).scalars().all())
-    if not root_ids:
-        return set()
-    parent_by_id = dict((await db.execute(
-        select(DocumentFolder.id, DocumentFolder.parent_id).where(
-            DocumentFolder.entity_id == entity_id,
-        )
-    )).all())
+    every_folder = access_context.every_folder_by_id if access_context is not None else None
+    if every_folder is not None and access_context.entity_id == entity_id:
+        root_ids = set(access_context.every_folder_workspace_roots)
+        parent_by_id = {folder_id: folder.parent_id for folder_id, folder in every_folder.items()}
+    else:
+        root_ids = set((await db.execute(
+            select(Workspace.artifact_folder_id).where(
+                Workspace.entity_id == entity_id,
+                Workspace.artifact_folder_id.isnot(None),
+            )
+        )).scalars().all())
+        if not root_ids:
+            return set()
+        parent_by_id = dict((await db.execute(
+            select(DocumentFolder.id, DocumentFolder.parent_id).where(
+                DocumentFolder.entity_id == entity_id,
+            )
+        )).all())
     blocked: set[str] = set()
     for root_id in root_ids:
         folder_id: str | None = root_id
@@ -6284,6 +7216,8 @@ async def _with_folder_display_names(
     db: AsyncSession,
     entity_id: str,
     responses: list[FolderResponse],
+    *,
+    access_context: DocumentAccessContext | None = None,
 ) -> list[FolderResponse]:
     """Label Workspace execution archive folders (``tasks/<id>``) readably
     and flag folders that cannot be deleted from Knowledge."""
@@ -6296,7 +7230,7 @@ async def _with_folder_display_names(
         entity_id=entity_id,
         folders=[(item.id, item.name, item.parent_id) for item in responses],
     )
-    blocked = await _workspace_delete_blocked_folder_ids(db, entity_id)
+    blocked = await _workspace_delete_blocked_folder_ids(db, entity_id, access_context=access_context)
     for item in responses:
         if item.id in labels:
             item.display_name = labels[item.id]
@@ -6466,15 +7400,31 @@ async def _authorized_folder_listing_snapshot(
     )
 
 
-def _folder_rel_path(folder, folder_by_id: dict[str, object]) -> str:
+def _folder_rel_path(folder, folder_by_id: dict[str, object], known: dict[str, str] | None = None) -> str:
+    """The folder's path of names from the top. ``known`` keeps the paths of
+    folders without a cycle above them, for a caller walking many folders."""
     parts: list[str] = []
     current = folder
     seen: set[str] = set()
+    walked: list = []
+    prefix: list[str] = []
     while current and current.id not in seen:
+        if known is not None and current.id in known:
+            prefix = [known[current.id]]
+            break
         seen.add(current.id)
+        walked.append(current)
         parts.append(current.name)
         current = folder_by_id.get(current.parent_id) if current.parent_id else None
-    return "/".join(reversed(parts))
+    else:
+        if current is not None:
+            # A cycle: its paths depend on where the walk started.
+            known = None
+    if known is not None:
+        # Each folder walked has the path up to it: the names above it and its own.
+        for index, walked_folder in enumerate(walked):
+            known[walked_folder.id] = "/".join(prefix + parts[index:][::-1])
+    return "/".join(prefix + parts[::-1])
 
 
 def _folder_subtree_ids(folders: list, root_id: str) -> set[str]:
@@ -6570,24 +7520,90 @@ async def _visible_document_folders_for_user(
     from packages.core.services.knowledge_visibility import is_user_visible_folder_path
 
     credential = credential or AuthenticatedUserCredential.from_user(user)
-    folders, folder_by_id = await _load_document_folders(db, user.entity_id)
     authorized = await ResourcePermissionGate.authorize_folder_batch_read(
         db,
         credential=credential,
-        folders=folders,
+        every_folder=True,
     )
     if authorized is None:
         raise HTTPException(404, "Folder not found")
-    visible_folders = []
-    for f in authorized.folders:
-        if not is_user_visible_folder_path(_folder_rel_path(f, folder_by_id)):
-            continue
-        visible_folders.append(f)
+    folder_by_id = authorized.access_context.every_folder_by_id
+    paths: dict[str, str] = {}
+    visible_folders = [
+        f for f in authorized.folders
+        if is_user_visible_folder_path(_folder_rel_path(f, folder_by_id, paths))
+    ]
     return (
         visible_folders,
         {f.id: f for f in visible_folders},
         authorized.access_context,
     )
+
+
+# ── One home, several owners ────────────────────────────────────────
+#
+# ``knowledge_file_homes`` gives each person their own "Chat sessions" and
+# "Unfiled", and the account has an "Unfiled" of its own. An account Owner is
+# shown every member's folders, so the top of Knowledge listed "Chat sessions"
+# twice and "Unfiled" three times with nothing saying whose each was (staging
+# 12-01). A home is one place: it is listed once, and inside it everything
+# says whose it is. That is who it belongs to, not who may see it: visibility
+# stays what each folder and file says.
+
+
+def _is_home(folder) -> bool:
+    from packages.core.services.knowledge_file_homes import HOME_ROOTS
+
+    return folder is not None and not folder.parent_id and folder.name in HOME_ROOTS
+
+
+def _home_first(folder, user: User) -> tuple:
+    """Sort key: the viewer's own home, then the account's, then the others'."""
+
+    return (folder.owner_id != user.id, folder.owner_id is not None, str(folder.id))
+
+
+async def _same_home_ids(db: AsyncSession, entity_id: str, folder_id: str) -> list[str] | None:
+    """Every owner's folder of the home ``folder_id`` is, when it is a home with more than one; else None.
+
+    Not yet narrowed to what the viewer may see: the caller reads documents
+    through the permission gate and keeps the folders the viewer is shown.
+    """
+
+    folder = await db.get(DocumentFolder, folder_id)
+    if folder is None or folder.entity_id != entity_id or not _is_home(folder):
+        return None
+    same = list((await db.execute(
+        select(DocumentFolder.id).where(
+            DocumentFolder.entity_id == entity_id, DocumentFolder.parent_id.is_(None),
+            DocumentFolder.name == folder.name,
+        )
+    )).scalars().all())
+    return same if len(same) > 1 else None
+
+
+async def _member_names(db: AsyncSession, entity_id: str, user_ids: set[str]) -> dict[str, str]:
+    if not user_ids:
+        return {}
+    rows = (await db.execute(
+        select(User.id, User.display_name, User.first_name, User.last_name)
+        .where(User.entity_id == entity_id, User.id.in_(user_ids))
+    )).all()
+    # The name a person is shown by elsewhere (comments, Workspace members): never the email address.
+    return {
+        row[0]: str(row[1] or " ".join(part.strip() for part in (row[2] or "", row[3] or "") if part.strip()))
+        for row in rows
+    }
+
+
+def _home_owner(home, user: User, names: dict[str, str]) -> dict[str, str]:
+    """Whose home ``home`` is, for the viewer: theirs, the account's, or a member's."""
+
+    if home.owner_id == user.id:
+        return {"kind": "you"}
+    if home.owner_id is None:
+        return {"kind": "account"}
+    return {"kind": "member", "id": str(home.owner_id), "name": names.get(home.owner_id, "")}
 
 
 _GENERATED_MEDIA_SOURCES = frozenset(
@@ -6687,6 +7703,12 @@ async def browse_documents_page(
     browse_folder_id = None if folder_id in (None, "", "root") else folder_id
     global_document_scope = scope == "all" or bool(workspace_id) or bool(search_query)
     query_folder_id = None if global_document_scope else browse_folder_id or "root"
+    # A home several owners have ("Unfiled": the viewer's, the account's, a
+    # member's) is browsed as one place.
+    home_ids = (
+        await _same_home_ids(db, user.entity_id, browse_folder_id)
+        if browse_folder_id and not global_document_scope else None
+    )
     # Reading across folders skips those the viewer cannot see while filling the
     # page. A single folder (or a Workspace) has nothing to skip: the final check
     # below, made after the scan, decides whether it may be shown at all.
@@ -6707,7 +7729,8 @@ async def browse_documents_page(
             db,
             user.entity_id,
             name_search=search_query,
-            folder_id=query_folder_id,
+            folder_id=None if home_ids else query_folder_id,
+            folder_ids=home_ids,
             workspace_id=workspace_id,
             include_generated_assets=include_generated_assets,
             limit=batch_size,
@@ -6769,6 +7792,15 @@ async def browse_documents_page(
     )
     if browse_folder_id and browse_folder_id not in final_folder_by_id:
         raise HTTPException(404, "Folder not found")
+    # The folders whose contents are this level: the one asked for, or every
+    # owner's folder of the same home that the viewer is shown.
+    shown_ids = [folder_id for folder_id in home_ids or [] if folder_id in final_folder_by_id] or (
+        [browse_folder_id] if browse_folder_id else []
+    )
+
+    def at_this_level(folder_id) -> bool:
+        return str(folder_id) in shown_ids if folder_id else not browse_folder_id
+
     # The final Gate admitted every listed Document; signing adds no query.
     media_signer = signer_for_request(request, user)
     artifact_folder_names = await _artifact_folder_names(db, user.entity_id, final_docs.documents)
@@ -6790,7 +7822,7 @@ async def browse_documents_page(
             or document.folder_id is None
             or str(document.folder_id) in final_folder_by_id
         )
-        and (global_document_scope or (str(document.folder_id) if document.folder_id else None) == browse_folder_id)
+        and (global_document_scope or at_this_level(document.folder_id))
     ]
     if cursor or workspace_id or (scope == "all" and not search_query):
         direct_folders = []
@@ -6800,22 +7832,45 @@ async def browse_documents_page(
             if search_query.lower() in (folder.name or "").lower()
         ]
     else:
-        direct_folders = [
-            folder for folder in final_folders
-            if (folder.parent_id or None) == browse_folder_id
-        ]
+        direct_folders = [folder for folder in final_folders if at_this_level(folder.parent_id)]
+        if not browse_folder_id:
+            # At the top a home is listed once: the viewer's own, else the account's.
+            first_of = {}
+            for folder in sorted((f for f in direct_folders if _is_home(f)), key=lambda f: _home_first(f, user)):
+                first_of.setdefault(folder.name, folder.id)
+            direct_folders = [f for f in direct_folders if not _is_home(f) or first_of[f.name] == f.id]
     direct_folders.sort(key=lambda folder: (folder.name or "").lower())
+    several_owners = len(shown_ids) > 1
+    names = await _member_names(db, user.entity_id, {
+        folder.owner_id
+        for folder in [*direct_folders, *(final_folder_by_id[folder_id] for folder_id in shown_ids)]
+        if folder.owner_id and folder.owner_id != user.id
+    })
+    whose = {
+        folder_id: _home_owner(final_folder_by_id[folder_id], user, names) for folder_id in shown_ids
+    } if several_owners else {}
+    for item in final_items:
+        item.home_owner = whose.get(str(item.folder_id)) if item.folder_id else None
+    folder_items = []
+    for folder in direct_folders:
+        shown = await _folder_resp_for_user(
+            db, folder, user,
+            document_count=None,
+            access_ctx=final_folder_context,
+        )
+        # A home is a place, not somebody's folder: only a folder a member made says whose it is.
+        shown.owner_name = (
+            names.get(folder.owner_id)
+            if folder.owner_id and folder.owner_id != user.id and not _is_home(folder) else None
+        )
+        shown.home_owner = whose.get(str(folder.parent_id)) if folder.parent_id else None
+        folder_items.append(shown)
     gate = await _plan_check(db, user.entity_id, "storage_mb") if not cursor else None
     return DocumentBrowsePageResponse(
         items=final_items,
-        folders=await _with_folder_display_names(db, user.entity_id, [
-            await _folder_resp_for_user(
-                db, folder, user,
-                document_count=None,
-                access_ctx=final_folder_context,
-            )
-            for folder in direct_folders
-        ]),
+        folders=await _with_folder_display_names(
+            db, user.entity_id, folder_items, access_context=final_folder_context,
+        ),
         next_cursor=_encode_browse_cursor(position, sort_by) if has_more and position else None,
         storage_used_mb=gate.current if gate else None,
         storage_limit_mb=gate.limit if gate else None,
@@ -7134,7 +8189,7 @@ async def document_folder_tree(
             visible_folders,
             key=lambda f: ((f.parent_id or ""), (f.name or "").lower()),
         )
-    ])
+    ], access_context=access_context)
 
 
 async def _validate_folder_position(

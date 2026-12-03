@@ -254,6 +254,32 @@ def _seed_published_oss_data(connection: sa.Connection) -> None:
     )
 
 
+def _seed_paused_automations(connection: sa.Connection) -> None:
+    # Same recent platform failures in an active workspace; only the pause author differs.
+    for actor in ("system", "user"):
+        connection.execute(sa.text("""
+            INSERT INTO scheduled_jobs (
+                id, job_id, entity_id, workspace_id, user_id, job_type, execution_type,
+                schedule_kind, every_seconds, timezone, enabled, last_status, consecutive_errors,
+                revision
+            ) VALUES (
+                :id, :job_id, 'entity_legacy', 'workspace_legacy', 'user_legacy', 'agent', 'agent',
+                'every', 3600, 'UTC', false, 'error', 3, 2
+            );
+            INSERT INTO scheduled_job_runs (id, job_id, status, error, started_at)
+            SELECT :id || '_run_' || n, :job_id, 'error', 'The AI model provider stopped responding',
+                   CURRENT_TIMESTAMP - n * interval '1 hour'
+            FROM generate_series(1, 3) AS runs(n);
+            INSERT INTO automation_revisions (
+                id, entity_id, workspace_id, target_kind, target_id, revision, patch,
+                changed_by_kind, created_at
+            ) VALUES (
+                :id, 'entity_legacy', 'workspace_legacy', 'scheduled_job', :id, 2,
+                '{"enabled": false}', :actor, CURRENT_TIMESTAMP
+            );
+        """), {"id": f"paused_{actor}", "job_id": f"legacy-paused-{actor}", "actor": actor})
+
+
 @pytest.mark.oss_regression
 @pytest.mark.parametrize("upgrade_start", ["initial", "published_head"])
 def test_published_oss_database_with_legacy_data_upgrades_to_current_schema(
@@ -370,6 +396,29 @@ def test_published_oss_database_with_legacy_data_upgrades_to_current_schema(
             assert 'approval_policy' not in {col['name'] for col in sa.inspect(connection).get_columns('chat_rooms')}
             assert connection.scalar(sa.text("SELECT status FROM hitl_requests WHERE id='legacy_approval'")) == 'pending'
             assert connection.scalar(sa.text("SELECT count(*) FROM audit_log WHERE action='approval_policy.migrated'")) == 0
+        # Seed the 0.2.1 state even when the published baseline moves forward.
+        command.upgrade(upgrade_config, "20261111_02")
+        with engine.begin() as connection:
+            _seed_paused_automations(connection)
+            connection.execute(sa.text("""
+                INSERT INTO oauth_accounts (id, user_id, provider, provider_user_id)
+                VALUES ('oauth_legacy', 'user_legacy', 'google', 'subject_legacy');
+                INSERT INTO chat_rooms (id, kind, owner_entity_id, approval_policy)
+                VALUES ('room_legacy', 'group', 'entity_legacy',
+                        '{"revision": 1, "root_entity_id": "entity_legacy",
+                          "policy": {"mode": "confirm_changes", "rules": []}}');
+                INSERT INTO chat_room_messages (id, room_id, sender_user_id, content)
+                VALUES ('room_message_legacy', 'room_legacy', 'user_legacy', 'Private message');
+                INSERT INTO chat_room_agent_runs
+                    (id, room_id, source_message_id, binding_id, agent_name, status, audience_fingerprint, checkpoint)
+                VALUES ('room_run_legacy', 'room_legacy', 'room_message_legacy', 'binding', 'Assistant',
+                        'waiting_approval', 'audience', '{}');
+                INSERT INTO chat_room_tool_approvals
+                    (id, room_id, run_id, requester_user_id, binding_id, audience_fingerprint,
+                     ai_tool_execution_revision, tool_call_id, tool_name, arguments_hash, display_summary)
+                VALUES ('approval_legacy', 'room_legacy', 'room_run_legacy', 'user_legacy', 'binding',
+                        'audience', 1, 'call', 'send', 'hash', 'Pending request');
+            """))
         command.upgrade(upgrade_config, "head")
 
         with engine.connect() as connection:
@@ -415,6 +464,26 @@ def test_published_oss_database_with_legacy_data_upgrades_to_current_schema(
 
         with engine.connect() as connection:
             inspector = sa.inspect(connection)
+            from packages.core.models.chat_room import ChatRoomMessage
+            from packages.core.models.user import OAuthAccount
+
+            assert connection.execute(sa.text("""
+                SELECT id, enabled, consecutive_errors, next_run_at
+                FROM scheduled_jobs WHERE id IN ('paused_system', 'paused_user') ORDER BY id
+            """)).all() == [("paused_system", False, 3, None), ("paused_user", False, 3, None)]
+            assert connection.execute(sa.select(ChatRoomMessage.ai_context_allowed).where(
+                ChatRoomMessage.id == "room_message_legacy"
+            )).scalar_one() is False
+            assert connection.execute(sa.select(OAuthAccount.mfa_confirmed_subject).where(
+                OAuthAccount.id == "oauth_legacy"
+            )).scalar_one() is None
+            assert connection.execute(sa.text("""
+                SELECT status, error_code, checkpoint FROM chat_room_agent_runs WHERE id='room_run_legacy'
+            """)).one() == ("interrupted", "scope_changed", None)
+            assert connection.scalar(sa.text("""
+                SELECT status FROM chat_room_tool_approvals WHERE id='approval_legacy'
+            """)) == "invalidated"
+            assert "apple_revocation_retries" not in inspector.get_table_names()
             if baseline_root is not None:
                 assert connection.scalar(sa.text(
                     "SELECT status FROM workflow_runs WHERE id = 'workflow_run_inflight'"

@@ -1,4 +1,6 @@
 import ApprovalSettingsPanel from "../components/approvals/ApprovalSettingsPanel";
+import ProviderKeysPanel, { hostOf } from "../components/ai/ProviderKeysPanel";
+import RoleKeyModelPanel from "../components/ai/RoleKeyModelPanel";
 import { useState, useRef, useEffect, useMemo } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
@@ -19,7 +21,7 @@ import { IconBuilding, IconCalendar, IconCopy, IconDashboard, IconEdit, IconExte
 import NangoConnectButton from "../components/integrations/NangoConnectButton";
 import { clearAuthBrowserState } from "../lib/authToken";
 import { leaveSessionOrLogout } from "../lib/signOut";
-import { deviceTimeZone, getPreferredTimeZone, setPreferredTimeZoneForUser } from "../lib/format";
+import { deviceTimeZone, formatCredits, getPreferredTimeZone, setPreferredTimeZoneForUser } from "../lib/format";
 import { useAuthStore } from "../stores/auth";
 import { COLLABORATOR_ROLE } from "../lib/collaboratorSession";
 import {
@@ -538,11 +540,11 @@ function IDCard({ user }: { user: any }) {
 function CompanyCard({
   user,
   context,
-  focusInviteToken,
+  focusInviteId,
 }: {
   user: any;
   context?: PeopleContext | null;
-  focusInviteToken?: string;
+  focusInviteId?: string;
 }) {
   const queryClient = useQueryClient();
   const [editing, setEditing] = useState(false);
@@ -554,7 +556,7 @@ function CompanyCard({
   const [switchingEntityId, setSwitchingEntityId] = useState<string | null>(null);
   const [companyActionError, setCompanyActionError] = useState("");
   const [inviteActionId, setInviteActionId] = useState<string | null>(null);
-  const [dismissedInvitePromptToken, setDismissedInvitePromptToken] = useState<string | null>(null);
+  const [dismissedInvitePromptId, setDismissedInvitePromptId] = useState<string | null>(null);
 
   const entity = context?.active_entity || null;
   const activeMembership = context?.active_membership || null;
@@ -567,20 +569,20 @@ function CompanyCard({
     (membership) => membership.status === "active",
   );
   const pendingInvites = [...(context?.pending_invites || [])].sort((a, b) => {
-    if (focusInviteToken && a.invite_token === focusInviteToken) return -1;
-    if (focusInviteToken && b.invite_token === focusInviteToken) return 1;
+    if (focusInviteId && a.invite_id === focusInviteId) return -1;
+    if (focusInviteId && b.invite_id === focusInviteId) return 1;
     return (a.entity_name || "").localeCompare(b.entity_name || "");
   });
   const declinedInvites = context?.declined_invites || [];
-  const focusedInvite = focusInviteToken
-    ? pendingInvites.find((invite) => invite.invite_token === focusInviteToken) || null
+  const focusedInvite = focusInviteId
+    ? pendingInvites.find((invite) => invite.invite_id === focusInviteId) || null
     : null;
   const showInvitePrompt = Boolean(
-    focusedInvite && dismissedInvitePromptToken !== focusInviteToken,
+    focusedInvite && dismissedInvitePromptId !== focusInviteId,
   );
   const closeInvitePrompt = () => {
-    if (focusInviteToken) {
-      setDismissedInvitePromptToken(focusInviteToken);
+    if (focusInviteId) {
+      setDismissedInvitePromptId(focusInviteId);
     }
   };
 
@@ -741,7 +743,7 @@ function CompanyCard({
             {t("ui.pending_invitations")}
           </p>
           {pendingInvites.map((invite) => {
-            const focused = Boolean(focusInviteToken && invite.invite_token === focusInviteToken);
+            const focused = Boolean(focusInviteId && invite.invite_id === focusInviteId);
             const busy = inviteActionId === invite.invite_id;
             return (
               <div
@@ -766,6 +768,11 @@ function CompanyCard({
                   <p style={{ margin: "2px 0 0", fontSize: 11, color: "var(--text-muted)" }}>
                     {invite.role_name || "Team member"} · {invite.email}
                   </p>
+                  {invite.expired && (
+                    <p style={{ margin: "2px 0 0", fontSize: 11, color: "var(--text-muted)" }}>
+                      {t("page.account.invite_expired")}
+                    </p>
+                  )}
                 </div>
                 <div style={{ display: "flex", gap: 7, flexShrink: 0 }}>
                   <button
@@ -1018,29 +1025,6 @@ function CompanyCard({
 }
 
 /* ─── AI Model Configuration ─── */
-type CustomModelDraft = {
-  model: string;
-  apiKey: string;
-  baseUrl: string;
-  useSavedApiKey: boolean;
-  // Declared limits of a custom chat model; blank keeps the defaults.
-  contextWindowTokens?: string;
-  maxOutputTokens?: string;
-};
-
-const parseTokenLimit = (value?: string): number | undefined => {
-  const digits = (value || "").replace(/[,_\s]/g, "");
-  return digits ? Number(digits) : undefined;
-};
-
-type CustomModelTestState = {
-  status: "idle" | "testing" | "passed" | "failed";
-  message?: string;
-  testedSignature?: string;
-  latencyMs?: number | null;
-  testToken?: string | null;
-};
-
 export function AIModelSection({
   user,
   settingsSurface = false,
@@ -1049,22 +1033,11 @@ export function AIModelSection({
   settingsSurface?: boolean;
 }) {
   const queryClient = useQueryClient();
-  const toast = useToastStore();
   const navigate = useNavigate();
   const [saving, setSaving] = useState<string | null>(null);
-  const [savingCustomRole, setSavingCustomRole] = useState<string | null>(null);
-  const [showApiKeyRole, setShowApiKeyRole] = useState<string | null>(null);
-  const [apiKeyErrors, setApiKeyErrors] = useState<Record<string, string>>({});
-  const [baseUrlInputs, setBaseUrlInputs] = useState<Record<string, string>>(
-    {},
-  );
   const [expandedOwnRole, setExpandedOwnRole] = useState<string | null>(null);
   const [switchModelTabs, setSwitchModelTabs] = useState<
     Record<string, "openrouter" | "custom">
-  >({});
-  const [drafts, setDrafts] = useState<Record<string, CustomModelDraft>>({});
-  const [testStates, setTestStates] = useState<
-    Record<string, CustomModelTestState>
   >({});
 
   const { data: catalog } = useQuery({
@@ -1087,15 +1060,6 @@ export function AIModelSection({
   let byokAllowed = true;
   let byokUpgradeRequired = false;
 
-  useEffect(() => {
-    if (!llmConfig) return;
-    const roleBaseUrls = { ...((llmConfig as any).role_base_urls || {}) };
-    if ((llmConfig as any).llm_base_url && !roleBaseUrls.primary) {
-      roleBaseUrls.primary = (llmConfig as any).llm_base_url;
-    }
-    setBaseUrlInputs(roleBaseUrls);
-  }, [llmConfig]);
-
   const handleSelectModel = async (role: string, modelId: string) => {
     setSaving(role);
     try {
@@ -1116,225 +1080,6 @@ export function AIModelSection({
       /* */
     }
     setSaving(null);
-  };
-
-  const draftSignature = (role: string, draft: CustomModelDraft) =>
-    [
-      role,
-      draft.model.trim(),
-      draft.apiKey.trim(),
-      draft.useSavedApiKey ? "saved" : "new",
-      draft.baseUrl.trim().replace(/\/+$/, ""),
-    ].join("|");
-
-  const updateDraft = (role: string, patch: Partial<CustomModelDraft>) => {
-    setDrafts((prev) => {
-      const defaults: CustomModelDraft = {
-        model: "",
-        apiKey: "",
-        baseUrl: baseUrlInputs[role] || "",
-        useSavedApiKey: false,
-      };
-      const nextDraft = { ...defaults, ...(prev[role] || {}), ...patch };
-      setTestStates((states) => {
-        const current = states[role];
-        if (!current || current.status !== "passed") return states;
-        const nextSignature = draftSignature(role, nextDraft);
-        if (current.testedSignature === nextSignature) return states;
-        return {
-          ...states,
-          [role]: {
-            status: "idle",
-            message: t("page.account.retest_required_after_changes"),
-          },
-        };
-      });
-      return { ...prev, [role]: nextDraft };
-    });
-  };
-
-  const handleTestCustomModel = async (role: string) => {
-    const draft = drafts[role];
-    if (!draft) return;
-    const signature = draftSignature(role, draft);
-    setTestStates((prev) => ({ ...prev, [role]: { status: "testing" } }));
-    setApiKeyErrors((prev) => ({ ...prev, [role]: "" }));
-    try {
-      const result = await api.auth.testMyModel({
-        role,
-        model: draft.model.trim(),
-        api_key: draft.apiKey.trim() || undefined,
-        use_saved_api_key: draft.useSavedApiKey && !draft.apiKey.trim(),
-        base_url: draft.baseUrl.trim() || undefined,
-      });
-      setTestStates((prev) => ({
-        ...prev,
-        [role]: {
-          status: "passed",
-          message: result.detail || t("page.account.model_test_passed"),
-          testedSignature: signature,
-          latencyMs: result.latency_ms,
-          testToken: result.test_token,
-        },
-      }));
-      toast.success(t("page.account.model_test_passed"));
-    } catch (err) {
-      const message =
-        err instanceof ApiError
-          ? err.message
-          : t("page.account.model_test_failed");
-      setTestStates((prev) => ({
-        ...prev,
-        [role]: { status: "failed", message },
-      }));
-      toast.error(t("page.account.model_test_failed"), message);
-    }
-  };
-
-  const handleSaveCustomModel = async (role: string) => {
-    const draft = drafts[role];
-    const testState = testStates[role];
-    if (
-      !draft ||
-      testState?.status !== "passed" ||
-      testState.testedSignature !== draftSignature(role, draft)
-    )
-      return;
-    setSavingCustomRole(role);
-    setApiKeyErrors((prev) => ({ ...prev, [role]: "" }));
-    try {
-      const saved = await api.auth.saveCustomModel({
-        role,
-        model: draft.model.trim(),
-        api_key: draft.apiKey.trim() || undefined,
-        use_saved_api_key: draft.useSavedApiKey && !draft.apiKey.trim(),
-        base_url: draft.baseUrl.trim() || undefined,
-        test_token: testState.testToken,
-        context_window_tokens: parseTokenLimit(draft.contextWindowTokens),
-        max_output_tokens: parseTokenLimit(draft.maxOutputTokens),
-      });
-      // The server may add the provider prefix a bare media model ID routes by.
-      const savedModel = saved.models?.[role] || draft.model.trim();
-      setDrafts((prev) => ({
-        ...prev,
-        [role]: { ...draft, model: savedModel, apiKey: "", useSavedApiKey: true },
-      }));
-      setExpandedOwnRole(null);
-      queryClient.invalidateQueries({ queryKey: ["llm-config"] });
-      queryClient.invalidateQueries({ queryKey: ["my-models"] });
-      queryClient.invalidateQueries({ queryKey: ["auth-me"] });
-      toast.success(t("page.account.custom_model_settings_saved"));
-    } catch (err) {
-      const message =
-        err instanceof ApiError
-          ? err.message
-          : t("page.account.failed_to_save_custom_model_settings");
-      setApiKeyErrors((prev) => ({ ...prev, [role]: message }));
-      toast.error(t("page.account.save_failed"), message);
-    } finally {
-      setSavingCustomRole(null);
-    }
-  };
-
-  const handleSaveCatalogByok = async (role: string) => {
-    const draft = drafts[role];
-    const testState = testStates[role];
-    if (
-      !draft ||
-      testState?.status !== "passed" ||
-      testState.testedSignature !== draftSignature(role, draft)
-    )
-      return;
-    setSavingCustomRole(role);
-    setApiKeyErrors((prev) => ({ ...prev, [role]: "" }));
-    try {
-      await api.auth.saveCatalogModel({
-        role,
-        model: draft.model.trim(),
-        api_key: draft.apiKey.trim() || undefined,
-        use_saved_api_key: draft.useSavedApiKey && !draft.apiKey.trim(),
-        base_url: draft.baseUrl.trim(),
-        test_token: testState.testToken,
-      });
-      queryClient.setQueryData(["my-models"], (prev: any) => {
-        if (!prev) return prev;
-        return {
-          ...prev,
-          models: {
-            ...(prev.models || {}),
-            [role]: draft.model.trim(),
-          },
-          user_models: {
-            ...(prev.user_models || {}),
-            [role]: draft.model.trim(),
-          },
-        };
-      });
-      setDrafts((prev) => ({
-        ...prev,
-        [role]: { ...draft, apiKey: "", useSavedApiKey: true },
-      }));
-      setExpandedOwnRole(null);
-      queryClient.invalidateQueries({ queryKey: ["llm-config"] });
-      queryClient.invalidateQueries({ queryKey: ["my-models"] });
-      queryClient.invalidateQueries({ queryKey: ["auth-me"] });
-      toast.success(t("page.account.byok_settings_saved"));
-    } catch (err) {
-      const message =
-        err instanceof ApiError
-          ? err.message
-          : t("page.account.failed_to_save_byok_settings");
-      setApiKeyErrors((prev) => ({ ...prev, [role]: message }));
-      toast.error(t("page.account.save_failed"), message);
-    } finally {
-      setSavingCustomRole(null);
-    }
-  };
-
-  const handleClearApiKey = async (role: string) => {
-    try {
-      await api.auth.saveLlmApiKey("", role);
-
-      const roleOptions: any[] = (catalog as any)?.catalog?.[role] || [];
-      const currentRoleModel =
-        (myModels as any)?.models?.[role] ||
-        (catalog as any)?.defaults?.[role] ||
-        "";
-      const isRoleCustomModel =
-        currentRoleModel &&
-        !roleOptions.find((o: any) => o.id === currentRoleModel);
-      let resetModel = "";
-      // Cloud can reset to the hosted catalog route. OSS has no hosted
-      // model route, so clearing a key must leave the selected model intact.
-
-      setApiKeyErrors((prev) => ({ ...prev, [role]: "" }));
-      setBaseUrlInputs((prev) => ({ ...prev, [role]: "" }));
-      setDrafts((prev) => ({
-        ...prev,
-        [role]: {
-          ...(prev[role] || {
-            model: "",
-            apiKey: "",
-            baseUrl: "",
-            useSavedApiKey: false,
-          }),
-          model: resetModel || prev[role]?.model || currentRoleModel || "",
-          apiKey: "",
-          baseUrl: "",
-          useSavedApiKey: false,
-        },
-      }));
-      setTestStates((prev) => ({ ...prev, [role]: { status: "idle" } }));
-      queryClient.invalidateQueries({ queryKey: ["llm-config"] });
-      queryClient.invalidateQueries({ queryKey: ["my-models"] });
-      queryClient.invalidateQueries({ queryKey: ["auth-me"] });
-    } catch (err) {
-      setApiKeyErrors((prev) => ({
-        ...prev,
-        [role]:
-          err instanceof ApiError ? err.message : "Failed to reset API key",
-      }));
-    }
   };
 
   const catalogData = (catalog as any)?.catalog || {};
@@ -1360,13 +1105,21 @@ export function AIModelSection({
   > = {
     // Keep in sync with OFFICIAL_TOKEN_PRICES in
     // packages/core/services/model_pricing.py — these drive the $–$$$$ badge.
+    "anthropic/claude-fable-5.2": { in: 8.0, out: 40.0, unit: "token" },
+    "anthropic/claude-sonnet-5.5": { in: 2.0, out: 10.0, unit: "token" },
+    "anthropic/claude-haiku-5.5": { in: 0.1, out: 0.5, unit: "token" },
     "anthropic/claude-sonnet-4.6": { in: 3.0, out: 15.0, unit: "token" },
     "anthropic/claude-opus-5.5": { in: 4.0, out: 20.0, unit: "token" },
     "anthropic/claude-opus-5": { in: 5.0, out: 25.0, unit: "token" },
     "anthropic/claude-opus-4.7": { in: 5.0, out: 25.0, unit: "token" },
     "anthropic/claude-opus-4.6": { in: 5.0, out: 25.0, unit: "token" },
     "anthropic/claude-haiku-4.5": { in: 1.0, out: 5.0, unit: "token" },
+    "openai/gpt-6.2-astra": { in: 8.0, out: 40.0, unit: "token" },
+    "openai/gpt-6.2-sol": { in: 2.0, out: 10.0, unit: "token" },
     "openai/gpt-6-astra": { in: 10.0, out: 50.0, unit: "token" },
+    "openai/gpt-6.1-sol": { in: 2.0, out: 10.0, unit: "token" },
+    "openai/gpt-6.1-terra": { in: 1.0, out: 5.0, unit: "token" },
+    "openai/gpt-6-luna": { in: 0.1, out: 0.5, unit: "token" },
     "openai/gpt-5.6-sol": { in: 5.0, out: 30.0, unit: "token" },
     "openai/gpt-5.6-terra": { in: 2.0, out: 12.0, unit: "token" },
     "openai/gpt-5.6-luna": { in: 0.2, out: 1.2, unit: "token" },
@@ -1374,6 +1127,7 @@ export function AIModelSection({
     "openai/gpt-5.5-pro": { in: 30.0, out: 180.0, unit: "token" },
     "moonshotai/kimi-k3": { in: 3.0, out: 15.0, unit: "token" },
     "moonshotai/kimi-k2.6": { in: 0.95, out: 4.0, unit: "token" },
+    "qwen/qwen4-max": { in: 1.5, out: 4.5, unit: "token" },
     "qwen/qwen3.8-max": { in: 2.0, out: 6.0, unit: "token" },
     "qwen/qwen3.7-flash": { in: 0.03, out: 0.13, unit: "token" },
     "qwen/qwen3.6-plus": { in: 0.5, out: 3.0, unit: "token" },
@@ -1384,6 +1138,11 @@ export function AIModelSection({
     "openai/gpt-4.1-mini": { in: 0.4, out: 1.6, unit: "token" },
     "openai/gpt-4o": { in: 2.5, out: 10.0, unit: "token" },
     "openai/gpt-4o-mini": { in: 0.15, out: 0.6, unit: "token" },
+    "google/gemini-4-neon": { in: 3.0, out: 15.0, unit: "token" },
+    "google/gemini-4-hydrogen": { in: 1.5, out: 7.5, unit: "token" },
+    "google/gemini-4-carbon": { in: 2.0, out: 10.0, unit: "token" },
+    "google/gemini-4-argon": { in: 2.0, out: 10.0, unit: "token" },
+    "google/gemini-3.8-flash": { in: 0.75, out: 3.75, unit: "token" },
     "google/gemini-3.6-flash": { in: 1.5, out: 7.5, unit: "token" },
     "google/gemini-3.5-flash-lite": { in: 0.3, out: 2.5, unit: "token" },
     "google/gemini-2.5-pro": { in: 1.25, out: 10.0, unit: "token" },
@@ -1443,57 +1202,7 @@ export function AIModelSection({
     return "$$$$";
   };
 
-  const apiKeyHint = (roleKey: string) => {
-      if (roleKey === "image") {
-        return "Self-hosted image generation needs a matching OpenAI or Google API key from your provider account.";
-      }
-      if (roleKey === "video") {
-        return "Self-hosted video generation needs a matching Seedance or Kling API key from your provider account.";
-      }
-      if (roleKey === "stt") {
-        return "Self-hosted speech-to-text needs a matching OpenAI or Groq speech API key from your provider account.";
-      }
-      if (roleKey === "audio") {
-        return "Self-hosted audio generation needs the matching Google or OpenAI API key from your provider account.";
-      }
-      if (roleKey === "sfx") {
-        return "Self-hosted sound-effects generation needs the matching OpenAI API key from your provider account.";
-      }
-      return "Self-hosted model calls use the API key from your provider account for the selected model.";
-  };
-
   let visibleModelRoles = MODEL_ROLES;
-
-  const PROVIDER_BASE_URLS: Record<string, string> = {
-    openai: "https://api.openai.com/v1",
-    anthropic: "https://api.anthropic.com/v1",
-    deepseek: "https://api.deepseek.com/v1",
-    google: "https://generativelanguage.googleapis.com/v1beta/openai",
-    mistral: "https://api.mistral.ai/v1",
-    groq: "https://api.groq.com/openai/v1",
-    cohere: "https://api.cohere.ai/v2",
-    together: "https://api.together.xyz/v1",
-    perplexity: "https://api.perplexity.ai",
-    fireworks: "https://api.fireworks.ai/inference/v1",
-    xai: "https://api.x.ai/v1",
-    moonshot: "https://api.moonshot.ai/v1",
-    moonshotai: "https://api.moonshot.ai/v1",
-    qwen: "https://dashscope.aliyuncs.com/compatible-mode/v1",
-    zyphra: "https://api.zyphracloud.com/api/v1",
-    sesame: "https://openrouter.ai/api/v1",
-    elevenlabs: "https://openrouter.ai/api/v1",
-  };
-
-  const inferBaseUrl = (modelId: string, roleKey = ""): string => {
-    const prefix = modelId.split("/")[0].toLowerCase();
-    if (
-      prefix === "google" &&
-      ["image", "voice", "audio"].includes(roleKey)
-    ) {
-      return "https://generativelanguage.googleapis.com/v1beta";
-    }
-    return PROVIDER_BASE_URLS[prefix] || "";
-  };
 
   return (
     <div
@@ -1537,6 +1246,15 @@ export function AIModelSection({
         {t("page.account.configure_which_ai_models_to_use_for_different_t")}
       </p>
 
+      {byokAllowed && (
+        <ProviderKeysPanel
+          keys={(llmConfig as any)?.provider_keys || []}
+          endpoints={(llmConfig as any)?.custom_endpoints || []}
+          options={(llmConfig as any)?.provider_key_options || []}
+          canManage={(llmConfig as any)?.can_manage_byok === true}
+        />
+      )}
+
       <div className="account-ai-role-list" style={{ display: "flex", flexDirection: "column", gap: 10 }}>
         {visibleModelRoles.map((role) => {
           const options = catalogData[role.key] || [];
@@ -1552,70 +1270,72 @@ export function AIModelSection({
             string,
             { context_window_tokens?: number; max_output_tokens?: number }
           > = (llmConfig as any)?.role_model_limits || {};
-          const savedApiKey =
+          // A chat role whose model's provider has a saved key uses that key.
+          const providerRoleKey: { provider: string; masked: string } | undefined =
+            (llmConfig as any)?.role_provider_keys?.[role.key];
+          const providerRoleKeyName =
+            ((llmConfig as any)?.provider_keys || []).find(
+              (key: any) => key.provider === providerRoleKey?.provider,
+            )?.display_name || providerRoleKey?.provider || "";
+          const roleSavedApiKey =
             roleApiKeys[role.key] ||
             (role.key === "primary" ? (llmConfig as any)?.llm_api_key : "");
           const savedApiKeyModel = roleApiKeyModels[role.key] || "";
+          // Roles pick one of the saved keys; they hold no key of their own.
+          const isChatKeyRole = ["primary", "worker"].includes(role.key);
+          const usesSavedKeys =
+            byokAllowed &&
+            (isChatKeyRole ||
+              ["image", "video", "voice", "audio", "sfx", "stt"].includes(role.key));
+          const keyBinding: { key: string; model: string } | undefined =
+            (llmConfig as any)?.role_keys?.[role.key];
+          const pickedRef =
+            keyBinding && keyBinding.model === currentModel ? keyBinding.key : "";
+          const roleEndpoint = pickedRef.startsWith("endpoint:")
+            ? ((llmConfig as any)?.custom_endpoints || []).find(
+                (endpoint: any) => `endpoint:${endpoint.id}` === pickedRef,
+              )
+            : undefined;
+          const pickedProviderKey = pickedRef.startsWith("provider:")
+            ? ((llmConfig as any)?.provider_keys || []).find(
+                (key: any) => `provider:${key.provider}` === pickedRef,
+              )
+            : undefined;
           const hasRoleApiKey =
             byokAllowed &&
-            !!savedApiKey &&
-            (!savedApiKeyModel || savedApiKeyModel === currentModel);
-          const draft = drafts[role.key] || {
-            model: currentModel,
-            apiKey: "",
-            baseUrl: baseUrlInputs[role.key] || "",
-            useSavedApiKey: hasRoleApiKey,
-          };
-          const testState = testStates[role.key] || { status: "idle" as const };
-          const currentSignature = draftSignature(role.key, draft);
+            (!!providerRoleKey ||
+              !!roleEndpoint ||
+              !!pickedProviderKey ||
+              (!!roleSavedApiKey &&
+                (!savedApiKeyModel || savedApiKeyModel === currentModel)));
+          const providerRoleKeyEntry =
+            pickedProviderKey ||
+            ((llmConfig as any)?.provider_keys || []).find(
+              (key: any) => key.provider === providerRoleKey?.provider,
+            );
           // Any role takes a custom model ID; it saves only after a live test passes.
-          const canUseCustomModel = !role.locked;
-          const isMediaRole = !["primary", "worker", "embedding"].includes(role.key);
-          const isDraftCatalogModel = options.some(
-            (option: any) => option.id === draft.model.trim(),
-          );
-          const canUseCatalogByok =
-            isDraftCatalogModel &&
-            [
-              "primary",
-              "worker",
-              "image",
-              "video",
-              "voice",
-              "audio",
-              "sfx",
-              "stt",
-            ].includes(role.key);
-          const canUseOwnProvider = canUseCustomModel || canUseCatalogByok;
-          const canSaveCustom =
-            byokAllowed &&
-            canUseCustomModel &&
-            !!draft.model.trim() &&
-            (!!draft.apiKey.trim() || draft.useSavedApiKey) &&
-            testState.status === "passed" &&
-            testState.testedSignature === currentSignature &&
-            savingCustomRole !== role.key;
-          const canSaveCatalogByok =
-            byokAllowed &&
-            canUseCatalogByok &&
-            !!draft.model.trim() &&
-            (!!draft.apiKey.trim() || draft.useSavedApiKey || hasRoleApiKey) &&
-            testState.status === "passed" &&
-            testState.testedSignature === currentSignature &&
-            savingCustomRole !== role.key;
-          const canEditModelId = byokAllowed && (canUseCustomModel || canUseCatalogByok);
-          const canEditProviderSettings = byokAllowed && (canUseCustomModel || canUseCatalogByok);
-          const apiKeyError = apiKeyErrors[role.key] || "";
-          const showApiKey = showApiKeyRole === role.key;
+          const canUseOwnProvider = !role.locked;
           let defaultPanelTab: "openrouter" | "custom" = "custom";
           let activePanelTab = switchModelTabs[role.key] || defaultPanelTab;
-          let modelSourceBadgeBackground = "#f3ecd6";
-          let modelSourceBadgeColor = "#936027";
           let modelSourceBadgeLabel = t("page.account.byok_required");
           let switchModelLabel = t("page.account.configure_byok");
           let catalogTabLabel = t("page.account.model_catalog");
           let catalogTabHint = t("page.account.catalog_tab_hint_oss");
-          let clearApiKeyLabel = t("page.account.clear_byok_key");
+          // Says which key the role's calls use.
+          let keyInUse = modelSourceBadgeLabel;
+          if (roleEndpoint) {
+            keyInUse = t("page.account.role_key_in_use_endpoint", { name: roleEndpoint.name });
+          } else if (pickedProviderKey || providerRoleKey) {
+            const keyName = providerRoleKeyEntry?.display_name || providerRoleKeyName;
+            keyInUse = providerRoleKeyEntry?.relay
+              ? t("page.account.role_key_in_use_relay", {
+                  provider: keyName,
+                  host: hostOf(providerRoleKeyEntry.base_url),
+                })
+              : t("page.account.role_key_in_use_provider", { provider: keyName });
+          } else if (hasRoleApiKey) {
+            keyInUse = t("page.account.role_key_in_use_own");
+          }
 
           return (
             <div
@@ -1691,7 +1411,7 @@ export function AIModelSection({
                       lineHeight: 1.3,
                     }}
                   >
-                    {role.desc}
+                    {role.locked ? role.desc : keyInUse}
                   </p>
                 </div>
 
@@ -1755,22 +1475,6 @@ export function AIModelSection({
                       >
                         {currentOption ? currentOption.name : currentModel}
                       </span>
-                      <span
-                        style={{
-                          fontSize: 9,
-                          fontWeight: 700,
-                          padding: "1px 5px",
-                          borderRadius: 4,
-                          background: hasRoleApiKey
-                            ? "rgba(109,111,178,0.1)"
-                            : modelSourceBadgeBackground,
-                          color: hasRoleApiKey ? "#6d6fb2" : modelSourceBadgeColor,
-                        }}
-                      >
-                        {hasRoleApiKey
-                          ? t("page.account.your_own_key")
-                          : modelSourceBadgeLabel}
-                      </span>
                     </div>
                   )}
                 </div>
@@ -1795,29 +1499,6 @@ export function AIModelSection({
                           setSwitchModelTabs((prev) => ({
                             ...prev,
                             [role.key]: defaultPanelTab,
-                          }));
-                          const savedLimits =
-                            savedApiKeyModel === currentModel
-                              ? roleModelLimits[role.key] || {}
-                              : {};
-                          setDrafts((prev) => ({
-                            ...prev,
-                            [role.key]: {
-                              model: currentModel,
-                              apiKey: "",
-                              baseUrl: baseUrlInputs[role.key] || "",
-                              useSavedApiKey: hasRoleApiKey,
-                              contextWindowTokens: savedLimits.context_window_tokens
-                                ? String(savedLimits.context_window_tokens)
-                                : "",
-                              maxOutputTokens: savedLimits.max_output_tokens
-                                ? String(savedLimits.max_output_tokens)
-                                : "",
-                            },
-                          }));
-                          setTestStates((prev) => ({
-                            ...prev,
-                            [role.key]: { status: "idle" },
                           }));
                         }
                       }}
@@ -1908,7 +1589,9 @@ export function AIModelSection({
                       },
                       {
                         key: "custom" as const,
-                        label: t("page.account.use_custom_model"),
+                        label: usesSavedKeys
+                          ? t("page.account.use_custom_model_short")
+                          : t("page.account.use_custom_model"),
                         icon: "M15.75 5.25a3 3 0 013 3m3 0a6 6 0 01-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1121.75 8.25z",
                       },
                     ].map((tab) => {
@@ -2009,13 +1692,7 @@ export function AIModelSection({
                                   type="button"
                                   onClick={() => {
                                     handleSelectModel(role.key, opt.id);
-                                    const autoUrl = inferBaseUrl(opt.id, role.key);
-                                    updateDraft(role.key, {
-                                      model: opt.id,
-                                      ...(autoUrl && !draft.baseUrl
-                                        ? { baseUrl: autoUrl }
-                                        : {}),
-                                    });
+                                    // Self-hosted: the model still needs one of the saved keys.
                                     setSwitchModelTabs((prev) => ({
                                       ...prev,
                                       [role.key]: "custom",
@@ -2136,469 +1813,23 @@ export function AIModelSection({
                       </div>
                     )}
 
-                    {/* ── Custom model tab ── */}
-                    {activePanelTab === "custom" && (
-                      <div
-                        style={{
-                          display: "flex",
-                          flexDirection: "column",
-                          gap: 12,
-                        }}
-                      >
-                        {canUseCatalogByok ? (
-                          <p
-                            style={{
-                              fontSize: 11,
-                              color: "#426c87",
-                              margin: 0,
-                              padding: 10,
-                              borderRadius: 8,
-                              background: "#e8eff4",
-                            }}
-                          >
-                            {t("page.account.catalog_byok_requires_live_test")}
-                          </p>
-                        ) : isMediaRole && (
-                          <p
-                            style={{
-                              fontSize: 11,
-                              color: "var(--text-muted)",
-                              margin: 0,
-                              padding: 10,
-                              borderRadius: 8,
-                              background: "rgba(29, 29, 31,0.04)",
-                            }}
-                          >
-                            {t("page.account.custom_media_model_hint")}
-                          </p>
-                        )}
-                        {role.key === "embedding" && (
-                          <p
-                            style={{
-                              fontSize: 11,
-                              color: "#6f4ba8",
-                              margin: 0,
-                              padding: "8px 10px",
-                              borderRadius: 8,
-                              background: "rgba(144,121,194,0.07)",
-                              border: "1px solid rgba(144,121,194,0.2)",
-                            }}
-                          >
-                            {t(
-                              "page.account.pinned_to_the_bundled_mxbai_embed_large_1024_dim_switc",
-                            )}
-                          </p>
-                        )}
-
-                        {/* Model ID */}
-                        <div>
-                          <label
-                            className="manor-label"
-                            style={{
-                              marginBottom: 6,
-                              display: "flex",
-                              alignItems: "center",
-                              gap: 6,
-                            }}
-                          >
-                            <span
-                              style={{
-                                width: 18,
-                                height: 18,
-                                borderRadius: 6,
-                                background: "#6d6fb2",
-                                color: "#fff",
-                                display: "inline-flex",
-                                alignItems: "center",
-                                justifyContent: "center",
-                                fontSize: 10,
-                                fontWeight: 800,
-                              }}
-                            >
-                              1
-                            </span>
-                            {t("page.account.custom_model_id")}
-                          </label>
-                          <input
-                            className="manor-input"
-                            value={draft.model}
-                            onChange={(e) => {
-                              const newModel = e.target.value;
-                              const autoUrl = inferBaseUrl(newModel, role.key);
-                              const previousAutoUrl = inferBaseUrl(draft.model, role.key);
-                              const shouldReplaceBaseUrl =
-                                !draft.baseUrl ||
-                                draft.baseUrl.replace(/\/+$/, "") ===
-                                  previousAutoUrl;
-                              updateDraft(role.key, {
-                                model: newModel,
-                                ...(autoUrl && shouldReplaceBaseUrl
-                                  ? { baseUrl: autoUrl }
-                                  : {}),
-                              });
-                            }}
-                            placeholder="deepseek/deepseek-chat, openai/gpt-4.1, anthropic/claude-sonnet-4-6"
-                            disabled={!canEditModelId}
-                            style={{
-                              width: "100%",
-                              fontSize: 12,
-                              padding: "7px 10px",
-                              paddingRight: 32,
-                              opacity: canEditModelId ? 1 : 0.75,
-                            }}
-                          />
-                        </div>
-
-                        {/* API Key + Base URL */}
-                        <div>
-                          <label
-                            className="manor-label"
-                            style={{
-                              marginBottom: 4,
-                              display: "flex",
-                              alignItems: "center",
-                              gap: 6,
-                            }}
-                          >
-                            <span
-                              style={{
-                                width: 18,
-                                height: 18,
-                                borderRadius: 6,
-                                background: "#6d6fb2",
-                                color: "#fff",
-                                display: "inline-flex",
-                                alignItems: "center",
-                                justifyContent: "center",
-                                fontSize: 10,
-                                fontWeight: 800,
-                              }}
-                            >
-                              2
-                            </span>
-                            {role.label} {t("page.api_keys.api_key")}
-                            {hasRoleApiKey && !draft.apiKey && (
-                              <span
-                                style={{
-                                  fontSize: 9,
-                                  fontWeight: 600,
-                                  color: "#437f6b",
-                                  background: "#e4efe8",
-                                  padding: "1px 5px",
-                                  borderRadius: 4,
-                                }}
-                              >
-                                {t("page.blueprint_detail.saved")}
-                              </span>
-                            )}
-                          </label>
-                          <div
-                            className="account-ai-key-grid"
-                            style={{
-                              display: "grid",
-                              gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 240px), 1fr))",
-                              gap: 10,
-                            }}
-                          >
-                            <div style={{ position: "relative" }}>
-                              <input
-                                className="manor-input"
-                                type={showApiKey ? "text" : "password"}
-                                value={draft.apiKey}
-                                onChange={(e) =>
-                                  updateDraft(role.key, {
-                                    apiKey: e.target.value,
-                                    useSavedApiKey:
-                                      hasRoleApiKey && !e.target.value.trim(),
-                                  })
-                                }
-                                placeholder={
-                                  hasRoleApiKey
-                                    ? t(
-                                        "page.account.native_key_saved_paste_new_to_replace",
-                                      )
-                                    : t(
-                                        "page.account.native_provider_key_only_not_sk_or",
-                                      )
-                                }
-                                disabled={!canEditProviderSettings}
-                                style={{
-                                  width: "100%",
-                                  fontSize: 12,
-                                  padding: "7px 10px",
-                                  paddingRight: 32,
-                                  opacity: canEditProviderSettings ? 1 : 0.55,
-                                }}
-                              />
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setShowApiKeyRole(
-                                    showApiKey ? null : role.key,
-                                  )
-                                }
-                                style={{
-                                  position: "absolute",
-                                  right: 6,
-                                  top: 18,
-                                  transform: "translateY(-50%)",
-                                  background: "none",
-                                  border: "none",
-                                  cursor: "pointer",
-                                  color: "var(--text-faint)",
-                                  padding: 2,
-                                }}
-                              >
-                                <svg
-                                  width="12"
-                                  height="12"
-                                  fill="none"
-                                  viewBox="0 0 24 24"
-                                  stroke="currentColor"
-                                  strokeWidth={2}
-                                >
-                                  {showApiKey ? (
-                                    <>
-                                      <path
-                                        strokeLinecap="round"
-                                        strokeLinejoin="round"
-                                        d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"
-                                      />
-                                      <path
-                                        strokeLinecap="round"
-                                        strokeLinejoin="round"
-                                        d="M2.458 12C3.732 7.943 7.523 5 12 5c4.478 0 8.268 2.943 9.542 7-1.274 4.057-5.064 7-9.542 7-4.477 0-8.268-2.943-9.542-7z"
-                                      />
-                                    </>
-                                  ) : (
-                                    <path
-                                      strokeLinecap="round"
-                                      strokeLinejoin="round"
-                                      d="M13.875 18.825A10.05 10.05 0 0112 19c-4.478 0-8.268-2.943-9.543-7a9.97 9.97 0 011.563-3.029m5.858.908a3 3 0 114.243 4.243M9.878 9.878l4.242 4.242M3 3l18 18"
-                                    />
-                                  )}
-                                </svg>
-                              </button>
-                              {hasRoleApiKey && !draft.apiKey && (
-                                <span
-                                  style={{
-                                    fontSize: 9,
-                                    color: "#437f6b",
-                                    marginTop: 2,
-                                    display: "block",
-                                    fontFamily: "var(--font-mono)",
-                                  }}
-                                >
-                                  {savedApiKey}
-                                </span>
-                              )}
-                            </div>
-                            <div>
-                              <input
-                                className="manor-input"
-                                value={draft.baseUrl}
-                                onChange={(e) =>
-                                  updateDraft(role.key, {
-                                    baseUrl: e.target.value,
-                                  })
-                                }
-                                placeholder="https://api.example.com/v1"
-                                disabled={!canEditProviderSettings}
-                                style={{
-                                  width: "100%",
-                                  fontSize: 12,
-                                  padding: "7px 10px",
-                                  opacity: canEditProviderSettings ? 1 : 0.55,
-                                }}
-                              />
-                              {draft.model && inferBaseUrl(draft.model, role.key) && (
-                                <span
-                                  style={{
-                                    fontSize: 9,
-                                    color: "var(--text-muted)",
-                                    marginTop: 2,
-                                    display: "block",
-                                  }}
-                                >
-                                  {t("page.account.auto_detected_from_key")}:{" "}
-                                  {inferBaseUrl(draft.model, role.key)}
-                                </span>
-                              )}
-                            </div>
-                          </div>
-                          {["primary", "worker"].includes(role.key) &&
-                            !isDraftCatalogModel && (
-                              <div style={{ marginTop: 8 }}>
-                                <div
-                                  className="account-ai-key-grid"
-                                  style={{
-                                    display: "grid",
-                                    gridTemplateColumns:
-                                      "repeat(auto-fit, minmax(min(100%, 240px), 1fr))",
-                                    gap: 10,
-                                  }}
-                                >
-                                  {(
-                                    [
-                                      ["contextWindowTokens", "page.account.model_context_window_tokens", "128000"],
-                                      ["maxOutputTokens", "page.account.model_max_output_tokens", "16384"],
-                                    ] as const
-                                  ).map(([field, label, placeholder]) => (
-                                    <label key={field} style={{ fontSize: 10, color: "var(--text-muted)" }}>
-                                      {t(label)}
-                                      <input
-                                        className="manor-input"
-                                        inputMode="numeric"
-                                        value={draft[field] || ""}
-                                        onChange={(e) =>
-                                          updateDraft(role.key, {
-                                            [field]: e.target.value,
-                                          })
-                                        }
-                                        placeholder={placeholder}
-                                        disabled={!canEditProviderSettings}
-                                        style={{
-                                          width: "100%",
-                                          fontSize: 12,
-                                          padding: "7px 10px",
-                                          marginTop: 2,
-                                          opacity: canEditProviderSettings ? 1 : 0.55,
-                                        }}
-                                      />
-                                    </label>
-                                  ))}
-                                </div>
-                                <span style={{ fontSize: 9, color: "var(--text-muted)", marginTop: 2, display: "block" }}>
-                                  {t("page.account.model_limits_hint")}
-                                </span>
-                              </div>
-                            )}
-                          <p
-                            style={{
-                              fontSize: 10,
-                              color: "var(--text-muted)",
-                              margin: "4px 0 0",
-                            }}
-                          >
-                            {apiKeyHint(role.key)}{" "}
-                            {canUseCatalogByok
-                              ? t("page.account.catalog_byok_requires_live_test")
-                              : t("page.account.custom_model_changes_save_after_test")}
-                          </p>
-                          {hasRoleApiKey && !draft.apiKey && (
-                            <button
-                              type="button"
-                              onClick={() => handleClearApiKey(role.key)}
-                              style={{
-                                marginTop: 6,
-                                border: "1px solid rgba(209,139,134,0.35)",
-                                background: "rgba(248,240,239,0.8)",
-                                color: "#a23e38",
-                                borderRadius: 7,
-                                fontSize: 11,
-                                fontWeight: 600,
-                                cursor: "pointer",
-                                padding: "6px 10px",
-                              }}
-                            >
-                              {clearApiKeyLabel}
-                            </button>
-                          )}
-                        </div>
-
-                        {/* Test + Save buttons */}
-                        <div
-                          style={{
-                            display: "flex",
-                            flexWrap: "wrap",
-                            alignItems: "center",
-                            gap: 8,
-                          }}
-                        >
-                          {canUseOwnProvider && (
-                            <button
-                              type="button"
-                              className="btn-manor-outline"
-                              onClick={() => handleTestCustomModel(role.key)}
-                              disabled={
-                                testState.status === "testing" ||
-                                !draft.model.trim() ||
-                                (!draft.apiKey.trim() && !draft.useSavedApiKey)
-                              }
-                            >
-                              {testState.status === "testing"
-                                ? t("page.account.testing_model")
-                                : t("page.account.test_model")}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            className="btn-manor"
-                            onClick={() => {
-                              if (canUseCatalogByok) {
-                                handleSaveCatalogByok(role.key);
-                              } else {
-                                handleSaveCustomModel(role.key);
-                              }
-                            }}
-                            disabled={canUseCatalogByok ? !canSaveCatalogByok : !canSaveCustom}
-                            style={{ opacity: canUseCatalogByok ? (canSaveCatalogByok ? 1 : 0.5) : (canSaveCustom ? 1 : 0.5) }}
-                          >
-                            {savingCustomRole === role.key
-                              ? t("page.task_collections.saving")
-                              : t("page.account.save_model_settings")}
-                          </button>
-                          {testState.status === "passed" && (
-                            <span
-                              style={{
-                                fontSize: 11,
-                                color: "#437f6b",
-                                fontWeight: 600,
-                              }}
-                            >
-                              {testState.message ||
-                                t("page.account.model_test_passed")}
-                              {testState.latencyMs
-                                ? ` (${testState.latencyMs} ms)`
-                                : ""}
-                            </span>
-                          )}
-                          {testState.status === "failed" && (
-                            <span
-                              style={{
-                                fontSize: 11,
-                                color: "#c14a44",
-                                fontWeight: 600,
-                              }}
-                            >
-                              {testState.message}
-                            </span>
-                          )}
-                          {testState.status === "idle" && testState.message && (
-                            <span
-                              style={{
-                                fontSize: 11,
-                                color: "#b27c34",
-                                fontWeight: 600,
-                              }}
-                            >
-                              {testState.message}
-                            </span>
-                          )}
-                        </div>
-                        {apiKeyError && (
-                          <p
-                            style={{
-                              fontSize: 10,
-                              color: "#c14a44",
-                              margin: 0,
-                            }}
-                          >
-                            {apiKeyError}
-                          </p>
-                        )}
-                      </div>
+                    {/* ── Custom model tab: the role picks a saved key ── */}
+                    {activePanelTab === "custom" && usesSavedKeys && (
+                      <RoleKeyModelPanel
+                        key={`${role.key}:${currentModel}`}
+                        role={role.key}
+                        kind={isChatKeyRole ? "chat" : "media"}
+                        currentModel={currentModel}
+                        catalogIds={options.map((option: any) => String(option.id))}
+                        providerKeys={(llmConfig as any)?.provider_keys || []}
+                        providerOptions={(llmConfig as any)?.provider_key_options || []}
+                        endpoints={(llmConfig as any)?.custom_endpoints || []}
+                        binding={keyBinding}
+                        limits={roleModelLimits[role.key]}
+                        onDone={() => setExpandedOwnRole(null)}
+                      />
                     )}
+
                   </div>
                 </div>
               )}
@@ -3845,11 +3076,20 @@ export default function Account() {
     queryFn: () => api.people.me(),
     enabled: Boolean(user),
   });
+  // Invites are focused by id: their tokens are stored only as digests, so a
+  // token from an invite link is resolved to its invite first.
   const focusInviteToken =
     searchParams.get("team_invite")
     || searchParams.get("invite_token")
     || searchParams.get("invite")
     || "";
+  const { data: focusInviteInfo } = useQuery({
+    queryKey: ["invite-info", focusInviteToken],
+    queryFn: () => api.auth.inviteInfo(focusInviteToken),
+    enabled: Boolean(user && focusInviteToken),
+    retry: false,
+  });
+  const focusInviteId = searchParams.get("team_invite_id") || focusInviteInfo?.invite_id || "";
 
   if (user && !inited) {
     setFirstName(user.first_name || "");
@@ -3973,7 +3213,7 @@ export default function Account() {
 
         <ConfigGroup title={t("page.account.company")}>
           <ConfigBlock>
-            <CompanyCard user={user} context={peopleContext} focusInviteToken={focusInviteToken} />
+            <CompanyCard user={user} context={peopleContext} focusInviteId={focusInviteId} />
           </ConfigBlock>
         </ConfigGroup>
 
@@ -3981,7 +3221,7 @@ export default function Account() {
         <ConfigGroup title={t("page.account_profile.account")}>
           <ConfigRow label={t("action.logout")} onClick={logout} />
           <LeaveTeamSection user={user} context={peopleContext} />
-          <DangerZoneSection user={user} />
+          <DangerZoneSection user={user} context={peopleContext} />
         </ConfigGroup>
       </ConfigPage>
     </div>
@@ -4072,12 +3312,14 @@ function LeaveTeamSection({
 }
 
 /* ─── Danger Zone — account deletion ─── */
-function DangerZoneSection({ user }: { user: any }) {
+function DangerZoneSection({ user, context }: { user: any; context?: PeopleContext | null }) {
   const [confirmOpen, setConfirmOpen] = useState(false);
   const [typedEmail, setTypedEmail] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
   const [graceDays, setGraceDays] = useState(30);
+  const [transferResult, setTransferResult] = useState("");
+  const membership = context?.active_membership;
 
   useEffect(() => {
     let cancelled = false;
@@ -4181,6 +3423,25 @@ function DangerZoneSection({ user }: { user: any }) {
             {t("page.account.your_organization_workspaces_agents_memory_billi")}
           </p>
         )}
+        <p>{t("page.account.delete_owned_knowledge")}</p>
+        {membership && ["owner", "admin", "member"].includes(membership.role) && (
+          <button className="btn-manor-secondary" disabled={submitting} onClick={async () => {
+            const company = membership.entity_name || membership.entity_id;
+            if (!window.confirm(t("page.account.transfer_confirm", { company }))) return;
+            setSubmitting(true);
+            setError("");
+            setTransferResult("");
+            try {
+              const result = await api.auth.transferMyKnowledge(membership.entity_id);
+              setTransferResult(t("page.account.transfer_done", { files: result.documents_transferred, folders: result.folders_transferred }));
+            } catch (err) {
+              setError(err instanceof Error ? err.message : t("page.account.transfer_title"));
+            } finally {
+              setSubmitting(false);
+            }
+          }}>{t("page.account.transfer_title")}</button>
+        )}
+        {transferResult && <p role="status">{transferResult}</p>}
         <div style={{ marginTop: 16 }}>
           <label className="manor-label">
             {t("page.account.type_your_email_to_confirm")}{" "}

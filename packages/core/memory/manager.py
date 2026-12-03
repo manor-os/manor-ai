@@ -71,6 +71,8 @@ def _validate(operation: str, data: object, payload: dict) -> dict:
         return {"ids": list(dict.fromkeys(ids))[: payload.get("limit", 100)]}
     if operation == "consolidate":
         return _validate_consolidation(data, payload)
+    if operation == "tidy":
+        return _validate_tidy(data, payload)
     key = "entries" if operation == "extract" else "memories"
     entries = data.get(key)
     if not isinstance(entries, list) or len(entries) > 20:
@@ -154,6 +156,44 @@ def _validate_consolidation(data: dict, payload: dict) -> dict:
     return {"entries": valid}
 
 
+def _validate_tidy(data: dict, payload: dict) -> dict:
+    """Changes only: an entry the answer does not name is never touched.
+
+    Each supplied entry is merged or replaced at most once, and what replaces
+    an entry is itself kept (a chain v5 → v6 → v7 ends at a kept entry).
+    """
+    ids = {item["id"] for item in payload["entries"]}
+    merged, superseded = data.get("merged", []), data.get("superseded", [])
+    if not isinstance(merged, list) or not isinstance(superseded, list):
+        raise ValueError("Invalid memory tidy collection")
+    used: set[str] = set()
+    groups = []
+    for item in merged:
+        body, sources = (item.get("body"), item.get("sources")) if isinstance(item, dict) else (None, None)
+        if not isinstance(body, str) or not body.strip() or len(body) > 600 or not isinstance(sources, list):
+            raise ValueError("Invalid memory tidy merge")
+        sources = list(dict.fromkeys(sources))
+        if len(sources) < 2 or any(not isinstance(s, str) or s not in ids or s in used for s in sources):
+            raise ValueError("Invalid memory tidy merge sources")
+        used.update(sources)
+        groups.append({"body": " ".join(body.split()), "sources": sources})
+    replaced_by: dict[str, str] = {}
+    for item in superseded:
+        old, new = (item.get("id"), item.get("by")) if isinstance(item, dict) else (None, None)
+        if not isinstance(old, str) or old not in ids or old in used or new not in ids or new == old:
+            raise ValueError("Invalid memory tidy replacement")
+        used.add(old)
+        replaced_by[old] = new
+    for old in replaced_by:
+        seen, current = {old}, replaced_by[old]
+        while current in replaced_by:
+            if current in seen:
+                raise ValueError("Memory tidy replacements form a cycle")
+            seen.add(current)
+            current = replaced_by[current]
+    return {"merged": groups, "superseded": [{"id": old, "by": new} for old, new in replaced_by.items()]}
+
+
 async def run_memory_skill(
     operation: str,
     payload: dict,
@@ -169,7 +209,7 @@ async def run_memory_skill(
     )
     from packages.core.ai.runtime.sources import RUNTIME_INTERNAL_WORKER_SOURCE
 
-    if operation not in {"extract", "extract_legacy", "select", "consolidate"}:
+    if operation not in {"extract", "extract_legacy", "select", "consolidate", "tidy"}:
         raise ValueError("Unknown memory operation")
     serialized = json.dumps({**payload, "operation": operation}, ensure_ascii=False)
     if len(serialized) > MAX_INPUT_CHARS:
@@ -223,7 +263,8 @@ async def run_memory_skill(
         raise RuntimeError("Memory decision is already running")
     _INFLIGHT.add(key)
     token = uuid4().hex
-    timeout = {"select": SELECTION_TIMEOUT, "consolidate": CONSOLIDATION_TIMEOUT}.get(operation, WORKER_TIMEOUT)
+    timeout = {"select": SELECTION_TIMEOUT, "consolidate": CONSOLIDATION_TIMEOUT,
+               "tidy": CONSOLIDATION_TIMEOUT}.get(operation, WORKER_TIMEOUT)
     lease = None
     try:
         lease = await cache.acquire_lease(key + ":lease", token, ttl=timeout + 10)
@@ -254,7 +295,7 @@ async def run_memory_skill(
                     model=model,
                     metadata=metadata,
                     temperature=0,
-                    max_tokens=5000 if operation == "consolidate" else 2500,
+                    max_tokens={"consolidate": 5000, "tidy": 4000}.get(operation, 2500),
                     # Keep the bounded JSON budget available for the result.
                     # Reasoning-enabled defaults can consume it before the
                     # worker finishes even a small extraction batch.

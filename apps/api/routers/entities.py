@@ -45,6 +45,9 @@ def _entity_response(entity) -> EntityResponse:
             logo_url=entity.logo_url, llm_model=entity.llm_model,
             settings=entity.settings or {},
         )
+    from packages.core.services.byok_provider_keys import settings_without_model_keys
+
+    response.settings = settings_without_model_keys(response.settings)
     return response
 
 

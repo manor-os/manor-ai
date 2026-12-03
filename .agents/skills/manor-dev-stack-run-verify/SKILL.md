@@ -11,7 +11,8 @@ Use this skill to bring up the local self-hosted Manor stack and prove it is usa
 
 - Compose is the canonical self-hosted path: `docker compose up --build -d`.
 - Default browser entry: `http://localhost:18080`.
-- Seeded local demo account: `demo@manor.local / manor-demo`.
+- For a fresh self-hosted install, register and sign in with your own account.
+  The shipped password policy rejects the legacy demo password.
 - Core services: web, API, worker, PostgreSQL + pgvector, Redis, MinIO, Vault, JuiceFS init, sandbox service, and Ollama local embeddings.
 
 ## Safe startup flow

@@ -8,6 +8,8 @@ interface AppConfig {
   flows_available: boolean;
   flows_released: boolean;
   ai_credits_unlimited: boolean;
+  /** Most megabytes of files one chat message may upload; null until the server reports it. */
+  chat_max_attachment_mb: number | null;
   loaded: boolean;
   loading: boolean;
   load_error: boolean;
@@ -22,6 +24,7 @@ export const useConfigStore = create<AppConfig>((set, get) => ({
   flows_available: import.meta.env.DEV,
   flows_released: import.meta.env.DEV,
   ai_credits_unlimited: true,
+  chat_max_attachment_mb: null,
   loaded: false,
   loading: false,
   load_error: false,

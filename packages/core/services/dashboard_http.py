@@ -16,6 +16,7 @@ import idna
 
 MAX_DASHBOARD_HTTP_BYTES = 250_000
 MAX_PUBLIC_HTTPS_ADDRESSES = 8
+_NAT64_WELL_KNOWN_PREFIX = ipaddress.IPv6Network("64:ff9b::/96")
 _BLOCKED_HOST_SUFFIXES = (
     ".internal",
     ".local",
@@ -45,6 +46,22 @@ class PublicHttpsEndpoint:
     addresses: tuple[str, ...]
 
 
+def _is_public_unicast_address(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Use the same public destination policy for literals and DNS answers."""
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.scope_id is not None or address.is_site_local:
+            return False
+        if address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        elif address in _NAT64_WELL_KNOWN_PREFIX:
+            # RFC 6052 sections 2.2/3.1: the /96 embeds IPv4 in its last
+            # 32 bits, and must not represent non-global IPv4 destinations.
+            address = ipaddress.IPv4Address(int(address) & 0xFFFFFFFF)
+    # is_global alone includes multicast and some reserved/scope-local
+    # addresses on supported Python versions. They are not public unicast.
+    return address.is_global and not address.is_multicast and not address.is_reserved
+
+
 def _canonical_hostname(value: str) -> str:
     hostname = str(value or "").rstrip(".").lower()
     if not hostname:
@@ -70,12 +87,14 @@ def validate_dashboard_http_url(
     value: str,
     *,
     allow_nonstandard_port: bool = False,
+    allow_http: bool = False,
 ) -> str:
     raw = str(value or "").strip()
     if not raw or len(raw) > 2_000:
         raise DashboardHttpPolicyError("Public JSON URL is missing or too long")
     parsed = urlsplit(raw)
-    if parsed.scheme.lower() != "https":
+    scheme = parsed.scheme.lower()
+    if scheme != "https" and not (allow_http and scheme == "http"):
         raise DashboardHttpPolicyError("Public JSON requests require HTTPS")
     if not parsed.hostname or parsed.username or parsed.password:
         raise DashboardHttpPolicyError("Public JSON URL host is invalid")
@@ -85,7 +104,8 @@ def validate_dashboard_http_url(
         raise DashboardHttpPolicyError("Public JSON URL port is invalid") from exc
     if port == 0:
         raise DashboardHttpPolicyError("Public JSON URL port is invalid")
-    if not allow_nonstandard_port and port not in {None, 443}:
+    default_port = 80 if scheme == "http" else 443
+    if not allow_nonstandard_port and port not in {None, default_port}:
         raise DashboardHttpPolicyError("Public JSON requests require the standard HTTPS port")
 
     hostname = _canonical_hostname(parsed.hostname)
@@ -98,13 +118,13 @@ def validate_dashboard_http_url(
         address = ipaddress.ip_address(hostname)
     except ValueError:
         address = None
-    if address is not None and not address.is_global:
+    if address is not None and not _is_public_unicast_address(address):
         raise DashboardHttpPolicyError("Private network addresses are not available")
 
     netloc = f"[{hostname}]" if ":" in hostname else hostname
-    if port not in {None, 443}:
+    if port not in {None, default_port}:
         netloc = f"{netloc}:{port}"
-    return urlunsplit(("https", netloc, parsed.path or "/", parsed.query, ""))
+    return urlunsplit((scheme, netloc, parsed.path or "/", parsed.query, ""))
 
 
 async def _resolve_public_host(hostname: str, port: int = 443) -> tuple[str, ...]:
@@ -129,7 +149,7 @@ async def _resolve_public_host(hostname: str, port: int = 443) -> tuple[str, ...
             address = ipaddress.ip_address(raw_address)
         except ValueError as exc:
             raise DashboardHttpPolicyError("Public JSON host resolved unexpectedly") from exc
-        if not address.is_global:
+        if not _is_public_unicast_address(address):
             raise DashboardHttpPolicyError("Public JSON host resolved to a private network")
     return addresses[:MAX_PUBLIC_HTTPS_ADDRESSES]
 
@@ -138,16 +158,18 @@ async def resolve_public_https_target(
     value: str,
     *,
     allow_nonstandard_port: bool = False,
+    allow_http: bool = False,
 ) -> PublicHttpsEndpoint:
-    """Resolve once so validation and the eventual TCP connection share DNS."""
+    """Pin public DNS; HTTP requires explicit opt-in by a public-page reader."""
 
     normalized = validate_dashboard_http_url(
         value,
         allow_nonstandard_port=allow_nonstandard_port,
+        allow_http=allow_http,
     )
     parsed = urlsplit(normalized)
     hostname = parsed.hostname or ""
-    port = 443 if parsed.port is None else parsed.port
+    port = parsed.port or (80 if parsed.scheme == "http" else 443)
     addresses = await _resolve_public_host(hostname, port)
     return PublicHttpsEndpoint(normalized, hostname, port, addresses)
 

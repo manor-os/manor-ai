@@ -423,6 +423,7 @@ async def _mark_needs_setup(
 ) -> None:
     if reason_code not in _NEEDS_SETUP_REASONS or initiative.status == "needs_setup":
         return
+    previous_status = initiative.status
     initiative.status = "needs_setup"
     from packages.core.revisions import bump_revision
 
@@ -430,6 +431,9 @@ async def _mark_needs_setup(
         db,
         initiative,
         patch={"status": "needs_setup", "reason_code": reason_code},
+        # reason_code is not a column: it says why, and had no value before.
+        before={"status": previous_status, "reason_code": None},
+        summary=f"Paused the initiative “{initiative.name}”: it needs setup before it can run",
         changed_by_kind="system",
         causation_id=causation_id,
     )
@@ -735,6 +739,7 @@ async def _complete_one_shot_initiative(
         return False
     changed = False
     if initiative.status != "completed":
+        previous_status = initiative.status
         initiative.status = "completed"
         from packages.core.revisions import bump_revision
 
@@ -742,6 +747,8 @@ async def _complete_one_shot_initiative(
             db,
             initiative,
             patch={"status": "completed"},
+            before={"status": previous_status},
+            summary=f"Finished the one-time initiative “{initiative.name}”",
             changed_by_kind="system",
             causation_id=run.id,
         )

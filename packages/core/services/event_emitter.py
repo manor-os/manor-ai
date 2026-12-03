@@ -6,7 +6,7 @@ import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from time import monotonic
-from typing import Any
+from typing import Any, Awaitable, Callable
 
 from sqlalchemy import and_, event, exists, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,6 +17,9 @@ from packages.core.models.event import EventLog
 from packages.core.services.external_delivery_capacity import external_delivery_semaphore
 
 logger = logging.getLogger(__name__)
+
+# Rows written only to be sent to webhooks; the activity feed and event list leave them out.
+WEBHOOK_FACT_SOURCE = "webhook_fact"
 
 _EXTERNAL_EVENT_QUEUE_KEY = "manor_external_event_queue"
 _EXTERNAL_EVENT_LISTENERS_KEY = "manor_external_event_listeners"
@@ -357,18 +360,33 @@ async def _mark_external_sink_completed(
 async def _check_external_delivery_allowed(
     db: AsyncSession, claim: _ExternalEventDeliveryClaim,
 ) -> None:
-    """Hold the lifecycle lock only until this target's receipt is committed."""
+    """Check, right before each target, that the Workspace is active and the claim is ours.
+
+    The check commits before the provider call, so no Workspace row lock or
+    connection is held during I/O (a slow subscriber may take up to
+    ``DELIVERY_TIMEOUT_SECONDS``; holding the row meanwhile blocked every
+    Workspace update and the key-share locks budget accounting takes).
+
+    What a pause, archive or delete guarantees: it cancels the Workspace's
+    pending and processing rows, and every check after it commits refuses.
+    ``FOR SHARE`` waits for a lifecycle change still in progress, so a check
+    never reads the status from before a pause that is about to commit. The
+    check and the send are not atomic: a send whose check passed before the
+    pause committed still goes out (at most one per delivery in flight). Its
+    receipt is kept, its sink checkpoint finds the claim cancelled, and no
+    other target of that event is sent.
+    """
     from packages.core.models.workspace import Workspace
 
     # This session owns delivery work only. Release the prior target/read
-    # transaction before acquiring fresh lifecycle authority for this target.
+    # transaction before reading fresh lifecycle authority for this target.
     await db.commit()
     if claim.workspace_id:
         workspace = (await db.execute(
             select(Workspace).where(
                 Workspace.id == claim.workspace_id,
                 Workspace.entity_id == claim.entity_id,
-            ).with_for_update().execution_options(populate_existing=True)
+            ).with_for_update(read=True).execution_options(populate_existing=True)
         )).scalar_one_or_none()
         if workspace is None or workspace.deleted_at is not None or workspace.status != "active":
             raise _ExternalEventDeliveryCanceled("workspace inactive or deleted before external event delivery")
@@ -379,9 +397,7 @@ async def _check_external_delivery_allowed(
     ))
     if current_claim is None:
         raise _ExternalEventDeliveryStale("external event claim changed")
-    if not claim.workspace_id:
-        # Entity-scoped events have no lifecycle lock to retain during I/O.
-        await db.commit()
+    await db.commit()
 
 
 async def _deliver_and_finish_external_event(
@@ -415,9 +431,21 @@ async def _deliver_and_finish_external_event(
     outcome = NotificationOutboxStatus.DELIVERED.value
     error = None
     try:
+        # Rows already carrying the aggregate "webhook" key finished every endpoint.
         if completed_sinks.get("webhook") is not True:
             await before_send()
-            await deliver_webhook_event(claim.entity_id, claim.event_type, claim.payload, **delivery_kwargs)
+            await deliver_webhook_event(
+                claim.entity_id, claim.event_type, claim.payload, **delivery_kwargs,
+                event_id=claim.event_id,
+                workspace_id=claim.workspace_id,
+                # The claim already counted this attempt.
+                attempt=claim.attempt_count,
+                completed_endpoint_ids=frozenset(
+                    key.split(":", 1)[1] for key, done in completed_sinks.items()
+                    if key.startswith("webhook:") and done is True
+                ),
+                mark_endpoint_completed=lambda endpoint_id: mark_completed(f"webhook:{endpoint_id}"),
+            )
             await mark_completed("webhook")
         if completed_sinks.get("task_external") is not True:
             if claim.event_type.startswith("task."):
@@ -696,7 +724,9 @@ async def emit_in_session(
     outermost commit and skipped if this event row is rolled back.
     """
     from packages.core.services.event_service import log_event
+    from packages.core.services.webhook_event_catalog import warn_if_unknown
 
+    warn_if_unknown(event_type)
     event_payload = dict(payload or {})
     entry = await log_event(
         db,
@@ -732,6 +762,48 @@ async def emit_in_session(
         return 0
 
 
+async def webhook_fact_heard(
+    db: AsyncSession, entity_id: str, event_type: str, workspace_id: str | None,
+) -> bool:
+    """Whether any enabled endpoint of the Entity hears this event (one query)."""
+    from packages.core.models.webhook import WebhookEndpoint
+    from packages.core.services.webhook_event_catalog import endpoint_subscribes
+
+    endpoints = (await db.execute(select(WebhookEndpoint).where(
+        WebhookEndpoint.entity_id == entity_id, WebhookEndpoint.enabled.is_(True),
+    ))).scalars().all()
+    return any(endpoint_subscribes(endpoint, event_type, workspace_id) for endpoint in endpoints)
+
+
+async def emit_webhook_fact(
+    db: AsyncSession,
+    *,
+    entity_id: str,
+    workspace_id: str | None,
+    event_type: str,
+    payload: Callable[[], Awaitable[dict[str, Any]]],
+    heard: bool = False,
+) -> bool:
+    """Queue a fact for the endpoints that hear it, in the caller's transaction.
+
+    Nothing is written when no enabled endpoint subscribes (the EventLog does
+    not grow for facts nobody hears), and ``payload`` is built only then;
+    ``heard=True`` says the caller already asked :func:`webhook_fact_heard`.
+    The row goes through the same outbox as every external event, after
+    commit. Building and writing share one savepoint, so a failure leaves the
+    caller's transaction usable; the exception still reaches the caller.
+    """
+    if not heard and not await webhook_fact_heard(db, entity_id, event_type, workspace_id):
+        return False
+    async with db.begin_nested():
+        body = await payload()
+        await emit_in_session(
+            db, entity_id, event_type, source=WEBHOOK_FACT_SOURCE, payload=body,
+            workspace_id=workspace_id, notify=False, deliver_after_commit=True,
+        )
+    return True
+
+
 async def deliver_webhook_event(
     entity_id: str,
     event_type: str,
@@ -739,12 +811,24 @@ async def deliver_webhook_event(
     *,
     db: AsyncSession | None = None,
     before_send=None,
+    event_id: str | None = None,
+    workspace_id: str | None = None,
+    attempt: int = 1,
+    completed_endpoint_ids: frozenset[str] = frozenset(),
+    mark_endpoint_completed=None,
 ) -> None:
     """Deliver an already-committed domain event to webhook subscribers."""
     from packages.core.services.webhook_service import deliver_event
 
     kwargs = {"db": db, "before_send": before_send} if db is not None else {}
-    result = await deliver_event(entity_id, event_type, payload or {}, **kwargs)
+    result = await deliver_event(
+        entity_id, event_type, payload or {}, **kwargs,
+        event_id=event_id,
+        workspace_id=workspace_id,
+        attempt=attempt,
+        completed_endpoint_ids=completed_endpoint_ids,
+        mark_endpoint_completed=mark_endpoint_completed,
+    )
     if int((result or {}).get("failed", 0)) > 0:
         raise RuntimeError(f"webhook delivery failed: {result}")
 

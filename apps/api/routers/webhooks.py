@@ -22,6 +22,7 @@ router = APIRouter(prefix="/api/v1/webhooks", tags=["webhooks"])
 class WebhookEndpointCreate(BaseModel):
     url: str
     events: list[str] = []
+    workspace_ids: list[str] = []
     secret: str | None = None
     headers: dict = {}
     description: str | None = None
@@ -30,6 +31,7 @@ class WebhookEndpointCreate(BaseModel):
 class WebhookEndpointUpdate(BaseModel):
     url: str | None = None
     events: list[str] | None = None
+    workspace_ids: list[str] | None = None
     secret: str | None = None
     headers: dict | None = None
     description: str | None = None
@@ -41,6 +43,7 @@ class WebhookEndpointResponse(BaseModel):
     entity_id: str
     url: str
     events: list[str] = []
+    workspace_ids: list[str] = []
     headers: dict = {}
     enabled: bool = True
     description: str | None = None
@@ -88,6 +91,7 @@ def _endpoint_to_response(ep, *, include_secret: bool = False) -> dict:
         "entity_id": ep.entity_id,
         "url": ep.url,
         "events": ep.events or [],
+        "workspace_ids": list(ep.workspace_ids or []),
         "headers": ep.headers or {},
         "enabled": ep.enabled,
         "description": ep.description,
@@ -100,6 +104,22 @@ def _endpoint_to_response(ep, *, include_secret: bool = False) -> dict:
     if include_secret:
         response["secret"] = ep.secret
     return response
+
+
+async def _require_readable_workspaces(db: AsyncSession, user: User, workspace_ids: list[str] | None) -> None:
+    """An endpoint can follow only Workspaces the person saving it can open."""
+    if not workspace_ids:
+        return
+    from packages.core.services.workspace_access import user_readable_workspace_ids
+
+    readable = await user_readable_workspace_ids(
+        db, entity_id=user.entity_id, user_id=user.id, role=user.role, workspace_ids=set(workspace_ids),
+    )
+    if set(workspace_ids) - readable:
+        raise HTTPException(
+            status_code=422,
+            detail="This webhook can only follow Workspaces you can open. Remove the others and save again.",
+        )
 
 
 def _delivery_to_response(d) -> WebhookDeliveryResponse:
@@ -138,6 +158,7 @@ async def create_endpoint(
     db: AsyncSession = Depends(get_db),
 ):
     """Register a new webhook endpoint."""
+    await _require_readable_workspaces(db, user, req.workspace_ids)
     try:
         endpoint = await webhook_service.create_endpoint(
             db,
@@ -147,10 +168,23 @@ async def create_endpoint(
             secret=req.secret,
             headers=req.headers,
             description=req.description,
+            workspace_ids=req.workspace_ids,
         )
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
     return _endpoint_to_response(endpoint, include_secret=True)
+
+
+@router.get("/event-types")
+async def list_event_types(user: User = Depends(require_permission(Permission.ADMIN_WEBHOOKS))):
+    """Every event an endpoint can subscribe to, with the fields its data carries.
+
+    Pausing a Workspace drops its events that were not sent yet, so a receiver
+    that follows Workflow runs should catch up from ``GET /api/v1/workflows/runs``.
+    """
+    from packages.core.services.webhook_event_catalog import EVENT_CATALOG
+
+    return [{"name": name, **spec} for name, spec in sorted(EVENT_CATALOG.items())]
 
 
 @router.get("/{endpoint_id}", response_model=WebhookEndpointResponse)
@@ -175,6 +209,7 @@ async def update_endpoint(
 ):
     """Update a webhook endpoint."""
     updates = req.model_dump(exclude_unset=True)
+    await _require_readable_workspaces(db, user, updates.get("workspace_ids"))
     try:
         endpoint = await webhook_service.update_endpoint(
             db, endpoint_id, user.entity_id, **updates

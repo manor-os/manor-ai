@@ -132,3 +132,81 @@ def test_every_dispatcher_report_surface_checks_lease_ownership(surface: str) ->
         f"Dispatcher.{surface} reports on a step without checking the lease "
         "still owns it — a stale report would overwrite a reset or cancelled step"
     )
+
+
+# --- a Task stops short of done only in a way somebody is set to lift ----------
+#
+# Owner rule (2026-11-30): a Task ends in one of three ways: done, waiting on a
+# person, or stopped by a person. Any other stop is a technical one, and the
+# platform recovers it without asking anyone. Before this, a stop the host
+# decided itself (round budget, a crash, a wait it could not resume) carried
+# no class, so nothing retried it and it sat in front of the customer.
+
+TASK_LOOP_SRC = REPO / "packages/core/workers/task_agent_loop.py"
+WORKERS_DIR = REPO / "packages/core/workers"
+#: Files in ``workers/`` allowed to set a Task blocked without ``_block``.
+_DIRECT_BLOCKS = {
+    # No active Agent can run the Task: only a person can assign one.
+    "task_run_host.py": 1,
+}
+
+
+def test_every_stop_of_the_task_loop_names_who_lifts_it() -> None:
+    tree = ast.parse(TASK_LOOP_SRC.read_text())
+    calls = [
+        node for node in ast.walk(tree)
+        if isinstance(node, ast.Call) and getattr(node.func, "id", "") == "_block"
+    ]
+    assert len(calls) >= 10, "the scan found the loop's stops"
+    unnamed = [node.lineno for node in calls if "blocked_by" not in {keyword.arg for keyword in node.keywords}]
+    assert not unnamed, f"_block() without blocked_by at lines {unnamed}"
+
+
+def test_nothing_else_in_the_task_workers_blocks_a_task_directly() -> None:
+    found: dict[str, int] = {}
+    for path in sorted(WORKERS_DIR.glob("*.py")):
+        for node in ast.walk(ast.parse(path.read_text())):
+            if not isinstance(node, ast.Assign):
+                continue
+            if any(isinstance(target, ast.Attribute) and target.attr == "status" for target in node.targets) and (
+                "TaskStatus.BLOCKED" in ast.unparse(node.value)
+            ):
+                found[path.name] = found.get(path.name, 0) + 1
+    assert found == _DIRECT_BLOCKS
+
+
+@pytest.mark.asyncio
+async def test_a_technical_stop_is_the_platforms_to_recover_and_reads_plainly(monkeypatch) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from packages.core.services.task_platform_block import TASK_BLOCK_CLASSES, task_block_message
+    from packages.core.workers import task_agent_loop as loop
+
+    written = AsyncMock(return_value=True)
+    monkeypatch.setattr(loop, "_write_terminal", written)
+    monkeypatch.setattr(loop, "_is_initiative_run", AsyncMock(return_value=False))
+    monkeypatch.setattr(loop, "_task_locale", AsyncMock(return_value="en"))
+    claim = SimpleNamespace(task_id="task-1")
+
+    assert TASK_BLOCK_CLASSES == {"platform", "system", "agent", "person"}
+    with pytest.raises(ValueError):
+        await loop._block(None, claim, code="x", blocked_by="nobody", message="m", checkpoint={})
+
+    await loop._block(
+        None, claim, code="agent_loop_round_budget_exhausted", blocked_by="system",
+        message="used its whole budget of 384 model rounds", checkpoint={},
+    )
+    technical = written.await_args.kwargs
+    details = technical["log_metadata"]["coordinator_outcome"]["details"]
+    # What platform_recovery reads to retry it, and the cause kept for staff.
+    assert details["blocked_by"] == "system" and "384 model rounds" in details["platform_reason"]
+    assert technical["log_message"] == task_block_message("system", "en")
+
+    await loop._block(
+        None, claim, code=loop._CREDIT_EXHAUSTED_CODE, blocked_by="person",
+        message="out of credit", checkpoint={},
+    )
+    person = written.await_args.kwargs
+    assert person["log_message"] == "out of credit"
+    assert person["log_metadata"]["coordinator_outcome"]["details"]["blocked_by"] == "person"

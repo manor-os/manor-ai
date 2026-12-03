@@ -52,7 +52,20 @@ class CredentialNotFound(CredentialError):
 
 class CredentialDecryptError(CredentialError):
     """Underlying KMS rejected the ciphertext (wrong context, key rotated
-    out of recovery window, ciphertext tampered)."""
+    out of recovery window, ciphertext tampered).
+
+    It will never open: whoever owns the credential has to enter it again.
+    """
+
+
+class CredentialProviderUnavailable(CredentialError):
+    """The key provider could not answer, for a reason that is not the data.
+
+    It was unreachable, sealed, overloaded or failing, or it refused Manor's
+    own identity (an expired token, a policy that no longer allows the call).
+    The stored credential may be perfectly fine: report it as temporary, try
+    again later, and never ask the owner to reconnect because of it.
+    """
 
 
 @runtime_checkable

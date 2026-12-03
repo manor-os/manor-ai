@@ -24,9 +24,10 @@ import shlex
 import os
 import posixpath
 import subprocess
+import threading
 import time
 import uuid
-from typing import Optional
+from typing import Callable, Optional
 
 from sandbox_config import config as app_config
 
@@ -38,6 +39,7 @@ from .baked_skills import (
     BakedSkill,
     BakedSkillIndex,
 )
+from .channels import SandboxChannels, container_env as channel_env, CONTAINER_DIR as CHANNEL_DIR, SHIM_FILE as CHANNEL_SHIM, LOCAL_PROXY_PORT
 from .errors import (
     BakedSkillUnavailable,
     CancelFailed,
@@ -320,33 +322,158 @@ def _may_be_container_failure(result: subprocess.CompletedProcess[bytes]) -> boo
     return any(marker in stderr for marker in _CONTAINER_FAILURE_MARKERS)
 
 
+# How often a command with a moving deadline is checked against it.
+_DEADLINE_POLL_SECONDS = 1.0
+# The exec launcher writes this line to the command's stderr while the command
+# shows signs of work (see ``_EXEC_LAUNCHER_SOURCE``). It is the runner's own
+# signal: read here, never part of the command's output.
+EXEC_ALIVE_MARKER = b"\n__MANOR_EXEC_ALIVE__\n"
+# At most this often is a command's activity passed on.
+_ACTIVITY_NOTE_SECONDS = 1.0
+# A started command may run for hours: of each of its streams the runner keeps
+# the end, up to this much (the launcher's status line is the last thing on stderr).
+_STARTED_OUTPUT_KEPT_BYTES = 32 * 1024 * 1024
+
+
+class _AliveFilter:
+    """Takes the launcher's alive markers out of a stderr stream read in pieces."""
+
+    def __init__(self) -> None:
+        self._held = b""
+
+    def feed(self, chunk: bytes) -> bytes:
+        data = (self._held + chunk).replace(EXEC_ALIVE_MARKER, b"")
+        # A marker may be cut by the read: keep back what could be its start.
+        keep = 0
+        for size in range(min(len(EXEC_ALIVE_MARKER) - 1, len(data)), 0, -1):
+            if data.endswith(EXEC_ALIVE_MARKER[:size]):
+                keep = size
+                break
+        self._held = data[len(data) - keep:] if keep else b""
+        return data[: len(data) - keep] if keep else data
+
+    def flush(self) -> bytes:
+        held, self._held = self._held, b""
+        return held
+
+
+def _run_until(
+    args: list[str], deadline: Callable[[], float], on_activity: Callable[[], None] | None = None,
+) -> subprocess.CompletedProcess[bytes]:
+    """Run a command until it ends or ``deadline()`` (``time.monotonic()``) has passed.
+
+    The deadline is read again while the command runs, so whoever moves it
+    keeps the command going. ``on_activity`` is called (at most once a
+    second) whenever the command sends anything: output, or the launcher's
+    alive marker, which is taken out of its stderr.
+    """
+    started = time.monotonic()
+    output: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
+    noted = [0.0]
+
+    def note() -> None:
+        now = time.monotonic()
+        if on_activity is not None and now - noted[0] >= _ACTIVITY_NOTE_SECONDS:
+            noted[0] = now
+            on_activity()
+
+    def pump(stream, name: str, alive: _AliveFilter | None) -> None:
+        try:
+            kept = output[name]
+            while chunk := stream.read1(65536):
+                note()
+                kept.extend(alive.feed(chunk) if alive is not None else chunk)
+                if len(kept) > _STARTED_OUTPUT_KEPT_BYTES:
+                    del kept[: len(kept) - _STARTED_OUTPUT_KEPT_BYTES]
+            if alive is not None:
+                kept.extend(alive.flush())
+        except (OSError, ValueError):
+            pass  # the pipe was closed under us: the command was killed
+
+    with subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as process:
+        readers = [
+            threading.Thread(target=pump, args=(process.stdout, "stdout", None), daemon=True),
+            threading.Thread(target=pump, args=(process.stderr, "stderr", _AliveFilter()), daemon=True),
+        ]
+        for reader in readers:
+            reader.start()
+        timed_out = False
+        try:
+            while True:
+                left = deadline() - time.monotonic()
+                if left <= 0:
+                    timed_out = True
+                    process.kill()
+                    break
+                try:
+                    process.wait(timeout=min(left, _DEADLINE_POLL_SECONDS))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        except BaseException:
+            process.kill()
+            raise
+        finally:
+            for reader in readers:
+                # The pipes close once the command and anything holding them are gone.
+                reader.join(timeout=5)
+        stdout, stderr = bytes(output["stdout"]), bytes(output["stderr"])
+        if timed_out:
+            raise subprocess.TimeoutExpired(args, time.monotonic() - started, output=stdout, stderr=stderr)
+        return subprocess.CompletedProcess(args, process.returncode, stdout, stderr)
+
+
+def _activity_spec(timeout: float) -> str:
+    """What the launcher counts as a sign of work (``_EXEC_LAUNCHER_SOURCE``).
+
+    It looks at least three times within the command's timeout, so a command
+    with a short one is not ended between two looks.
+    """
+    every = min(float(app_config.ACTIVITY_INTERVAL_SECONDS), max(0.5, float(timeout) / 3))
+    return ":".join(
+        f"{value:g}" for value in (every, app_config.ACTIVITY_MIN_CPU_SHARE, app_config.ACTIVITY_MIN_IO_BYTES)
+    )
+
+
 def _run_docker(
     args: list[str],
     *,
     input_data: bytes | None = None,
     timeout: float = 120,
     allow_failure: bool = False,
+    deadline: Callable[[], float] | None = None,
+    on_activity: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
-    """Run a docker CLI command synchronously (callers run it off the event loop)."""
+    """Run a docker CLI command synchronously (callers run it off the event loop).
+
+    ``deadline`` replaces the fixed ``timeout`` with one that moves while the
+    command runs (a started command: its own activity, reported through
+    ``on_activity``, and its caller's renewals keep it going). Such a command
+    takes no input.
+    """
     try:
-        result = subprocess.run(
-            args,
-            input=input_data,
-            capture_output=True,
-            timeout=timeout,
-        )
+        if deadline is not None:
+            result = _run_until(args, deadline, on_activity)
+        else:
+            result = subprocess.run(
+                args,
+                input=input_data,
+                capture_output=True,
+                timeout=timeout,
+            )
     except FileNotFoundError:
         raise DockerUnavailable(
             'Sandbox requires Docker, but the "docker" command was not found. '
             "Install Docker and ensure it is on PATH."
         )
     except subprocess.TimeoutExpired as exc:
+        ran = round(exc.timeout, 1) if deadline is not None else timeout
         logger.warning(
             "Docker command timed out after %ss: %s",
-            timeout,
+            ran,
             _printable(" ".join(_redact_docker_args(args)), 300),
         )
-        raise DockerCommandTimeout(timeout, exc.stdout, exc.stderr) from None
+        raise DockerCommandTimeout(ran, exc.stdout, exc.stderr) from None
 
     if result.returncode != 0 and not allow_failure:
         stderr = result.stderr.decode("utf-8", errors="replace").strip()
@@ -886,6 +1013,9 @@ cwd = sys.argv[9] if len(sys.argv) > 9 else ""
 create_cwd = len(sys.argv) > 10 and sys.argv[10] == "1"
 verdict_file = sys.argv[11] if len(sys.argv) > 11 else ""
 skill_home = sys.argv[12] if len(sys.argv) > 12 else ""
+# "<seconds between looks>:<share of one CPU>:<bytes read or written>": report
+# the command as alive when it did that much since the last look. Empty: do not.
+activity = sys.argv[13] if len(sys.argv) > 13 else ""
 if cwd and create_cwd:
     try:
         os.makedirs(cwd, exist_ok=True)
@@ -958,7 +1088,66 @@ try:
     os.write(fd, str(proc.pid).encode("ascii"))
 finally:
     os.close(fd)
-code = proc.wait()
+
+
+def _work_done():
+    # CPU time and bytes read or written by the command's processes (its
+    # session), and which processes those are. Read from /proc: never a fork.
+    cpu = moved = 0
+    pids = set()
+    try:
+        names = os.listdir("/proc")
+    except OSError:
+        return cpu, moved, pids
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/" + name + "/stat") as handle:
+                fields = handle.read().rsplit(")", 1)[1].split()
+            if int(fields[3]) != proc.pid:
+                continue
+            cpu += int(fields[11]) + int(fields[12])
+        except (OSError, ValueError, IndexError):
+            continue
+        pids.add(name)
+        try:
+            with open("/proc/" + name + "/io") as handle:
+                for line in handle:
+                    if line.startswith(("rchar:", "wchar:")):
+                        moved += int(line.split()[1])
+        except (OSError, ValueError, IndexError):
+            pass
+    return cpu, moved, pids
+
+
+if activity:
+    # The runner counts this command's timeout from its last sign of work, not
+    # from its start. Output it sees by itself; work that prints nothing (a
+    # build, a render, a download) is reported here, on the command's stderr,
+    # as a line the runner takes back out.
+    _every, _cpu_share, _bytes = (float(part) for part in activity.split(":"))
+    try:
+        _ticks = _cpu_share * _every * os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError):
+        _ticks = _cpu_share * _every * 100
+    _alive = (chr(10) + "__MANOR_EXEC_ALIVE__" + chr(10)).encode("ascii")
+    _before = _work_done()
+    while True:
+        try:
+            code = proc.wait(timeout=_every)
+            break
+        except subprocess.TimeoutExpired:
+            pass
+        _now = _work_done()
+        if _now[2] != _before[2] or _now[0] - _before[0] >= _ticks or _now[1] - _before[1] >= _bytes:
+            try:
+                os.write(2, _alive)
+            except OSError:
+                pass
+        _before = _now
+else:
+    code = proc.wait()
 # A signal death: the command itself (code < 0) or a child its shell reports
 # as 128 + signal.
 if code < 0 or code > 128:
@@ -1305,8 +1494,12 @@ class DockerSandbox:
         self,
         sandbox_id: str,
         config: ContainerConfig,
+        *,
+        channels: SandboxChannels | None = None,
     ):
         self._skill_env: dict[str, str] = {}
+        # No network; only these runner-served channels (sandbox/channels.py).
+        self.channels: SandboxChannels | None = channels
         self.sandbox_id = sandbox_id
         self.config = config
         self.container_name: str = ""
@@ -1324,6 +1517,9 @@ class DockerSandbox:
         self._config_hash: str = ""
         # Running commands by execution id: (command, started_at, deadline, slot).
         self._executions: dict[str, tuple[str, float, float, str | None]] = {}
+        # A started command's timeout (``time.monotonic()``), which its caller
+        # may renew while it runs (``extend_command``).
+        self._exec_deadlines: dict[str, float] = {}
         # Commands waiting for a slot: per work area FIFO, areas round-robin.
         self._waiters: dict[str, _SlotWaiter] = {}
         self._wait_queues: dict[str, collections.deque[_SlotWaiter]] = {}
@@ -1741,6 +1937,31 @@ class DockerSandbox:
         for execution_id in list(self._waiters):
             self.withdraw_waiter(execution_id, exc_factory())
 
+    def extend_command(self, execution_id: str, seconds: float) -> float | None:
+        """Renew a running started command's timeout: it now ends ``seconds`` from now.
+
+        Called for the command's own activity and for its caller's renewals.
+        A renewal is at most this sandbox's ``exec_timeout`` (the longest a
+        command may go with neither) and never shortens the time the command
+        already has. Returns the seconds it now has, or None when no started
+        command with this id is running here.
+        """
+        current = self._exec_deadlines.get(execution_id)
+        entry = self._executions.get(execution_id)
+        if current is None or entry is None:
+            return None
+        now = time.monotonic()
+        granted = max(1.0, min(float(seconds), float(self.config.exec_timeout)))
+        deadline = max(current, now + granted)
+        self._exec_deadlines[execution_id] = deadline
+        left = deadline - now
+        wall = time.time()
+        self._executions[execution_id] = (
+            entry[0], entry[1], wall + left + app_config.GATE_WAIT_TIMEOUT_SECONDS + BUSY_MARGIN_SECONDS, *entry[3:],
+        )
+        self.last_used_at = wall
+        return left
+
     def release_command(self, execution_id: str | None) -> None:
         """End the command claim held by ``execution_id`` (idempotent)."""
         if execution_id is None or self._executions.pop(execution_id, None) is None:
@@ -2009,7 +2230,14 @@ class DockerSandbox:
 
         if auto_install and (skill.requirements_txt or skill.package_json):
             self.status = SandboxStatus.INSTALLING
-            result = await self._install_dependencies(skill, env=self._skill_env, slot=slot)
+            # A channel sandbox reaches the package hosts only while it installs.
+            if self.channels is not None:
+                self.channels.installing = True
+            try:
+                result = await self._install_dependencies(skill, env=self._skill_env, slot=slot)
+            finally:
+                if self.channels is not None:
+                    self.channels.installing = False
             if result.exit_code != 0:
                 self.status = SandboxStatus.ERROR
                 raise DependencyInstallFailed(
@@ -2261,6 +2489,8 @@ class DockerSandbox:
         timeout: float,
         input_data: bytes | None = None,
         cleanup_file: str | None = None,
+        deadline: Callable[[], float] | None = None,
+        on_activity: Callable[[], None] | None = None,
     ) -> subprocess.CompletedProcess[bytes]:
         """Run one ``docker exec`` against this container. The only exec path.
 
@@ -2278,6 +2508,7 @@ class DockerSandbox:
                     input_data=input_data,
                     timeout=timeout,
                     allow_failure=True,
+                    **({} if deadline is None else {"deadline": deadline, "on_activity": on_activity}),
                 )
             finally:
                 _remove_skill_env_file(cleanup_file)
@@ -2335,6 +2566,10 @@ class DockerSandbox:
             decode_multiline=execution_id is not None,
             env=env,
         )
+        # A started command is not ended for taking long: its timeout counts
+        # from its last sign of work (what it prints, and what the launcher
+        # reports) or its caller's last renewal, whichever is later.
+        quiet = execution_id is not None and interactive
         try:
             if execution_id is not None:
                 args = self._execution_command_args(
@@ -2346,6 +2581,7 @@ class DockerSandbox:
                     env_file=env_file,
                     env_argv=env_argv,
                     skill_home=skill_home,
+                    activity=_activity_spec(timeout) if quiet else "",
                 )
             else:
                 args = [
@@ -2359,8 +2595,26 @@ class DockerSandbox:
             _remove_skill_env_file(env_file)
             raise
 
+        deadline: Callable[[], float] | None = None
+        on_activity: Callable[[], None] | None = None
+        if quiet:
+            allowed = float(timeout)
+            self._exec_deadlines[execution_id] = time.monotonic() + allowed
+            deadline = lambda: self._exec_deadlines.get(execution_id, 0.0)  # noqa: E731
+            loop = asyncio.get_running_loop()
+
+            def on_activity() -> None:
+                # On the docker call's reader thread. The deadline that call
+                # reads moves at once; the sandbox's own books follow on the loop.
+                current = self._exec_deadlines.get(execution_id)
+                if current is not None:
+                    self._exec_deadlines[execution_id] = max(current, time.monotonic() + allowed)
+                    loop.call_soon_threadsafe(self.extend_command, execution_id, allowed)
+
         try:
-            result = await self._docker(args, timeout=timeout, cleanup_file=env_file)
+            result = await self._docker(
+                args, timeout=timeout, cleanup_file=env_file, deadline=deadline, on_activity=on_activity,
+            )
         except DockerCommandTimeout as exc:
             if execution_id is not None:
                 # docker exec returning does not stop the process inside the
@@ -2381,7 +2635,8 @@ class DockerSandbox:
                         f"timed-out execution {execution_id} could not be terminated"
                     )
             raise CommandTimeout(
-                f"Command timed out after {timeout}s",
+                f"Command timed out after {timeout:g}s without any activity (it ran for {exc.timeout:g}s)"
+                if quiet else f"Command timed out after {timeout}s",
                 extra={
                     "timeout_seconds": timeout,
                     "execution_id": execution_id,
@@ -2390,6 +2645,8 @@ class DockerSandbox:
                 },
             ) from None
         finally:
+            if execution_id is not None:
+                self._exec_deadlines.pop(execution_id, None)
             if pid_file is not None and not self._lost:
                 await self._remove_execution_pid_file(pid_file)
 
@@ -2459,6 +2716,7 @@ class DockerSandbox:
         env_file: str | None = None,
         env_argv: list[str] | None = None,
         skill_home: str = "",
+        activity: str = "",
     ) -> list[str]:
         event_file, response_dir, bridge_file = self._execution_mailbox_paths(
             execution_id=execution_id
@@ -2479,6 +2737,7 @@ class DockerSandbox:
             "1" if create_cwd else "0",
             self._verdict_file(execution_id),
             skill_home,
+            activity,
         ]
 
     @staticmethod
@@ -2773,6 +3032,8 @@ for index in range(0, len(paths), 3):
             self.status = SandboxStatus.ERROR
             self._busy_deadline = None
             raise
+        if self.channels is not None:
+            await self.channels.close()
         self._active_command = None
         self._executions.clear()
         self._exec_started_at = None
@@ -2800,6 +3061,8 @@ for index in range(0, len(paths), 3):
         state = await asyncio.to_thread(_container_state, self.container_name)
 
         reusable = state["exists"] and state["running"]
+        # Nor a channel sandbox: its channels belong to this create.
+        reusable = reusable and self.channels is None
         if reusable:
             logger.info("Reusing running container %s", self.container_name)
             return
@@ -2814,11 +3077,15 @@ for index in range(0, len(paths), 3):
         if not await asyncio.to_thread(_image_exists_locally, self.config.image):
             raise DockerUnavailable(_missing_image_message(self.config.image), code="image_unavailable")
 
+        if self.channels is not None:
+            await self.channels.open()
         create_args = self._build_create_args(env)
         await asyncio.to_thread(_run_docker, create_args)
         await asyncio.to_thread(
             _run_docker, ["docker", "start", self.container_name],
         )
+        if self.channels is not None:
+            await self._start_channel_shim()
         logger.info("Created and started container %s", self.container_name)
         await self.start_watchdog()
 
@@ -2873,6 +3140,11 @@ for index in range(0, len(paths), 3):
 
         network_args: list[str] | None = None
         cap_drop = list(cfg.cap_drop)
+        if network_args is None and self.channels is not None:
+            # No interface but loopback: everything goes through the channels.
+            network_args = ["--network", "none", *self.channels.mount_args()]
+            for key, val in channel_env().items():
+                args.extend(["--env", f"{key}={val}"])
         if network_args is None:
             network_args = ["--network", cfg.network]
             if cfg.network != "none":
@@ -2909,6 +3181,24 @@ for index in range(0, len(paths), 3):
         args.extend(["--workdir", runner_workdir or SKILLS_ROOT])
         args.extend([cfg.image, "sleep", "infinity"])
         return args
+
+    async def _start_channel_shim(self) -> None:
+        """Start the in-container forwarder of a channel sandbox and wait until its proxy port answers."""
+        await self._docker(
+            ["docker", "exec", "-d", self.container_name, "python3", f"{CHANNEL_DIR}/{CHANNEL_SHIM}"], timeout=30,
+        )
+        probe = (
+            "import socket,time\n"
+            "for _ in range(100):\n"
+            f"    try: socket.create_connection(('127.0.0.1', {LOCAL_PROXY_PORT}), 0.2).close(); break\n"
+            "    except OSError: time.sleep(0.05)\n"
+            "else: raise SystemExit(1)\n"
+        )
+        result = await self._docker(["docker", "exec", self.container_name, "python3", "-c", probe], timeout=30)
+        if result.returncode != 0:
+            raise DockerUnavailable(
+                "The sandbox's channels did not start inside its container", code="channels_unavailable",
+            )
 
 
     async def _inject_files(

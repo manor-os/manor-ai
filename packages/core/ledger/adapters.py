@@ -24,12 +24,15 @@ import hashlib
 import logging
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Awaitable, Callable, Optional
+from typing import TYPE_CHECKING, Any, Awaitable, Callable, Optional
 
 from packages.core.constants.analytics import ProductGrowthMilestone
 from packages.core.ledger import event_types as et
 from packages.core.ledger.service import record_event
 from packages.core.goals.numbers import goal_number_to_json
+
+if TYPE_CHECKING:
+    from packages.core.models.workspace_event import WorkspaceEvent
 
 logger = logging.getLogger(__name__)
 
@@ -377,6 +380,7 @@ _WORKFLOW_STATUS_EVENTS: dict[str, str] = {
     "completed": et.WORKFLOW_RUN_COMPLETED,
     "failed": et.WORKFLOW_RUN_FAILED,
     "paused": et.WORKFLOW_RUN_PAUSED,
+    "cancelled": et.WORKFLOW_RUN_CANCELLED,
 }
 
 _DIRECT_WORKFLOW_TRIGGER_SOURCES = frozenset({"manual", "workspace_chat"})
@@ -401,21 +405,72 @@ def _workflow_causation_id(run: Any, trigger_data: dict[str, Any]) -> Optional[s
     return _clip(f"workflow-trigger:{trigger_source or 'unknown'}:{run.id}", 64)
 
 
+# ``workspace_events.idempotency_key`` column width.
+_IDEMPOTENCY_KEY_LIMIT = 200
+
+
+def _pause_number(run: Any) -> str:
+    """Which pause of the run this is: one event per pause, repeat settles of one pause dedupe.
+
+    A manual pause is keyed by when it was asked for. A wait is keyed by how
+    many waits the trace has opened, plus the step. A wait opens at a step's
+    ``paused`` entry and stays open while only that step re-runs (``running``
+    then ``paused`` again); any other entry closes it. So a wait the runner
+    rechecks on a timer (a media job, a sub-workflow or foreach child, a
+    connector fan-out) is one pause however often it is checked, a
+    redelivered settle of the same pause reads the same trace, and a step that
+    finished and was reached again opens a new wait.
+
+    Limits: a step re-run by its own wait and paused again before anything
+    else happens (another collection round, a Chrome blocker still there) is
+    the same pause. The trace stops growing at its capacity; past it, a new
+    pause is still told apart when it is at another step, not at the same one.
+    """
+    from packages.core.services.workflow_run_control import CONTROL_KEY, MANUAL_PAUSE_STATE
+
+    trigger_data = run.trigger_data if isinstance(run.trigger_data, dict) else {}
+    control = trigger_data.get(CONTROL_KEY)
+    if isinstance(control, dict) and control.get("state") == MANUAL_PAUSE_STATE and control.get("paused_at"):
+        return f"manual:{control['paused_at']}"
+    waits = 0
+    open_wait: tuple[Any] | None = None  # the step of the open wait
+    for entry in getattr(run, "execution_trace", None) or []:
+        if not isinstance(entry, dict):
+            continue
+        node, status = (entry.get("node_id"),), entry.get("status")
+        if status == "paused":
+            if node != open_wait:
+                waits += 1
+                open_wait = node
+        elif not (status == "running" and node == open_wait):
+            open_wait = None
+    return f"wait:{waits}:{getattr(run, 'current_step_id', None) or ''}"
+
+
 @_never_fatal
-async def record_workflow_run_status(db: Any, run: Any) -> None:
+async def record_workflow_run_status(db: Any, run: Any) -> Optional["WorkspaceEvent"]:
     """Emit the workflow_run_* event matching ``run.status`` (terminal/paused).
 
     Safe to call at any settle point — non-terminal statuses and repeat calls
-    (idempotency key is per run+event) are no-ops.
+    are no-ops (``None``). A terminal event is keyed per run; a pause per
+    pause, so a second pause of the same run is recorded too. Test work is
+    never recorded. Returns the new event, or ``None``.
     """
     event_type = _WORKFLOW_STATUS_EVENTS.get(run.status)
     if event_type is None or not getattr(run, "workspace_id", None):
-        return
+        return None
+    from packages.core.execution_scope import is_test_run
+
+    if await is_test_run(db, run):
+        return None
     trigger_data = run.trigger_data if isinstance(run.trigger_data, dict) else {}
     payload = None
     if run.status == "failed" and run.error:
         payload = {"error": str(run.error)[:500]}
-    await record_event(
+    key = f"wfrun:{run.id}:{event_type}"
+    if event_type == et.WORKFLOW_RUN_PAUSED:
+        key = f"{key}:{_pause_number(run)}"
+    event = await record_event(
         db,
         entity_id=run.entity_id,
         workspace_id=run.workspace_id,
@@ -427,8 +482,179 @@ async def record_workflow_run_status(db: Any, run: Any) -> None:
         causation_id=_workflow_causation_id(run, trigger_data),
         status=run.status,
         payload=payload,
-        idempotency_key=f"wfrun:{run.id}:{event_type}",
+        idempotency_key=_clip(key, _IDEMPOTENCY_KEY_LIMIT),
     )
+    if event is not None:  # only a new fact is sent, so a redelivered settle never sends twice
+        await _announce_run(db, run, event_type)
+    return event
+
+
+@_never_fatal
+async def record_workflow_run_started(db: Any, run: Any) -> Optional["WorkspaceEvent"]:
+    """Record that a run started; every claim may call it, the first one records."""
+    if not getattr(run, "workspace_id", None):
+        return None
+    from packages.core.execution_scope import is_test_run
+
+    if await is_test_run(db, run):
+        return None
+    trigger_data = run.trigger_data if isinstance(run.trigger_data, dict) else {}
+    event = await record_event(
+        db,
+        entity_id=run.entity_id,
+        workspace_id=run.workspace_id,
+        event_type=et.WORKFLOW_RUN_STARTED,
+        source_kind="workflow",
+        source_id=_clip(run.binding_id or run.workflow_id, 64),
+        run_id=_clip(run.id, 64),
+        root_execution_id=_clip(run.id, 64),
+        causation_id=_workflow_causation_id(run, trigger_data),
+        status="running",
+        idempotency_key=f"wfrun:{run.id}:{et.WORKFLOW_RUN_STARTED}",
+    )
+    if event is not None:
+        await _announce_run(db, run, et.WORKFLOW_RUN_STARTED)
+    return event
+
+
+# ── Webhook facts (runs and approvals) ─────────────────────────────
+
+_RUN_WEBHOOK_EVENTS = {
+    et.WORKFLOW_RUN_STARTED: "workflow_run.started",
+    et.WORKFLOW_RUN_COMPLETED: "workflow_run.completed",
+    et.WORKFLOW_RUN_FAILED: "workflow_run.failed",
+    et.WORKFLOW_RUN_CANCELLED: "workflow_run.cancelled",
+    et.WORKFLOW_RUN_PAUSED: "workflow_run.paused",
+}
+_APPROVAL_DECISIONS = {
+    et.APPROVAL_GRANTED: "approved",
+    et.APPROVAL_DENIED: "denied",
+    et.APPROVAL_EXPIRED: "expired",
+}
+_WEBHOOK_ERROR_LIMIT = 500
+
+
+def _iso(value: Any) -> Optional[str]:
+    return value.isoformat() if isinstance(value, datetime) else None
+
+
+async def _run_credits(db: Any, run: Any) -> Optional[int]:
+    """Credits a settled run spent (never platform cost); ``None`` when unknown.
+
+    Unknown covers a run not yet settled, a deployment that does not track
+    credits (OSS: the summary would say 0) and a summary that failed.
+    """
+    from packages.core.constants.plans import is_cloud
+
+    if (
+        run.status not in {"completed", "failed", "cancelled"}
+        or not hasattr(run, "_sa_instance_state")
+        or not is_cloud()
+    ):
+        return None
+    from packages.core.services import workflow_run_usage
+
+    try:
+        async with db.begin_nested():
+            return (await workflow_run_usage.compute_run_usage_summary(db, run))["total"]["credits"]
+    except Exception:  # noqa: BLE001 - the event still goes out, without a total
+        logger.warning("run credits for webhook failed run=%s", run.id, exc_info=True)
+        return None
+
+
+async def _announce_run(db: Any, run: Any, ledger_type: str) -> None:
+    """Send a run fact to the endpoints that hear it. Ids, times and status only: no inputs or outputs."""
+    from packages.core.services.event_emitter import emit_webhook_fact
+    from packages.core.services.workflow_run_trace import summarize_trace_text
+
+    async def payload() -> dict[str, Any]:
+        trigger_data = run.trigger_data if isinstance(run.trigger_data, dict) else {}
+        error = getattr(run, "error", None)
+        return {
+            "run_id": run.id, "workflow_id": run.workflow_id, "binding_id": run.binding_id,
+            "workspace_id": run.workspace_id, "status": run.status, "trigger_source": run.trigger_source,
+            "parent_run_id": trigger_data.get("parent_run_id"),
+            "started_at": _iso(getattr(run, "started_at", None)),
+            "completed_at": _iso(getattr(run, "completed_at", None)),
+            "error": summarize_trace_text(error, fallback="")[:_WEBHOOK_ERROR_LIMIT] if error else None,
+            "credits_total": await _run_credits(db, run),
+        }
+
+    await _safe(emit_webhook_fact(
+        db, entity_id=run.entity_id, workspace_id=run.workspace_id,
+        event_type=_RUN_WEBHOOK_EVENTS[ledger_type], payload=payload,
+    ))
+
+
+async def _approval_is_test_work(db: Any, request: Any) -> bool:
+    """Whether an approval belongs to test work (S3), judged from the request's own origin.
+
+    A person often decides after the test scope ended, so the scope at the
+    time is not enough: the request is test work when it was raised in a test
+    scope, in a test Workspace, in a test conversation (its own or its Task's),
+    or by a test run (named by the approval or by its Task). Two primary-key
+    reads at most: one for the Workspace, conversation and Task, one for the run.
+    """
+    from sqlalchemy import select
+
+    from packages.core.execution_scope import (
+        TEST_WORKSPACE_KIND, chat_turn_scope_overrides, current_scope, is_test_scope, scope_for_run,
+    )
+    from packages.core.models.task import Conversation, Task
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.models.workspace import Workspace
+    from packages.core.services.workflow_runtime_approvals import workflow_approval_run_id
+
+    if is_test_scope(current_scope()):
+        return True
+    conversation_id = getattr(request, "origin_conversation_id", None)
+    task_id = getattr(request, "origin_task_id", None)
+    task_conversation = Conversation.__table__.alias("task_conversation")
+    kind, conversation_meta, task_details, task_conversation_meta = (await db.execute(select(
+        select(Workspace.kind).where(Workspace.id == request.workspace_id).scalar_subquery(),
+        select(Conversation.meta).where(Conversation.id == conversation_id).scalar_subquery(),
+        select(Task.details).where(Task.id == task_id).scalar_subquery(),
+        select(task_conversation.c.metadata)
+        .join(Task, Task.conversation_id == task_conversation.c.id)
+        .where(Task.id == task_id).scalar_subquery(),
+    ))).one()
+    if kind == TEST_WORKSPACE_KIND or any(
+        chat_turn_scope_overrides(meta, workspace_id=None) for meta in (conversation_meta, task_conversation_meta)
+    ):
+        return True
+    task_details = task_details if isinstance(task_details, dict) else {}
+    run_id = workflow_approval_run_id(request) or task_details.get("workflow_run_id")
+    run = await db.get(WorkflowRun, str(run_id)) if run_id else None
+    return run is not None and is_test_scope(scope_for_run(run))
+
+
+async def _announce_approval(db: Any, request: Any, event_type: str) -> None:
+    """Send an approval fact to the endpoints that hear it. No action arguments or previews."""
+    from packages.core.services.event_emitter import emit_webhook_fact, webhook_fact_heard
+
+    webhook_event = "approval.requested" if event_type == et.APPROVAL_REQUESTED else "approval.resolved"
+
+    async def payload() -> dict[str, Any]:
+        return {
+            "request_id": request.id, "workspace_id": request.workspace_id,
+            "kind": getattr(request, "hitl_type", None), "status": request.status,
+            "decision": _APPROVAL_DECISIONS.get(event_type), "origin_kind": request.origin_kind,
+        }
+
+    async def announce() -> None:
+        # The subscriber check is one query; the test-work lookups run only when someone listens.
+        if not await webhook_fact_heard(db, request.entity_id, webhook_event, request.workspace_id):
+            return
+        # A failed lookup must leave the caller's transaction usable.
+        async with db.begin_nested():
+            if await _approval_is_test_work(db, request):
+                return
+            await emit_webhook_fact(
+                db, entity_id=request.entity_id, workspace_id=request.workspace_id,
+                event_type=webhook_event, payload=payload, heard=True,
+            )
+
+    await _safe(announce())
 
 
 # ── Approvals (HitlRequest) ────────────────────────────────────
@@ -446,7 +672,7 @@ async def record_approval_event(
     else:
         actor_kind = "system"
         actor = actor_id
-    await record_event(
+    event = await record_event(
         db,
         entity_id=request.entity_id,
         workspace_id=request.workspace_id,
@@ -469,6 +695,8 @@ async def record_approval_event(
         } or None,
         idempotency_key=f"approval:{request.id}:{event_type}",
     )
+    if event is not None and event_type in (et.APPROVAL_REQUESTED, *_APPROVAL_DECISIONS):
+        await _announce_approval(db, request, event_type)
 
 
 # ── Goals ──────────────────────────────────────────────────────────

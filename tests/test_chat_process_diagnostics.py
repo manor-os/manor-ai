@@ -93,3 +93,19 @@ def test_typed_authorization_denial_remains_authoritative_over_diagnostic_text()
     assert runtime_public_tool_result({
         "error": "blocked_by_permission", "message": "File not found: private.mp4",
     }) == PUBLIC_PERMISSION_DENIED_MESSAGE
+
+
+def test_a_remembered_long_result_state_never_answers_for_another_result():
+    """Long result texts' states are remembered between projections; a failure
+    stays redacted and a success of the same length keeps its tool name."""
+    pad = "x" * 3000
+    failure = json.dumps({"ok": False, "error": "db exploded", "pad": pad})
+    success = json.dumps({"ok": True, "error": None, "pad": pad + "y" * 10})
+    assert len(success) == len(failure)
+
+    for _ in range(2):
+        for text, name in ((failure, "operation"), (success, "internal_tool"), ("".join(failure), "operation")):
+            projected = runtime_public_tool_calls([{"name": "internal_tool", "status": "completed", "result": text}])[0]
+            assert projected["name"] == name
+            if name == "operation":
+                assert projected["result"] == PUBLIC_TOOL_FAILURE_MESSAGE

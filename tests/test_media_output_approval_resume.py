@@ -31,7 +31,7 @@ from packages.core.services.workspace_artifacts import ensure_workspace_artifact
 from packages.core.services.generated_file_refs import entity_fs_open_url
 
 
-pytestmark = pytest.mark.oss_smoke
+pytestmark = [pytest.mark.oss_smoke, pytest.mark.usefixtures("isolated_test_redis")]
 
 
 async def _persist_grant(db, ids, request, receipt):
@@ -117,7 +117,7 @@ async def test_persisted_media_approval_resume_and_knowledge_projection(
     monkeypatch.setattr(database, "async_session", sessions)
     monkeypatch.setattr(database, "create_worker_session", lambda: sessions)
     monkeypatch.setattr(knowledge_sync, "async_session", sessions)
-    monkeypatch.setattr(extended_tools, "_bill_media", AsyncMock())
+    monkeypatch.setattr(extended_tools, "_meter_media", AsyncMock())
     settings = get_settings()
     monkeypatch.setattr(settings, "MANOR_FS_ENABLED", True)
     monkeypatch.setattr(settings, "MANOR_FS_ROOT", str(tmp_path))
@@ -200,6 +200,8 @@ async def test_persisted_media_approval_resume_and_knowledge_projection(
     with _authorized(resumed_request, resumed_receipt):
         image_url = await _save(
             requested, **scope, conversation_id=ids["conversation_id"], save_to_knowledge=True,
+            usage={"input_tokens": 50, "output_tokens": 100,
+                   "input_tokens_details": {"image_tokens": 20}, "unexpected_secret": "do-not-persist"},
         )
     assert image_url == entity_fs_open_url(ids['entity_id'], expected)
     assert target.read_bytes() == PNG
@@ -217,6 +219,11 @@ async def test_persisted_media_approval_resume_and_knowledge_projection(
     assert document.metadata_["origin"]["workspace_id"] == ids["workspace_id"]
     assert document.metadata_["origin"]["conversation_id"] == ids["conversation_id"]
     assert document.metadata_["artifact"]["role"] == "final"
+    assert document.metadata_["generation"]["usage"] == {
+        "text_in": 30, "image_in": 20, "cached_text_in": 0, "cached_image_in": 0,
+        "image_out": 100, "text_out": 0,
+    }
+    assert "do-not-persist" not in json.dumps(document.metadata_)
 
 
 @pytest.mark.asyncio

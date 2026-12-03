@@ -70,6 +70,12 @@ async def test_targets_are_every_other_agent_by_the_name_people_see(client, db_s
         db_session, entity_id=entity_id, workspace_id=workspace.id, exclude_agent_id=agents["writer"].id,
     )
     assert "Writer" not in {target["label"] for target in as_writer}
+    # Every other agent can also hand Manor AI work no role here covers.
+    by_label = {target["label"]: target for target in as_writer}
+    assert by_label["Manor AI"].get("takes_over") is None
+    assert by_label["Manor AI (takes over)"]["takes_over"] is True
+    assert delegation.runtime_is_manor_takeover_label("Manor AI (takes over)")
+    assert not delegation.runtime_is_manor_takeover_label("Manor AI")
 
 
 @pytest.mark.asyncio
@@ -247,8 +253,9 @@ async def test_a_lone_agent_can_ask_manor_ai_without_it_joining_the_workspace(cl
     tools = await delegation.runtime_specialize_delegate_to_agent(
         db_session, [other, generic], entity_id=entity_id, workspace_id=workspace.id, agent_id=agent.id,
     )
+    # Manor AI reviews, or takes over work no agent here has the role for.
     assert tools[1]["function"]["parameters"]["properties"]["tasks"]["items"]["properties"]["agent"]["enum"] == [
-        "Manor AI",
+        "Manor AI", "Manor AI (takes over)",
     ]
     # Manor AI does not ask itself.
     as_manor = await delegation.runtime_specialize_delegate_to_agent(
@@ -282,6 +289,16 @@ async def test_a_lone_agent_can_ask_manor_ai_without_it_joining_the_workspace(cl
         select(AgentSubscription.agent_id).where(AgentSubscription.workspace_id == workspace.id)
     )).scalars().all()
     assert members == [agent.id]
+    # Taking over pins the same identity and keeps what it was asked to do.
+    takeover = await delegation.runtime_delegation_batch(
+        entity_id=entity_id, workspace_id=workspace.id,
+        tasks=[{"agent": "Manor AI (takes over)", "task": "Research the accounts and draft replies."}],
+        shared={}, caller_agent_id=agent.id,
+    )
+    assert takeover.error is None
+    assert takeover.items[0]["params"]["agent_subscription_id"] == subscription_id
+    assert takeover.items[0]["params"]["takes_over"] is True
+    assert delegation.runtime_is_manor_takeover_label(takeover.items[0]["agent"])
 
 
 @pytest.mark.asyncio
@@ -341,6 +358,18 @@ async def test_manor_ai_only_reads_when_it_reviews(client, db_session, monkeypat
     # The pinned identity a parallel call resolves again gets the same limits.
     pinned = await setup(agent_subscription_id=review.sub.id)
     assert pinned.error is None and set(pinned.allowed_tool_names) == names
+
+    # Live 2026-11-19: no agent had the role for a LinkedIn review and Manor AI
+    # could only review, so the Task asked to be reassigned to nobody. Taking
+    # over, Manor AI works with its own tools like any delegated agent.
+    takeover = await setup(agent_id=MANOR_AGENT_ID, takes_over=True)
+    assert takeover.error is None
+    assert {"write_file", REQUEST_INPUT_TOOL_NAME} <= {tool["function"]["name"] for tool in takeover.tools}
+    assert "taking over work" in takeover.ctx.extra_system_prompt
+    assert "pass or fail" not in takeover.ctx.extra_system_prompt
+    # Only Manor AI takes over: the flag never widens a service agent.
+    service = await setup(agent_id=agent.id, takes_over=True)
+    assert "taking over work" not in service.ctx.extra_system_prompt
 
     # Only this entity's shared Manor AI identity is reachable that way.
     other_entity = await _entity(client, "delegate_manor_other")

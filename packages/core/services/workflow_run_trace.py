@@ -501,7 +501,7 @@ def _loaded_run_value(run: Any, key: str, default: Any) -> Any:
 
 
 #: Pauses that continue on their own: an automatic retry after a temporary
-#: problem, a rendering media job, a timer (and a child flow, by its subrun).
+#: problem, a rendering media job, a timer (and child flows, by their subruns).
 BACKGROUND_WAIT_TYPES = frozenset({"transient_retry", "media_job", "timer"})
 
 
@@ -510,7 +510,10 @@ def step_waits_in_background(result: Any) -> bool:
     if not isinstance(result, dict) or str(result.get("status") or "").strip().lower() != "paused":
         return False
     wait_type = str(result.get("wait_type") or "").strip().lower()
-    return wait_type in BACKGROUND_WAIT_TYPES or (not wait_type and bool(result.get("subrun_id")))
+    # One child flow reports ``subrun_id``; a step that runs one per item reports ``subrun_ids``.
+    # Either way the step waits on its children, and a child that needs a person asks for itself.
+    return wait_type in BACKGROUND_WAIT_TYPES or (
+        not wait_type and bool(result.get("subrun_id") or result.get("subrun_ids")))
 
 
 def _step_result_status(result: Any) -> str | None:
@@ -890,8 +893,14 @@ def workflow_run_deliverables(variables: Any, *, entity_id: str = "", run: Any =
     return delivered
 
 
-def workflow_run_result_headline(variables: Any) -> dict[str, str | None]:
-    """What the final result is called and says, for a result card."""
+def workflow_run_result_headline(variables: Any) -> dict[str, Any]:
+    """What the final result is called and says, for a result card and the run's row in a list.
+
+    A result written in more than one language (an ``i18n`` overlay on its title or
+    summary, as Workspace text has) keeps each language's headline under
+    ``result_i18n``, so a list shows the viewer's.
+    """
+    from packages.core.services.viewer_language import I18N_KEY, localized
     from packages.core.services.workflow_chat_projection import workflow_result_headline
 
     result = variables.get("__result") if isinstance(variables, Mapping) else None
@@ -899,7 +908,21 @@ def workflow_run_result_headline(variables: Any) -> dict[str, str | None]:
     if isinstance(result, str):
         # A plain-text result is the whole output, not a summary line for a card.
         summary = ""
-    return {"result_title": _short_text(title), "result_summary": _short_text(summary)}
+    headline: dict[str, Any] = {"result_title": _short_text(title), "result_summary": _short_text(summary)}
+    overlays = result.get(I18N_KEY) if isinstance(result, Mapping) else None
+    translations: dict[str, dict[str, str]] = {}
+    for code in list(overlays)[:8] if isinstance(overlays, dict) else []:
+        if not isinstance(code, str):
+            continue
+        other_title, other_summary = workflow_result_headline(localized(dict(result), code))
+        entry = {key: text for key, text in (("result_title", _short_text(other_title)),
+                                             ("result_summary", _short_text(other_summary)))
+                 if text and text != headline[key]}
+        if entry:
+            translations[code[:16]] = entry
+    if translations:
+        headline["result_i18n"] = translations
+    return headline
 
 
 def workflow_run_publications(step_results: Any) -> list[dict[str, Any]]:

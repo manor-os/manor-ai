@@ -1,9 +1,9 @@
 """M11 execution-config revision system.
 
 Covers:
-* bump_revision increments the row's revision and appends an
-  AutomationRevision audit row (target_kind inferred from the ORM class,
-  JSON-safe patch, changed_by/causation stamped)
+* bump_revision increments the row's revision in the database and
+  appends a change row in the same transaction (target_kind inferred
+  from the ORM class, JSON-safe patch, changed_by/causation stamped)
 * assert_revision: None skips, match passes, mismatch raises
   StaleRevisionError
 * schedule upsert installers bump ONLY when config actually changed
@@ -61,6 +61,7 @@ async def test_bump_revision_increments_and_audits(db_session):
     new_rev = await bump_revision(
         db_session, goal,
         patch={"target_value": Decimal("250"), "deadline": None},
+        before={"target_value": Decimal("100"), "deadline": None},
         changed_by_kind="user",
         changed_by_id="u_123",
         causation_id="pi_abc",
@@ -79,9 +80,11 @@ async def test_bump_revision_increments_and_audits(db_session):
     assert audit.changed_by_kind == "user"
     assert audit.changed_by_id == "u_123"
     assert audit.causation_id == "pi_abc"
+    assert audit.operation == "update" and audit.source == "system"
+    assert audit.before == {"target_value": "100"}  # the unchanged deadline is left out
 
     # Second bump on the same row → revision 3, second audit row.
-    await bump_revision(db_session, goal, patch={"status": "paused"})
+    await bump_revision(db_session, goal, patch={"status": "paused"}, before={"status": "active"})
     rows = await _audit_rows(db_session, goal.id)
     assert [r.revision for r in rows] == [2, 3]
     assert rows[1].changed_by_kind == "system"
@@ -103,15 +106,15 @@ async def test_bump_revision_infers_target_kind_per_table(db_session):
     db_session.add_all([job, binding])
     await db_session.flush()
 
-    await bump_revision(db_session, job, patch={"enabled": False})
-    await bump_revision(db_session, binding, patch={"trigger_type": "schedule"})
+    await bump_revision(db_session, job, patch={"enabled": False}, before={"enabled": True})
+    await bump_revision(db_session, binding, patch={"trigger_type": "schedule"}, before={"trigger_type": "manual"})
 
     assert (await _audit_rows(db_session, job.id))[0].target_kind == "scheduled_job"
     assert (await _audit_rows(db_session, binding.id))[0].target_kind == "workflow_binding"
 
     # Non-revisioned rows are rejected loudly.
     with pytest.raises(ValueError, match="not revisioned"):
-        await bump_revision(db_session, Workspace(entity_id=entity_id, name="x"), patch={})
+        await bump_revision(db_session, Workspace(entity_id=entity_id, name="x"), patch={}, before={})
 
 
 async def test_assert_revision_cas(db_session):
@@ -127,7 +130,7 @@ async def test_assert_revision_cas(db_session):
     await assert_revision(goal, None)   # no expectation → skip
     await assert_revision(goal, 1)      # match → pass
 
-    await bump_revision(db_session, goal, patch={"status": "paused"})
+    await bump_revision(db_session, goal, patch={"status": "paused"}, before={"status": "active"})
     with pytest.raises(StaleRevisionError) as exc_info:
         await assert_revision(goal, 1)
     assert exc_info.value.expected == 1

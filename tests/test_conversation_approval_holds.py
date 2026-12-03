@@ -8,12 +8,17 @@ from packages.core.governance.approval_policy import ActionFacts, ApprovalCatego
 from packages.core.governance.policy import PolicyDecision
 
 
-def _db(holds, said=()):
+def _db(holds, said=(), always_allowed_at=None):
+    """``said``: user messages, as text or (text, created_at). ``always_allowed_at``:
+    when the user last chose "Always allow" for the action here."""
     async def get(model, key, **_kwargs):
         return SimpleNamespace(id=key, entity_id="E1", meta={"approval_holds": holds})
 
-    async def execute(_query):
-        return SimpleNamespace(scalars=lambda: SimpleNamespace(all=lambda: list(said)))
+    async def execute(query):
+        if "hitl_requests" in str(query):
+            return SimpleNamespace(scalar_one_or_none=lambda: always_allowed_at)
+        rows = [item if isinstance(item, tuple) else (item, None) for item in said]
+        return SimpleNamespace(all=lambda: rows)
 
     return SimpleNamespace(get=get, execute=execute)
 
@@ -125,6 +130,10 @@ async def test_the_users_own_words_hold_without_the_agent_remembering():
     ("保存文件不要再让我批准。", set()),
     ("Do not ask me before you save the file.", set()),
     ("如果需要审批就展示diff，保存文件仍必须人工审批。", {"files"}),
+    # A count of waiting items and a condition about the existing gate ask for nothing.
+    ("把真实进度写回工作区：已核验提交数、SENT数、回复数、待我审批数、阻塞和离 10 家还差多少", set()),
+    ("若仍需批准就留待审，不绕过", set()),
+    ("未经我逐家批准，不要发邮件、提交表单、上传 BP 或分享融资信息。", {"communication", "publishing"}),
 ])
 def test_review_demands_are_read_per_sentence(text, held):
     from packages.core.governance.conversation_holds import stated_hold_categories
@@ -149,3 +158,53 @@ async def test_configuration_approval_history_does_not_hold_a_new_internal_file(
     assert (await _apply_conversation_holds(
         _db([{"category": "files"}], said), allow, conversation_id="C1", facts=facts,
     )).pause_for_hitl
+
+
+@pytest.mark.asyncio
+async def test_always_allow_outranks_a_hold_stated_before_it():
+    """The user answered the card with "Always allow"; an older hold kept asking for every form field."""
+    from datetime import datetime, timedelta, timezone
+
+    from packages.core.governance.service import _apply_conversation_holds
+
+    stated = datetime(2026, 11, 30, 23, 13, tzinfo=timezone.utc)
+    said = [("发布前需要我批准", stated)]
+    facts = ActionFacts(action_key="chrome.publication.publish", category="publishing", impact="external")
+    allow = PolicyDecision(True)
+
+    never = await _apply_conversation_holds(_db([], said), allow, conversation_id="C1", facts=facts)
+    assert never.pause_for_hitl is True
+    later = _db([], said, always_allowed_at=stated + timedelta(hours=8))
+    assert await _apply_conversation_holds(later, allow, conversation_id="C1", facts=facts) is allow
+    # A hold the user states after that answer applies again, said or recorded.
+    earlier = _db([], said, always_allowed_at=stated - timedelta(hours=1))
+    assert (await _apply_conversation_holds(earlier, allow, conversation_id="C1", facts=facts)).pause_for_hitl
+    recorded = _db([{"category": "publishing", "created_at": (stated + timedelta(days=1)).isoformat()}],
+                   always_allowed_at=stated)
+    assert (await _apply_conversation_holds(recorded, allow, conversation_id="C1", facts=facts)).pause_for_hitl
+
+
+@pytest.mark.asyncio
+async def test_always_allow_is_read_per_action_and_conversation(db_session):
+    from packages.core.governance.conversation_holds import _always_allowed_at
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.hitl_request import HitlRequest
+
+    conversation_id, entity_id = generate_ulid(), generate_ulid()
+
+    def request(action_key, context, conversation=conversation_id):
+        return HitlRequest(
+            id=generate_ulid(), entity_id=entity_id, action_key=action_key, risk_level="high",
+            origin_kind="tool_call", origin_conversation_id=conversation, status="consumed",
+            dedup_key=f"tool:{generate_ulid()}", context=context,
+        )
+
+    db_session.add_all([
+        request("chrome.publication.publish", {"rule_command": {"idempotency_key": "k"}}),
+        request("external.email.send", {}),  # approved once, no rule saved
+        request("workspace.file.create", {"approval_command": {"idempotency_key": "k"}}, generate_ulid()),
+    ])
+    await db_session.flush()
+    assert await _always_allowed_at(db_session, conversation_id, "chrome.publication.publish") is not None
+    assert await _always_allowed_at(db_session, conversation_id, "external.email.send") is None
+    assert await _always_allowed_at(db_session, conversation_id, "workspace.file.create") is None

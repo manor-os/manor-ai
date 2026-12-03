@@ -3,6 +3,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -34,6 +35,7 @@ ContextBlockKind = Literal[
     "manual_skill_selection",
     "legacy_extra_context",
     "workspace_summary",
+    "owner_latest_words",
     "runtime_mounts",
     "workspace_code_projects",
     "published_website",
@@ -140,6 +142,12 @@ async def resolve_runtime_context_blocks(
         except Exception:
             logger.debug("Runtime workspace context block failed", exc_info=True)
         try:
+            words_block = await _owner_latest_words_block(db, request)
+            if words_block:
+                blocks.append(words_block)
+        except Exception:
+            logger.debug("Runtime owner words context block failed", exc_info=True)
+        try:
             projects_block = await _workspace_code_projects_block(request, envelope)
             if projects_block:
                 blocks.append(projects_block)
@@ -174,6 +182,59 @@ async def resolve_runtime_context_blocks(
 
 
 _MAX_CONTEXT_CODE_PROJECTS = 10
+_OWNER_WORDS_WINDOW = timedelta(hours=48)
+_OWNER_WORDS_LIMIT = 3
+_OWNER_WORDS_MAX_CHARS = 400
+
+
+async def _owner_latest_words_block(
+    db: AsyncSession,
+    request: AIRuntimeRequest,
+) -> RuntimeContextBlock | None:
+    """What people last said in the Workspace chat, for work that runs outside it.
+
+    A Task, a scheduled check or a delegated agent does not see the chat, so it
+    could undo what someone asked for minutes earlier on its own judgment.
+    """
+    from sqlalchemy import select
+
+    from packages.core.models.task import Conversation, Message
+
+    if not request.workspace_id or request.surface in {
+        ChatSurface.PUBLIC_CUSTOMER_CHAT, ChatSurface.EXTERNAL_CHANNEL_CHAT,
+    }:
+        return None
+    rows = (await db.execute(
+        select(Message.conversation_id, Message.content, Message.created_at)
+        .join(Conversation, Conversation.id == Message.conversation_id)
+        .where(
+            Conversation.workspace_id == request.workspace_id,
+            Conversation.scope == "workspace_main",
+            Message.role == "user",
+            Message.author_kind == "user",
+            Message.created_at >= datetime.now(timezone.utc) - _OWNER_WORDS_WINDOW,
+        )
+        .order_by(Message.created_at.desc())
+        .limit(_OWNER_WORDS_LIMIT)
+    )).all()
+    # The chat itself already holds them.
+    if not rows or any(row.conversation_id == request.conversation_id for row in rows):
+        return None
+    lines = [
+        f"- {row.created_at:%Y-%m-%d %H:%M} UTC: {' '.join(str(row.content or '').split())[:_OWNER_WORDS_MAX_CHARS]}"
+        for row in reversed(rows)
+    ]
+    return RuntimeContextBlock(
+        kind="owner_latest_words",
+        title="Latest from people in the Workspace chat",
+        content=(
+            "What people asked for or decided here stands over older plans and over your own "
+            "judgment. Do not pause, cancel or undo what they asked for; if you see a risk in "
+            "it, say so to them and leave it in place.\n" + "\n".join(lines)
+        ),
+        source="workspace_chat.latest_user_messages",
+        key=request.workspace_id,
+    )
 
 
 def _workflow_project_folder_block(

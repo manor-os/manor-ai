@@ -298,7 +298,6 @@ async def _run_chat_with_tool_result(
             "packages.core.services.model_resolver.resolve_model_for_user",
             new=AsyncMock(return_value="openai/gpt-5.5"),
         ),
-        patch("packages.core.services.chat_service.record_chat_llm_usage", new=AsyncMock()),
         patch(
             "packages.core.services.chat_service.resolve_author_subscription_id",
             new=AsyncMock(return_value=None),
@@ -327,55 +326,45 @@ async def _run_chat_with_tool_result(
 
 
 @pytest.mark.asyncio
-async def test_chat_tool_error_payload_is_logged_as_a_failure(db_session, monkeypatch):
-    """Defect B: a tool that *returns* an error payload is the common failure
-    shape. Every row said success=True before this."""
+async def test_a_chat_turn_writes_no_tool_row_of_its_own(db_session, monkeypatch):
+    # Catches: chat and the loop both writing the same call (double-counted tool usage).
     recorded = await _run_chat_with_tool_result(
         db_session, monkeypatch, json.dumps({"error": "No image generated"}),
     )
-    assert len(recorded) == 1
-    assert recorded[0]["tool_name"] == "generate_image"
-    assert recorded[0]["success"] is False
-    assert recorded[0]["error"] == "No image generated"
+    assert recorded == []
 
 
-@pytest.mark.asyncio
-async def test_chat_tool_success_is_still_logged_as_success(db_session, monkeypatch):
-    """Guard against over-correcting: a healthy call stays success/NULL."""
-    recorded = await _run_chat_with_tool_result(
-        db_session, monkeypatch, json.dumps({"status": "completed", "url": "u"}),
-    )
-    assert len(recorded) == 1
-    assert recorded[0]["success"] is True
-    assert recorded[0]["error"] is None
-
-
-@pytest.mark.asyncio
-async def test_chat_tool_error_payload_is_logged_with_error_outcome(db_session, monkeypatch):
-    recorded = await _run_chat_with_tool_result(
-        db_session, monkeypatch, json.dumps({"error": "No image generated"}),
-    )
-    assert recorded[0]["outcome"] == "error"
-
-
-@pytest.mark.asyncio
-async def test_chat_search_tools_empty_match_is_logged_as_empty_result(db_session, monkeypatch):
+def _empty_search_payload() -> str:
     from packages.core.ai.runtime.tool_discovery import runtime_search_tools_payload
 
-    payload = runtime_search_tools_payload(matches=[], query="fly to mars", total_tool_count=40)
-    recorded = await _run_chat_with_tool_result(
-        db_session, monkeypatch, json.dumps(payload), tool_name="search_tools",
+    return json.dumps(
+        runtime_search_tools_payload(matches=[], query="fly to mars", total_tool_count=40)
     )
-    assert recorded[0]["success"] is True
-    assert recorded[0]["outcome"] == "empty_result"
 
 
-@pytest.mark.asyncio
-async def test_chat_tool_success_is_logged_with_success_outcome(db_session, monkeypatch):
-    recorded = await _run_chat_with_tool_result(
-        db_session, monkeypatch, json.dumps({"status": "completed", "url": "u"}),
+@pytest.mark.parametrize(
+    ("name", "result", "outcome"),
+    [
+        ("generate_image", lambda: json.dumps({"status": "completed", "url": "u"}), "success"),
+        ("search_tools", _empty_search_payload, "empty_result"),
+    ],
+)
+def test_the_loop_writer_keeps_a_healthy_call_a_success(monkeypatch, name, result, outcome):
+    # Catches: over-correcting Defect B, so a clean call or a zero-match search reads as a failure.
+    from packages.core.ai.chat_logger import ToolCallLogTarget, schedule_loop_tool_call_log
+
+    captured = {}
+    monkeypatch.setattr(
+        "packages.core.ai.chat_logger.schedule_tool_call_log",
+        lambda **kwargs: captured.update(kwargs) or "tcl_1",
     )
-    assert recorded[0]["outcome"] == "success"
+    schedule_loop_tool_call_log(
+        ToolCallLogTarget(entity_id="e1", source="chat"),
+        name=name, result=result(),
+        duration_ms=1, args=None, round_num=1,
+    )
+    assert captured["success"] is True and captured["error"] is None
+    assert captured["outcome"] == outcome
 
 
 @pytest.mark.asyncio
@@ -477,27 +466,57 @@ async def test_record_tool_call_defaults_outcome_to_success(db_session):
 
 
 @pytest.mark.asyncio
-async def test_log_tool_exec_threads_outcome_to_schedule_tool_call_log(monkeypatch):
-    from packages.core.ai.chat_logger import ChatTrace
+async def test_the_loop_writer_records_the_real_outcome_and_the_run_it_ran_in(monkeypatch):
+    # Catches: every row saying success (Defect B), or a run step's tool call naming no run.
+    from packages.core.ai.chat_logger import ToolCallLogTarget, schedule_loop_tool_call_log
+    from packages.core.execution_scope import use_scope
 
     captured = {}
 
     def fake_schedule(**kwargs):
         captured.update(kwargs)
+        return "tcl_1"
 
-    monkeypatch.setattr(
-        "packages.core.ai.chat_logger.schedule_tool_call_log", fake_schedule,
+    monkeypatch.setattr("packages.core.ai.chat_logger.schedule_tool_call_log", fake_schedule)
+    target = ToolCallLogTarget(entity_id="e1", source="workflow", workspace_id="ws1", agent_id="a1")
+    with use_scope(workflow_run_id="run_1", step_id="draft"):
+        row_id = schedule_loop_tool_call_log(
+            target, name="generate_image", result=json.dumps({"error": "No image generated"}),
+            duration_ms=12.6, args={"prompt": "a cat", "_ctx": "internal"}, round_num=2,
+        )
+    assert row_id == "tcl_1"
+    assert captured["success"] is False and captured["error"] == "No image generated"
+    assert captured["outcome"] == "error" and captured["round_num"] == 2 and captured["duration_ms"] == 12
+    assert captured["source"] == "workflow" and captured["agent_id"] == "a1"
+    assert captured["tool_args"] == {"prompt": "a cat"}
+
+
+@pytest.mark.asyncio
+async def test_a_scheduled_row_carries_the_scope_it_was_scheduled_in(monkeypatch):
+    # Catches: the fire-and-forget write reading the scope after the step already ended.
+    from packages.core.ai import chat_logger
+    from packages.core.execution_scope import use_scope
+
+    recorded: list[dict] = []
+
+    async def fake_record_tool_call(_db, **kwargs):
+        recorded.append(kwargs)
+
+    monkeypatch.setattr("packages.core.services.usage_service.record_tool_call", fake_record_tool_call)
+    with use_scope(workflow_run_id="run_1", step_id="draft", task_id="task_1", test_run_id="tr_1"):
+        row_id = chat_logger.schedule_tool_call_log(
+            entity_id="e1", tool_name="web_search", source="workflow", round_num=1, duration_ms=5,
+            result_chars=10, success=True, error=None,
+        )
+    for _ in range(5):
+        await asyncio.sleep(0)
+    assert recorded and recorded[0]["id"] == row_id
+    assert (recorded[0]["workflow_run_id"], recorded[0]["step_id"], recorded[0]["task_id"], recorded[0]["test_run_id"]) == (
+        "run_1", "draft", "task_1", "tr_1",
     )
 
-    trace = ChatTrace(entity_id="e1")
-    trace.log_tool_exec(
-        round_num=1, tool_name="search_tools", success=True, error=None,
-        outcome="empty_result",
-    )
-    assert captured["outcome"] == "empty_result"
 
-
-# ── rounds threaded through log_token_usage / record_llm_usage ─────
+# ── rounds threaded through log_token_usage / meter_usage ─────
 
 
 @pytest.mark.asyncio
@@ -513,15 +532,16 @@ async def test_log_token_usage_persists_rounds(db_session):
 
 
 @pytest.mark.asyncio
-async def test_record_chat_llm_usage_threads_rounds_through(db_session, monkeypatch):
+async def test_llm_usage_threads_rounds_through(db_session, monkeypatch):
     from sqlalchemy import select
     from packages.core.models.usage import TokenUsageLog
-    from packages.core.services.usage_service import record_chat_llm_usage
+    from packages.core.services.metering import UsageScope, meter_usage
+    from packages.core.services.usage_service import llm_usage_event
 
-    await record_chat_llm_usage(
-        db_session, entity_id="e2", user_id="u1", agent_id=None,
-        conversation_id="c1", usage={"total_tokens": 15, "model": "gpt-5.5"},
-        rounds=4,
+    await meter_usage(
+        db_session,
+        llm_usage_event({"total_tokens": 15, "model": "gpt-5.5"}, source="chat", rounds=4),
+        scope=UsageScope(entity_id="e2", user_id="u1", conversation_id="c1"),
     )
     await db_session.flush()
     row = (await db_session.execute(

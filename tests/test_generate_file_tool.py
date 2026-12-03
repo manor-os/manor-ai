@@ -27,6 +27,78 @@ def _test_pcm_wav(samples: list[int]) -> bytes:
     return buffer.getvalue()
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("model,role,purpose,endpoint", [
+    ("google/gemini-3.1-flash-tts-preview", "voice", "speech", "/v1/models/gemini-3.1-flash-tts-preview:generateContent"),
+    ("elevenlabs/eleven-v4", "voice", "speech", "/v1/audio/speech"),
+    ("openai/gpt-audio-mini", "sfx", "sound_effect", "/v1/chat/completions"),
+    ("elevenlabs/music-v2.5", "audio", "music", "/v4/ai/speech-model"),
+    ("google/lyria-3-clip-preview", "audio", "music", "/v1/interactions"),
+])
+async def test_platform_audio_relays_keep_protocol_model_and_credit_ownership(monkeypatch, model, role, purpose, endpoint):
+    from packages.core.services import dashboard_http, model_gateway
+    from packages.core.services.platform_model_relays import active_model_relay
+
+    route = model_gateway.ModelGatewayRoute("sk-or-opaque-relay", "https://relay.test/v1", model.split("/")[0], "official", "model_relay:test")
+    monkeypatch.setattr(model_gateway, "resolve_platform_model_relay", AsyncMock(return_value=route))
+    monkeypatch.setattr(extended_tools, "_resolve_user_audio_model", AsyncMock(return_value=(model, role)))
+    monkeypatch.setattr(extended_tools, "_resolve_user_media_credentials", AsyncMock(return_value=("", "", False)))
+    official = AsyncMock(side_effect=AssertionError("explicit model relay must not use another supplier"))
+    monkeypatch.setattr(extended_tools, "_resolve_official_model_route", official)
+    gate = AsyncMock()
+    monkeypatch.setattr(extended_tools, "runtime_assert_credit_available", gate)
+    saved = AsyncMock(return_value="/api/v1/fs/entity/audio/test.wav")
+    monkeypatch.setattr(extended_tools, "_save_generated_audio_bytes", saved)
+    monkeypatch.setattr(extended_tools, "_document_id_for_fs_path", AsyncMock(return_value="document"))
+    wav = _test_pcm_wav([0, 1200, -1200, 600, -600] * 100)
+    encoded = base64.b64encode(wav).decode("ascii")
+    requests = []
+    status = 200
+
+    def respond(request):
+        requests.append(request)
+        if status != 200:
+            return httpx.Response(status, json={"error": route.api_key})
+        if model.startswith("google/gemini"):
+            return httpx.Response(200, json={"candidates": [{"content": {"parts": [
+                {"inlineData": {"data": base64.b64encode(wav[44:]).decode("ascii")}}]}}]})
+        if model.startswith("google/lyria"):
+            return httpx.Response(200, json={"output_audio": {"data": encoded, "mime_type": "audio/wav"}})
+        if role == "sfx":
+            return httpx.Response(200, json={"choices": [{"message": {"audio": {"data": encoded}}}]})
+        if purpose == "music":
+            return httpx.Response(200, json={"audio": encoded})
+        return httpx.Response(200, content=wav, headers={"content-type": "audio/wav"})
+
+    monkeypatch.setattr(dashboard_http, "_resolve_public_host", AsyncMock(return_value=("93.184.216.34",)))
+    monkeypatch.setattr(dashboard_http, "create_public_https_transport", lambda _target: httpx.MockTransport(respond))
+    result = json.loads(await extended_tools._generate_live_audio(entity_id="entity", user_id="user", prompt="A brief audio clip", purpose=purpose))
+    assert result["status"] == "completed", result
+    assert len(requests) == 1
+    assert str(requests[0].url) == "https://relay.test" + endpoint
+    assert requests[0].headers.get("x-goog-api-key") or requests[0].headers["authorization"] == "Bearer " + route.api_key
+    body = json.loads(requests[0].content)
+    if model.startswith("elevenlabs/"):
+        assert requests[0].headers.get("ai-model-id", body.get("model")) == model
+    elif not model.startswith("google/gemini"):
+        assert body["model"] == model.split("/", 1)[-1]
+    assert saved.await_args.kwargs["is_byok"] is False
+    gate.assert_awaited_once()
+    assert active_model_relay.get() is None
+    status = 401
+    saved.reset_mock()
+    failed = json.loads(await extended_tools._generate_live_audio(entity_id="entity", user_id="user", prompt="A brief audio clip", purpose=purpose))
+    assert failed["status"] == "error" and route.api_key not in str(failed)
+    assert len(requests) == 2
+    saved.assert_not_awaited()
+    official.assert_not_awaited()
+    assert active_model_relay.get() is None
+    gate.side_effect = RuntimeError("credits exhausted")
+    with pytest.raises(RuntimeError, match="credits exhausted"):
+        await extended_tools._generate_live_audio(entity_id="entity", user_id="user", prompt="A brief audio clip", purpose=purpose)
+    assert len(requests) == 2
+
+
 def _mock_entity_fs_mount(tmp_path, monkeypatch):
     original_ismount = os.path.ismount
     monkeypatch.setattr(
@@ -1354,11 +1426,11 @@ async def test_generated_image_save_reuses_existing_knowledge_document(
 
     billing_context: dict = {}
 
-    async def fake_bill_media(**kwargs):
+    async def fake_bill_media(_event, **kwargs):
         billing_context.update(kwargs)
         return None
 
-    monkeypatch.setattr(extended_tools, "_bill_media", fake_bill_media)
+    monkeypatch.setattr(extended_tools, "_meter_media", fake_bill_media)
 
     try:
         entity_id = generate_ulid()
@@ -1475,11 +1547,11 @@ async def test_generated_audio_save_records_actual_task_narrator_profile(
 
     billing_context: dict = {}
 
-    async def fake_bill_media(**kwargs):
+    async def fake_bill_media(_event, **kwargs):
         billing_context.update(kwargs)
         return None
 
-    monkeypatch.setattr(extended_tools, "_bill_media", fake_bill_media)
+    monkeypatch.setattr(extended_tools, "_meter_media", fake_bill_media)
 
     try:
         entity_id = generate_ulid()
@@ -4389,36 +4461,39 @@ async def test_generated_audio_label_follows_its_bytes_when_no_format_was_reques
 
 
 def test_generated_audio_cost_bills_the_official_unit_not_the_gateway_cost():
+    from packages.core.services.metering import UsageEvent, price_usage
+
+    def audio_price(model, *, prompt, provider_cost_usd=None, audio_bytes=b"", audio_format="", byok=False):
+        price = price_usage(UsageEvent(
+            kind="audio", model=model, byok=byok, characters=len(prompt or ""),
+            seconds=extended_tools._audio_bytes_duration_seconds(audio_bytes, audio_format),
+            provider_cost_usd=provider_cost_usd,
+        ))
+        return price.cost_usd, price.basis
+
     # The gateway's 0.05 is not billed while Lyria's official per-song price exists.
-    assert extended_tools._generated_audio_cost_usd(
-        "google/lyria-3-clip-preview", purpose="music", prompt="x", provider_cost_usd=0.05,
+    assert audio_price(
+        "google/lyria-3-clip-preview", prompt="x", provider_cost_usd=0.05,
     ) == (0.04, "official_asset")
-    assert extended_tools._generated_audio_cost_usd(
-        "google/lyria-3-pro-preview", purpose="music", prompt="x",
-    ) == (0.08, "official_asset")
+    assert audio_price("google/lyria-3-pro-preview", prompt="x") == (0.08, "official_asset")
     # ElevenLabs v4 is $0.00008 per character; Flash v2.5 half that.
-    cost, basis = extended_tools._generated_audio_cost_usd(
-        "elevenlabs/eleven-v4", purpose="narration", prompt="a" * 1000,
-    )
+    cost, basis = audio_price("elevenlabs/eleven-v4", prompt="a" * 1000)
     assert (cost, basis) == (pytest.approx(0.08), "official_characters")
     # OpenAI tts-1-hd is $30 per 1M characters, not a flat cent.
-    cost, _basis = extended_tools._generated_audio_cost_usd(
-        "openai/tts-1-hd", purpose="speech", prompt="a" * 4000,
-    )
+    cost, _basis = audio_price("openai/tts-1-hd", prompt="a" * 4000)
     assert cost == pytest.approx(0.12)
     # Gemini speech: 24 kHz 16-bit PCM, 10 s = 250 audio tokens at $20/M.
-    cost, basis = extended_tools._generated_audio_cost_usd(
-        "google/gemini-3.1-flash-tts-preview", purpose="speech", prompt="",
+    cost, basis = audio_price(
+        "google/gemini-3.1-flash-tts-preview", prompt="",
         audio_bytes=b"\0" * 480_000, audio_format="pcm",
     )
     assert (cost, basis) == (pytest.approx(250 * 20 / 1_000_000), "official_rate_measured_seconds")
     # Unpriced: the gateway cost is a flagged fallback, and nothing at all is unpriced.
-    assert extended_tools._generated_audio_cost_usd(
-        "acme/voice", purpose="speech", prompt="x", provider_cost_usd=0.02,
-    ) == (0.02, "gateway_cost_fallback")
-    assert extended_tools._generated_audio_cost_usd(
-        "acme/voice", purpose="speech", prompt="x",
-    ) == (None, "unpriced")
+    assert audio_price("acme/voice", prompt="x", provider_cost_usd=0.02) == (0.02, "gateway_cost_fallback")
+    assert audio_price("acme/voice", prompt="x") == (None, "unpriced")
+    # An own-key call is never charged: the same price is kept as an estimate only.
+    byok = price_usage(UsageEvent(kind="audio", model="openai/tts-1-hd", byok=True, characters=4000))
+    assert (byok.cost_usd, byok.estimate_usd) == (None, pytest.approx(0.12))
 
 
 @pytest.mark.asyncio
@@ -4503,7 +4578,6 @@ async def test_openrouter_byok_key_tests_and_saves_only_openrouter_served_media(
 
     role = "voice" if model.startswith("elevenlabs/") else "audio"
     auth_router._validate_role_api_key_for_model(role, "sk-or-v1-user-key-1234567890", model)
-    auth_router._validate_role_base_url_for_model(role, "https://openrouter.ai/api/v1", model)
     with pytest.raises(auth_router.HTTPException):
         auth_router._validate_role_api_key_for_model("audio", "sk-or-v1-user-key-1234567890", "openai/gpt-audio")
 

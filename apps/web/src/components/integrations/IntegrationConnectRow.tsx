@@ -121,7 +121,7 @@ export default function IntegrationConnectRow({ requirement, workspaceId, hint, 
     <span className="integration-connect-row__icon" aria-hidden="true"><IntegrationLogo provider={requirement.provider} size={18} /></span>
     <span className="integration-connect-row__text">
       <strong>{name}</strong>
-      <small>{hint || requirementHint(requirement)}</small>
+      <small title={hint || requirementHint(requirement)}>{hint || requirementHint(requirement)}</small>
     </span>
     {action}
     {Steps && expanded && !done && <div className="integration-connect-row__steps"><Steps onReady={connected} /></div>}

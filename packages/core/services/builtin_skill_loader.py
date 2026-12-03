@@ -15,6 +15,7 @@ entity sees them without duplicating rows per tenant.
 from __future__ import annotations
 
 import asyncio
+import copy
 import json
 import logging
 import re
@@ -165,8 +166,16 @@ async def _retire_removed_builtin_skills(db: AsyncSession) -> None:
         for existing in existing_rows:
             if existing.status != "inactive" or existing.is_public is not False:
                 db.info[BUILTIN_SKILL_SEED_WROTE_KEY] = True
+            previous_status = existing.status
             existing.status = "inactive"
             existing.is_public = False
+            if previous_status != "inactive":
+                from packages.core.revisions import bump_revision
+
+                await bump_revision(
+                    db, existing, patch={"status": "inactive"}, before={"status": previous_status},
+                    summary=f"Manor retired the built-in skill “{existing.display_name or existing.slug}”",
+                )
 
 
 def _skill_source_sha256(skill_dir: Path) -> str:
@@ -413,9 +422,19 @@ def _read_builtin_skill_spec(skill_dir: Path) -> dict | None:
 
 
 def _packaged_builtin_skill_spec(slug: str) -> dict | None:
+    # Packaged bundles do not change while a deployment runs, but every upgrade
+    # preview and component capture asks for the same Skills, and reading and
+    # hashing the bundles runs on the event loop. Keyed by the directory list
+    # too, so a different set of bundles is read afresh.
+    spec = _read_packaged_builtin_skill_spec(slug, tuple(_builtin_skill_dirs()))
+    return copy.deepcopy(spec)
+
+
+@lru_cache(maxsize=256)
+def _read_packaged_builtin_skill_spec(slug: str, skill_dirs: tuple[Path, ...]) -> dict | None:
     # Resolve only repository-controlled directories, never a row's skill_dir.
     matches = []
-    for skill_dir in _builtin_skill_dirs():
+    for skill_dir in skill_dirs:
         manifest = skill_dir / "SKILL.md"
         if not manifest.is_file():
             continue
@@ -569,9 +588,9 @@ async def seed_builtin_skills(db: AsyncSession) -> list[Skill]:
             from packages.core.revisions import (
                 SKILL_CONTENT_REVISION_FIELDS,
                 bump_revision,
-                content_patch_for,
+                content_change_for,
             )
-            content_patch = content_patch_for(
+            content_before, content_patch = content_change_for(
                 existing,
                 {
                     "system_prompt": system_prompt,
@@ -595,7 +614,10 @@ async def seed_builtin_skills(db: AsyncSession) -> list[Skill]:
             existing.tags = desired_tags
             existing.status = "active"
             if content_patch:
-                await bump_revision(db, existing, patch=content_patch)
+                await bump_revision(
+                    db, existing, patch=content_patch, before=content_before,
+                    summary=f"Manor updated the built-in skill “{display_name or slug}”",
+                )
             db.info[BUILTIN_SKILL_SEED_WROTE_KEY] = True
             results.append(existing)
             logger.info("Built-in skill updated: %s (v%s)", slug, version)

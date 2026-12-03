@@ -128,7 +128,7 @@ def test_strategist_prompt_closes_db_transaction_before_runtime_completion() -> 
         ),
     )
 
-    async def fake_load_skill_preamble(_db, _entity_id):
+    async def fake_load_skill_preamble(_db, _workspace):
         return None
 
     async def fake_runtime_completion(_system_prompt, _user_prompt, **_kwargs):
@@ -467,6 +467,17 @@ def test_format_template_business_model_block():
     assert "weekly" in out
 
 
+def test_format_template_renders_a_business_model_and_voice_written_as_one_sentence():
+    # Most built-in Blueprints state the business model as a sentence; it was dropped.
+    ctx = _StubCtx(strategist_template={
+        "business_model": "On-demand creative production with retained sources and versions.",
+        "voice": "Plain words, one line per task.",
+    })
+    out = _format_strategist_template(ctx)
+    assert "On-demand creative production with retained sources and versions." in out
+    assert "Plain words, one line per task." in out
+
+
 def test_format_template_business_model_accepts_blueprint_metric_aliases():
     ctx = _StubCtx(
         strategist_template={
@@ -666,7 +677,7 @@ def test_strategist_completion_reraises_stream_idle_timeout() -> None:
         workspace=SimpleNamespace(id="ws_1", entity_id="ent_1", name="Ops Workspace"),
     )
 
-    async def fake_load_skill_preamble(_db, _entity_id):
+    async def fake_load_skill_preamble(_db, _workspace):
         return None
 
     async def fake_runtime_completion(_system_prompt, _user_prompt, **_kwargs):
@@ -695,7 +706,7 @@ def test_strategist_completion_reraises_stream_provider_error() -> None:
         workspace=SimpleNamespace(id="ws_1", entity_id="ent_1", name="Ops Workspace"),
     )
 
-    async def fake_load_skill_preamble(_db, _entity_id):
+    async def fake_load_skill_preamble(_db, _workspace):
         return None
 
     async def fake_runtime_completion(_system_prompt, _user_prompt, **_kwargs):
@@ -723,7 +734,7 @@ def test_strategist_completion_fails_when_provider_missing() -> None:
         workspace=SimpleNamespace(id="ws_1", entity_id="ent_1", name="Ops Workspace"),
     )
 
-    async def fake_load_skill_preamble(_db, _entity_id):
+    async def fake_load_skill_preamble(_db, _workspace):
         return None
 
     async def fake_runtime_completion(_system_prompt, _user_prompt, **_kwargs):
@@ -744,3 +755,41 @@ def test_strategist_completion_fails_when_provider_missing() -> None:
 
     assert caught.value.code == "proposal_llm_unavailable"
     assert "No usable LLM API key found" in caught.value.details["cause"]
+
+
+@pytest.mark.asyncio
+async def test_review_preamble_skill_belongs_to_its_own_workspace(db_session) -> None:
+    """A preamble Skill shapes only its home Workspace's reviews and travels with its export."""
+    from packages.core.blueprints.exporter import _export_embedded_agents_and_skills
+    from packages.core.models.base import generate_ulid
+    from packages.core.models.skill import Skill
+    from packages.core.models.workspace import Workspace
+    from packages.core.strategist.planning_policy import STRATEGIST_PROMPT_SKILL_SLUG
+    from packages.core.strategist.prompt import _load_skill_preamble
+
+    entity_id = generate_ulid()
+    shop = Workspace(entity_id=entity_id, name="Shop")
+    studio = Workspace(entity_id=entity_id, name="Studio")
+    db_session.add_all([shop, studio])
+    await db_session.flush()
+    db_session.add_all([
+        Skill(entity_id=entity_id, workspace_id=shop.id, name="Shop review",
+              slug=STRATEGIST_PROMPT_SKILL_SLUG, system_prompt="Watch stock and margins."),
+        # Company-wide rows no longer stand in for a Workspace's own.
+        Skill(entity_id=entity_id, workspace_id=None, name="Company review",
+              slug=STRATEGIST_PROMPT_SKILL_SLUG, system_prompt="Company-wide preamble."),
+    ])
+    await db_session.flush()
+
+    assert await _load_skill_preamble(db_session, shop) == "Watch stock and margins."
+    assert await _load_skill_preamble(db_session, studio) is None
+
+    async def exported(workspace):
+        result = await _export_embedded_agents_and_skills(
+            db_session, entity_id=entity_id, workspace_id=workspace.id,
+            include_agents=True, include_skills=True, include_starter_memory=False,
+        )
+        return {sk["slug"]: sk["system_prompt"] for sk in result["embedded_skills"]}
+
+    assert await exported(shop) == {STRATEGIST_PROMPT_SKILL_SLUG: "Watch stock and margins."}
+    assert await exported(studio) == {}

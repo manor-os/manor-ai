@@ -281,6 +281,7 @@ async def test_resend_staff_invite_generates_accept_link_without_linking(client:
     assert body["status"] == "invited"
     assert len(body["invite_token"]) > 20
     assert body["invite_token"] in body["invite_url"]
+    assert body["expires_at"]
     assert "/login?invite_token=" in body["invite_url"]
     assert body["email_sent"] is True
 
@@ -295,48 +296,95 @@ async def test_resend_staff_invite_generates_accept_link_without_linking(client:
     assert target["has_unlinked_user_account"] is True
 
 
+def _link_token(account: dict) -> str:
+    from urllib.parse import parse_qs, urlsplit
+
+    return parse_qs(urlsplit(account["set_password_url"]).query)["token"][0]
+
+
+async def _login(client: AsyncClient, email: str, password: str):
+    return await client.post("/api/v1/auth/login", json={"email": email, "password": password})
+
+
 @pytest.mark.asyncio
-async def test_reset_staff_account_password(client: AsyncClient):
+async def test_admin_created_and_reset_accounts_get_one_time_set_password_links(
+    client: AsyncClient, db_session, monkeypatch: pytest.MonkeyPatch,
+):
+    # Catches: create-account / reset-password minting a password the admin
+    # learns (ADA 1.1.2), a link that outlives 48 hours, a link that can be
+    # replayed or survives a newer reset, and a chosen password that skips
+    # the password policy.
+    from datetime import datetime, timedelta, timezone
+
+    from packages.core.models.user import User
+    from packages.core.services.auth_service import verify_password
+
     headers = await _auth(client, "reset_staff")
+    monkeypatch.setenv("PASSWORD_POLICY_ENFORCED", "true")
+    email = "reset.staff@test.com"
     create_staff = await client.post(
-        "/api/v1/staff",
-        headers=headers,
-        json={
-            "name": "Reset Staff",
-            "email": "reset.staff@test.com",
-        },
+        "/api/v1/staff", headers=headers, json={"name": "Reset Staff", "email": email},
     )
     sid = create_staff.json()["id"]
 
     created = await client.post(f"/api/v1/staff/{sid}/create-account", headers=headers)
     assert created.status_code == 201, created.text
-    old_password = created.json()["password"]
+    account = created.json()
+    assert "password" not in account
+    assert account["email"] == email
+    assert account["set_password_url"].startswith("http")
+    assert "/reset-password?token=" in account["set_password_url"]
+    assert len(_link_token(account)) >= 43
+    expires = datetime.fromisoformat(account["expires_at"])
+    remaining = expires - datetime.now(timezone.utc)
+    assert timedelta(hours=47, minutes=55) < remaining <= timedelta(hours=48)
 
-    reset = await client.post(f"/api/v1/staff/{sid}/reset-password", headers=headers)
-    assert reset.status_code == 200, reset.text
-    data = reset.json()
+    # Until the holder chooses a password, no password signs in.
+    user = await db_session.get(User, account["user_id"])
+    assert not verify_password("", user.password_hash)
+    assert not user.password_hash.startswith("$2")
+
+    # The policy applies to the chosen password.
+    weak = await client.post(
+        "/api/v1/auth/reset-password", json={"token": _link_token(account), "new_password": "short"},
+    )
+    assert weak.status_code == 400
+    first_password = "First-chosen-password-1"
+    redeemed = await client.post(
+        "/api/v1/auth/reset-password",
+        json={"token": _link_token(account), "new_password": first_password},
+    )
+    assert redeemed.status_code == 200, redeemed.text
+    replay = await client.post(
+        "/api/v1/auth/reset-password",
+        json={"token": _link_token(account), "new_password": "Another-password-123"},
+    )
+    assert replay.status_code == 400
+    assert (await _login(client, email, first_password)).status_code == 200
+
+    first_reset = await client.post(f"/api/v1/staff/{sid}/reset-password", headers=headers)
+    assert first_reset.status_code == 200, first_reset.text
+    assert "password" not in first_reset.json()
+    # The old password stops working at once; no replacement password exists.
+    assert (await _login(client, email, first_password)).status_code == 401
+
+    second_reset = await client.post(f"/api/v1/staff/{sid}/reset-password", headers=headers)
+    assert second_reset.status_code == 200, second_reset.text
+    data = second_reset.json()
     assert data["staff_id"] == sid
-    assert data["email"] == "reset.staff@test.com"
-    assert data["password"]
-    assert data["password"] != old_password
-
-    old_login = await client.post(
-        "/api/v1/auth/login",
-        json={
-            "email": "reset.staff@test.com",
-            "password": old_password,
-        },
+    assert data["email"] == email
+    stale = await client.post(
+        "/api/v1/auth/reset-password",
+        json={"token": _link_token(first_reset.json()), "new_password": "Stale-link-password-1"},
     )
-    assert old_login.status_code == 401
+    assert stale.status_code == 400
 
-    new_login = await client.post(
-        "/api/v1/auth/login",
-        json={
-            "email": "reset.staff@test.com",
-            "password": data["password"],
-        },
-    )
-    assert new_login.status_code == 200, new_login.text
+    new_password = "Second-chosen-password-2"
+    assert (await client.post(
+        "/api/v1/auth/reset-password",
+        json={"token": _link_token(data), "new_password": new_password},
+    )).status_code == 200
+    assert (await _login(client, email, new_password)).status_code == 200
 
 
 @pytest.mark.asyncio
@@ -468,3 +516,57 @@ async def test_reset_staff_account_password_is_entity_scoped(client: AsyncClient
 
     reset = await client.post(f"/api/v1/staff/{sid}/reset-password", headers=headers_b)
     assert reset.status_code == 404
+
+
+@pytest.mark.asyncio
+async def test_company_switch_and_invite_accept_keep_the_sessions_second_factor(client: AsyncClient):
+    # Catches: a company switch or invite accept minting a replacement token
+    # without amr=["mfa"] (an MFA session silently downgraded), and a non-MFA
+    # session gaining an MFA claim it never earned.
+    from auth_helpers import enable_test_mfa_session
+    from packages.core.services.auth_service import create_access_token, decode_token
+
+    owner_b = await client.post("/api/v1/auth/register", json={
+        "username": "amr_owner_b", "email": "amr_owner_b@test.com", "password": "pass123",
+        "entity_name": "AMR B",
+    })
+    member = await client.post("/api/v1/auth/register", json={
+        "username": "amr_member", "email": "amr_member@test.com", "password": "pass123",
+        "entity_name": "AMR A",
+    })
+    assert owner_b.status_code == 200 and member.status_code == 200
+    home_entity = member.json()["entity_id"]
+    invite = await client.post(
+        "/api/v1/staff/invite",
+        headers={"Authorization": f"Bearer {owner_b.json()['access_token']}"},
+        json={"email": "amr_member@test.com"},
+    )
+    assert invite.status_code == 201, invite.text
+
+    mfa = await enable_test_mfa_session(member.json())
+    accepted = await client.post(
+        f"/api/v1/people/invites/{invite.json()['staff_id']}/accept",
+        headers={"Authorization": f"Bearer {mfa['access_token']}"},
+    )
+    assert accepted.status_code == 200, accepted.text
+    after_accept = decode_token(accepted.json()["access_token"])
+    assert after_accept["amr"] == ["mfa"]
+    assert after_accept["entity_id"] == owner_b.json()["entity_id"]
+
+    switched = await client.post(
+        f"/api/v1/people/memberships/{home_entity}/switch",
+        headers={"Authorization": f"Bearer {accepted.json()['access_token']}"},
+    )
+    assert switched.status_code == 200, switched.text
+    after_switch = decode_token(switched.json()["access_token"])
+    assert after_switch["amr"] == ["mfa"] and after_switch["entity_id"] == home_entity
+
+    plain = create_access_token(
+        after_switch["sub"], home_entity, "owner", token_version=after_switch["token_version"],
+    )
+    back = await client.post(
+        f"/api/v1/people/memberships/{owner_b.json()['entity_id']}/switch",
+        headers={"Authorization": f"Bearer {plain}"},
+    )
+    assert back.status_code == 200, back.text
+    assert decode_token(back.json()["access_token"])["amr"] == []

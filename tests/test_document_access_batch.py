@@ -175,6 +175,56 @@ async def test_visible_document_pagination_scans_past_denied_batches(monkeypatch
 
 
 @pytest.mark.asyncio
+async def test_first_page_listing_stops_when_full_and_never_counts(monkeypatch):
+    from packages.core.services import document_access
+    from packages.core.services import document_service
+
+    documents = [
+        SimpleNamespace(id=f"doc-{index}", allowed=index % 3 != 0)
+        for index in range(2500)
+    ]
+    calls: list[tuple[int, int, bool]] = []
+
+    async def list_documents(*_args, limit, offset, count_total=True, **_kwargs):
+        calls.append((offset, limit, count_total))
+        return documents[offset : offset + limit], len(documents) if count_total else 0
+
+    async def readable(_db, rows, *, stat_files):
+        return rows
+
+    class FakeContext:
+        async def preload_documents(self, _db, _documents):
+            return None
+
+        async def can_read_document(self, _db, document, **_kwargs):
+            return document.allowed
+
+    async def load_context(_cls, _db, **_kwargs):
+        return FakeContext()
+
+    monkeypatch.setattr(document_service, "list_documents", list_documents)
+    monkeypatch.setattr(document_access, "_filter_readable_local_documents", readable)
+    monkeypatch.setattr(document_access.DocumentAccessContext, "load", classmethod(load_context))
+
+    page, total = await document_access.list_visible_documents(
+        object(), "entity-1", user_id="user-1", role="member", limit=40, count_total=False,
+    )
+
+    # Readable documents only, in order; one batch of 160 holds 106 of them.
+    assert [document.id for document in page] == [
+        f"doc-{index}" for index in range(2500) if index % 3 != 0
+    ][:40]
+    assert total == 0
+    assert calls == [(0, 160, False)]
+
+    page, _ = await document_access.list_visible_documents(
+        object(), "entity-1", user_id="user-1", role="member", limit=200, offset=10, count_total=False,
+    )
+    assert page[0].id == "doc-16" and len(page) == 200
+    assert calls[1:] == [(0, 840, False)]
+
+
+@pytest.mark.asyncio
 async def test_userless_agent_document_listing_fails_closed(monkeypatch):
     from packages.core.services import document_access
     from packages.core.services import document_service

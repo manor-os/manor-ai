@@ -1,8 +1,10 @@
 import { useCallback, useState } from "react";
+import Checkbox from "../components/ui/Checkbox";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useParams } from "react-router-dom";
 import { api } from "../lib/api";
 import { t } from "../lib/i18n";
+import { installRehearsalText } from "../lib/rehearsalError";
 import { useAuthStore } from "../stores/auth";
 import PageHeader from "../components/ui/PageHeader";
 import Button from "../components/ui/Button";
@@ -20,6 +22,7 @@ export default function ClientDelivery() {
   const [verified, setVerified] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [autoFollow, setAutoFollow] = useState<boolean | null>(null);
   const onVerified = useCallback((value: boolean) => setVerified(value), []);
   const company = useQuery({ queryKey: ["client-delivery-company", identity], queryFn: () => api.people.me() });
   const invite = useQuery({ queryKey: ["client-delivery-invite", identity, token, verified], queryFn: () => api.clients.invitation(token), enabled: verified });
@@ -33,6 +36,7 @@ export default function ClientDelivery() {
         <p className="text-sm">{t("page.clients.receiving_company")}: <strong>{company.data?.active_entity?.name}</strong></p>
         {/* Before accepting: which company receives it, and one sentence on the trial. */}
         {!delivered && <>
+          <Checkbox checked={autoFollow ?? invite.data?.auto_sync?.requested ?? true} onChange={setAutoFollow} label={t("delivery_sync.consent")} />
           <p className="text-sm text-stone-500">{t(trial ? "client_delivery.trial_disclosure" : "page.clients.receive_policy")}</p>
           <Button variant="outline" onClick={() => navigate("/account")}>{t("page.clients.choose_company")}</Button>
         </>}
@@ -43,7 +47,7 @@ export default function ClientDelivery() {
         </> : <Button loading={busy} disabled={!invite.data || company.isLoading} onClick={() => {
           setBusy(true); setError("");
           // The accepted Workspace joins the sidebar now, not when its cached list goes stale.
-          void api.clients.acceptDelivery(token).then(() => Promise.all([invite.refetch(), queryClient.invalidateQueries({ queryKey: ["workspaces"] })])).catch((cause) => setError(cause instanceof Error ? cause.message : t("status.error"))).finally(() => setBusy(false));
+          void api.clients.acceptDelivery(token, autoFollow ?? invite.data?.auto_sync?.requested ?? true).then(() => Promise.all([invite.refetch(), queryClient.invalidateQueries({ queryKey: ["workspaces"] })])).catch((cause) => setError(installRehearsalText(cause) ?? (cause instanceof Error ? cause.message : t("status.error")))).finally(() => setBusy(false));
         }}>{t("page.clients.accept")}</Button>}
       </>)}
       {error && <p role="alert" className="text-sm text-red-700">{error}</p>}

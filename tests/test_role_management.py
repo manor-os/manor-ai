@@ -16,6 +16,7 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import func, select
 
+from auth_helpers import start_google_sign_in
 from packages.core.models.base import generate_ulid
 from packages.core.models.notification import Notification
 from packages.core.models.staff import Staff
@@ -80,7 +81,7 @@ async def _register_from_staff_invite(
     )
 
 
-def _mock_google_oauth(monkeypatch: pytest.MonkeyPatch, profile: dict) -> None:
+def _mock_google_oauth(monkeypatch: pytest.MonkeyPatch, profile: dict, *, id_token: str | None = None) -> None:
     async def fake_resolve_oauth_config(_db, server_key: str):
         assert server_key == "gmail"
         return OAuthProviderConfig(
@@ -114,6 +115,7 @@ def _mock_google_oauth(monkeypatch: pytest.MonkeyPatch, profile: dict) -> None:
                 {
                     "access_token": "google-access-token",
                     "refresh_token": "google-refresh-token",
+                    **({"id_token": id_token} if id_token else {}),
                 }
             )
 
@@ -591,8 +593,9 @@ async def test_invite_sends_email_and_notifies_inviter(
     notification = result.scalar_one()
     assert notification.title == "Team invite created"
     assert notification.meta["invitee_email"] == "mailme@test.com"
-    assert notification.meta["invite_url"] == data["invite_url"]
     assert notification.meta["email_sent"] is True
+    # The link carries the token: shown once, never stored in a notification.
+    assert data["invite_token"] not in str(notification.meta)
 
 
 @pytest.mark.asyncio
@@ -616,7 +619,8 @@ async def test_invite_existing_user_creates_recipient_notification(
     notifications = (await client.get("/api/v1/notifications", headers=invitee_headers)).json()
     received = [n for n in notifications["items"] if n["type"] == "team_invite_received"]
     assert len(received) == 1
-    assert received[0]["metadata"]["invite_token"] == resp.json()["invite_token"]
+    assert received[0]["metadata"]["invite_id"] == resp.json()["staff_id"]
+    assert resp.json()["invite_token"] not in str(received[0])
     assert received[0]["metadata"]["entity_name"] == "recipient_notify_owner Corp"
     assert received[0]["metadata"]["invitee_email"] == invitee_email
 
@@ -700,12 +704,13 @@ async def test_custom_staff_role_can_invite_after_account_creation(client: Async
         headers=owner_headers,
     )
     assert account.status_code == 201, account.text
+    from auth_helpers import set_password_from_link
 
     login = await client.post(
         "/api/v1/auth/login",
         json={
             "email": "custom-inviter@test.com",
-            "password": account.json()["password"],
+            "password": await set_password_from_link(client, account),
         },
     )
     assert login.status_code == 200, login.text
@@ -748,12 +753,13 @@ async def test_create_staff_account_maps_system_staff_role(client: AsyncClient):
         headers=owner_headers,
     )
     assert account.status_code == 201, account.text
+    from auth_helpers import set_password_from_link
 
     login = await client.post(
         "/api/v1/auth/login",
         json={
             "email": "admin-staff-role@test.com",
-            "password": account.json()["password"],
+            "password": await set_password_from_link(client, account),
         },
     )
     assert login.status_code == 200, login.text
@@ -805,6 +811,79 @@ async def test_accept_invite_creates_user(client: AsyncClient):
     target = next((s for s in staff_list if s.get("email") == "join@test.com"), None)
     assert target is not None
     assert target["status"] == "active"
+
+
+@pytest.mark.asyncio
+async def test_invite_tokens_are_hashed_expire_and_rotate_on_resend(client: AsyncClient, db_session):
+    # Catches: a plaintext invite token at rest or in notifications, an invite
+    # that never expires (ADA 1.1.2: 48 h maximum), a resend that keeps the old
+    # link alive or the old clock, and a pre-hashing plaintext invite that
+    # still works.
+    import hashlib
+    from datetime import datetime, timedelta, timezone
+
+    owner_headers, _, _ = await _owner_headers(client, "invite_ttl_owner")
+    invitee_headers, _, _ = await _owner_headers(client, "invite_ttl_member")
+    email = "invite_ttl_member@test.com"
+    invite = await client.post("/api/v1/staff/invite", headers=owner_headers, json={"email": email})
+    assert invite.status_code == 201, invite.text
+    body = invite.json()
+    token = body["invite_token"]
+    remaining = datetime.fromisoformat(body["expires_at"]) - datetime.now(timezone.utc)
+    assert timedelta(hours=47, minutes=55) < remaining <= timedelta(hours=48)
+
+    staff = await db_session.get(Staff, body["staff_id"])
+    assert staff.meta["invite_token_hash"] == hashlib.sha256(token.encode()).hexdigest()
+    assert token not in str(staff.meta)
+    stored_notifications = (await db_session.execute(select(Notification.meta, Notification.content))).all()
+    assert all(token not in str(row) for row in stored_notifications)
+
+    info = await client.get("/api/v1/auth/invite-info", params={"token": token})
+    assert info.status_code == 200, info.text
+    assert info.json()["invite_id"] == body["staff_id"]
+
+    # 48 hours later the link is dead everywhere it is accepted.
+    staff.meta = {**staff.meta, "invite_expires_at": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat()}
+    await db_session.commit()
+    assert (await client.get("/api/v1/auth/invite-info", params={"token": token})).status_code == 410
+    expired_accept = await client.post("/api/v1/auth/accept-invite", headers=invitee_headers, json={"token": token})
+    assert expired_accept.status_code == 410
+    assert expired_accept.json()["detail"]["code"] == "team_invite.expired"
+    pending = (await client.get("/api/v1/people/me", headers=invitee_headers)).json()["pending_invites"]
+    listed = next(i for i in pending if i["invite_id"] == body["staff_id"])
+    assert listed["expired"] is True and listed["can_accept"] is False and "invite_token" not in listed
+    by_id = await client.post(f"/api/v1/people/invites/{body['staff_id']}/accept", headers=invitee_headers)
+    assert by_id.status_code == 410
+
+    # Resending issues a fresh token and restarts the clock; the old one is gone.
+    resent = await client.post(f"/api/v1/staff/{body['staff_id']}/resend-invite", headers=owner_headers)
+    assert resent.status_code == 200, resent.text
+    fresh = resent.json()["invite_token"]
+    assert fresh != token
+    assert datetime.fromisoformat(resent.json()["expires_at"]) > datetime.now(timezone.utc) + timedelta(hours=47)
+    assert (await client.get("/api/v1/auth/invite-info", params={"token": token})).status_code == 400
+    accepted = await client.post(f"/api/v1/people/invites/{body['staff_id']}/accept", headers=invitee_headers)
+    assert accepted.status_code == 200, accepted.text
+    await db_session.refresh(staff)
+    assert "invite_token_hash" not in staff.meta
+
+    # An invite stored before hashing (plaintext, no issue time) counts as expired.
+    legacy = Staff(
+        id=generate_ulid(), entity_id=staff.entity_id, name="Legacy", email="legacy-invite@test.com",
+        status="invited", meta={"invite_token": "legacy-plaintext-token"},
+    )
+    db_session.add(legacy)
+    await db_session.commit()
+    assert (await client.get(
+        "/api/v1/auth/invite-info", params={"token": "legacy-plaintext-token"},
+    )).status_code == 400
+    assert (await _register_from_staff_invite(
+        client, token="legacy-plaintext-token", email="legacy-invite@test.com", password="legacy-pass-123",
+    )).status_code == 400
+    reissued = await client.post(f"/api/v1/staff/{legacy.id}/resend-invite", headers=owner_headers)
+    assert reissued.status_code == 200, reissued.text
+    await db_session.refresh(legacy)
+    assert "invite_token" not in legacy.meta and legacy.meta["invite_token_hash"]
 
 
 @pytest.mark.asyncio
@@ -1169,7 +1248,7 @@ async def test_oauth_google_accepts_team_invite(client: AsyncClient, monkeypatch
         "/api/v1/auth/oauth/google",
         json={
             "code": "fake-google-code",
-            "redirect_uri": "http://test/oauth/callback",
+            **await start_google_sign_in(client, monkeypatch),
             "team_invite_token": token,
         },
     )
@@ -1190,7 +1269,7 @@ async def test_oauth_google_accepts_team_invite(client: AsyncClient, monkeypatch
         "/api/v1/auth/oauth/google",
         json={
             "code": "fake-google-code",
-            "redirect_uri": "http://test/oauth/callback",
+            **await start_google_sign_in(client, monkeypatch),
             "team_invite_token": token,
         },
     )
@@ -1242,7 +1321,7 @@ async def test_oauth_team_invite_reuses_existing_user_case_insensitively(
         "/api/v1/auth/oauth/google",
         json={
             "code": "fake-google-code",
-            "redirect_uri": "http://test/oauth/callback",
+            **await start_google_sign_in(client, monkeypatch),
             "team_invite_token": invite.json()["invite_token"],
         },
     )

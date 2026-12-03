@@ -48,6 +48,15 @@ class PublishTarget:
     kind: str      # "folder" | "file"
     root_rel: str  # entity-relative path of the folder (or the single file)
     entry: str     # entry file relative to root
+    # A code project with no index.html gets its front page from Manor:
+    # "entry" serves the project's own page at the site's address, "listing"
+    # is a page that shows the project's files. "" publishes the folder as it is.
+    index: str = ""
+    # The source file that stands for the target when the front page is
+    # generated (the page, or the first file): what access and the Workspace
+    # of origin are read from.
+    anchor: str = ""
+    title: str = ""
 
 
 @dataclass
@@ -79,6 +88,9 @@ class SnapshotFile:
 class Snapshot:
     included: list[SnapshotFile] = field(default_factory=list)
     excluded: list[SnapshotFile] = field(default_factory=list)
+    # Pages Manor wrote into the snapshot (a project's generated front page):
+    # published and hashed, but not source files.
+    generated: list[SnapshotFile] = field(default_factory=list)
 
 
 @dataclass
@@ -141,7 +153,61 @@ def resolve_publish_target(entity_id: str, rel_path: str) -> PublishTarget | Non
     return PublishTarget(kind="file", root_rel=rel, entry="index.html")
 
 
-def collect_snapshot(root_abs: str) -> Snapshot:
+def _visible_files(root_abs: str) -> list[str]:
+    """Root-relative paths of a folder's visible files, sorted."""
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(root_abs):
+        dirnames[:] = sorted(d for d in dirnames if not d.startswith(".") and not os.path.islink(os.path.join(dirpath, d)))
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            if name.startswith(".") or name in _JUNK_BASENAMES or os.path.islink(full):
+                continue
+            found.append(os.path.relpath(full, root_abs).replace(os.sep, "/"))
+    return sorted(found)
+
+
+def resolve_project_publish_target(
+    entity_id: str,
+    root_path: str,
+    *,
+    entry: str | None = None,
+    title: str = "",
+) -> PublishTarget | None:
+    """How a code project is published: any project with a file in it can be.
+
+    With an ``index.html`` it is the site it already is. Without one, its own
+    page (the project's ``entry``, else its only page) is served at the
+    site's address; a project with no page of its own gets one that shows
+    its files.
+    """
+    rel = (root_path or "").strip().strip("/")
+    if not rel:
+        return None
+    full = _entity_abs(entity_id, rel)
+    if not os.path.isdir(full):
+        return None
+    if os.path.isfile(os.path.join(full, "index.html")):
+        return PublishTarget(kind="folder", root_rel=rel, entry="index.html")
+    files = [path for path in _visible_files(full) if not _SENSITIVE_RE.search(os.path.basename(path))]
+    if not files:
+        return None
+    pages = [path for path in files if path.lower().endswith((".html", ".htm"))]
+    page = (entry or "").strip().strip("/")
+    if page not in pages:
+        top = [path for path in pages if "/" not in path]
+        page = top[0] if len(top) == 1 else pages[0] if len(pages) == 1 else ""
+    return PublishTarget(
+        kind="folder", root_rel=rel, entry="index.html", title=title,
+        index="entry" if page else "listing", anchor=page or files[0],
+    )
+
+
+def collect_snapshot(root_abs: str, *, every_file: bool = False) -> Snapshot:
+    """The files of a folder that get published.
+
+    A site serves browser-ready files only; ``every_file`` (a project shown
+    as a list of its files) takes every file that is not sensitive.
+    """
     snap = Snapshot()
     total = 0
     count = 0
@@ -166,7 +232,7 @@ def collect_snapshot(root_abs: str) -> Snapshot:
                 snap.excluded.append(SnapshotFile(rel=rel, size=size, sensitive=True))
                 continue
             ext = os.path.splitext(name)[1].lower()
-            if ext not in ALLOWED_EXTENSIONS:
+            if ext not in ALLOWED_EXTENSIONS and not every_file:
                 snap.excluded.append(SnapshotFile(rel=rel, size=size))
                 continue
             if size > MAX_FILE_BYTES:
@@ -201,7 +267,7 @@ def _copy_snapshot_file(source: str, destination: str, *, expected_size: int) ->
 def _snapshot_content_hash(stage_dir: str, snapshot: Snapshot) -> str:
     """Return a deterministic digest for the exact staged public snapshot."""
     digest = hashlib.sha256()
-    for item in sorted(snapshot.included, key=lambda candidate: candidate.rel):
+    for item in sorted([*snapshot.included, *snapshot.generated], key=lambda candidate: candidate.rel):
         rel = item.rel.replace(os.sep, "/")
         digest.update(rel.encode("utf-8"))
         digest.update(b"\0")
@@ -210,6 +276,82 @@ def _snapshot_content_hash(stage_dir: str, snapshot: Snapshot) -> str:
                 digest.update(chunk)
         digest.update(b"\0")
     return digest.hexdigest()
+
+
+_FRONT_PAGE_TEXT_BYTES = 200 * 1024
+_FRONT_PAGE_TEXT_EXTENSIONS = frozenset({
+    ".md", ".markdown", ".txt", ".csv", ".tsv", ".json", ".yaml", ".yml", ".toml", ".ini", ".xml",
+    ".py", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".css", ".sh", ".sql",
+})
+_FRONT_PAGE_IMAGE_EXTENSIONS = frozenset({".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".svg"})
+_FRONT_PAGE_STYLE = (
+    ":root{color-scheme:light dark}"
+    "body{margin:0;font:16px/1.6 -apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,'Helvetica Neue',sans-serif;"
+    "background:Canvas;color:CanvasText}"
+    "main{max-width:760px;margin:0 auto;padding:48px 20px 72px}"
+    "h1{font-size:28px;line-height:1.25;margin:0 0 32px;font-weight:600}"
+    "section{margin:0 0 28px}"
+    "h2{font-size:15px;font-weight:600;margin:0 0 8px;display:flex;gap:12px;align-items:baseline;flex-wrap:wrap}"
+    "h2 a{color:inherit;text-decoration:none}h2 a:hover{text-decoration:underline}"
+    "h2 small{font-weight:400;font-size:13px;opacity:.6;font-variant-numeric:tabular-nums}"
+    "pre{margin:0;padding:16px;border-radius:12px;background:color-mix(in srgb,CanvasText 6%,Canvas);"
+    "overflow:auto;white-space:pre-wrap;word-break:break-word;font:14px/1.6 ui-monospace,SFMono-Regular,Menlo,monospace}"
+    "img{max-width:100%;height:auto;border-radius:12px;display:block}"
+)
+
+
+def _readable_size(size: int) -> str:
+    if size < 1024:
+        return f"{size} B"
+    if size < 1024 * 1024:
+        return f"{size / 1024:.0f} KB"
+    return f"{size / (1024 * 1024):.1f} MB"
+
+
+def _project_front_page(stage_dir: str, target: PublishTarget, snapshot: Snapshot) -> bytes:
+    """The front page Manor gives a project that has no ``index.html``.
+
+    A project with a page of its own serves that page at the site's address:
+    a copy when the page sits at the project root (its links then resolve
+    unchanged), a redirect when it sits in a subfolder. Any other project
+    gets a page that shows its files: text is shown in place, images are
+    shown, everything else is a link to the file.
+    """
+    from html import escape
+    from urllib.parse import quote
+
+    if target.index == "entry":
+        if "/" not in target.anchor:
+            with open(os.path.join(stage_dir, target.anchor), "rb") as page:
+                return page.read()
+        address = quote(target.anchor)
+        return (
+            '<!doctype html><html><head><meta charset="utf-8">'
+            f'<meta http-equiv="refresh" content="0; url={address}"><title>{escape(target.title)}</title></head>'
+            f'<body><a href="{address}">{escape(target.title or target.anchor)}</a></body></html>'
+        ).encode("utf-8")
+
+    title = target.title or os.path.basename(target.root_rel.rstrip("/"))
+    parts: list[str] = []
+    for item in sorted(snapshot.included, key=lambda candidate: candidate.rel):
+        rel = item.rel.replace(os.sep, "/")
+        ext = os.path.splitext(rel)[1].lower()
+        link = quote(rel)
+        body = ""
+        if ext in _FRONT_PAGE_IMAGE_EXTENSIONS:
+            body = f'<a href="{link}"><img src="{link}" alt="{escape(rel)}" loading="lazy"></a>'
+        elif ext in _FRONT_PAGE_TEXT_EXTENSIONS and item.size <= _FRONT_PAGE_TEXT_BYTES:
+            with open(os.path.join(stage_dir, item.rel), "rb") as source:
+                body = f"<pre>{escape(source.read().decode('utf-8', errors='replace'))}</pre>"
+        parts.append(
+            f'<section><h2><a href="{link}">{escape(rel)}</a><small>{_readable_size(item.size)}</small></h2>{body}</section>'
+        )
+    return (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        f"<title>{escape(title)}</title><style>{_FRONT_PAGE_STYLE}</style></head>"
+        f"<body><main><h1>{escape(title)}</h1>{''.join(parts)}</main></body></html>"
+    ).encode("utf-8")
 
 
 def prepare_publication(
@@ -224,15 +366,25 @@ def prepare_publication(
     stage_dir = tempfile.mkdtemp(prefix="publish-", dir=staging_root)
     try:
         if target.kind == "folder":
-            snapshot = collect_snapshot(source_abs)
-            if not any(item.rel == "index.html" for item in snapshot.included):
+            snapshot = collect_snapshot(source_abs, every_file=target.index == "listing")
+            has_index = any(item.rel == "index.html" for item in snapshot.included)
+            if target.index and has_index:
+                raise SitePublishError("the project changed while preparing the site; publish again")
+            if not target.index and not has_index:
                 raise SitePublishError("index.html missing from folder root")
+            if target.index and not snapshot.included:
+                raise SitePublishError("this project has no files that can be shown on a public page yet")
             for item in snapshot.included:
                 _copy_snapshot_file(
                     os.path.join(source_abs, item.rel),
                     os.path.join(stage_dir, item.rel),
                     expected_size=item.size,
                 )
+            if target.index:
+                front = _project_front_page(stage_dir, target, snapshot)
+                with open(os.path.join(stage_dir, "index.html"), "xb") as page:
+                    page.write(front)
+                snapshot.generated.append(SnapshotFile(rel="index.html", size=len(front)))
         else:
             size = os.path.getsize(source_abs)
             if size > MAX_FILE_BYTES:

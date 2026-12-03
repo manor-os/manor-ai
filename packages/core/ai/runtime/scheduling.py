@@ -20,6 +20,10 @@ from packages.core.ai.runtime.sources import (
     RUNTIME_PLAN_AND_RUN_TASK_SOURCE,
     RUNTIME_STRATEGIST_REVIEW_SOURCE,
 )
+from packages.core.services.scheduled_job_delivery import (
+    HERE_DELIVERY,
+    SCHEDULED_JOB_DELIVERY_MODES,
+)
 from packages.core.services.scheduler_service import RuntimeScheduledJobAgentSelection
 
 
@@ -54,6 +58,13 @@ SCHEDULED_FILE_OUTPUT_KINDS: tuple[str, ...] = (
     "docx",
     "audio",
     "mp3",
+)
+
+#: Where a person may say each run's result goes; "here" is the conversation
+#: the request came from.
+SCHEDULED_JOB_DELIVER_TO_CHOICES: tuple[str, ...] = (
+    HERE_DELIVERY,
+    *SCHEDULED_JOB_DELIVERY_MODES,
 )
 
 SCHEDULED_JOB_CREATE_KINDS: tuple[str, ...] = ("cron", "every", "at")
@@ -174,7 +185,8 @@ async def runtime_create_scheduled_job_action(
     workspace_id: str | None = None,
     conversation_id: str | None = None,
     user_id: str | None = None,
-    default_delivery_mode: str | None = None,
+    deliver_to: str | None = None,
+    origin_conversation_id: str | None = None,
     execution_target: Mapping[str, Any] | None = None,
     output_kind: str = "",
     file_kind: str = "",
@@ -183,7 +195,12 @@ async def runtime_create_scheduled_job_action(
     requires_file_deliverable: bool | None = None,
     max_turns: Any = None,
 ) -> str:
-    """Create a scheduled job through the Runtime action boundary."""
+    """Create a scheduled job through the Runtime action boundary.
+
+    ``deliver_to`` is the destination the person named for each run's result.
+    "here" is ``origin_conversation_id``, the conversation the runtime says
+    the request came from; a caller never passes a model-chosen id there.
+    """
 
     try:
         if schedule_kind not in SCHEDULED_JOB_CREATE_KINDS:
@@ -250,6 +267,31 @@ async def runtime_create_scheduled_job_action(
                     "ok": False,
                     "error": "Workspace not found or not writable",
                 })
+        from packages.core.services.scheduled_job_delivery import (
+            CONVERSATION_DELIVERY,
+            ScheduledJobDeliveryError,
+            resolve_scheduled_job_delivery,
+            scheduled_job_delivery_sentence,
+        )
+
+        try:
+            delivery_mode = await resolve_scheduled_job_delivery(
+                db,
+                requested=deliver_to,
+                entity_id=entity_id,
+                workspace_id=workspace_id,
+                conversation_id=origin_conversation_id,
+                user_id=user_id,
+            )
+        except ScheduledJobDeliveryError as exc:
+            return json.dumps({
+                "ok": False,
+                "created": False,
+                "error": exc.code,
+                "message": f"The automation was not created. {exc}",
+            })
+        if delivery_mode == CONVERSATION_DELIVERY:
+            conversation_id = origin_conversation_id
         job = await create_scheduled_job(
             db,
             entity_id,
@@ -264,7 +306,7 @@ async def runtime_create_scheduled_job_action(
             payload_message=payload_message,
             agent_id=None,
             workspace_id=workspace_id,
-            default_delivery_mode=default_delivery_mode,
+            default_delivery_mode=delivery_mode,
             conversation_id=conversation_id,
             user_id=user_id,
             execution_target=resolved_execution_target,
@@ -327,10 +369,16 @@ async def runtime_create_scheduled_job_action(
             "agent_id": str(job.agent_id or agent_selection.agent_id),
             "agent_selection": agent_selection.source,
         },
+        # Where each run's result arrives; say exactly this, nothing more.
+        "delivery": {
+            "mode": delivery_mode,
+            "statement": scheduled_job_delivery_sentence(delivery_mode),
+        },
         "url": f"/jobs?job={job.job_id}",
         "message": (
             f"Created scheduled job '{name}' "
-            f"(id={job.job_id}, {schedule_kind}: {cron_expr or every_seconds or run_at})"
+            f"(id={job.job_id}, {schedule_kind}: {cron_expr or every_seconds or run_at}). "
+            f"{scheduled_job_delivery_sentence(delivery_mode)}"
         ),
     }, ensure_ascii=False, default=str)
 
@@ -755,6 +803,77 @@ async def runtime_toggle_scheduled_job_action(
     if job:
         return f"Job '{job_id}' is now {'enabled' if enabled else 'disabled'}."
     return f"Job '{job_id}' not found."
+
+
+async def runtime_update_scheduled_job_action(
+    *,
+    entity_id: str,
+    job_id: str,
+    changes: Mapping[str, Any],
+    actor_id: str | None = None,
+    user_id: str | None = None,
+    workspace_id: str | None = None,
+    runtime_kwargs: Mapping[str, Any] | None = None,
+) -> str:
+    """Change how often, or what, a scheduled job does; its history stays with it."""
+
+    from packages.core.database import async_session
+    from packages.core.constants.task_actors import TaskActor
+    from packages.core.services.scheduler_service import get_scheduled_job, mutate_scheduled_job
+
+    updates: dict[str, Any] = {
+        key: changes[key] for key in ("name", "payload_message", "timezone") if changes.get(key)
+    }
+    every_seconds = changes.get("every_seconds")
+    cron_expr = str(changes.get("cron_expr") or "").strip()
+    if every_seconds and cron_expr:
+        return json.dumps({"ok": False, "error": "Give either every_seconds or cron_expr, not both."})
+    if every_seconds:
+        updates.update(every_seconds=float(every_seconds), schedule_kind="every", job_type="interval")
+    elif cron_expr:
+        updates.update(cron_expr=cron_expr, schedule_kind="cron", job_type="cron")
+    if not updates:
+        return json.dumps({"ok": False, "error": "Nothing to change."})
+
+    scope = runtime_workspace_chat_automation_scope(runtime_kwargs)
+    async with async_session() as db:
+        existing = await get_scheduled_job(db, job_id, entity_id)
+        if existing is not None and not await _runtime_scoped_job_writable(
+            db, job=existing, entity_id=entity_id, scope=scope,
+        ):
+            existing = None
+        if existing is not None and not await _runtime_can_manage_scheduled_job(
+            db, entity_id=entity_id, job=existing, user_id=user_id, workspace_id=workspace_id,
+        ):
+            existing = None
+        if existing is None:
+            return f"Job '{job_id}' not found."
+        if getattr(existing, "agent_initiative_id", None):
+            return json.dumps({
+                "ok": False,
+                "error": "managed_agent_initiative",
+                "message": "Use mute, pause, or resume on the Agent Initiative.",
+            })
+        try:
+            result = await mutate_scheduled_job(
+                db,
+                existing.id,
+                entity_id,
+                changed_by_kind=TaskActor.AGENT.value if actor_id else TaskActor.MANOR.value,
+                changed_by_id=actor_id,
+                **updates,
+            )
+        except ValueError as exc:
+            return json.dumps({"ok": False, "error": str(exc)})
+        if result is None:
+            return f"Job '{job_id}' not found."
+        await db.commit()
+        job = result.job
+        return json.dumps({
+            "ok": True, "job_id": job.job_id, "name": job.name, "cron_expr": job.cron_expr,
+            "every_seconds": job.every_seconds, "enabled": job.enabled,
+            "next_run_at": job.next_run_at.isoformat() if job.next_run_at else None,
+        })
 
 
 async def runtime_run_scheduled_job_now_action(

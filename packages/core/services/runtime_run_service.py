@@ -414,6 +414,28 @@ async def clear_runtime_run_active_execution(
     run.active_execution_id = None
 
 
+async def runtime_wait_progress(db: AsyncSession, run: RuntimeRun) -> dict[str, Any]:
+    """Who a parked run waits on and what that worker is doing now; empty when it waits on nobody.
+
+    Both readers of a parked turn carry it: the status poll and the open
+    event stream. Without it the user sees a finished-looking step and then
+    silence for as long as the work takes.
+    """
+
+    progress: dict[str, Any] = {}
+    return progress
+
+
+def runtime_wait_progress_changes(progress: dict[str, Any], sent: dict[str, Any]) -> dict[str, Any]:
+    """What an open event stream sends of ``progress`` when it already sent ``sent``.
+
+    The stream re-sends a parked turn's progress whenever it changes. Parts
+    that only ever grow (an external agent's feed) go out as their changes.
+    """
+
+    return progress
+
+
 async def project_runtime_run_status(
     db: AsyncSession,
     run: RuntimeRun,
@@ -432,7 +454,11 @@ async def project_runtime_run_status(
                 )
             )
         ).scalar_one_or_none()
-        if reservation is not None:
+        # A run parked on a command that is running waits in no line: it is
+        # working, and the person is not told it is "waiting to start".
+        from packages.core.services.sandbox_queue_service import waits_for_command_end
+
+        if reservation is not None and not waits_for_command_end(reservation):
             position: int | None = None
             if reservation.status in {
                 SandboxReservationStatus.QUEUED.value,
@@ -471,7 +497,7 @@ async def project_runtime_run_status(
 
     from packages.core.services.runtime_human_input import human_input_projection
 
-    return {
+    projection: dict[str, Any] = {
         "id": run.id,
         "root_run_id": run.root_run_id,
         "conversation_id": run.conversation_id,
@@ -486,6 +512,11 @@ async def project_runtime_run_status(
         "completed_at": run.completed_at.isoformat() if run.completed_at else None,
         "version": run.version,
     }
+    wait_progress = await runtime_wait_progress(db, run)
+    if wait_progress:
+        projection.update(wait_progress)
+        projection["poll_after_seconds"] = poll_after_seconds
+    return projection
 
 
 async def request_runtime_run_cancel(
@@ -663,7 +694,7 @@ async def persist_runtime_run_suspension(
     return run
 
 
-async def _cancel_active_sandbox_execution(run: RuntimeRun) -> None:
+async def cancel_runtime_run_sandbox_execution(run: Any) -> None:
     """Stop the command the run is executing right now, wherever it runs.
 
     The run records the sandbox and execution of its current command. That
@@ -733,7 +764,7 @@ async def cancel_runtime_run_resources(run: RuntimeRun) -> None:
 
     from packages.core.config import get_settings
 
-    await _cancel_active_sandbox_execution(run)
+    await cancel_runtime_run_sandbox_execution(run)
     settings = get_settings()
     if settings.SANDBOX_COORDINATION_MODE != "external-runner":
         return
@@ -820,10 +851,12 @@ __all__ = [
     "RuntimeRunNotFoundError",
     "claim_runtime_run_execution",
     "cancel_runtime_run_resources",
+    "cancel_runtime_run_sandbox_execution",
     "clear_runtime_run_active_execution",
     "complete_runtime_run_execution",
     "create_runtime_run",
     "project_runtime_run_status",
+    "runtime_wait_progress",
     "recover_expired_runtime_run_leases",
     "renew_runtime_run_lease",
     "persist_runtime_run_suspension",

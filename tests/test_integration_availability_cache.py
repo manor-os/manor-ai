@@ -137,9 +137,19 @@ async def test_fail_open_guesses_are_never_cached(client, monkeypatch, registry_
 
     monkeypatch.setattr(aps, "load_runtime_integration_registry", broken)
     assert {"gmail", "slack"} <= await _usable(user_id, entity_id)
+    # A caller that states what is connected can tell the guess from a check.
+    async with _session() as db:
+        guessed, checked = await aps.resolve_usable_mcp_providers_checked(
+            db, user_id=user_id, entity_id=entity_id, provider_keys=KEYS,
+        )
+    assert "gmail" in guessed and checked is False
     monkeypatch.setattr(aps, "load_runtime_integration_registry", counted)
     assert "gmail" not in await _usable(user_id, entity_id)
-    assert len(registry_loads) == 1
+    async with _session() as db:
+        decided, checked = await aps.resolve_usable_mcp_providers_checked(
+            db, user_id=user_id, entity_id=entity_id, provider_keys=KEYS,
+        )
+    assert "gmail" not in decided and checked is True
 
 
 @pytest.mark.asyncio

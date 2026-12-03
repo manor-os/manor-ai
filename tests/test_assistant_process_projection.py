@@ -287,3 +287,35 @@ def test_history_restores_safe_attempt_reason_from_aligned_raw_receipt(history_s
     assert "/private" not in json.dumps(projected)
     assert message.meta == original
     assert message.tool_calls == calls
+
+
+@pytest.mark.parametrize("history_surface", ["ordinary", "workspace"])
+def test_history_draws_a_reply_saved_without_steps_from_its_tool_calls(history_surface):
+    calls = [
+        {"name": "mcp__chrome__open_new_tab", "status": "success", "arguments": {"url": "https://example.com/"},
+         "result": "opened", "duration_ms": 900},
+        {"name": "read_file", "status": "error", "arguments": {"path": "notes.md"}, "result": PUBLIC_TOOL_FAILURE_MESSAGE},
+    ]
+
+    def message(meta):
+        return Message(id=generate_ulid(), conversation_id=generate_ulid(), role="assistant",
+                       content="Done", created_at=datetime.now(timezone.utc),
+                       message_kind="text", author_kind="agent", meta=meta, tool_calls=deepcopy(calls))
+
+    def project(msg):
+        return _message_assistant_blocks(msg) if history_surface == "ordinary" else _to_message(msg).assistant_blocks
+
+    saved = message({})
+    process = _process(project(saved))
+    assert process["lifecycle_status"] == "completed"
+    # Labelled as live steps are, never by raw tool name (a failed call's name is not public).
+    assert [step["display_key"] for step in process["steps"]] == [
+        "component.assistant_process.tool.browser.open", "component.assistant_process.tool.file.read",
+    ]
+    assert [step["status"] for step in process["steps"]] == ["success", "error"]
+    assert "duration_ms" not in process
+    assert saved.meta == {} and saved.tool_calls == calls
+
+    # A turn still streaming is drawn by its live stream, not as finished.
+    streaming = project(message({"stream_status": "streaming"}))
+    assert not streaming

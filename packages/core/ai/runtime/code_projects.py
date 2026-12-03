@@ -499,6 +499,8 @@ async def write_code_project(
                             user_id=ctx.user_id,
                             tool_name="code_project",
                             expected_content_sha256=entry.sha256,
+                            # Outside a Workspace a code project is filed under Code, whatever made it.
+                            home_root=cp.NON_WORKSPACE_PROJECTS_DIR,
                         )
                         written.append(planned_file_payload(entry, sync.document_id))
                     for entity_rel, abs_path in deletions:

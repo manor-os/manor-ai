@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import logging
 from datetime import date, datetime, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -39,6 +39,8 @@ from packages.core.goals.numbers import (
     project_stat_value_to_goal_number,
 )
 from packages.core.goals.scheduling import GoalMeasurementCadenceInput
+
+GoalPeriodInput = Literal["day", "week", "month", "quarter", "year"]
 from packages.core.goals.service import GoalLifecycleError
 from packages.core.models.base import generate_ulid
 from packages.core.models.goal import Goal, GoalTaskLink
@@ -67,6 +69,7 @@ class GoalResponse(BaseModel):
     current_value: Optional[GoalNumberJSON]
     current_value_updated_at: Optional[datetime]
     deadline: Optional[date]
+    period: Optional[str] = None
     pace_status: Optional[str]
     pace_computed_at: Optional[datetime]
     status: str
@@ -93,6 +96,10 @@ class GoalCreateRequest(BaseModel):
     target_value: GoalNumberInput = 1
     baseline_value: Optional[GoalNumberInput] = None
     deadline: Optional[date] = None
+    period: Optional[GoalPeriodInput] = Field(
+        default=None,
+        description="Set when the target restarts every calendar period (e.g. 15 each week).",
+    )
     workspace_id: Optional[str] = None
     stat_id: Optional[str] = None
     measurement_source: Optional[dict] = None
@@ -109,6 +116,7 @@ class GoalUpdateRequest(BaseModel):
     stat_id: Optional[str] = None
     target_value: Optional[GoalNumberInput] = None
     deadline: Optional[date] = None
+    period: Optional[GoalPeriodInput] = None
     status: Optional[str] = None
     measurement_source: Optional[dict] = None
     measurement_cadence: Optional[GoalMeasurementCadenceInput] = None
@@ -149,6 +157,7 @@ def _to_response(g: Goal, link_summary: Optional[dict[str, Any]] = None) -> Goal
         current_value=goal_number_to_json(g.current_value),
         current_value_updated_at=g.current_value_updated_at,
         deadline=g.deadline,
+        period=g.period,
         pace_status=g.pace_status,
         pace_computed_at=g.pace_computed_at,
         status=g.status,
@@ -401,6 +410,7 @@ async def create_goal(
                 else req.baseline_value
             ),
             deadline=req.deadline,
+            period=req.period,
             measurement_source=req.measurement_source,
             measurement_cadence=req.measurement_cadence,
             priority=req.priority,

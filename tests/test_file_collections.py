@@ -77,7 +77,10 @@ async def test_release_package_checks_audio_before_preparing_materials(db_sessio
     assert audio_input["schema"]["minItems"] == audio_input["schema"]["maxItems"] == 1
     assert next(item for item in workflow["run_inputs"] if item["key"] == "audio_files") == audio_input
 
-    gate = steps[steps["claim_release_project"]["next"][0]]
+    # Only the attachment ids are collected between the release record and the audio check.
+    collect = steps[steps["claim_release_project"]["next"][0]]
+    assert collect["type"] == "split"
+    gate = steps[collect["next"][0]]
     assert gate["type"] == "tool"
     assert gate["config"]["tool"] == "verify_file_collection"
     assert gate["next"] == ["pin_release_source_audio"]
@@ -210,6 +213,14 @@ async def test_preparation_stage_verifies_real_documents_without_release_sources
     # Final delivery still requires the two fixed original source receipts.
     with pytest.raises(FileCollectionError, match="source_audio and source_cover"):
         await verify_file_collection(db_session, **context, **{**args, "verification_scope": "delivery"})
+    # A collection with no original sources (an ad's videos, copy and checklist) says so explicitly.
+    delivered = await verify_file_collection(db_session, **context, **{
+        **args, "verification_scope": "delivery", "requires_source_receipts": False})
+    assert delivered["delivery_verified"] is True and delivered["preparation_completed"] is True
+    with pytest.raises(FileCollectionError, match="empty expected_sources"):
+        await verify_file_collection(db_session, **context, **{
+            **args, "verification_scope": "delivery", "requires_source_receipts": False,
+            "expected_sources": _source_receipts(ids)})
     missing = await verify_file_collection(db_session, **context, **{**args, "required_roles": ["release_plan", "credits_rights"]})
     assert missing["preparation_completed"] is False
     assert missing["missing_roles"] == ["credits_rights"]

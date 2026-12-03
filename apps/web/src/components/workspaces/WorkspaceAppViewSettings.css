@@ -108,6 +108,7 @@
 .workspace-app-data-settings__actions, .workspace-app-data-settings__tab-head > span, .workspace-app-data-settings__block-order { display: flex; align-items: center; gap: 2px; flex: 0 0 auto; }
 .workspace-app-data-settings__copy { display: grid; gap: 16px; }
 .workspace-app-data-settings__copy label { display: grid; min-width: 0; gap: 6px; color: var(--text-default); font-size: 12px; font-weight: 600; }
+.workspace-app-data-settings__copy label.workspace-app-data-settings__toggle { display: flex; font-weight: 400; }
 .workspace-app-data-settings__copy .manor-input, .workspace-app-data-settings__tab .manor-input, .workspace-app-data-settings__block-copy .manor-input { width: 100%; min-width: 0; font-size: 13px; }
 .workspace-app-data-settings__copy select { width: 100%; min-height: 38px; padding: 8px 10px; border: 0.5px solid var(--border-subtle); border-radius: var(--radius-control); background: var(--surface-panel); color: var(--text-default); font: inherit; }
 .workspace-app-data-settings fieldset { min-width: 0; margin: 0; padding: 0; border: 0; }

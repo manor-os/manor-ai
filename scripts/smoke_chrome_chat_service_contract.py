@@ -34,7 +34,6 @@ if str(ROOT) not in sys.path:
 STATE: dict[str, Any] = {
     "context_calls": [],
     "runtime_loop_calls": [],
-    "usage_calls": [],
     "tool_events": [],
     "learning_calls": [],
 }
@@ -152,10 +151,6 @@ async def runtime_execute_chat_agent_loop(**kwargs: Any) -> Any:
 async def resolve_model_for_user(*args: Any, **kwargs: Any) -> str:
     STATE["model_call"] = {"args": args, "kwargs": kwargs}
     return "smoke-primary-model"
-
-
-async def record_chat_llm_usage(*args: Any, **kwargs: Any) -> None:
-    STATE["usage_calls"].append({"args": args, "kwargs": kwargs})
 
 
 async def record_chat_runtime_learning(**kwargs: Any) -> list[str]:
@@ -303,7 +298,6 @@ def _install_stubs() -> None:
         schedule_learning_candidate_applies=schedule_learning_candidate_applies,
     )
     _module("packages.core.services.sse_events", format_sse=lambda event, data: json.dumps({"event": event, "data": data}))
-    _module("packages.core.services.usage_service", record_chat_llm_usage=record_chat_llm_usage)
 
 
 async def _async_noop(*args: Any, **kwargs: Any) -> None:
@@ -388,8 +382,6 @@ async def main() -> int:
         raise AssertionError(f"Chrome read_page missing from allowed tools: {loop_call.get('allowed_tool_names')}")
     if loop_call["tools"][0]["function"]["name"] != "mcp__chrome__read_page":
         raise AssertionError(f"Chrome read_page schema not forwarded: {loop_call['tools']}")
-    if len(STATE["usage_calls"]) != 1:
-        raise AssertionError(f"usage persistence was not called once: {STATE['usage_calls']}")
 
     print(json.dumps({
         "status": "ok",
@@ -401,7 +393,6 @@ async def main() -> int:
             "active_user_message": loop_call["active_user_message"],
             "forced_tool_calls": loop_call["forced_tool_calls"],
         },
-        "usage_calls": len(STATE["usage_calls"]),
     }, ensure_ascii=False, indent=2))
     return 0
 

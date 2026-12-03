@@ -970,3 +970,38 @@ async def test_chat_http_native_workflow_decision_never_starts_a_model_turn(
         assert (await detail(client, case))['status'] == 'failed'
         assert case.executions['read'] == 1
         assert not case.wakes
+
+
+# ── A connected-account call the gate approved after resolving its account ──
+
+_IG = "mcp__facebook__publish_instagram_media"
+_WRITTEN = {"page_id": "p1", "ig_user_id": "ig1", "creation_id": "c1"}
+
+
+def _approved_context(arguments, account="acct-1"):
+    from packages.core.ai.runtime.approval_messages import approval_args_hash
+
+    return {"args_hash": approval_args_hash(arguments, tool_name=_IG), "approval_account_id": account}
+
+
+def test_a_workflow_call_matches_the_approval_once_the_resolved_account_is_added():
+    from packages.core.services.workflow_runtime_approvals import approved_call_arguments
+
+    context = _approved_context({**_WRITTEN, "integration_account_id": "acct-1"})
+    assert approved_call_arguments(context, tool_name=_IG, arguments=dict(_WRITTEN)) == {
+        **_WRITTEN, "integration_account_id": "acct-1"}
+    # A call that already names the account matches as written.
+    named = {**_WRITTEN, "integration_account_id": "acct-1"}
+    assert approved_call_arguments(context, tool_name=_IG, arguments=named) == named
+
+
+@pytest.mark.parametrize("arguments, account", [
+    ({**_WRITTEN, "creation_id": "c2"}, "acct-1"),           # different content
+    ({**_WRITTEN, "integration_account_id": "acct-2"}, "acct-1"),  # a different account written
+    (dict(_WRITTEN), None),                                    # no resolved account recorded
+])
+def test_any_other_difference_still_refuses(arguments, account):
+    from packages.core.services.workflow_runtime_approvals import approved_call_arguments
+
+    context = _approved_context({**_WRITTEN, "integration_account_id": "acct-1"}, account=account)
+    assert approved_call_arguments(context, tool_name=_IG, arguments=arguments) is None

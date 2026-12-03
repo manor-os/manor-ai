@@ -395,6 +395,8 @@ async def test_queued_manor_operations_are_applied_through_the_guard(world, monk
 async def test_timeout_and_output_truncation_fields(world):
     slow = await run(world, "sleep 5", timeout=1)
     assert slow["timed_out"] is True and slow["exit_code"] == -9
+    # Stopped for doing nothing, and told so: a working command is not stopped for taking long.
+    assert "for 1s it showed no sign of work" in slow["outcome"] and "never stopped for taking long" in slow["outcome"]
     big = await run(world, "python3 -c \"import sys; sys.stdout.write('x' * 70000)\"")
     assert big["stdout_truncated"] is True and big["stdout_chars"] == 70000
     assert len(big["stdout"]) == 65536

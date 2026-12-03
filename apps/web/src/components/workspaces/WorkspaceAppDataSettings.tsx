@@ -5,7 +5,8 @@ import { t } from "../../lib/i18n";
 import { IconArrowDown, IconArrowUp, IconPlus, IconTrash } from "../icons";
 import Button from "../ui/Button";
 
-type Display = Omit<Required<WorkspaceAppDataDisplay>, "calendar"> & Pick<WorkspaceAppDataDisplay, "calendar">;
+type Display = Omit<Required<WorkspaceAppDataDisplay>, "calendar" | "empty_message" | "hide_when_empty">
+  & Pick<WorkspaceAppDataDisplay, "calendar" | "empty_message" | "hide_when_empty">;
 type Props = {
   components: WorkspaceAppDataComponent[];
   dataSources: Record<string, WorkspaceAppDataSource>;
@@ -354,6 +355,17 @@ export default function WorkspaceAppDataSettings({ components, dataSources, onCh
         <div className="workspace-app-data-settings__copy">
           <label>{t("component.workspace_app_view.data_section_name")}<input className="manor-input" value={component.title || ""} maxLength={100} disabled={disabled}
             onChange={(event) => updateComponent(componentIndex, (current) => ({ ...current, title: optionalText(event.target.value) }))} /></label>
+          {!display.calendar && <label>{t("component.workspace_app_view.data_when_empty")}<input className="manor-input" value={display.empty_message || ""} maxLength={300}
+            disabled={disabled || Boolean(display.hide_when_empty)} placeholder={t("component.workspace_app_view.data_when_empty_hint")}
+            onChange={(event) => updateDisplay(componentIndex, ({ empty_message: _emptyMessage, ...current }) => {
+              const empty_message = optionalText(event.target.value);
+              return empty_message ? { ...current, empty_message } : current;
+            })} /></label>}
+          {!display.calendar && <label className="workspace-app-data-settings__toggle"><input type="checkbox" checked={Boolean(display.hide_when_empty)} disabled={disabled}
+            onChange={(event) => updateDisplay(componentIndex, ({ hide_when_empty: _hide, empty_message: _emptyMessage, ...current }) => event.target.checked
+              // A hidden empty view says nothing, so its message goes with it.
+              ? { ...current, hide_when_empty: true } : current)} />
+            {t("component.workspace_app_view.data_hide_when_empty")}</label>}
           {recordBlocks.length > 0 && <label>{t("component.workspace_app_view.data_visibility")}
             <select value={component.visibility ? `${component.visibility.when}:${component.visibility.block}` : ""} disabled={disabled} aria-label={t("component.workspace_app_view.data_visibility")}
               aria-describedby={`data-visibility-hint-${component.key}`}

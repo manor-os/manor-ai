@@ -49,6 +49,9 @@ class Document(Base, TimestampMixin):
         Index("ix_documents_browse_date", "entity_id", "is_trashed", "created_at", "id"),
         Index("ix_documents_browse_folder_date", "entity_id", "folder_id", "is_trashed", "created_at", "id"),
         Index("ix_documents_name", "entity_id", "name"),
+        # Name searches that match file names alone (20261119_02).
+        Index("ix_documents_name_trgm", "name", postgresql_using="gin",
+              postgresql_ops={"name": "gin_trgm_ops"}),
         Index("ix_documents_fs_path", "fs_path"),
         Index(
             "uq_documents_upload_idempotency",
@@ -123,7 +126,7 @@ def _forget_content_sha256_on_new_bytes(_mapper, _connection, document: Document
 
 
 # What names a Document's bytes for its display variants (media_urls.content_version).
-_DISPLAY_SOURCE_KEYS = ("fs_path", "file_size", "content_sha256", "mime_type")
+_DISPLAY_SOURCE_KEYS = ("fs_path", "file_url", "file_size", "content_sha256", "mime_type")
 
 
 def _source_identity_changed(document: Document) -> bool:

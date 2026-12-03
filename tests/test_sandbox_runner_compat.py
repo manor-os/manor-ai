@@ -92,7 +92,7 @@ _RESPONSE = {
     "skill": {"name": "s", "skill_dir": "/skill"}, "skill_name": "s", "created_at": 1.0, "last_used_at": 1.0,
     "stdout": "", "stderr": "", "exit_code": 0, "execution_id": "EXE", "cancelled": True,
     "event_id": "ev", "accepted": True, "path": "/tmp/f", "content": "", "size": 0, "truncated": False,
-    "content_base64": "", "data_base64": "", "next_offset": 0, "eof": True, "written": 0,
+    "content_base64": "", "data_base64": "", "next_offset": 0, "eof": True, "written": 0, "timeout_seconds": 60.0,
 }
 
 
@@ -140,6 +140,7 @@ _REQUESTS = {
     ),
     "execution_status": lambda c: c.execution_status("SBX", "EXE", after_sequence=1, wait_seconds=1),
     "cancel_execution": lambda c: c.cancel_execution("SBX", "EXE"),
+    "extend_execution": lambda c: c.extend_execution("SBX", "EXE", 1800),
     "send_execution_response": lambda c: c.send_execution_response("SBX", "EXE", "ev", payload={}, message="m"),
     "read_file": lambda c: c.read_file("SBX", f"{WORK_AREA}/f", skill="s"),
     "read_file_base64": lambda c: c.read_file_base64("SBX", f"{WORK_AREA}/f", skill="s"),
@@ -257,7 +258,8 @@ async def test_the_current_runner_reports_every_capability(monkeypatch) -> None:
     finally:
         await client.close()
     assert {name: health.get(name) for name in caps.capability_flags} == caps.capability_flags
-    assert caps.capabilities_from_health(health).names == set(caps.CAPABILITIES)
+    # A role capability (building images) is a machine's configuration, not its version.
+    assert caps.capabilities_from_health(health).names == set(caps.CAPABILITIES) - caps.ROLE_CAPABILITIES
 
 
 # ── the sandbox tool on an old runner ──────────────────────────────────────

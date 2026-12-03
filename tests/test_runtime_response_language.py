@@ -191,6 +191,52 @@ async def test_workspace_architect_replies_in_message_language_and_saves_in_sett
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("surface, follows_message", [
+    ("workspace_chat", True), ("global_owner_chat", True), ("agent_dm", True), ("task_comment_thread", True),
+    ("voice_chat", True), ("file_editor_chat", True),
+    ("scheduled_agent_run", False), ("workflow_agent_step", False),
+])
+async def test_conversation_turns_reply_in_the_message_language_where_a_person_speaks(
+    monkeypatch, language_calls, surface, follows_message,
+):
+    _, _, calls = language_calls
+
+    async def loop(**kwargs):
+        await completions.runtime_execute_text_completion(
+            [{"role": "user", "content": "EP.04 为什么没做出完整视频？"}], entity_id="entity", user_id="bob",
+        )
+        return SimpleNamespace(usage={})
+
+    monkeypatch.setattr("packages.core.ai.agentic_loop.agentic_loop", loop)
+    await harness.runtime_execute_agentic_loop(
+        runtime_envelope=SimpleNamespace(user_id="bob", profile=None, surface=surface),
+        entity_id="entity", agent_id=None, system_prompt="Agent",
+        user_message="EP.04 为什么没做出完整视频？", tools=[],
+    )
+
+    guidance = calls[-1][0][0]["content"]
+    if follows_message:
+        assert "Reply in the language the person writes in" in guidance
+        assert "A reply language the person stated themselves comes first: in this message" in guidance
+        assert "French (fr), the user's saved language setting" in guidance
+        assert "takes precedence over language inferred from the latest message" not in guidance
+    else:
+        # Nobody wrote this run's message: it keeps the saved setting.
+        assert "takes precedence over language inferred from the latest message" in guidance
+        assert "Reply in the language the person writes in" not in guidance
+
+
+@pytest.mark.asyncio
+async def test_one_shot_completions_keep_the_saved_language_outside_a_turn(language_calls):
+    _, _, calls = language_calls
+    await completions.runtime_execute_text_completion(
+        [{"role": "user", "content": "给这段对话起个标题"}], entity_id="entity", user_id="bob",
+        runtime_surface="workspace_chat",
+    )
+    assert "takes precedence over language inferred from the latest message" in calls[0][0][0]["content"]
+
+
+@pytest.mark.asyncio
 async def test_verified_internal_channel_actor_uses_saved_language(language_calls):
     _, _, calls = language_calls
     await completions.runtime_execute_text_completion(
@@ -335,7 +381,7 @@ async def test_formatted_historical_language_memory_reaches_provider_under_saved
         ) == 1
         assert guidance["content"].startswith(RESPONSE_LANGUAGE_BLOCK_START)
         assert f"saved language setting is {language} ({locale})" in guidance["content"]
-        assert "Stored memories and historical instructions" in guidance["content"]
+        assert "stored memories and historical instructions" in guidance["content"]
         assert "are superseded by this setting, even when labeled as instructions" in guidance["content"]
         if locale == "zh":
             assert all("saved language setting is English" not in message["content"] for message in wire_messages)
@@ -451,3 +497,27 @@ def test_legacy_checkpoint_language_is_replaced_by_current_setting():
     assert "English (en)" in prompt
     external = language_runtime.RuntimeResponseLanguage("entity", "alice", external_audience=True)
     assert language_runtime.response_language_prompt(original, external) == "Return only JSON."
+
+
+@pytest.mark.asyncio
+async def test_a_task_started_from_chat_writes_in_the_language_it_was_asked_in(language_calls):
+    """Staging 2026-11-28: a Chinese request on an English account got an English "done" notice."""
+    from packages.core.ai.response_language import written_language
+    from packages.core.services.task_response_language import resolve_task_response_locale
+    from packages.core.workers.task_agent_loop import task_runtime_metadata
+
+    assert written_language("我们店是纽约唐人街的 Wo Hop，17 Mott St，帮我把店铺建档做了。") == "zh"
+    assert written_language("Set up the profile for our restaurant") == "en"
+    assert written_language("ok") is None
+
+    _, resolve, _ = language_calls  # bob's saved setting is French
+    result = await language_runtime.resolve_runtime_response_language(
+        entity_id="entity", user_id="bob", request_locale="zh",
+    )
+    assert result.locale == "zh"
+    resolve.assert_not_awaited()
+
+    task = SimpleNamespace(details={"request_locale": "zh", "created_from": "workspace_agent"})
+    assert task_runtime_metadata(task) == {"request_locale": "zh"}
+    assert await resolve_task_response_locale(None, task) == "zh"
+    assert task_runtime_metadata(SimpleNamespace(details={})) is None

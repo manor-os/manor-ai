@@ -235,45 +235,61 @@ class ResourcePermissionGate:
         db: AsyncSession,
         *,
         credential: AuthenticatedUserCredential,
-        folders: list[DocumentFolder],
+        folders: list[DocumentFolder] | None = None,
         allow_redacted: bool = True,
+        every_folder: bool = False,
     ) -> AuthorizedFolderBatchRead | None:
+        """Authorize ``folders``, or with ``every_folder`` every folder of the actor's entity.
+
+        ``every_folder`` reads the entity's folders once and hands those rows
+        to the access context, which would otherwise read them again.
+        """
         actor = await admitted_or_current_actor(db, credential)
         if actor is None:
             return None
-        requested_ids = list(
-            dict.fromkeys(
-                str(folder.id)
-                for folder in folders
-                if folder.entity_id == actor.entity_id
-            )
-        )
-        current_by_id = {}
-        for id_batch in _id_batches(requested_ids):
-            folders_in_batch = (
+        if every_folder:
+            entity_folders = list((
                 await db.execute(
                     select(DocumentFolder)
-                    .where(
-                        DocumentFolder.entity_id == actor.entity_id,
-                        DocumentFolder.id.in_(id_batch),
-                    )
+                    .where(DocumentFolder.entity_id == actor.entity_id)
                     .execution_options(populate_existing=True)
                 )
-            ).scalars().all()
-            current_by_id.update({
-                str(folder.id): folder for folder in folders_in_batch
-            })
-        entity_folders = [
-            current_by_id[folder_id]
-            for folder_id in requested_ids
-            if folder_id in current_by_id
-        ]
+            ).scalars().all())
+        else:
+            requested_ids = list(
+                dict.fromkeys(
+                    str(folder.id)
+                    for folder in folders or []
+                    if folder.entity_id == actor.entity_id
+                )
+            )
+            current_by_id = {}
+            for id_batch in _id_batches(requested_ids):
+                folders_in_batch = (
+                    await db.execute(
+                        select(DocumentFolder)
+                        .where(
+                            DocumentFolder.entity_id == actor.entity_id,
+                            DocumentFolder.id.in_(id_batch),
+                        )
+                        .execution_options(populate_existing=True)
+                    )
+                ).scalars().all()
+                current_by_id.update({
+                    str(folder.id): folder for folder in folders_in_batch
+                })
+            entity_folders = [
+                current_by_id[folder_id]
+                for folder_id in requested_ids
+                if folder_id in current_by_id
+            ]
         access_context = await DocumentAccessContext.load(
             db,
             entity_id=actor.entity_id,
             user_id=actor.user_id,
             role=actor.role,
             folder_ids={str(folder.id) for folder in entity_folders},
+            entity_folders=entity_folders if every_folder else None,
             _actor=actor,
         )
         await access_context.preload_folder_workspace_access(db)
@@ -319,6 +335,7 @@ class ResourcePermissionGate:
             user_id=actor.user_id,
             role=actor.role,
             can_read_entity_workspaces=actor.can_read_workspaces,
+            can_read_all_workspaces=actor.can_read_all_workspaces,
         ):
             return None
         if await resolve_current_user_actor(db, credential) != actor:
@@ -342,6 +359,7 @@ class ResourcePermissionGate:
             role=actor.role,
             workspace_ids=workspace_ids,
             can_read_entity_workspaces=actor.can_read_workspaces,
+            can_read_all_workspaces=actor.can_read_all_workspaces,
         )
         if await resolve_current_user_actor(db, credential) != actor:
             return None

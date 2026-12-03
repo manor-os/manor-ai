@@ -1,0 +1,32 @@
+<template id="m3-template">
+<div id="m3-root" data-composition-id="m3" data-width="1920" data-height="1080">
+<div class="pvk-stage"></div>
+<div id="m3-wrap" style="position:absolute;inset:0">
+<div class="pvk-col"><div class="k">Your workspace</div><h1>Bring it together.<br><span class="em">The team takes it from there.</span></h1></div>
+<div id="m3-in" style="position:absolute;left:104px;top:520px;display:flex;gap:22px"><div class="pvk-window" style="position:relative;width:230px;height:200px"><div class="pvk-bar">Song</div><div id="m3-wave" style="display:flex;align-items:center;justify-content:center;height:130px"><i style="display:inline-block;width:7px;margin:0 3px;border-radius:4px;background:var(--accent-deep);height:18px"></i><i style="display:inline-block;width:7px;margin:0 3px;border-radius:4px;background:var(--accent-deep);height:34px"></i><i style="display:inline-block;width:7px;margin:0 3px;border-radius:4px;background:var(--accent-deep);height:52px"></i><i style="display:inline-block;width:7px;margin:0 3px;border-radius:4px;background:var(--accent-deep);height:30px"></i><i style="display:inline-block;width:7px;margin:0 3px;border-radius:4px;background:var(--accent-deep);height:60px"></i><i style="display:inline-block;width:7px;margin:0 3px;border-radius:4px;background:var(--accent-deep);height:44px"></i><i style="display:inline-block;width:7px;margin:0 3px;border-radius:4px;background:var(--accent-deep);height:26px"></i><i style="display:inline-block;width:7px;margin:0 3px;border-radius:4px;background:var(--accent-deep);height:58px"></i><i style="display:inline-block;width:7px;margin:0 3px;border-radius:4px;background:var(--accent-deep);height:38px"></i><i style="display:inline-block;width:7px;margin:0 3px;border-radius:4px;background:var(--accent-deep);height:20px"></i><i style="display:inline-block;width:7px;margin:0 3px;border-radius:4px;background:var(--accent-deep);height:48px"></i><i style="display:inline-block;width:7px;margin:0 3px;border-radius:4px;background:var(--accent-deep);height:32px"></i></div></div><div class="pvk-window" style="position:relative;width:230px;height:200px"><div class="pvk-bar">Artwork</div><div id="m3-art" style="margin:12px auto;width:126px;height:116px;border-radius:10px"></div></div><div class="pvk-window" style="position:relative;width:230px;height:200px"><div class="pvk-bar">Release notes</div><div style="padding:18px 22px"><div style="height:11px;width:90%;background:#E6EBE9;border-radius:6px;margin-bottom:12px"></div><div style="height:11px;width:70%;background:#E6EBE9;border-radius:6px;margin-bottom:12px"></div><div style="height:11px;width:84%;background:#E6EBE9;border-radius:6px;margin-bottom:12px"></div><div style="height:11px;width:52%;background:#E6EBE9;border-radius:6px;margin-bottom:12px"></div></div></div></div>
+<div class="pvk-window" id="m3-win" style="left:960px;top:120px;width:860px"><div class="pvk-bar"><span class="dots"><i></i><i></i><i></i></span>Workflows and automations</div><div class="pvk-row" id="m3-w0"><span class="ico i-play" style="font-size:36px;color:var(--accent-deep)"></span><div style="flex:1"><div class="n">Music Release</div><div class="r">completed · 21m 40s</div></div><span class="pvk-badge" id="m3-ok0" style="opacity:0"><span class="ico i-check-circle"></span>ready</span></div><div class="pvk-row" id="m3-w1"><span class="ico i-film-strip" style="font-size:36px;color:var(--accent-deep)"></span><div style="flex:1"><div class="n">Make a Music Video</div><div class="r">beat-synced video from a song</div></div><span class="pvk-badge" id="m3-ok1" style="opacity:0"><span class="ico i-check-circle"></span>ready</span></div><div class="pvk-row" id="m3-w2"><span class="ico i-megaphone" style="font-size:36px;color:var(--accent-deep)"></span><div style="flex:1"><div class="n">Marketing Campaign</div><div class="r">completed · 7m 26s</div></div><span class="pvk-badge" id="m3-ok2" style="opacity:0"><span class="ico i-check-circle"></span>ready</span></div><div class="pvk-row" id="m3-w3"><span class="ico i-chart-line-up" style="font-size:36px;color:var(--accent-deep)"></span><div style="flex:1"><div class="n">Release Progress</div><div class="r">progress against the studio's goals</div></div><span class="pvk-badge" id="m3-ok3" style="opacity:0"><span class="ico i-check-circle"></span>ready</span></div></div>
+<div id="m3-covers" style="position:absolute;left:1000px;top:560px;display:flex;gap:30px"><div><div id="m3-cv0" style="width:300px;height:300px;border-radius:18px;box-shadow:0 30px 70px rgba(0,0,0,.45)"></div><div class="pvk-chip" style="margin-top:14px;font-size:22px;padding:8px 16px">Make to Spark</div></div><div><div id="m3-cv1" style="width:300px;height:300px;border-radius:18px;box-shadow:0 30px 70px rgba(0,0,0,.45)"></div><div class="pvk-chip" style="margin-top:14px;font-size:22px;padding:8px 16px">Country</div></div></div>
+</div>
+<script>
+(function(){
+window.__timelines = window.__timelines || {};
+const tl = gsap.timeline({ paused: true });
+const root = document.getElementById('m3-root');
+PVK.crop('#m3-art', 'assets/references/campaign-two-covers.png', 0.0127, 0.068, 0.2484, 0.2445);
+PVK.crop('#m3-cv0', 'assets/references/campaign-two-covers.png', 0.0127, 0.068, 0.2484, 0.2445);
+PVK.crop('#m3-cv1', 'assets/references/campaign-two-covers.png', 0.2865, 0.068, 0.2484, 0.2445);
+tl.fromTo('#m3-in .pvk-window',{opacity:0,y:80},{opacity:1,y:0,duration:0.6,stagger:0.45,ease:'back.out(1.6)'},0.6);
+tl.fromTo('#m3-wave i',{scaleY:0.3},{scaleY:1,duration:0.35,stagger:{each:0.05,repeat:7,yoyo:true}},0.8);
+tl.to('#m3-in .pvk-window',{x:860,y:-220,scale:0.3,opacity:0,duration:0.8,stagger:0.12,ease:'power3.in'},3.6);
+tl.fromTo('#m3-win',{opacity:0,x:80},{opacity:1,x:0,duration:0.8,ease:'expo.out'},3.9);
+tl.fromTo('[id^=m3-w]',{opacity:0,y:20},{opacity:1,y:0,duration:0.45,stagger:0.25},4.2);
+tl.to('[id^=m3-ok]',{opacity:1,duration:0.3,stagger:0.45},5.4);
+tl.to('#m3-win',{y:-40,scale:0.92,transformOrigin:'50% 0%',duration:0.8,ease:'power2.inOut'},7.0);
+tl.fromTo('#m3-covers > div',{opacity:0,y:90,scale:0.9},{opacity:1,y:0,scale:1,duration:0.8,stagger:0.25,ease:'expo.out'},7.3);
+tl.to('#m3-cv0',{scale:1.05,duration:2.5,ease:'sine.inOut'},8.2);
+tl.to('#m3-wrap',{opacity:0,y:-24,duration:0.35,ease:'power2.in'},10.50);
+window.__timelines['m3'] = tl;
+})();
+</script>
+</div>
+</template>

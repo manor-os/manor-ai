@@ -61,25 +61,28 @@ async def test_create_skill_cleans_files_when_minio_dir_flush_fails(
     from packages.core.services import skill_service
 
     real_flush = db_session.flush
-    flush_count = 0
+    files_saved = False
+    failed_flushes = 0
     cleaned: list[tuple[str, dict, str]] = []
 
-    async def fail_second_flush(*args, **kwargs):
-        nonlocal flush_count
-        flush_count += 1
-        if flush_count == 2:
+    async def fail_flush_after_files_saved(*args, **kwargs):
+        # The flush that persists minio_dir is the first one after the files land.
+        nonlocal failed_flushes
+        if files_saved:
+            failed_flushes += 1
             raise RuntimeError("persisting minio_dir failed")
         return await real_flush(*args, **kwargs)
+
+    def save_files(*_args, **_kwargs):
+        nonlocal files_saved
+        files_saved = True
+        return "generated-skill-dir"
 
     def record_cleanup(skill, config, *, context):
         cleaned.append((skill.id, dict(config), context))
 
-    monkeypatch.setattr(db_session, "flush", fail_second_flush)
-    monkeypatch.setattr(
-        skill_service,
-        "_save_skill_files_to_minio",
-        lambda *_args, **_kwargs: "generated-skill-dir",
-    )
+    monkeypatch.setattr(db_session, "flush", fail_flush_after_files_saved)
+    monkeypatch.setattr(skill_service, "_save_skill_files_to_minio", save_files)
     monkeypatch.setattr(
         skill_service,
         "_delete_skill_files_best_effort",
@@ -95,7 +98,7 @@ async def test_create_skill_cleans_files_when_minio_dir_flush_fails(
         )
     await db_session.rollback()
 
-    assert flush_count == 2
+    assert failed_flushes == 1
     assert len(cleaned) == 1
     assert cleaned[0][1]["minio_dir"] == "generated-skill-dir"
     assert cleaned[0][2] == "create rollback"

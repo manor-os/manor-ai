@@ -212,11 +212,34 @@ async def _scope(db, request, payload, *, statuses: set[str], parked: bool) -> W
     return run
 
 
+def approved_call_arguments(request_context: dict, *, tool_name: str, arguments: dict) -> dict | None:
+    """The call's arguments as the gate approved them, or ``None`` when they differ.
+
+    The gate hashes a connected-account call after the MCP preflight resolved
+    the account (``integration_account_id``); a Workflow holds the call as it
+    was written. Only that server-resolved account, recorded on the request
+    as ``approval_account_id``, may be added; any other difference refuses.
+    """
+    from packages.core.ai.runtime.approval_messages import approval_args_hash
+
+    expected = request_context.get("args_hash")
+    if not expected:
+        return None
+    if expected == approval_args_hash(arguments, tool_name=tool_name):
+        return arguments
+    account = str(request_context.get("approval_account_id") or "").strip()
+    written = str(arguments.get("integration_account_id") or "").strip()
+    if account and written in {"", account}:
+        resolved = {**arguments, "integration_account_id": account}
+        if expected == approval_args_hash(resolved, tool_name=tool_name):
+            return resolved
+    return None
+
+
 async def persist_workflow_runtime_approval_gate(
     db, *, step: dict, runtime_context: dict, entity_id: str, user_id: str,
     control: dict, tool_arguments: dict | None = None,
 ) -> dict:
-    from packages.core.ai.runtime.approval_messages import approval_args_hash
     from packages.core.ai.runtime.control import RuntimeAgentCheckpoint
     from packages.core.services.workflow_run_trace import workflow_execution_view
     data = parse_hitl_envelope(control.get("blocking_result"))
@@ -252,12 +275,19 @@ async def persist_workflow_runtime_approval_gate(
         checkpoint = None
         runtime_run_id = f"workflow:{run_id}"
     request_context = request.context or {}
+    approved_arguments = approved_call_arguments(
+        request_context, tool_name=str(call.get("name") or ""), arguments=call.get("arguments") or {},
+    )
     if (
         request_context.get("tool") != call.get("name")
-        or request_context.get("args_hash") != approval_args_hash(call.get("arguments") or {}, tool_name=call["name"])
+        or approved_arguments is None
         or request_context.get("operation_id") != f"runtime:{runtime_run_id}:call:{call['id']}"
     ):
         raise WorkflowRuntimeApprovalError("Workflow approval does not match the exact pending call")
+    if tool_arguments is not None:
+        # Resume posts to the account the person approved, not whichever one
+        # account selection would pick later.
+        call["arguments"] = approved_arguments
     run = await db.get(WorkflowRun, run_id)
     if run is None:
         raise WorkflowRuntimeApprovalError("Workflow approval origin is missing")

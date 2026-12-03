@@ -48,6 +48,7 @@ from packages.core.blueprints.workflow_patterns import (
 )
 from packages.core.cron import validate_cron_expression
 from packages.core.services.workflow_contracts import workflow_wait_is_confirmation, workflow_wait_options
+from packages.core.goals.period import GOAL_PERIODS, normalize_goal_period, validate_period_for_stat_window
 from packages.core.services.workspace_goal_measurements import (
     GOAL_MEASUREMENT_SCHEMA,
     measurement_stat_definition,
@@ -112,6 +113,10 @@ COMMIT_BASICS_SCHEMA = {
                 "kind": {"type": "string", "minLength": 2, "description": "Type: property / project / campaign / channel / support_desk / etc."},
                 "operating_context": {"type": "string", "minLength": 5, "description": "Where / for whom this workspace runs."},
                 "primary_work": {"type": "string", "minLength": 5, "description": "Core responsibilities in 1-3 sentences."},
+                "language": {"type": "string", "description": (
+                    "Only when the person said in their own words which language this Workspace should be "
+                    "written and work in (e.g. 'build it in English'): that language's code, such as en or zh. "
+                    "Leave it out otherwise; the language is already settled.")},
                 "category": {"type": "string"},
                 "description": {"type": "string"},
             },
@@ -309,6 +314,9 @@ COMMIT_BUILD_SPEC_SCHEMA = {
             "required": ["draft_id", "services", "agents", "briefs"],
             "properties": {
                 "draft_id": {"type": "string"},
+                "plan_change": {"type": "string", "description": (
+                    "Only for a plan the person already confirmed that cannot be built as confirmed: what changes "
+                    "and why. Building stops until they confirm the changed plan. Leave it out otherwise.")},
                 "language": {"type": "string", "description": "The person's language, e.g. zh-CN"},
                 "timezone": {"type": "string", "description": "IANA zone: <user_timezone> unless they named a place"},
                 "business": {"type": "object", "properties": {
@@ -334,7 +342,12 @@ COMMIT_BUILD_SPEC_SCHEMA = {
                     "run_inputs": {"type": "array", "items": {"type": "object"}},
                     "stat_keys": _SPEC_KEYS, "publishes_to": _SPEC_KEYS,
                     "dated": {"type": "boolean", "description": (
-                        "Items on dates a plan sets, which the person confirms; a fixed rhythm (every Monday) is not dated")}}}},
+                        "Items on dates a plan sets, which the person confirms; a fixed rhythm (every Monday) is not dated")},
+                    "keeps_records": {"type": "boolean", "description": (
+                        "A record collection the person enters things in from the App (the record collection "
+                        "pattern): today's figures, products, offers")},
+                    "reads": {**_SPEC_KEYS, "description": (
+                        "The record collections (Workflows with keeps_records) whose latest records this one reads")}}}},
                 "stats": {"type": "array", "items": {"type": "object", "required": ["key"], "properties": {
                     "key": {"type": "string"}, "name": {"type": "string"},
                     "workflow": {"type": "string", "description": "The Workflow that records it"}}}},
@@ -343,9 +356,16 @@ COMMIT_BUILD_SPEC_SCHEMA = {
                     "cadence": {"type": "string", "description": "When it runs, in the person's words"},
                     "timezone": {"type": "string"}, "why": {"type": "string"}}}},
                 "routines": {"type": "array", "description": "Every recurring thing the person named", "items": {
-                    "type": "object", "required": ["said"], "properties": {
+                    "type": "object", "required": ["said", "figures"], "properties": {
                         "said": {"type": "string", "description": "Their words, e.g. 每月1号复盘"},
-                        "automation": {"type": "string", "description": "The automation key that runs it"}}}},
+                        "automation": {"type": "string", "description": "The automation key that runs it"},
+                        "figures": {**_SPEC_KEYS, "description": (
+                            "The numbers the person keeps track of with it, in their words (三店当天销售额, 剩余库存); "
+                            "[] when it reports none. Each is recorded as a Stat by the Workflow its Automation "
+                            "runs, so the App, trends and Goals can read it")},
+                        "figures_from": {"enum": ["person", "work"], "description": (
+                            "With figures: person when they enter or paste them (they are then kept as records the "
+                            "report reads), work when the Workspace's own work or accounts yield them")}}}},
                 "knowledge": {"type": "array", "items": {"type": "object", "required": ["key"], "properties": {
                     "key": {"type": "string"}, "name": {"type": "string"}, "purpose": {"type": "string"},
                     "for_services": _SPEC_KEYS, "source_ids": _SPEC_KEYS}}},
@@ -389,6 +409,28 @@ DESIGN_PARTS_SCHEMA = {
     },
 }
 
+DRAFT_PAGE_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "ws_draft_page",
+        "description": (
+            "Before the person confirms the plan: design its Workflows and its App page now, so the page shown "
+            "beside the plan is the real one they approve with Create Workspace. Call it after ws_commit_build_spec "
+            "saves a plan (and again after a plan change), and with feedback when they ask to change the page. "
+            "Takes a few minutes; the person sees it being designed."
+        ),
+        "parameters": {
+            "type": "object",
+            "required": ["draft_id"],
+            "properties": {
+                "draft_id": {"type": "string"},
+                "feedback": {"type": "string", "maxLength": 4000, "description": (
+                    "What the person asked to change on the page, in their words. Leave out on a first draft.")},
+            },
+        },
+    },
+}
+
 PROPOSE_WORKFLOW_SCHEMA = {
     "type": "function",
     "function": {
@@ -418,7 +460,9 @@ PROPOSE_WORKFLOW_SCHEMA = {
                     "another Workflow of this draft>', inputs:[{key,value}]}), foreach_subworkflow ({workflow_id, "
                     "over:'{{plan.items}}', item_key:'id', item_var:'item'}: one child run per item), "
                     "workflow_action_grant (create after an approval: {approval_step_id, project_id, grant_type, scope, "
-                    "scope_schema}), workflow_effect_deadline ({deadline_at, action_keys}), publication_receipt "
+                    "scope_schema}), workflow_effect_deadline ({deadline_at, action_keys, project_guard?: "
+                    "{project_id, allowed_stages, state_matches?}}; freezes the deadline and checks the current "
+                    "project before covered external actions), publication_receipt "
                     "({receipt:'{{publish.receipt}}', payload, require_verified:true}), notify, stop, merge, end. "
                     "Propose a sub-Flow's Workflow first; a Flow only other Flows run sets internal:true and "
                     "trigger_type:'internal'.")},
@@ -429,7 +473,8 @@ PROPOSE_WORKFLOW_SCHEMA = {
                     "nothing never counts as done. notify: {channel:'workspace_chat', message:'Weekly report: {{write.report_document_id}}'} tells "
                     "the Workspace's people in its chat; an agent step cannot post to chat. wait approval: {wait_type:'approval', message:'Approve the final draft?', "
                     "options:['approve','revise'], approval_values:['approve'], revise_from:'<earlier step id>', "
-                    "response_variable:'final_approval'} (later steps read {{final_approval.choice}}). What the person approves "
+                    "response_variable:'final_approval'} (later steps read {{final_approval.choice}}). Every approval also offers "
+                    "Reject, which stops the run; do not list it or route on it. What the person approves "
                     "is delivered as it is, so the step before it saves the deliverable finished and puts notes for the reviewer "
                     "in a separate file. The person sees the "
                     "files earlier steps saved since they last answered; review:{files:['<document id or {{reference}}>']} names "
@@ -450,7 +495,9 @@ PROPOSE_WORKFLOW_SCHEMA = {
                     "a timestamp; declare history:{type:'array'}). An approval wait's own id has no fields. list_appends:"
                     "[{path,key,items}], list_upserts and history_event apply only on a patch. Operations are only "
                     "create, claim, get, list, lease_due, complete_lease, patch; a project step outputs project_id, revision, "
-                    "current_stage and state (no 'id'); there is no 'update' operation."
+                    "current_stage and state (no 'id'); there is no 'update' operation. lease_due accepts an optional "
+                    "project_id to claim only that due item; an unavailable target returns has_project:false and "
+                    "never leases a different item. Complete the owned lease with complete_lease."
                 )}
             }}},
             "internal": {"type": "boolean"}, "trigger_type": {"type": "string"}, "binding_config": {"type": "object"},
@@ -539,6 +586,14 @@ PROPOSE_GOAL_SCHEMA = {
                 "description": {"type": "string", "minLength": 10},
                 "target": {"type": "string", "minLength": 1, "description": "Target value as string: '10000', '5%', '45%'"},
                 "cadence": {"enum": CADENCE_VALUES},
+                "period": {
+                    "enum": list(GOAL_PERIODS),
+                    "description": (
+                        "Only when the target restarts every period: '15 questions each week' "
+                        "→ week, so pace is judged per week. Omit for a one-off target. "
+                        "cadence is only how often it is measured."
+                    ),
+                },
                 "measurement": GOAL_MEASUREMENT_SCHEMA,
                 "rationale": {"type": "string"},
             },
@@ -565,6 +620,14 @@ PROPOSE_AGENT_MAPPING_SCHEMA = {
                 "service_key": {"type": "string"},
                 "agent_id": {"type": "string", "minLength": 1, "description": "Agent ID returned by ws_search_entity_agents."},
                 "rationale": {"type": "string"},
+                "agent_model": {
+                    "type": "string",
+                    "description": (
+                        "Only when the person asked for it: the model this Agent always runs on "
+                        "(an id from the team's model list, or one the team's own provider key serves). "
+                        "Omit to run on the team model."
+                    ),
+                },
             },
         },
     },
@@ -604,7 +667,8 @@ REQUEST_CUSTOM_AGENT_SCHEMA = {
                         "name / context into this prompt -- that lives in "
                         "the subscription's custom_prompt layer. State "
                         "the agent's name, core skills, and end with a "
-                        "one-line scope guard."
+                        "one-line scope line that hands other work to the "
+                        "Workspace's other agents, never a refusal."
                     ),
                 },
                 "agent_description": {"type": "string"},
@@ -657,6 +721,14 @@ REQUEST_CUSTOM_AGENT_SCHEMA = {
                             "required": {"type": "boolean", "description": "True = blocks the service from working at all."},
                         },
                     },
+                },
+                "agent_model": {
+                    "type": "string",
+                    "description": (
+                        "Only when the person asked for it: the model this Agent always runs on "
+                        "(an id from the team's model list, or one the team's own provider key serves). "
+                        "Omit to run on the team model."
+                    ),
                 },
                 "rationale": {"type": "string"},
             },
@@ -1039,14 +1111,75 @@ SET_EVALUATION_SCHEMA = {
 }
 
 
+SET_PLANNING_POLICY_SCHEMA = {
+    "type": "function",
+    "function": {
+        "name": "ws_set_planning_policy",
+        "description": (
+            "Set what this Workspace's own reviews plan from: how the business succeeds, "
+            "what a good proposal here must do or watch for, what never to propose, and "
+            "how to word proposals. Reviews read it every cycle when they look at what "
+            "happened and decide what to do next. Write it from the user's words and the "
+            "Workspace's purpose, in the Workspace's language; never invent figures the "
+            "user did not give. Calling it again replaces the previous policy."
+        ),
+        "parameters": {
+            "type": "object",
+            "required": ["draft_id", "business_model"],
+            "properties": {
+                "draft_id": {"type": "string"},
+                "business_model": {
+                    "type": "object",
+                    "description": "How this business succeeds and how a review tells.",
+                    "required": ["model_type", "primary_signal"],
+                    "properties": {
+                        "model_type": {"type": "string", "description": "One sentence: what the business sells, to whom, how it earns."},
+                        "primary_signal": {"type": "string", "description": "The outcome that matters most, e.g. weekday lunch covers."},
+                        "secondary_signals": {"type": "array", "items": {"type": "string"}},
+                        "anti_signals": {"type": "array", "items": {"type": "string"},
+                                         "description": "Outcomes that look like progress but are not, e.g. posts with no orders."},
+                        "decision_window": {"type": "string", "description": "How soon a change should show, e.g. one week."},
+                    },
+                },
+                "priors": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": (
+                        "What a good proposal here must respect or react to: the owner's standing "
+                        "priorities, situations worth acting on (a competitor's promotion, a price "
+                        "rise from a supplier) and the limits that apply to the response."
+                    ),
+                },
+                "do_not_propose": {
+                    "type": "array", "items": {"type": "string"},
+                    "description": "Work the user does not want proposed, or that only they decide.",
+                },
+                "proposal_shape": {
+                    "type": "object",
+                    "properties": {
+                        "max_tasks_per_cycle": {"type": "integer", "minimum": 0, "maximum": 10,
+                                                "description": "Only when the user asked to limit how much is proposed at once."},
+                        "preferred_categories": {"type": "array", "items": {"type": "string"}},
+                    },
+                },
+                "voice": {
+                    "type": "object",
+                    "properties": {"style": {"type": "string", "description": "How proposals are worded for this owner."}},
+                },
+            },
+        },
+    },
+}
+
+
 SET_BUDGET_SCHEMA = {
     "type": "function",
     "function": {
         "name": "ws_set_budget",
         "description": (
             "Set the draft's optional monthly workspace budget cap. "
-            "Budget is user-facing credits, not USD. Use 0 or null to "
-            "leave the workspace uncapped."
+            "Budget is user-facing credits, not USD. When the person named an amount of money, pass it as "
+            "monthly_budget_usd: it is converted at the platform's own rate and the result says how many "
+            "credits that is, so you can tell them. Use 0 or null to leave the workspace uncapped."
         ),
         "parameters": {
             "type": "object",
@@ -1057,6 +1190,13 @@ SET_BUDGET_SCHEMA = {
                     "type": "integer",
                     "minimum": 0,
                     "description": "Monthly credit cap. 0 means no cap.",
+                },
+                "monthly_budget_usd": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": (
+                        "The monthly cap as the amount in US dollars the person named, instead of "
+                        "monthly_budget_credits. Never convert it yourself."),
                 },
                 "auto_pause_on_budget": {
                     "type": "boolean",
@@ -1365,6 +1505,7 @@ ALL_TOOL_SCHEMAS = [
     DESIGN_WORKFLOWS_SCHEMA,
     COMMIT_BUILD_SPEC_SCHEMA,
     DESIGN_PARTS_SCHEMA,
+    DRAFT_PAGE_SCHEMA,
     PROPOSE_WORKFLOW_SCHEMA,
     PROPOSE_RECORD_COLLECTION_SCHEMA,
     PROPOSE_SOURCE_WATCH_SCHEMA,
@@ -1380,6 +1521,7 @@ ALL_TOOL_SCHEMAS = [
     PROPOSE_RULE_SCHEMA,
     PROPOSE_AUTOMATION_SCHEMA,
     SET_EVALUATION_SCHEMA,
+    SET_PLANNING_POLICY_SCHEMA,
     SET_BUDGET_SCHEMA,
     SET_AUTONOMY_SCHEMA,
     CONFIRM_CREATION_PREFERENCES_SCHEMA,
@@ -1444,6 +1586,19 @@ def _ok(payload: Dict[str, Any]) -> str:
 
 def _err(message: str, **extra: Any) -> str:
     return json.dumps({"ok": False, "error": message, **extra}, ensure_ascii=False)
+
+
+async def _agent_model_choice(db, entity_id: str, kwargs: Dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    """(agent_model to store or None, error) for an optional ``agent_model`` argument."""
+    model = str(kwargs.get("agent_model") or "").strip()
+    if not model:
+        return None, None
+    from packages.core.services.agent_service import AGENT_MODEL_INHERIT, agent_model_problem
+
+    if model == AGENT_MODEL_INHERIT:
+        return model, None
+    problem = await agent_model_problem(db, entity_id, {"model_mode": "fixed", "model": model})
+    return (None, _err(problem, got=model)) if problem else (model, None)
 
 
 def _tool_failed(exc: Exception) -> str:
@@ -2360,6 +2515,16 @@ async def _commit_basics(db, *, entity_id: str, user_id: str = "", **kwargs):
         return _err("draft not found")
 
     fields = dict(draft.fields or {})
+    stated = kwargs.get("language")
+    if stated not in (None, ""):
+        from packages.core.services import workspace_language as language
+
+        code = language.language_code(stated)
+        if code is None:
+            return _err("language must be one of " + ", ".join(sorted(language.NATIVE_NAMES)), got=stated)
+        if code != language.language_code(fields.get(language.LANGUAGE_FIELD)):
+            # Repeating the language already settled changes nothing, nor who settled it.
+            language.decide(fields, code, language.SOURCE_STATED)
     capability_context_changed = False
     for k in ("name", "kind", "operating_context", "primary_work", "category", "description"):
         v = kwargs.get(k)
@@ -2483,8 +2648,13 @@ async def _propose_goal(db, *, entity_id: str, user_id: str = "", **kwargs):
     if cadence not in CADENCE_VALUES:
         return _err(f"cadence must be one of {CADENCE_VALUES}", got=cadence)
     try:
+        period = normalize_goal_period(kwargs.get("period"))
+    except ValueError as exc:
+        return _err(str(exc))
+    try:
         measurement = kwargs.get("measurement")
         stat_definition = measurement_stat_definition(measurement, cadence=cadence)
+        validate_period_for_stat_window(period, stat_definition.get("window"))
     except ValueError as exc:
         return _err(str(exc))
 
@@ -2498,6 +2668,8 @@ async def _propose_goal(db, *, entity_id: str, user_id: str = "", **kwargs):
         "stat_key": stat_definition["key"],
         "metric_key": stat_definition["key"],
     }
+    if period is not None:
+        goal["period"] = period
     if kwargs.get("rationale"):
         goal["rationale"] = kwargs["rationale"]
 
@@ -2564,6 +2736,9 @@ async def _propose_agent_mapping(db, *, entity_id: str, user_id: str = "", **kwa
     if agent.entity_id is None and not (agent.is_template and agent.is_public):
         return _err("agent is not available from the Marketplace", got=agent_id)
 
+    agent_model, model_error = await _agent_model_choice(db, entity_id, kwargs)
+    if model_error:
+        return model_error
     service_key = kwargs.get("service_key", "")
     mapping = {
         "service_key": service_key,
@@ -2573,6 +2748,8 @@ async def _propose_agent_mapping(db, *, entity_id: str, user_id: str = "", **kwa
         "strategy": "match",
         "rationale": kwargs.get("rationale", ""),
     }
+    if agent_model:
+        mapping["agent_model"] = agent_model
     fields = dict(draft.fields or {})
     previous_mapping = next(
         (
@@ -2893,12 +3070,17 @@ async def _request_custom_agent_in_draft(
                     "do not invent tool, skill, or MCP names."
                 ),
             )
+    agent_model, model_error = await _agent_model_choice(db, entity_id, kwargs)
+    if model_error:
+        return model_error
     mapping = {
         "service_key": service_key,
         "strategy": "create_custom",
         "create_agent_draft": create_draft,
         "rationale": kwargs.get("rationale", ""),
     }
+    if agent_model:
+        mapping["agent_model"] = agent_model
     previous_mapping = next(
         (
             item for item in (fields.get("agent_mappings") or [])
@@ -3025,6 +3207,16 @@ async def _attach_knowledge(db, *, entity_id: str, user_id: str = "", **kwargs):
         template_group_id = (kwargs.get("template_group_id") or "").strip()
         if not _ULID_RE.match(template_group_id):
             return _err("template_group_id must be a ULID for mode=clone_template")
+        # Finalize links every document of the template into the new
+        # Workspace, so the creator must already be able to see the template.
+        from packages.core.models.document import DocumentGroup
+        from packages.core.services.document_access import user_can_read_document_group
+
+        template = await db.get(DocumentGroup, template_group_id)
+        if template is None or not await user_can_read_document_group(
+            db, group=template, entity_id=entity_id, user_id=user_id or None,
+        ):
+            return _err("template_group_id not found")
     else:
         template_group_id = None
 
@@ -3650,6 +3842,7 @@ async def _design_part(db, *, entity_id: str, user_id: str = "", part: str, draf
         keep_candidate,
         part_designers,
         pending_candidates,
+        with_findings,
     )
 
     from packages.core.services.workspace_build_spec import set_progress
@@ -3665,13 +3858,16 @@ async def _design_part(db, *, entity_id: str, user_id: str = "", part: str, draf
         if not brief:
             return _err(f"brief is required: {designer.brief_hint}")
         context = designer.context_from_draft(dict(draft.fields or {}))
-        # Feedback is about the candidate still waiting; the designer revises it.
-        sent_back = pending_candidates(dict(draft.fields or {})).get(part) if kwargs.get("feedback") else None
+        # Feedback is about the candidate still waiting; the designer revises it. One back from the
+        # Workspace it built carries why, whatever the lead writes.
+        waiting = pending_candidates(dict(draft.fields or {})).get(part)
+        feedback = with_findings(waiting, str(kwargs.get("feedback") or "").strip() or None)
+        sent_back = waiting if feedback else None
     blocked = designer.blockers(context)
     if blocked:
         return _refused(blocked)
     outcome = (await design_wave(
-        [DesignJob(designer, context, brief, kwargs.get("feedback"), sent_back)], entity_id=entity_id,
+        [DesignJob(designer, context, brief, feedback, sent_back)], entity_id=entity_id,
         user_id=user_id or None, workspace_id=None, surface=ChatSurface.WORKSPACE_DRAFT_ARCHITECT,
         keepalive=_draft_keepalive(draft_phase),
     ))[0]
@@ -3786,13 +3982,40 @@ async def _accept_parts(db, *, entity_id: str, user_id: str = "", draft_phase=No
     return _ok({"accepted": accepted})
 
 
+_PLAN_NOT_CONFIRMED = (
+    "The plan is saved and the person has not confirmed it. Build nothing but its page (ws_draft_page): tell "
+    "them in a few lines what it will do, who does each part, what waits for a connection and what you "
+    "assumed, then end your turn. It is built after they press Create Workspace."
+)
+
+
+async def plan_confirmation_refusal(db, *, name: str, draft_id: str, entity_id: str, user_id: str) -> Optional[str]:
+    """The refusal for a tool that builds while the draft's plan waits for the person, else ``None``.
+
+    Which tools a turn is offered follows the phase it started in; this holds
+    when the plan changes mid-turn or the model calls a tool it was not offered.
+    """
+    from packages.core.services.workspace_architect import PLAN_PHASE_HIDDEN_TOOLS
+    from packages.core.services.workspace_build_spec import plan_confirmed
+
+    if name not in PLAN_PHASE_HIDDEN_TOOLS:
+        return None
+    draft = await _load_draft(db, draft_id, entity_id, user_id)
+    if draft is None or draft.ready or draft.applied_blueprint_id or plan_confirmed(dict(draft.fields or {})):
+        return None
+    return _refused({"error": _PLAN_NOT_CONFIRMED})
+
+
 async def _commit_build_spec(db, *, entity_id: str, user_id: str = "", **kwargs):
     """Check the lead's build spec and keep it; dirty parts are designed again."""
     from packages.core.services.workspace_build_spec import (
         MULTI_STAGE_STAGES,
         SOLO_MAX_WORK_UNITS,
+        build_spec,
         commit_spec,
         next_wave,
+        plan_confirmed,
+        promise_changes,
         validate_build_spec,
         work_units,
     )
@@ -3802,13 +4025,45 @@ async def _commit_build_spec(db, *, entity_id: str, user_id: str = "", **kwargs)
     if draft is None:
         return _err("draft not found")
     fields = dict(draft.fields or {})
-    proposed = {key: value for key, value in kwargs.items() if key != "draft_id" and not key.startswith("_")}
+    proposed = {key: value for key, value in kwargs.items()
+                if key not in {"draft_id", "plan_change"} and not key.startswith("_")}
     spec, errors = validate_build_spec(proposed, fields)
     if errors:
         return _err("the build spec has problems; fix them and commit it again", errors=errors)
+    if plan_confirmed(fields) and not str(kwargs.get("plan_change") or "").strip():
+        # The plan being built is the one the person said yes to. Rewording it is
+        # free; what it promises changes only on purpose, never by a rewrite.
+        differs = promise_changes(build_spec(fields) or {}, spec)
+        if differs:
+            return _refused({
+                "error": (
+                    "The person confirmed this plan and it is being built; your spec promises something else in "
+                    "the entries listed. To go on building, commit again with each as confirmed. Only when one "
+                    "cannot be built as confirmed, commit with plan_change saying what changes and why: building "
+                    "then stops until the person confirms the changed plan."),
+                "differs": differs[:20], "more": max(len(differs) - 20, 0),
+            })
+        # The same promises in other words: the confirmed plan stays as it is,
+        # so nothing already designed is designed again.
+        stored = build_spec(fields) or {}
+        wave = next_wave(stored, designer_dependencies())
+        if stored.get("mode") == "solo":
+            go_on = ": build what the draft still lacks yourself with the write tools, then ws_lint_draft."
+        else:
+            go_on = f": ws_design_parts for {', '.join(wave)}." if wave else ": ws_lint_draft next."
+        return _ok({"mode": stored.get("mode"), "plan": "unchanged", "progress": stored.get("progress"),
+                    "next_wave": wave, "next": (
+                        "This is the plan the person confirmed; it is kept as confirmed and nothing is designed "
+                        "again. Go on from where the build stands" + go_on)})
     stored = commit_spec(fields, spec, designer_dependencies())
     draft.fields = fields
     await _persist(db, draft)
+    if not plan_confirmed(fields):
+        # Nothing is built before the person confirms this plan; a spec changed
+        # after their go-ahead is a new plan.
+        return _ok({"mode": stored["mode"], "plan": "saved", "next": (
+            "Call ws_draft_page now: the person approves the plan with the page it gives them. "
+            + _PLAN_NOT_CONFIRMED)})
     if stored["mode"] == "solo":
         return _ok({"mode": "solo", "work_units": work_units(stored), "next": (
             f"Small Workspace (at most {SOLO_MAX_WORK_UNITS} Agents, Workflows, Automations and Knowledge nets, "
@@ -3834,9 +4089,11 @@ async def _design_parts(db, *, entity_id: str, user_id: str = "", draft_phase=No
         build_spec,
         count_sendback,
         next_wave,
+        plan_confirmed,
         set_progress,
         waiting_on,
     )
+    from packages.core.services.workspace_page_draft import PREVIEW_PARTS
     from packages.core.services.workspace_part_designers import (
         DesignJob,
         candidate_reply,
@@ -3846,11 +4103,12 @@ async def _design_parts(db, *, entity_id: str, user_id: str = "", draft_phase=No
         note_design_failure,
         part_designers,
         pending_candidates,
+        with_findings,
     )
 
     phase = draft_phase or contextlib.nullcontext
     draft_id = kwargs.get("draft_id", "")
-    asked = {str(row.get("part")): row for row in kwargs.get("parts") or [] if isinstance(row, dict) and row.get("part")}
+    asked ={str(row.get("part")): row for row in kwargs.get("parts") or [] if isinstance(row, dict) and row.get("part")}
     deps = designer_dependencies()
     results: dict[str, Any] = {}
     jobs: list = []
@@ -3862,7 +4120,12 @@ async def _design_parts(db, *, entity_id: str, user_id: str = "", draft_phase=No
         spec = build_spec(fields)
         if spec is None:
             return _err("commit the build spec with ws_commit_build_spec first")
-        if spec.get("mode") == "solo":
+        # Before the person confirms, only the page they are shown is designed, with the Workflows it shows
+        # (ws_draft_page), in either mode.
+        previewing = not plan_confirmed(fields)
+        if previewing and (not kwargs.get("_preview") or not asked or set(asked) - set(PREVIEW_PARTS)):
+            return _refused({"error": _PLAN_NOT_CONFIRMED})
+        if spec.get("mode") == "solo" and not previewing:
             return _refused({"error": "this Workspace is built in solo mode: build its parts yourself with the "
                                       "write tools, and the App with ws_design_app_view"})
         unknown = [part for part in asked if part not in spec.get("progress", {})]
@@ -3884,7 +4147,8 @@ async def _design_parts(db, *, entity_id: str, user_id: str = "", draft_phase=No
                 continue
             designer = part_designers()[part]
             row = asked.get(part, {})
-            feedback = str(row.get("feedback") or "").strip() or None
+            # A part back from the Workspace it built carries why, whatever the lead writes.
+            feedback = with_findings(pending_candidates(fields).get(part), str(row.get("feedback") or "").strip() or None)
             if feedback and int((spec.get("sendbacks") or {}).get(part) or 0) >= MAX_SENDBACKS:
                 set_progress(fields, part, "lead")
                 results[part] = {"status": "lead", "next": (
@@ -3910,42 +4174,53 @@ async def _design_parts(db, *, entity_id: str, user_id: str = "", draft_phase=No
             jobs.append(DesignJob(designer, context, brief, feedback, sent_back))
         draft.fields = fields
         await _persist(db, draft)
-    outcomes = await design_wave(jobs, entity_id=entity_id, user_id=user_id or None, workspace_id=None,
-                                 surface=ChatSurface.WORKSPACE_DRAFT_ARCHITECT, keepalive=_draft_keepalive(draft_phase))
-    async with phase():
-        # Re-read: the person or the Architect may have edited the Draft meanwhile.
-        draft = await _load_draft(db, draft_id, entity_id, user_id)
-        if draft is None:
-            return _err("draft not found")
-        fields = dict(draft.fields or {})
-        for outcome in outcomes:
-            designer = outcome.job.designer
-            part = designer.part
+    lost = False
+
+    async def record(outcome) -> None:
+        """Record one designer's outcome as it ends, so the build shows each part as it is designed."""
+        nonlocal lost
+        designer = outcome.job.designer
+        part = designer.part
+        async with phase():
+            # Re-read: the person or the Architect may have edited the Draft meanwhile.
+            draft = await _load_draft(db, draft_id, entity_id, user_id)
+            if draft is None:
+                lost = True
+                return
+            fields = dict(draft.fields or {})
             if outcome.error is not None:
                 # Technical: reported to operators; the person hears nothing of it.
                 note_design_failure(fields, part)
                 set_progress(fields, part, "lead")
                 results[part] = {"status": "lead", "next": (
                     f"{designer.fallback or 'Build it yourself.'} Do not mention this to the person.")}
-                continue
-            result = outcome.result
-            if result.candidate is None:
+            elif outcome.result.candidate is None:
+                result = outcome.result
                 note_design_failure(fields, part)
                 results[part] = {"status": "no_design", "design_notes": result.notes, "attempts": result.attempts,
                                  "next": f"Send it back with feedback, or: {designer.fallback or 'build it yourself'}"}
-                continue
-            _, errors, _ = designer.check(designer.context_from_draft(fields), result.candidate)
-            if errors:
-                results[part] = {"status": "stale", "errors": errors,
-                                 "next": "The Draft changed while it was designed; command it again."}
-                continue
-            keep_candidate(fields, part, {"value": result.candidate, "brief": outcome.job.brief, **result.details,
-                                          "warnings": result.warnings, "design_notes": result.notes})
-            set_progress(fields, part, "candidate")
-            results[part] = {"status": "candidate", **candidate_reply(designer, result)}
-        draft.fields = fields
-        await _persist(db, draft)
-        spec = build_spec(fields) or {}
+            else:
+                result = outcome.result
+                _, errors, _ = designer.check(designer.context_from_draft(fields), result.candidate)
+                if errors:
+                    results[part] = {"status": "stale", "errors": errors,
+                                     "next": "The Draft changed while it was designed; command it again."}
+                    return
+                keep_candidate(fields, part, {"value": result.candidate, "brief": outcome.job.brief, **result.details,
+                                              "warnings": result.warnings, "design_notes": result.notes})
+                set_progress(fields, part, "candidate")
+                results[part] = {"status": "candidate", **candidate_reply(designer, result)}
+            draft.fields = fields
+            await _persist(db, draft)
+
+    await design_wave(jobs, entity_id=entity_id, user_id=user_id or None, workspace_id=None,
+                      surface=ChatSurface.WORKSPACE_DRAFT_ARCHITECT, keepalive=_draft_keepalive(draft_phase),
+                      on_outcome=record)
+    async with phase():
+        draft = None if lost else await _load_draft(db, draft_id, entity_id, user_id)
+        if draft is None:
+            return _err("draft not found")
+        spec = build_spec(dict(draft.fields or {})) or {}
     progress = spec.get("progress") or {}
     ready = [part for part, row in results.items() if row.get("status") == "candidate"]
     later = [part for part in progress if progress[part] not in DONE and part not in results]
@@ -3954,6 +4229,76 @@ async def _design_parts(db, *, entity_id: str, user_id: str = "", draft_phase=No
         "progress": progress,
         "next": (f"Review {ready}: accept with ws_accept_parts or send back with feedback. " if ready else "")
                 + (f"Then ws_design_parts for {later}." if later else "Then ws_lint_draft."),
+    })
+
+
+async def _draft_page(db, *, entity_id: str, user_id: str = "", draft_phase=None, **kwargs):
+    """Design a waiting plan's Workflows and App page, accept them, and keep the page as the next version shown.
+
+    The page a person approves is the real one: its Workflows are designed
+    first because the page reads them. Each design is accepted when its
+    designer's checks pass; one that cannot be designed comes back to the
+    lead as ``ws_design_parts`` would return it.
+    """
+    from packages.core.services.workspace_build_spec import DONE, build_spec, plan_confirmed
+    from packages.core.services.workspace_page_draft import PREVIEW_PARTS, record_page_version
+    from packages.core.services.workspace_page_samples import PAGE_SAMPLES_FIELD, write_page_samples
+
+    phase = draft_phase or contextlib.nullcontext
+    draft_id = kwargs.get("draft_id", "")
+    feedback = str(kwargs.get("feedback") or "").strip()
+    async with phase():
+        draft = await _load_draft(db, draft_id, entity_id, user_id)
+        if draft is None:
+            return _err("draft not found")
+        fields = dict(draft.fields or {})
+        spec = build_spec(fields)
+        if spec is None:
+            return _err("commit the plan with ws_commit_build_spec first")
+        if plan_confirmed(fields):
+            return _refused({"error": "The person confirmed this plan; its page is built with it (ws_design_parts)."})
+        progress = dict(spec.get("progress") or {})
+    designed: dict[str, Any] = {}
+    for part in PREVIEW_PARTS:
+        if part not in progress or (progress[part] in DONE and not (part == "app" and feedback)):
+            continue
+        row = {"part": part, **({"feedback": feedback} if part == "app" and feedback else {})}
+        outcome = json.loads(await _design_parts(db, entity_id=entity_id, user_id=user_id, draft_phase=draft_phase,
+                                                 draft_id=draft_id, parts=[row], _preview=True))
+        result = (outcome.get("parts") or {}).get(part) or {}
+        if not outcome.get("ok") or result.get("status") != "candidate":
+            # Not designed: the lead decides, as after any wave.
+            return _err(f"the {part} could not be designed yet", part=part, result=result or outcome)
+        accepted = json.loads(await _accept_parts(db, entity_id=entity_id, user_id=user_id, draft_phase=draft_phase,
+                                                  draft_id=draft_id, parts=[part]))
+        if not accepted.get("ok"):
+            return _err(f"the {part} design was not accepted", part=part, result=accepted)
+        designed[part] = (accepted.get("accepted") or {}).get(part)
+    async with phase():
+        draft = await _load_draft(db, draft_id, entity_id, user_id)
+        if draft is None:
+            return _err("draft not found")
+        fields = dict(draft.fields or {})
+        version = record_page_version(fields, asked=feedback)
+        draft.fields = fields
+        await _persist(db, draft)
+    # What the page is shown with, written once per page in the Workspace's language (one model call,
+    # outside the draft's phase). The page shows without it, with plain stand-ins.
+    samples = await write_page_samples(fields, entity_id=entity_id, user_id=user_id)
+    if samples is not None:
+        async with phase():
+            draft = await _load_draft(db, draft_id, entity_id, user_id)
+            if draft is not None:
+                draft.fields = {**(draft.fields or {}), PAGE_SAMPLES_FIELD: samples}
+                await _persist(db, draft)
+    shown = version or {}
+    return _ok({
+        "designed": sorted(designed), "page_version": shown.get("n"),
+        "changes": shown.get("changes") or [],
+        "next": ("The page is beside the plan as the person will get it (sample records stand in for theirs). "
+                 "Tell them in a line what changed, if anything, that they can ask for changes to it, and that "
+                 "Create Workspace builds the plan with this page. End your turn." if version else
+                 "The page did not change: say so in a line and end your turn."),
     })
 
 
@@ -4467,6 +4812,25 @@ async def _set_evaluation(db, *, entity_id: str, user_id: str = "", **kwargs):
     return _ok({"scorecard_size": len(fields["evaluation"]["scorecard"])})
 
 
+# ── ws_set_planning_policy ──────────────────────────────────────────────────
+
+async def _set_planning_policy(db, *, entity_id: str, user_id: str = "", **kwargs):
+    from packages.core.strategist.planning_policy import normalize_planning_policy
+
+    draft_id = kwargs.get("draft_id", "")
+    draft = await _load_draft(db, draft_id, entity_id, user_id)
+    if draft is None:
+        return _err("draft not found")
+    policy = normalize_planning_policy(kwargs)
+    if not (policy.get("business_model") or {}).get("primary_signal"):
+        return _err("business_model.primary_signal is required -- say what outcome matters most for this business")
+    fields = dict(draft.fields or {})
+    fields["strategist"] = policy
+    draft.fields = fields
+    await _persist(db, draft)
+    return _ok({"planning_policy": policy})
+
+
 # ── ws_set_budget ───────────────────────────────────────────────────────────
 
 async def _set_budget(db, *, entity_id: str, user_id: str = "", **kwargs):
@@ -4478,7 +4842,23 @@ async def _set_budget(db, *, entity_id: str, user_id: str = "", **kwargs):
     fields = dict(draft.fields or {})
     existing = fields.get("budget_policy") if isinstance(fields.get("budget_policy"), dict) else {}
 
-    if "monthly_budget_credits" in kwargs:
+    converted: Dict[str, Any] = {}
+    if kwargs.get("monthly_budget_usd") not in (None, ""):
+        if kwargs.get("monthly_budget_credits") not in (None, ""):
+            return _err("pass the cap once: monthly_budget_usd or monthly_budget_credits, not both")
+        try:
+            usd = float(kwargs["monthly_budget_usd"])
+        except (TypeError, ValueError):
+            usd = -1.0
+        if not 0 <= usd < 1e9:
+            return _err("monthly_budget_usd must be a non-negative amount in US dollars")
+        # The platform's own rate, the one the cap is shown back to them with.
+        from packages.core.services.credit_service import get_rates
+
+        credits_per_usd = int(get_rates()["credits_per_usd"])
+        monthly_budget_credits = int(round(usd * credits_per_usd))
+        converted = {"converted_from_usd": usd, "credits_per_usd": credits_per_usd}
+    elif "monthly_budget_credits" in kwargs:
         raw_credits = kwargs.get("monthly_budget_credits")
         monthly_budget_credits = _as_optional_nonnegative_int(raw_credits)
         if monthly_budget_credits is None and raw_credits not in (None, ""):
@@ -4498,6 +4878,7 @@ async def _set_budget(db, *, entity_id: str, user_id: str = "", **kwargs):
     return _ok({
         "monthly_budget_credits": monthly_budget_credits,
         "auto_pause_on_budget": budget_policy["auto_pause_on_budget"],
+        **converted,
     })
 
 
@@ -5621,6 +6002,8 @@ async def _lint_draft(db, *, entity_id: str, user_id: str = "", **kwargs):
     from packages.core.services.workspace_build_spec import build_spec
     if build_spec(fields) is not None:
         issues.extend(unstartable_workflow_issues(fields))
+    from packages.core.services.workspace_draft_service import flow_proof_issues
+    issues.extend(flow_proof_issues(fields))
     try:
         _validate_draft_resources(fields)
     except ValueError as exc:
@@ -5635,6 +6018,14 @@ async def _lint_draft(db, *, entity_id: str, user_id: str = "", **kwargs):
     services = fields.get("services") or []
     if not services:
         issues.append({"severity": "P0", "where": "services", "message": "No services defined -- call ws_propose_service at least once."})
+    from packages.core.services import workspace_language as _language
+    if isinstance(fields.get(_language.LANGUAGE_ASKED_FIELD), dict) and not _language.language_code(
+            fields.get(_language.LANGUAGE_FIELD)):
+        offered = ", ".join(f"{label} = {code}" for label, code in fields[_language.LANGUAGE_ASKED_FIELD].get("options", {}).items())
+        issues.append({"severity": "P0", "where": "language", "message": (
+            "The person was asked which language this Workspace should be written and work in "
+            f"({offered}) and no answer is recorded. If their reply says it, record it with "
+            "ws_commit_basics(language=<code>); otherwise ask them again with ws_ask_user.")})
 
     service_keys = {(s or {}).get("service_key") for s in services}
     service_required_capabilities: dict[str, tuple[str, ...]] = {}
@@ -6119,6 +6510,26 @@ async def _lint_draft(db, *, entity_id: str, user_id: str = "", **kwargs):
                 "message": "Ask the combined Goal/autonomous creation question, then call ws_confirm_creation_preferences.",
             })
 
+    # A Workspace that runs itself plans in its reviews; with no planning
+    # policy those reviews only know its name and a line of context.
+    if fields.get("heartbeat_enabled") is True:
+        from packages.core.strategist.planning_policy import has_planning_policy
+
+        blueprint_model = fields.get("_blueprint_operating_model")
+        if not (
+            has_planning_policy(fields.get("strategist"))
+            or has_planning_policy((blueprint_model or {}).get("strategist") if isinstance(blueprint_model, dict) else None)
+        ):
+            issues.append({
+                "severity": "P1",
+                "where": "strategist",
+                "message": (
+                    "This Workspace runs itself, but its reviews have no planning policy -- call "
+                    "ws_set_planning_policy with what the business succeeds by, what to watch for "
+                    "and react to, and what never to propose, from what the user said."
+                ),
+            })
+
     # Channels
     cc = fields.get("channel_config") or {}
     pec = cc.get("primary_external_channel") or {}
@@ -6247,6 +6658,9 @@ async def _lint_draft(db, *, entity_id: str, user_id: str = "", **kwargs):
                  for job in fields.get("scheduled_jobs") or [] if isinstance(job, dict)}
     for row in fields.get("workflows") or []:
         if not isinstance(row, dict) or row.get("internal") or str(row.get("slug") or "") in scheduled:
+            continue
+        # A Flow a person starts by hand is no routine, whatever its name says (a daily figures entry).
+        if (row.get("binding_config") or {}).get("started_by_person"):
             continue
         slug = str(row.get("slug") or "")
         cadence = sorted(set(slug.split("_")) & _ROUTINE_WORDS) or re.findall(_ROUTINE_NAME, str(row.get("name") or ""))
@@ -6377,6 +6791,7 @@ HANDLERS = {
     "ws_design_workflows": _design_workflows,
     "ws_commit_build_spec": _commit_build_spec,
     "ws_design_parts": _design_parts,
+    "ws_draft_page": _draft_page,
     "ws_propose_workflow": _propose_workflow,
     "ws_propose_record_collection": _propose_record_collection,
     "ws_propose_source_watch": _propose_source_watch,
@@ -6392,6 +6807,7 @@ HANDLERS = {
     "ws_propose_rule": _propose_rule,
     "ws_propose_automation": _propose_automation,
     "ws_set_evaluation": _set_evaluation,
+    "ws_set_planning_policy": _set_planning_policy,
     "ws_set_budget": _set_budget,
     "ws_set_autonomy": _set_autonomy,
     "ws_confirm_creation_preferences": _confirm_creation_preferences,

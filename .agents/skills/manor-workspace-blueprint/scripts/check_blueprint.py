@@ -215,8 +215,10 @@ def check(payload: dict[str, Any], *, allow_known_unsupported: bool = False) -> 
                 errors.append(f"scheduled workflow {job_id or index} has no workflow_slug")
             elif workflow_slug not in workflow_slugs:
                 errors.append(f"scheduled workflow {job_id or index} targets unknown workflow {workflow_slug}")
-        elif execution_type in {"agent", "agent_message"} and not str(target.get("service_key") or "").strip():
-            errors.append(f"scheduled agent job {job_id or index} has no execution_target.service_key")
+        elif (execution_type in {"agent", "agent_message"} and not str(target.get("service_key") or "").strip()
+              and target.get("main_agent") is not True):
+            errors.append(f"scheduled agent job {job_id or index} has no execution_target.service_key "
+                          "(or main_agent: true for the Workspace's main Agent)")
 
     for path in UNSUPPORTED_NONEMPTY:
         value = _get(payload, *path)

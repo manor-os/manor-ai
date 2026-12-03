@@ -564,3 +564,227 @@ async def test_ledger_failure_never_breaks_the_transition(db_session, monkeypatc
     assert await _events(db_session, entity_id=ws.entity_id) == []
     # The session is still usable after the swallowed failure.
     await db_session.flush()
+
+
+# ── Workflow run lifecycle ─────────────────────────────────────────
+
+def _wf_run(ws, **fields):
+    base = dict(
+        id=generate_ulid(), entity_id=ws.entity_id, workspace_id=ws.id, binding_id="binding_1",
+        workflow_id="workflow_1", trigger_source="manual", trigger_data={}, started_by="user_1",
+        status="running", error=None, execution_mode="live", test_run_id=None, execution_trace=[],
+        current_step_id=None,
+    )
+    return SimpleNamespace(**{**base, **fields})
+
+
+async def test_a_run_is_recorded_started_once_and_cancelled(db_session):
+    # Catches: automation-health counting 0 dispatched runs, or a cancelled run leaving no event.
+    from packages.core.ledger.adapters import record_workflow_run_started
+
+    ws = _mk_workspace(db_session)
+    run = _wf_run(ws)
+    first = await record_workflow_run_started(db_session, run)
+    again = await record_workflow_run_started(db_session, run)
+    run.status = "cancelled"
+    cancelled = await record_workflow_run_status(db_session, run)
+
+    assert first is not None and again is None and cancelled is not None
+    assert [e.event_type for e in await _events(db_session, entity_id=ws.entity_id)] == [
+        et.WORKFLOW_RUN_STARTED, et.WORKFLOW_RUN_CANCELLED,
+    ]
+
+
+async def test_each_pause_of_a_run_is_its_own_event_and_a_repeat_is_not(db_session):
+    # Catches: a run's second wait (or a manual pause after a wait) leaving no paused event.
+    ws = _mk_workspace(db_session)
+    run = _wf_run(ws, status="paused", execution_trace=[{"node_id": "review", "status": "paused"}])
+    assert await record_workflow_run_status(db_session, run) is not None
+    assert await record_workflow_run_status(db_session, run) is None
+    run.execution_trace = [*run.execution_trace, {"node_id": "review", "status": "running"},
+                           {"node_id": "approve", "status": "paused"}]
+    assert await record_workflow_run_status(db_session, run) is not None
+    run.trigger_data = {"_workflow_run_control": {"state": "manual_paused", "paused_at": "2026-11-24T10:00:00"}}
+    assert await record_workflow_run_status(db_session, run) is not None
+    assert await record_workflow_run_status(db_session, run) is None
+    assert len(await _events(db_session, entity_id=ws.entity_id, event_type=et.WORKFLOW_RUN_PAUSED)) == 3
+
+
+async def test_a_wait_rechecked_on_a_timer_is_one_pause_until_the_step_moves_on(db_session):
+    # Catches: a media/foreach/sub-workflow wait recording (and later webhooking) a pause per recheck,
+    # or a later pause of the same step after it moved on being taken for that wait.
+    ws = _mk_workspace(db_session)
+    trace = [{"node_id": "clip", "status": "running"}, {"node_id": "clip", "status": "paused"}]
+    run = _wf_run(ws, status="paused", current_step_id="clip", execution_trace=list(trace))
+    assert await record_workflow_run_status(db_session, run) is not None
+    for _check in range(3):
+        trace += [{"node_id": "clip", "status": "running"}, {"node_id": "clip", "status": "paused"}]
+        run.execution_trace = list(trace)
+        assert await record_workflow_run_status(db_session, run) is None
+    # The clip finished, the run went on and came back to the same step (a loop).
+    trace += [{"node_id": "clip", "status": "completed"}, {"node_id": "check", "status": "completed"},
+              {"node_id": "clip", "status": "running"}, {"node_id": "clip", "status": "paused"}]
+    run.execution_trace = list(trace)
+    assert await record_workflow_run_status(db_session, run) is not None
+    assert len(await _events(db_session, entity_id=ws.entity_id, event_type=et.WORKFLOW_RUN_PAUSED)) == 2
+
+
+async def test_test_runs_and_test_workspaces_are_not_recorded(db_session):
+    # Catches: test runs counted by automation-health and the run health the rollout gates on.
+    from packages.core.ledger.adapters import record_workflow_run_started
+
+    ws = _mk_workspace(db_session)
+    test_ws = _mk_workspace(db_session)
+    test_ws.kind = "test"
+    await db_session.flush()
+    assert await record_workflow_run_started(db_session, _wf_run(ws, execution_mode="test")) is None
+    assert await record_workflow_run_status(db_session, _wf_run(ws, status="failed", test_run_id="tr_1")) is None
+    assert await record_workflow_run_status(db_session, _wf_run(test_ws, status="completed")) is None
+    assert await _events(db_session, entity_id=ws.entity_id) == []
+    assert await _events(db_session, entity_id=test_ws.entity_id) == []
+
+
+async def _hook(db, ws, events):
+    from packages.core.models.webhook import WebhookEndpoint
+
+    db.add(WebhookEndpoint(
+        id=generate_ulid(), entity_id=ws.entity_id, url="https://hooks.example.com/x", secret="s",
+        events=events, workspace_ids=[ws.id], enabled=True, consecutive_failures=0,
+    ))
+    await db.flush()
+
+
+async def _facts(db, entity_id):
+    from packages.core.models.event import EventLog
+
+    return (await db.execute(select(EventLog).where(
+        EventLog.entity_id == entity_id, EventLog.source == "webhook_fact",
+    ).order_by(EventLog.created_at, EventLog.id))).scalars().all()
+
+
+async def test_run_events_reach_a_subscribed_endpoint_once_per_fact(db_session):
+    # Catches: a terminal redelivery sending the same webhook twice, a second pause not sent,
+    # facts written for nobody (EventLog growth), or test runs announced.
+    ws = _mk_workspace(db_session)
+    assert await record_workflow_run_status(db_session, _wf_run(ws, status="failed", error="boom")) is not None
+    assert await _facts(db_session, ws.entity_id) == []
+
+    await _hook(db_session, ws, ["workflow_run.completed", "workflow_run.paused"])
+    run = _wf_run(ws, status="completed", completed_at=None, started_at=None)
+    await record_workflow_run_status(db_session, run)
+    await record_workflow_run_status(db_session, run)
+    paused = _wf_run(ws, status="paused", execution_trace=[{"node_id": "a", "status": "paused"}])
+    await record_workflow_run_status(db_session, paused)
+    paused.execution_trace += [{"node_id": "a", "status": "completed"}, {"node_id": "b", "status": "paused"}]
+    await record_workflow_run_status(db_session, paused)
+    await record_workflow_run_status(db_session, _wf_run(ws, status="completed", execution_mode="test"))
+
+    facts = await _facts(db_session, ws.entity_id)
+    assert [fact.event_type for fact in facts] == ["workflow_run.completed", "workflow_run.paused", "workflow_run.paused"]
+    assert facts[0].payload["run_id"] == run.id and "cost_usd" not in facts[0].payload
+    assert facts[0].external_delivery_status == "pending" and facts[0].workspace_id == ws.id
+
+
+async def test_approval_events_are_sent_as_requested_and_resolved(db_session):
+    # Catches: a decision sent without its outcome, or a test Workspace's approval announced.
+    from packages.core.ledger.adapters import record_approval_event
+
+    ws = _mk_workspace(db_session)
+    test_ws = _mk_workspace(db_session, entity_id=ws.entity_id)
+    test_ws.kind = "test"
+    await _hook(db_session, ws, ["approval.requested", "approval.resolved"])
+    await _hook(db_session, test_ws, ["approval.requested"])
+
+    def _request(workspace):
+        return SimpleNamespace(
+            id=generate_ulid(), entity_id=ws.entity_id, workspace_id=workspace.id, status="pending",
+            action_key="publish", capability_id=None, matched_rule=None, origin_kind="workflow",
+            origin_step_id=None, origin_task_id=None, decided_by_user_id=None, hitl_type="approval", context={},
+        )
+
+    request = _request(ws)
+    await record_approval_event(db_session, request, et.APPROVAL_REQUESTED)
+    request.status = "approved"
+    await record_approval_event(db_session, request, et.APPROVAL_GRANTED, actor_id="user_1")
+    await record_approval_event(db_session, _request(test_ws), et.APPROVAL_REQUESTED)
+
+    facts = await _facts(db_session, ws.entity_id)
+    assert [(f.event_type, f.payload.get("decision")) for f in facts] == [
+        ("approval.requested", None), ("approval.resolved", "approved"),
+    ]
+    assert facts[1].payload["request_id"] == request.id and "action_key" not in facts[1].payload
+
+
+async def test_a_test_approval_decided_later_outside_the_test_is_never_sent(db_session):
+    # Catches: approval.resolved sent for test work when a person decides after the test scope
+    # ended (approval.requested was suppressed by the scope, so the receiver saw half a story, S3):
+    # a test chat in a normal Workspace, a test run named by the approval, a test run behind its Task.
+    from packages.core.ledger.adapters import record_approval_event
+    from packages.core.models.task import Conversation
+    from packages.core.models.workflow import WorkflowRun
+
+    ws = _mk_workspace(db_session)
+    await _hook(db_session, ws, ["approval.requested", "approval.resolved"])
+    chat = Conversation(id=generate_ulid(), entity_id=ws.entity_id, workspace_id=ws.id,
+                        meta={"test_attempt_id": "att_1", "test_run_id": "tr_1"})
+    test_run = WorkflowRun(id=generate_ulid(), entity_id=ws.entity_id, workspace_id=ws.id, workflow_id=generate_ulid(),
+                           status="paused", execution_mode="test", test_run_id="tr_1")
+    task = _mk_task(db_session, ws, details={"workflow_run_id": test_run.id})
+    db_session.add_all([chat, test_run])
+    await db_session.flush()
+
+    def _request(**origin):
+        return SimpleNamespace(**{
+            "id": generate_ulid(), "entity_id": ws.entity_id, "workspace_id": ws.id, "status": "approved",
+            "action_key": "publish", "capability_id": None, "matched_rule": None, "origin_kind": "chat",
+            "origin_step_id": None, "origin_task_id": None, "origin_conversation_id": None,
+            "decided_by_user_id": None, "hitl_type": "approval", "context": {}, **origin,
+        })
+
+    for request in (
+        _request(origin_conversation_id=chat.id),
+        _request(origin_kind="workflow", context={"operation_id": f"runtime:workflow:{test_run.id}:call:c1"}),
+        _request(origin_kind="task", origin_task_id=task.id),
+    ):
+        await record_approval_event(db_session, request, et.APPROVAL_GRANTED, actor_id="user_1")
+    assert await _facts(db_session, ws.entity_id) == []
+
+    live = _request(origin_kind="task", origin_task_id=_mk_task(db_session, ws).id)
+    await db_session.flush()
+    await record_approval_event(db_session, live, et.APPROVAL_GRANTED, actor_id="user_1")
+    assert [f.payload["request_id"] for f in await _facts(db_session, ws.entity_id)] == [live.id]
+
+
+async def test_a_run_event_goes_out_without_credits_when_they_are_unknown(db_session, monkeypatch):
+    # Catches: OSS (credits not tracked) reporting 0 credits, or a failing usage summary
+    # dropping the event or leaving the caller's transaction aborted.
+    from packages.core.models.workflow import WorkflowRun
+    from packages.core.services import workflow_run_usage
+
+    ws = _mk_workspace(db_session)
+    await _hook(db_session, ws, ["workflow_run.completed", "workflow_run.failed"])
+    summaries = []
+
+    async def broken_summary(db, run):
+        summaries.append(run.id)
+        await db.execute(text("SELECT 1 / 0"))
+
+    monkeypatch.setattr(workflow_run_usage, "compute_run_usage_summary", broken_summary)
+
+    def _run(status):
+        return WorkflowRun(id=generate_ulid(), entity_id=ws.entity_id, workspace_id=ws.id,
+                           workflow_id=generate_ulid(), status=status)
+
+    monkeypatch.setenv("DEPLOYMENT_MODE", "selfhost")
+    oss = _run("completed")
+    assert await record_workflow_run_status(db_session, oss) is not None
+    assert summaries == []
+
+    monkeypatch.setenv("DEPLOYMENT_MODE", "cloud")
+    cloud = _run("failed")
+    assert await record_workflow_run_status(db_session, cloud) is not None
+    assert summaries == [cloud.id]
+
+    assert (await db_session.execute(text("SELECT 1"))).scalar() == 1
+    facts = await _facts(db_session, ws.entity_id)
+    assert [(f.payload["run_id"], f.payload["credits_total"]) for f in facts] == [(oss.id, None), (cloud.id, None)]

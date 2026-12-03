@@ -81,9 +81,12 @@ async def _restricted_staff_headers(client, owner_headers, name):
         headers=owner_headers,
     )
     assert account.status_code == 201, account.text
+    from auth_helpers import set_password_from_link
+
+    password = await set_password_from_link(client, account)
     login = await client.post(
         "/api/v1/auth/login",
-        json={"email": f"{name}@test.com", "password": account.json()["password"]},
+        json={"email": f"{name}@test.com", "password": password},
     )
     assert login.status_code == 200, login.text
     return {"Authorization": f"Bearer {login.json()['access_token']}"}

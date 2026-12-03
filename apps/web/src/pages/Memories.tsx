@@ -43,7 +43,7 @@ export default function Memories({ embedded = false }: { embedded?: boolean } = 
   const [modalOpen, setModalOpen] = useState(false);
   const [extractModalOpen, setExtractModalOpen] = useState(false);
   const [editMemory, setEditMemory] = useState<Memory | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<string[] | null>(null);
 
   // Form state
   const [formContent, setFormContent] = useState("");
@@ -80,7 +80,7 @@ export default function Memories({ embedded = false }: { embedded?: boolean } = 
   });
 
   const deleteMutation = useMutation({
-    mutationFn: (id: string) => api.memories.delete(id),
+    mutationFn: (ids: string[]) => Promise.all(ids.map((id) => api.memories.delete(id))),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["memories"] });
       toast.success(t("page.memories.memory_deleted"));
@@ -88,7 +88,7 @@ export default function Memories({ embedded = false }: { embedded?: boolean } = 
   });
 
   const archiveMutation = useMutation({
-    mutationFn: (id: string) => api.memories.archive(id),
+    mutationFn: (ids: string[]) => Promise.all(ids.map((id) => api.memories.archive(id))),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ["memories"] });
       toast.success(t("page.memories.memory_archived"));
@@ -119,7 +119,17 @@ export default function Memories({ embedded = false }: { embedded?: boolean } = 
         (m) => m.content.toLowerCase().includes(q) || (m.context || "").toLowerCase().includes(q),
       );
     }
-    return list;
+    // Installing the same Blueprint again gives each copy of an AI employee
+    // its own copy of the same memory. One sentence is one row; the row names
+    // every AI employee that holds it, and archive or delete acts on them all.
+    const groups = new Map<string, Memory[]>();
+    for (const memory of list) {
+      const key = `${memory.status}\u0000${memory.content.trim()}`;
+      const group = groups.get(key);
+      if (group) group.push(memory);
+      else groups.set(key, [memory]);
+    }
+    return [...groups.values()];
   }, [allMemories, search, agentFilter]);
 
   const agentName = (agentId?: string) => {
@@ -223,7 +233,11 @@ export default function Memories({ embedded = false }: { embedded?: boolean } = 
       {/* Memory cards */}
       {!isLoading && filtered.length > 0 && (
         <div className="inset-list">
-          {filtered.map((memory) => (
+          {filtered.map((copies) => {
+            const memory = copies[0];
+            const ids = copies.map((copy) => copy.id);
+            const holders = [...new Set(copies.map((copy) => agentName(copy.agent_id)))];
+            return (
             <div
               key={memory.id}
               className="inset-row"
@@ -236,7 +250,7 @@ export default function Memories({ embedded = false }: { embedded?: boolean } = 
                 <div className="inset-row-title"><span>{memoryPreview(memory.content).title}</span></div>
                 <div className="inset-row-desc">
                   {[
-                    agentName(memory.agent_id),
+                    holders.join(", "),
                     memory.status !== "active" ? memory.status : "",
                     memoryPreview(memory.content).body,
                   ].filter(Boolean).join(" · ")}
@@ -259,14 +273,15 @@ export default function Memories({ embedded = false }: { embedded?: boolean } = 
                       { key: "delete", label: t("action.delete"), danger: true },
                     ]}
                     onSelect={(key) => {
-                      if (key === "archive") archiveMutation.mutate(memory.id);
-                      if (key === "delete") setDeleteTarget(memory.id);
+                      if (key === "archive") archiveMutation.mutate(ids);
+                      if (key === "delete") setDeleteTarget(ids);
                     }}
                   />
                 </span>
               </div>
             </div>
-          ))}
+            );
+          })}
         </div>
       )}
 

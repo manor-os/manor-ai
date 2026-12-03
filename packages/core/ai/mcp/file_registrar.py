@@ -264,11 +264,12 @@ async def _register_local(
                 rel_path=rel_path,
             )
         else:
-            from packages.core.services.knowledge_sync import ensure_folder_path
-            rel_dir = str(Path(rel_path).parent).replace("\\", "/")
-            rel_dir = "" if rel_dir == "." else rel_dir
-            folder_id = await ensure_folder_path(
-                entity_id, rel_dir, owner_id=user_id or None,
+            # No Workspace: the same home every producer's file gets (``knowledge_file_homes``).
+            from packages.core.services.generated_artifact_service import generated_artifact_document_folder_id
+
+            folder_id = await generated_artifact_document_folder_id(
+                entity_id=entity_id, user_id=user_id, workspace_id=None, rel_path=rel_path,
+                conversation_id=str(origin.get("conversation_id") or "").strip() or None,
             )
 
         async with async_session() as db:

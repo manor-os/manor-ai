@@ -1,8 +1,9 @@
 """Move memory kept before the layer files into them, once per source.
 
 Sources: memory candidates still waiting for review, the latest summary of
-each Workspace main conversation, and the old ``_master`` MEMORY.md /
-LEARNINGS.md. The memory skill consolidates each group: newer statements win,
+each Workspace main conversation, the old ``_master`` MEMORY.md /
+LEARNINGS.md, and what people wrote in chat before the extractor kept memory
+(standing requirements repeated in run requests, verdicts on deliverables). The memory skill consolidates each group: newer statements win,
 questions and one-off requests are dropped. Entries are written through
 remember, with its permission checks and audit rows, so a migration write can
 be read back and rolled back like any other. Candidates end ``applied`` or
@@ -33,6 +34,11 @@ _BATCH_ITEMS = 30
 _BATCH_CHARS = 40_000
 # Demo Workspaces show a candidate waiting for review on purpose.
 _DEMO_CREATORS = ("sandbox_demo",)
+# 2 added chat history; an entity marked complete by an earlier version runs again.
+MIGRATION_VERSION = 2
+# Chats with the AI: a person's own chat and Workspace chat. External channels
+# carry other people's words and direct messages are between people.
+_AI_CHAT_CHANNELS = ("web", "workspace")
 
 
 @dataclass
@@ -42,6 +48,8 @@ class _Group:
     items: list[dict] = field(default_factory=list)
     # item id -> candidate ids it stands for (exact repeats share one item)
     candidates: dict[str, list[str]] = field(default_factory=dict)
+    # item id -> chat message ids it stands for
+    messages: dict[str, list[str]] = field(default_factory=dict)
 
 
 def _date(value) -> str:
@@ -58,6 +66,83 @@ async def _done_sources(db, entity_id: str) -> set[str]:
         RuntimeEvidence.entity_id == entity_id, RuntimeEvidence.evidence_type == EVIDENCE_TYPE,
     ))
     return {key for details in rows for key in (details or {}).get("sources", [])}
+
+
+def _human_message(meta: dict | None) -> bool:
+    """Typed by a person: not a replayed copy, a scripted simulation or a stored question."""
+    meta = meta or {}
+    from packages.core.memory.compaction import RECEIPTS
+
+    if (meta.get("acceptance_fixture") or {}).get("synthetic_history") or meta.get("simulation_run_id"):
+        return False
+    if meta.get("runtime_input_role") == "question":
+        return False
+    # The chat-time extractor already read it.
+    return not any((r or {}).get("status") == "done" for r in (meta.get(RECEIPTS) or {}).values())
+
+
+def _message_sources(entity_id: str):
+    from packages.core.models.task import Conversation, Message
+
+    return select(
+        Message.id, Message.content, Message.created_at, Message.meta,
+        Conversation.workspace_id, Conversation.user_id,
+    ).join(Conversation, Conversation.id == Message.conversation_id).where(
+        Conversation.entity_id == entity_id, Conversation.channel.in_(_AI_CHAT_CHANNELS),
+        Conversation.meta["channel_contact_id"].astext.is_(None),
+        Message.role == "user", Message.author_kind == "user", Message.message_kind == "text",
+        Message.content.is_not(None),
+    )
+
+
+def _message_author(meta, workspace_id, owner_id):
+    author = (meta or {}).get("author_user_id") or (owner_id if workspace_id is None else None)
+    if (workspace_id is None and author != owner_id) or not _human_message(meta):
+        return None
+    return author
+
+
+def _message_key(workspace_id: str | None, author: str, text: str) -> str:
+    return f"message:{workspace_id or '-'}:{author}:{content_fingerprint(text)[:16]}"
+
+
+async def _add_message_items(db, entity_id: str, group, live, done: set[str], people: set[str]) -> None:
+    """What people wrote in chat, as items of the group that may hold it."""
+    from packages.core.ai.runtime.file_context import runtime_text_without_editor_context
+    from packages.core.models.task import Conversation, Message
+    from packages.core.services.runtime_learning import runtime_learning_enabled
+
+    rows = await db.stream(_message_sources(entity_id).where(
+        or_(Conversation.workspace_id.in_(live), Conversation.workspace_id.is_(None)),
+    ).order_by(Message.created_at.desc(), Message.id.desc()).execution_options(yield_per=200))
+    learning: dict[str | None, bool] = {}
+    items_by_key: dict[str, dict] = {}
+    async for message_id, content, created_at, meta, workspace_id, owner_id in rows:
+        if workspace_id not in learning:
+            learning[workspace_id] = await runtime_learning_enabled(db, entity_id=entity_id, workspace_id=workspace_id)
+        if not learning[workspace_id]:
+            continue
+        # Workspace chat names its author; a personal chat is its owner's.
+        # Never borrow another actor.
+        author = _message_author(meta, workspace_id, owner_id)
+        if author is None or author not in people:
+            continue
+        text = runtime_text_without_editor_context(content)
+        if not text:
+            continue
+        key = _message_key(workspace_id, author, text)
+        if key in done:
+            continue
+        target = group(workspace_id, author)
+        if key in target.messages:
+            # Newest first: a repeat counts toward the newest copy.
+            target.messages[key].append(message_id)
+            items_by_key[key]["repeats"] += 1
+            continue
+        target.messages[key] = [message_id]
+        item = {"id": key, "date": _date(created_at), "text": text[:_ITEM_MAX_CHARS], "repeats": 1}
+        items_by_key[key] = item
+        target.items.append(item)
 
 
 def _legacy_file_items(entity_id: str, directory: str) -> list[dict]:
@@ -111,13 +196,27 @@ async def collect_groups(db, entity_id: str) -> list[_Group]:
     from packages.core.services.agent_files import agent_user_dir
     from packages.core.services.entity_fs import get_agent_dir
 
+    from packages.core.models.user import User
+    from packages.core.services.workspace_access import ENTITY_ADMIN_ROLES
+
+    from packages.core.services.runtime_authorization.collaborator import collaborator_user_ids
+
     done = await _done_sources(db, entity_id)
     groups: dict[tuple, _Group] = {}
+    # What an owner or admin said may be about the company: offer them the
+    # layer they could write themselves, as remember does in chat.
+    admins = set((await db.scalars(select(User.id).where(
+        User.entity_id == entity_id, User.deleted_at.is_(None), User.role.in_(ENTITY_ADMIN_ROLES),
+    ))).all())
+    people = await _entity_user_ids(db, entity_id)
+    collaborators = await collaborator_user_ids(db, entity_id=entity_id, user_ids=people)
 
     def group(workspace_id, user_id) -> _Group:
         if (workspace_id, user_id) not in groups:
-            layers = ((("workspace",) if workspace_id else ()) + (_PERSONAL if user_id else ())) or ("org",)
-            scope = MemoryTurnScope(False, not workspace_id, user_id, workspace_id)
+            layers = ((("workspace",) if workspace_id else ()) + (_PERSONAL if user_id else ())
+                      + (("org",) if user_id in admins and user_id not in collaborators else ())) or ("org",)
+            scope = MemoryTurnScope(False, not workspace_id, user_id, workspace_id,
+                                    bool(workspace_id) and user_id in collaborators)
             groups[(workspace_id, user_id)] = _Group(scope, layers)
         return groups[(workspace_id, user_id)]
 
@@ -168,11 +267,12 @@ async def collect_groups(db, entity_id: str) -> list[_Group]:
             target = group(None, None)
             target.scope = MemoryTurnScope(False, True, org, None)
             target.items.extend(files)
-    for user_id in await _entity_user_ids(db, entity_id):
+    for user_id in people:
         files = [i for i in _legacy_file_items(entity_id, agent_user_dir(entity_id, MANOR_AGENT_FS_ID, user_id))
                  if i["id"] not in done]
         if files:
             group(None, user_id).items.extend(files)
+    await _add_message_items(db, entity_id, group, live, done, set(people))
     return [g for g in groups.values() if g.items or g.candidates]
 
 
@@ -208,7 +308,7 @@ async def _write_entry(db, entity_id, group, entry, existing, staged, sources):
 
 
 async def _noncandidate_sources_current(db, entity_id: str, group: _Group, batch: list[dict]) -> bool:
-    """Confirm the summary version and legacy file contents used by the model."""
+    """Confirm the chat, summaries and legacy files used by the model."""
     summaries = [item["id"].split(":", 2)[1:] for item in batch if item["id"].startswith("summary:")]
     if summaries:
         from packages.core.models.task import Conversation
@@ -220,13 +320,35 @@ async def _noncandidate_sources_current(db, entity_id: str, group: _Group, batch
         ).with_for_update(read=True))).all())
         if any(cid not in current or str(current[cid]) != version for cid, version in summaries):
             return False
+    messages = [item["id"] for item in batch if item["id"].startswith("message:")]
+    if messages:
+        from packages.core.ai.runtime.file_context import runtime_text_without_editor_context
+        from packages.core.models.task import Conversation, Message
+        from packages.core.services.runtime_learning import runtime_learning_enabled
+
+        expected = {mid: key for key in messages for mid in group.messages[key]}
+        rows = (await db.execute(_message_sources(entity_id).where(
+            Message.id.in_(expected), Conversation.workspace_id == group.scope.workspace_id,
+        ).with_for_update(read=True, of=(Conversation, Message)))).all()
+        current = {}
+        for message_id, content, _, meta, workspace_id, owner_id in rows:
+            author = _message_author(meta, workspace_id, owner_id)
+            text = runtime_text_without_editor_context(content)
+            if author and text:
+                current[message_id] = _message_key(workspace_id, author, text)
+        # A deletion or new extractor receipt changes what the model should see.
+        if current != expected:
+            return False
+        if not await runtime_learning_enabled(db, entity_id=entity_id, workspace_id=group.scope.workspace_id):
+            return False
     files = {item["id"] for item in batch if item["id"].startswith("file:")}
     if files:
         from packages.core.constants.agents import MANOR_AGENT_FS_ID
         from packages.core.services.agent_files import agent_user_dir
         from packages.core.services.entity_fs import get_agent_dir
 
-        directory = (get_agent_dir(entity_id, MANOR_AGENT_FS_ID) if "org" in group.layers else
+        # The organization group alone reads entity-level files; an admin's group also offers org.
+        directory = (get_agent_dir(entity_id, MANOR_AGENT_FS_ID) if "profile" not in group.layers else
                      agent_user_dir(entity_id, MANOR_AGENT_FS_ID, group.scope.speaker_id))
         if not files.issubset(item["id"] for item in _legacy_file_items(entity_id, directory)):
             return False
@@ -331,7 +453,7 @@ async def migrate_entity_memory(entity_id: str, *, deadline: float | None = None
             scope = group.scope
             existing = layer_entries(entity_id, group.layers, user_id=scope.speaker_id if "profile" in group.layers else None,
                                      workspace_id=scope.workspace_id)
-            payload = {"items": [{k: i[k] for k in ("id", "date", "text")} for i in batch],
+            payload = {"items": [{k: i[k] for k in ("id", "date", "text", "repeats") if k in i} for i in batch],
                        "existing": [{"id": e["id"], "layer": e["layer"], "content": e["content"]} for e in existing],
                        "layers": list(group.layers)}
             try:
@@ -356,7 +478,7 @@ async def migrate_entity_memory(entity_id: str, *, deadline: float | None = None
             db.add(RuntimeEvidence(
                 entity_id=entity_id, evidence_type=EVIDENCE_TYPE, source=MIGRATION_SOURCE, status="succeeded",
                 summary="Earlier memory is in the memory layer files",
-                details={"sources": [], "complete": True},
+                details={"sources": [], "complete": True, "version": MIGRATION_VERSION},
             ))
             await db.commit()
     logger.info("[memory-migration] entity=%s %s", entity_id, stats)
@@ -376,6 +498,7 @@ async def migrate_pending_entities(*, limit: int = 20, budget_seconds: float = 6
     complete = select(RuntimeEvidence.id).where(
         RuntimeEvidence.entity_id == Entity.id, RuntimeEvidence.evidence_type == EVIDENCE_TYPE,
         RuntimeEvidence.details["complete"].as_boolean().is_(True),
+        RuntimeEvidence.details["version"].as_integer() >= MIGRATION_VERSION,
     )
     async with create_worker_session()() as db:
         entity_ids = (await db.scalars(select(Entity.id).where(

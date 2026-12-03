@@ -166,6 +166,7 @@ def test_tool_catalog_exposes_full_generic_email_actions():
     names = {tool["name"] for tool in email_mcp.list_tools()}
     assert {
         "list_attachments",
+        "read_attachment",
         "download_attachment",
         "save_attachment_to_workspace",
         "list_threads",
@@ -204,6 +205,41 @@ async def test_download_attachment_returns_lossless_base64(monkeypatch):
     )
     payload = json.loads(downloaded["content"][0]["text"])
     assert base64.b64decode(payload["data_base64"]) == b"attachment bytes"
+
+
+@pytest.mark.asyncio
+async def test_read_attachment_returns_bounded_text_and_saves_nothing(monkeypatch):
+    from packages.core.services import email_attachments
+
+    report = "Quarterly report line. " * 1_000
+    msg = EmailMessage()
+    msg["From"] = "Alice <alice@example.com>"
+    msg["Subject"] = "Report"
+    msg["Message-ID"] = "<report@example.com>"
+    msg.set_content("See attached.")
+    msg.add_attachment(report.encode(), maintype="text", subtype="plain", filename="report.txt")
+    monkeypatch.setattr(email_mcp, "_imap_connect", lambda cfg: _FakeImap(msg.as_bytes()))
+
+    async def must_not_save(**_kwargs):
+        raise AssertionError("read_attachment must not save to the Workspace or Knowledge")
+
+    monkeypatch.setattr(email_attachments, "persist_workspace_email_attachment", must_not_save)
+    listed = await email_mcp.call_tool("list_attachments", {"uid": "7"}, json.dumps(_credentials()))
+    attachment_id = json.loads(listed["content"][0]["text"])["attachments"][0]["attachment_id"]
+
+    result = await email_mcp.call_tool(
+        "read_attachment", {"uid": "7", "attachment_id": attachment_id}, json.dumps(_credentials()),
+    )
+
+    assert result["isError"] is False, result
+    payload = json.loads(result["content"][0]["text"])
+    assert payload["saved"] is False
+    assert payload["filename"] == "report.txt"
+    assert payload["size"] == len(report.encode())
+    assert payload["text_extracted"] is True
+    assert payload["text_truncated"] is True
+    assert payload["text_content"] == report[:email_attachments.MAX_EMAIL_ATTACHMENT_TEXT_CHARS]
+    assert "data_base64" not in payload and "document_id" not in payload
 
 
 @pytest.mark.asyncio
@@ -492,3 +528,11 @@ def test_save_attachment_uses_workspace_knowledge_approval(server):
 def test_generic_email_mailbox_reads_are_classified_read_only(action):
     classification = classify_runtime_tool(f"mcp__email__{action}", {})
     assert classification.effect is RuntimeToolEffect.READ_ONLY
+
+
+@pytest.mark.parametrize("server", ["email", "gmail", "outlook"])
+def test_read_attachment_is_read_only_without_approval(server):
+    tool = f"mcp__{server}__read_attachment"
+    args = {"uid": "7", "message_id": "m", "attachment_id": "3"}
+    assert classify_runtime_tool(tool, args).effect is RuntimeToolEffect.READ_ONLY
+    assert classify_runtime_tool_action(tool, args) is None

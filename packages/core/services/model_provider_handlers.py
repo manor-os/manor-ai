@@ -62,7 +62,7 @@ PROVIDER_HANDLERS: dict[str, ModelProviderHandler] = {
         base_url="https://generativelanguage.googleapis.com/v1beta/openai",
         env_vars=("GOOGLE_API_KEY", "GEMINI_API_KEY"),
         key_prefixes=("AIza",),
-        roles=("primary", "worker", "image", "voice", "audio", "embedding"),
+        roles=("primary", "worker", "image", "voice", "audio", "video", "embedding"),
     ),
     "deepseek": ModelProviderHandler(
         provider="deepseek",
@@ -258,6 +258,7 @@ CATALOG_PROVIDER_CAPABILITIES: dict[
     ("video", "kwaivgi"): CatalogProviderCapability("task_list", "kling_video_tasks"),
     ("video", "atlascloud"): CatalogProviderCapability("model_list", "atlascloud_video_tasks"),
     ("video", "xai"): CatalogProviderCapability("model_list", "xai_video_tasks"),
+    ("video", "google"): CatalogProviderCapability("model_lookup", "google_interactions_video"),
     ("image", "xai"): CatalogProviderCapability("model_list", "xai_images"),
 }
 
@@ -280,6 +281,7 @@ VERCEL_MODEL_ALIASES: dict[str, str] = {
     "openai/gpt-4": "openai/gpt-4-turbo",
     "openai/gpt-5-image-mini": "openai/gpt-image-1-mini",
     "openai/gpt-5.4-image-2": "openai/gpt-image-2",
+    "qwen/qwen4-max": "alibaba/qwen4-max",
     "qwen/qwen3.8-max": "alibaba/qwen3.8-max",
     "qwen/qwen3.7-flash": "alibaba/qwen3.7-flash",
     "qwen/qwen3.6-plus": "alibaba/qwen3.6-plus",

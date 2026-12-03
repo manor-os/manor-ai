@@ -5,10 +5,29 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 
 import pytest
+import pytest_asyncio
+from sqlalchemy import text
 
 from packages.core.models.base import generate_ulid
-from packages.core.models.usage import TokenUsageLog
+from packages.core.models.usage import TokenUsageLog, ToolCallLog
 from packages.core.services import metrics_query
+
+
+@pytest_asyncio.fixture
+async def db_session(db_session):
+    """Platform aggregates need clean inputs, including other files' commits.
+
+    Reuse the real session and roll this cleanup back with the case, so other
+    suites keep their committed fixtures. No application client is needed.
+    """
+    models = (
+        TokenUsageLog, ToolCallLog, metrics_query.MetricsDailyUsage,
+        metrics_query.MetricsDailyToolCalls, metrics_query.Task,
+        metrics_query.HitlRequest, metrics_query.ToolIntentPath,
+    )
+    tables = ", ".join(model.__tablename__ for model in models)
+    await db_session.execute(text(f"TRUNCATE TABLE {tables} RESTART IDENTITY CASCADE"))
+    yield db_session
 
 
 def _usage_row(*, source: str, total_tokens: int, duration_ms: int, rounds=None, age_days=1, cost=0.01,
@@ -660,9 +679,7 @@ async def test_economics_trend_carries_daily_tokens_alongside_null_cost(db_sessi
 
     today = datetime.now(timezone.utc).date().isoformat()
     today_point = next(p for p in points if p["day"] == today)
-    # >= not ==: the shared test DB may hold committed null-cost rows from
-    # other suite files on the same day (db_session is flush-only).
-    assert today_point["tokens"] >= 700
+    assert today_point["tokens"] == 700
     assert isinstance(today_point["tokens"], int)
     assert today_point["value"] is None
 

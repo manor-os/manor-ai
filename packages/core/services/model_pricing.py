@@ -10,6 +10,7 @@ import json
 import logging
 import os
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -75,6 +76,61 @@ OFFICIAL_TOKEN_PRICES: dict[str, TokenModelPrice] = {
         long_context_threshold=272_000,
         long_input_per_m=20.00,
         long_output_per_m=75.00,
+    ),
+    "openai/gpt-6.2-astra": TokenModelPrice(
+        "openai",
+        8.00,
+        40.00,
+        "official",
+        cache_read_multiplier=0.05,
+        cache_write_multiplier=1.25,
+        long_context_threshold=272_000,
+        long_input_per_m=16.00,
+        long_output_per_m=60.00,
+    ),
+    "openai/gpt-6.2-sol": TokenModelPrice(
+        "openai",
+        2.00,
+        10.00,
+        "official",
+        cache_read_multiplier=0.05,
+        cache_write_multiplier=1.25,
+        long_context_threshold=272_000,
+        long_input_per_m=4.00,
+        long_output_per_m=15.00,
+    ),
+    "openai/gpt-6.1-sol": TokenModelPrice(
+        "openai",
+        2.00,
+        10.00,
+        "official",
+        cache_read_multiplier=0.05,
+        cache_write_multiplier=1.25,
+        long_context_threshold=272_000,
+        long_input_per_m=4.00,
+        long_output_per_m=15.00,
+    ),
+    "openai/gpt-6.1-terra": TokenModelPrice(
+        "openai",
+        1.00,
+        5.00,
+        "official",
+        cache_read_multiplier=0.05,
+        cache_write_multiplier=1.25,
+        long_context_threshold=272_000,
+        long_input_per_m=2.00,
+        long_output_per_m=7.50,
+    ),
+    "openai/gpt-6-luna": TokenModelPrice(
+        "openai",
+        0.10,
+        0.50,
+        "official",
+        cache_read_multiplier=0.10,
+        cache_write_multiplier=1.25,
+        long_context_threshold=272_000,
+        long_input_per_m=0.20,
+        long_output_per_m=0.75,
     ),
     "openai/gpt-5.6-sol": TokenModelPrice(
         "openai",
@@ -207,6 +263,24 @@ OFFICIAL_TOKEN_PRICES: dict[str, TokenModelPrice] = {
     "text-embedding-ada-002": TokenModelPrice("openai", 0.10, 0.0, "official"),
 
     # Anthropic
+    "anthropic/claude-fable-5.2": TokenModelPrice(
+        "anthropic", 8.00, 40.00, "official",
+        cache_read_multiplier=0.025,
+        cache_write_multiplier=1.25,
+    ),
+    "anthropic/claude-sonnet-5.5": TokenModelPrice(
+        "anthropic", 2.00, 10.00, "official",
+        cache_read_multiplier=0.05,
+        cache_write_multiplier=1.25,
+    ),
+    "anthropic/claude-haiku-5.5": TokenModelPrice(
+        "anthropic", 0.10, 0.50, "official",
+        cache_read_multiplier=0.10,
+        cache_write_multiplier=1.25,
+        long_context_threshold=100_000,
+        long_input_per_m=0.50,
+        long_output_per_m=2.50,
+    ),
     "anthropic/claude-fable-5.1": TokenModelPrice("anthropic", 10.00, 50.00, "official"),
     "anthropic/claude-fable-5": TokenModelPrice("anthropic", 10.00, 50.00, "official"),
     "anthropic/claude-opus-5.5": TokenModelPrice(
@@ -239,6 +313,26 @@ OFFICIAL_TOKEN_PRICES: dict[str, TokenModelPrice] = {
     "google/gemini-3.6-flash": TokenModelPrice(
         "google", 1.50, 7.50, "official",
         cache_read_multiplier=0.10,
+    ),
+    "google/gemini-3.8-flash": TokenModelPrice(
+        "google", 0.75, 3.75, "official",
+        cache_read_multiplier=0.10,
+    ),
+    "google/gemini-4-argon": TokenModelPrice(
+        "google", 2.00, 10.00, "official",
+        cache_read_multiplier=0.05,
+    ),
+    "google/gemini-4-carbon": TokenModelPrice(
+        "google", 2.00, 10.00, "official",
+        cache_read_multiplier=0.05,
+    ),
+    "google/gemini-4-neon": TokenModelPrice(
+        "google", 3.00, 15.00, "official",
+        cache_read_multiplier=0.05,
+    ),
+    "google/gemini-4-hydrogen": TokenModelPrice(
+        "google", 1.50, 7.50, "official",
+        cache_read_multiplier=0.05,
     ),
     "google/gemini-3.1-flash-image": TokenModelPrice("google", 0.50, 3.00, "official"),
     "google/gemini-3.1-flash-image-preview": TokenModelPrice("google", 0.50, 3.00, "official"),
@@ -283,6 +377,15 @@ OFFICIAL_TOKEN_PRICES: dict[str, TokenModelPrice] = {
         long_input_per_m=0.10,
         long_output_per_m=0.40,
     ),
+    "qwen/qwen4-max": TokenModelPrice(
+        "qwen",
+        1.50,
+        4.50,
+        "official",
+        note="DashScope international rate (mainland CNY pricing does not apply to gateway-routed traffic).",
+        cache_read_multiplier=0.05,
+        cache_write_multiplier=1.25,
+    ),
     "qwen/qwen3.8-max": TokenModelPrice(
         "qwen",
         2.00,
@@ -314,6 +417,7 @@ for _legacy_qwen_id, _vercel_qwen_id in (
     ("qwen/qwen3.6-plus", "alibaba/qwen3.6-plus"),
     ("qwen/qwen3.7-flash", "alibaba/qwen3.7-flash"),
     ("qwen/qwen3.8-max", "alibaba/qwen3.8-max"),
+    ("qwen/qwen4-max", "alibaba/qwen4-max"),
 ):
     OFFICIAL_TOKEN_PRICES[_vercel_qwen_id] = OFFICIAL_TOKEN_PRICES[_legacy_qwen_id]
 
@@ -1113,17 +1217,19 @@ def priced_video_cost_usd(
         per_second = catalog_pricing.video_cost_per_second(model, resolution, with_audio=with_audio)
         if per_second is None:
             return None
-        return per_second * max(0.0, float(duration_seconds or 0))
+        return float(Decimal(str(per_second)) * max(Decimal(0), Decimal(str(duration_seconds or 0))))
     if isinstance(price, VideoOutputTokenPrice):
         tokens = video_output_tokens(model, duration_seconds, resolution)
-        return tokens * price.usd_per_m_output_tokens / 1_000_000
-    rate = float(price.get(resolution, price.get("720p", 0.134)))
+        return float(tokens * Decimal(str(price.usd_per_m_output_tokens)) / 1_000_000)
+    # Multiply decimal price inputs before converting back to the public float
+    # contract: 0.14 * 5 as floats would overcharge one credit after ceiling.
+    rate = Decimal(str(price.get(resolution, price.get("720p", 0.134))))
     lowered = str(model or "").lower()
     if has_video_input and "seedance" in lowered:
-        rate *= _seedance_video_input_factor(model, resolution)
+        rate *= Decimal(str(_seedance_video_input_factor(model, resolution)))
     if with_audio and "kling" in lowered:
-        rate *= _KLING_AUDIO_FACTOR
-    return rate * max(0.0, float(duration_seconds or 0))
+        rate *= Decimal(str(_KLING_AUDIO_FACTOR))
+    return float(rate * max(Decimal(0), Decimal(str(duration_seconds or 0))))
 
 
 def estimate_video_cost_usd(
@@ -1236,7 +1342,7 @@ def _modality_tokens(details: Any, modality: str) -> int:
     return total
 
 
-def _image_usage_buckets(usage: Any) -> dict[str, int] | None:
+def image_usage_details(usage: Any) -> dict[str, int] | None:
     """Token counts by kind from any image response shape, or None without tokens.
 
     Shapes: OpenAI Images (``input_tokens`` + details), the AI Gateway's
@@ -1289,7 +1395,7 @@ def image_call_cost_usd(model: str, usage: Any, size: str = "1024x1024") -> tupl
     """
     model_id = str(model or "").strip()
     price = IMAGE_TOKEN_PRICES.get(model_id)
-    buckets = _image_usage_buckets(usage) if price else None
+    buckets = image_usage_details(usage) if price else None
     if price and buckets:
         cached_rate = price.cached_input_multiplier
         cost = (
@@ -1306,7 +1412,7 @@ def image_call_cost_usd(model: str, usage: Any, size: str = "1024x1024") -> tupl
     from packages.core.services import catalog_pricing
 
     token_prices = catalog_pricing.image_token_prices(model_id)
-    buckets = _image_usage_buckets(usage) if token_prices else None
+    buckets = image_usage_details(usage) if token_prices else None
     if token_prices and buckets:
         input_rate, output_rate, cached_rate = token_prices
         cached_rate = input_rate if cached_rate is None else cached_rate

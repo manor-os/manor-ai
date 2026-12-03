@@ -177,4 +177,4 @@ def test_a_run_superseded_while_waiting_on_an_approval_carries_no_interruption_n
     assert snapshot.content == "I'll add the audio capability."
     assert "interrupted" not in snapshot.content
     plain = cancelled_runtime_message_snapshot(stale_message(content="partial"), cancelled_run(status_reason="user_cancelled"))
-    assert "interrupted before the assistant could finish" in plain.content
+    assert "This reply stopped before it finished" in plain.content

@@ -272,8 +272,13 @@ def _clean_dict(payload: dict) -> dict:
     return {k: v for k, v in payload.items() if v not in (None, "", [], {})}
 
 
+# Earlier versions copied saved credential values into Skill.config under this
+# key. Skill rows are read by every member, and public ones by other companies.
+SKILL_CREDENTIAL_VALUES_KEY = "env_var_values"
+
+
 def _to_response(skill, *, bindings: list[dict] | None = None) -> dict:
-    cfg = skill.config or {}
+    cfg = {k: v for k, v in (skill.config or {}).items() if k != SKILL_CREDENTIAL_VALUES_KEY}
     env_vars = cfg.get("env_vars") or []
     credentials_configured = bool(cfg.get("credentials_configured", False))
     return {
@@ -878,38 +883,63 @@ async def save_skill_credentials(
     cfg = dict(skill.config or {})
     env_vars = cfg.get("env_vars") or []
 
+    # Saved values are never sent back to the client, so a blank field means
+    # "keep what is stored", not "clear it".
+    submitted = {name: value for name, value in body.values.items() if value.strip()}
+    legacy = cfg.get(SKILL_CREDENTIAL_VALUES_KEY)
+    stored = (
+        {name: value for name, value in legacy.items() if isinstance(value, str)}
+        if isinstance(legacy, dict) else {}
+    )
+    if skill.entity_id:
+        from packages.core.services.skill_file_storage import load_skill_credentials
+
+        stored.update(load_skill_credentials(
+            skill.entity_id, skill_id, skill_dir=cfg.get("minio_dir") or None, config=cfg,
+        ))
+    values = {**stored, **submitted}
+
     if env_vars:
         required_names = {v["name"] for v in env_vars if isinstance(v, dict) and v.get("required", True)}
         credentials_configured = all(
-            body.values.get(name, "").strip() for name in required_names
+            values.get(name, "").strip() for name in required_names
         )
     else:
         credentials_configured = True
 
-    # Save credentials to MinIO (best-effort — not secret-safe for production but
-    # mirrors the old manor-multi-agent pattern; upgrade to vault when needed).
+    # Drop the legacy copy only after storage confirms the replacement.
+    saved = False
     if skill.entity_id:
         try:
             from packages.core.services.skill_file_storage import save_skill_credentials as _minio_save_creds
-            _cfg = skill.config or {}
-            _minio_save_creds(
-                skill.entity_id, skill_id, body.values,
-                skill_dir=_cfg.get("minio_dir") or None,
-                config=_cfg,
+            saved = _minio_save_creds(
+                skill.entity_id, skill_id, values,
+                skill_dir=cfg.get("minio_dir") or None,
+                config=cfg,
             )
         except Exception as exc:
             import logging
             logging.getLogger(__name__).warning(
                 "MinIO credential save failed skill=%s: %s", skill_id, exc
             )
+    if not saved:
+        raise HTTPException(503, "Credential storage is unavailable. The saved credentials were kept; try again.")
 
-    # Keep DB config in sync — store configured status but NOT raw values
+    # The row records only whether credentials are configured. Raw values live
+    # in skill storage; a copy left here by an earlier version is dropped.
+    previously_configured = (skill.config or {}).get("credentials_configured")
     cfg["credentials_configured"] = credentials_configured
-    # Legacy: also write env_var_values for backward-compat with skill invocation
-    # that still reads from config (until all callers use MinIO)
-    cfg["env_var_values"] = body.values
+    cfg.pop(SKILL_CREDENTIAL_VALUES_KEY, None)
     skill.config = cfg
     db.add(skill)
+    if submitted or previously_configured != credentials_configured:
+        from packages.core.revisions import bump_revision
+
+        # Only that the credentials changed, never their values; not revertible.
+        await bump_revision(
+            db, skill, patch={"credentials": "updated"}, before={"credentials": None},
+            summary="Updated the skill's saved credentials",
+        )
     await db.commit()
     await db.refresh(skill)
     return _to_response(skill)
@@ -1235,6 +1265,44 @@ async def _collaborator_invocable(db: AsyncSession, user: User, agent_id: str, s
     return [skill for skill in skills if skill.id in invocable]
 
 
+async def _require_readable_agent(db: AsyncSession, user: User, agent_id: str) -> None:
+    """404 unless the caller may view the Agent whose Skills they are asking about."""
+    agent = (
+        await db.execute(select(Agent).where(Agent.id == agent_id).limit(1))
+    ).scalar_one_or_none()
+    if not agent or not agent.entity_id or not await user_can_access_resource(
+        db,
+        descriptor=ResourceDescriptor.from_row(agent, ResourceType.AGENT),
+        entity_id=user.entity_id,
+        user_id=user.id,
+        role=getattr(user, "role", None),
+        capability=Capability.VIEW,
+    ):
+        raise HTTPException(404, "Agent not found")
+
+
+async def _readable_skills(db: AsyncSession, user: User, agent_id: str, skills) -> list[Skill]:
+    """Skills visible through resource access or the exact collaborator grant."""
+    from apps.api.collaborator_boundary import collaborator_scope
+
+    if collaborator_scope(user) is not None:
+        # A granted Agent may borrow a Skill from another Workspace. Its
+        # invocability is scoped by that grant, not by generic Skill VIEW.
+        return await _collaborator_invocable(db, user, agent_id, skills)
+    readable: list[Skill] = []
+    for skill in skills:
+        if skill.entity_id is None or await user_can_access_resource(
+            db,
+            descriptor=ResourceDescriptor.from_row(skill, ResourceType.SKILL),
+            entity_id=user.entity_id,
+            user_id=user.id,
+            role=getattr(user, "role", None),
+            capability=Capability.VIEW,
+        ):
+            readable.append(skill)
+    return readable
+
+
 async def _agent_skill_binding_contexts(db: AsyncSession, user: User, skills: list[Skill]) -> dict[str, list[dict]]:
     from apps.api.collaborator_boundary import collaborator_scope
 
@@ -1251,8 +1319,10 @@ async def list_agent_bindings(
     db: AsyncSession = Depends(get_db),
 ):
     """List skills bound to a specific agent."""
-    skills = await _collaborator_invocable(
-        db, user, agent_id, await list_agent_skill_bindings(db, agent_id, user.entity_id)
+    await _require_readable_agent(db, user, agent_id)
+    skills = await _readable_skills(
+        db, user, agent_id,
+        await list_agent_skill_bindings(db, agent_id, user.entity_id),
     )
     bindings = await _agent_skill_binding_contexts(db, user, skills)
     return [_to_response(s, bindings=bindings.get(s.id, [])) for s in skills]
@@ -1265,8 +1335,10 @@ async def list_agent_available_skills(
     db: AsyncSession = Depends(get_db),
 ):
     """List entity skills not yet bound to the agent."""
-    skills = await _collaborator_invocable(
-        db, user, agent_id, await list_available_skills_for_agent(db, agent_id, user.entity_id)
+    await _require_readable_agent(db, user, agent_id)
+    skills = await _readable_skills(
+        db, user, agent_id,
+        await list_available_skills_for_agent(db, agent_id, user.entity_id),
     )
     bindings = await _agent_skill_binding_contexts(db, user, skills)
     return [_to_response(s, bindings=bindings.get(s.id, [])) for s in skills]

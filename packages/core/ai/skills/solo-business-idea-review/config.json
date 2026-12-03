@@ -33,7 +33,7 @@
   ],
   "invocation_policy": {
     "mode": "required_before_answer",
-    "semantic_trigger": "the user presents or refers to one or more already-described business ideas and asks whether they are good, worth pursuing, viable, validated, risky, or suitable for a solo founder, or asks for a go/no-go review, evidence check, hard blockers, the riskiest assumption, comparison, or cheapest validation experiment, rather than open-ended generation of new ideas, regardless of language",
+    "semantic_trigger": "the user presents or refers to one or more already-described business ideas they are considering starting and asks whether they are good, worth pursuing, viable, validated, risky, or suitable for a solo founder, or asks for a go/no-go review, evidence check, hard blockers, the riskiest assumption, comparison, or cheapest validation experiment, regardless of language. Not open-ended generation of new ideas, and not what news, an article, an event, or a program means for an existing company or product",
     "result_authority": "primary_source"
   },
   "search": {
