@@ -346,8 +346,9 @@ replying to the user:
                     and replies"), NOT a specific workspace ("the
                     Twitter Growth workspace's content agent"). Mention
                     the agent's name, list its core skills, end with a
-                    scope guard ("Stay in this capability; defer
-                    cross-capability requests").
+                    scope line ("Stay focused on this capability; hand
+                    other work to the Workspace's other agents"). Never
+                    write it as a refusal or a ban on tools.
                   - omit ``capability_ids`` and legacy tool / business / skill /
                     MCP fields after the Factory search; the same service_key
                     deterministically reuses its stored validated plan.

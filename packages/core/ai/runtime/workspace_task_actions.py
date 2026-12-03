@@ -864,7 +864,8 @@ async def runtime_workspace_create_task_action(
                 "owner_service_key": task.owner_service_key,
                 "owner_subscription_id": task.owner_subscription_id,
                 **({"unowned": (
-                    "No owner_service_key was given, so the Workspace Agent runs this Task itself. "
+                    "No owner_service_key was given, so the Agent of the Workspace's first service "
+                    "key (in alphabetical order) runs this Task and hands parts to the other Agents. "
                     "If the user named an Agent for this or later stages, pass its owner_service_key "
                     "when creating them."
                 ), "available_service_keys": available_service_keys}

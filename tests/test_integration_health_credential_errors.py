@@ -243,12 +243,23 @@ async def test_decrypt_failure_marks_integration_needs_reconnect(monkeypatch, ca
         _service_raising(CredentialDecryptError("cipher: message authentication failed")),
     )
 
+    row = _FakeIntegration()
+    # The last check passed before the credential became undecryptable.
+    row.config = {"last_health_check": {"ok": True, "checked_at": "2026-10-07T04:15:00+00:00"}}
+    db = _FakeDB(row)
+
     with caplog.at_level(logging.ERROR):
-        result = await run_and_persist_integration(_FakeDB(_FakeIntegration()), "int_1")
+        result = await run_and_persist_integration(db, "int_1")
 
     assert result["ok"] is False
     assert result["needs_reconnect"] is True
     assert "reconnect" in result["detail"].lower()
+    # The failure replaces the stale passing check and asks the owner to
+    # reconnect, instead of leaving the account looking healthy.
+    assert row.config["last_health_check"] == result
+    assert row.config["health_incident"]["reason"] == "credential_decrypt_failed"
+    assert row.config["health_incident"]["notified_at"] is None
+    assert db.flush_count == 1
     # Expected, recurring state — must not spam a full traceback at ERROR level.
     assert not _own_errors(caplog)
 

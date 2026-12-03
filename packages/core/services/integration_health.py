@@ -201,7 +201,9 @@ def is_credential_rejection(detail: str | None) -> bool:
 
 # classify_nango_health codes that mean the account itself must be reconnected
 # (or re-granted), as opposed to an unreachable provider or deployment setup.
-_CREDENTIAL_REASON_CODES = frozenset({"credentials_rejected", "permission_denied"})
+_CREDENTIAL_REASON_CODES = frozenset(
+    {"credentials_rejected", "permission_denied", "credential_decrypt_failed"}
+)
 
 
 def is_credential_failure(result: dict) -> bool:
@@ -1686,6 +1688,7 @@ async def run_and_persist_integration(db, integration_id: str) -> HealthResult:
 
     observed_revision = getattr(row, "updated_at", None)
     released = await release_read_transaction(db)
+    provider_key = canonical_integration_key(row.provider)
     try:
         creds = get_credential_service().lease_integration(
             row,
@@ -1696,18 +1699,30 @@ async def run_and_persist_integration(db, integration_id: str) -> HealthResult:
         # Expected, operator-actionable state: the stored ciphertext can no
         # longer be decrypted (e.g. the credential predates a Vault transit
         # key change). This recurs on every health tick, so log a single line
-        # instead of a full traceback and flag the integration for reconnect.
+        # instead of a full traceback. The result is persisted below like any
+        # other credential failure: the stored health stops showing the last
+        # good check and an account incident tells the owner to reconnect.
         logger.warning(
             "Health check %s: stored credentials could not be decrypted (%s); needs reconnect",
             integration_id, exc,
         )
-        return {
+        result = {
             "ok": False,
+            "reason_code": "credential_decrypt_failed",
             "detail": "Stored credentials could not be decrypted; reconnect this integration.",
             "needs_reconnect": True,
             "latency_ms": 0.0,
             "checked_at": _now_iso(),
         }
+        return await _persist_integration_health(
+            db,
+            row,
+            integration_id=integration_id,
+            provider_key=provider_key,
+            result=result,
+            released=released,
+            observed_revision=observed_revision,
+        )
     except Exception as exc:  # noqa: BLE001
         logger.exception("Failed to lease credentials for health check %s", integration_id)
         return {
@@ -1719,7 +1734,6 @@ async def run_and_persist_integration(db, integration_id: str) -> HealthResult:
 
     resolved_creds = await _resolve_nango_runtime_credentials(db, row, creds or {})
     wiring_ctx = await _wiring_ctx_for_integration(db, row)
-    provider_key = canonical_integration_key(row.provider)
     # A persisted connection is a known Integration identity even when an
     # extension/Nango provider has no first-party checker.
     register_integration(provider_key)
@@ -1753,6 +1767,31 @@ async def run_and_persist_integration(db, integration_id: str) -> HealthResult:
             ),
             webhook_configured=nango_meta.get("webhook_configured"),
         )
+
+    return await _persist_integration_health(
+        db,
+        row,
+        integration_id=integration_id,
+        provider_key=provider_key,
+        result=result,
+        released=released,
+        observed_revision=observed_revision,
+    )
+
+
+async def _persist_integration_health(
+    db,
+    row,
+    *,
+    integration_id: str,
+    provider_key: str,
+    result: HealthResult,
+    released: bool,
+    observed_revision,
+) -> HealthResult:
+    """Store one probe result on the Integration and open/close its incident."""
+    from sqlalchemy import select
+    from packages.core.models.document import Integration
 
     if released:
         # A reconnect/edit during the probe must not be overwritten by its old

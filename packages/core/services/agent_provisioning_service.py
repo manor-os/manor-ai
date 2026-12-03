@@ -359,7 +359,10 @@ def spec_from_create_agent_draft(
                 "running in supplies its own framing (goals, channels, audience) via the "
                 "subscription's custom_prompt — read those when present and follow them."
             ),
-            f"Stay in the lane of '{capability}'; defer cross-capability requests to the operator." if service_key else "",
+            (
+                f"Stay focused on '{capability}'; hand work outside it to the Workspace's "
+                "other agents instead of refusing it."
+            ) if service_key else "",
         ]
         system_prompt = "\n\n".join(p for p in parts if p)
 
