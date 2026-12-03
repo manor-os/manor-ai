@@ -10,7 +10,7 @@ from xml.etree.ElementTree import ParseError
 from defusedxml import ElementTree as SafeElementTree
 from defusedxml.common import DefusedXmlException
 
-from packages.core.contracts.file_engine import DELIMITED_FILE_TYPES, TEXT_CONTENT_TYPES
+from packages.core.contracts.file_engine import DELIMITED_FILE_TYPES, TEXT_CONTENT_TYPES, TEXT_FILE_TYPES
 
 @dataclass(frozen=True)
 class DetectedFileType:
@@ -68,6 +68,8 @@ _MIME_BY_EXT: dict[str, str] = {
 }
 
 _PRESERVE_DECLARED_TEXT_EXTS = TEXT_CONTENT_TYPES
+# Plain text that holds Markdown is shown as Markdown.
+_MARKDOWN_UPGRADABLE_EXTS = frozenset({"txt"})
 _TEXT_SNIFF_BYTES = 4096
 _MAX_JSON_VALIDATION_BYTES = 8 * 1024 * 1024
 _INVALID_JSON_SNIFF = "__invalid_json__"
@@ -119,10 +121,16 @@ def _resolve_detected_extension(declared_ext: str | None, sniffed_ext: str | Non
     # heading matches too, so it never overrides a declared text type.
     if declared_ext in _PRESERVE_DECLARED_TEXT_EXTS and sniffed_ext in {"txt", "csv"}:
         return declared_ext
-    # "md" only means Markdown syntax somewhere, and a CSV cell may hold a
-    # [link](url): a declared delimited table stays a table. (A declared JSON
-    # or diagram that is Markdown is still corrected.)
-    if declared_ext in DELIMITED_FILE_TYPES and sniffed_ext == "md":
+    # "md" only means a line starting with "#" or a ``` fence somewhere. That
+    # is also a shebang or a comment in code (Python, shell, YAML, ...), and a
+    # CSV cell may hold a [link](url): a declared code, text or delimited type
+    # stays what it was named. Plain text may still become Markdown, and a
+    # declared JSON or diagram that is Markdown is still corrected.
+    if (
+        sniffed_ext == "md"
+        and declared_ext in (TEXT_FILE_TYPES | DELIMITED_FILE_TYPES)
+        and declared_ext not in _MARKDOWN_UPGRADABLE_EXTS
+    ):
         return declared_ext
     return sniffed_ext or declared_ext
 
