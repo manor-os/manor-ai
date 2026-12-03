@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+from functools import lru_cache
 import re
 from datetime import date, datetime
 from enum import Enum
@@ -774,7 +776,40 @@ def _validated_schema_registry(schema: Any) -> Registry:
     return registry
 
 
+# Validating a contract is pure in its JSON content and costs milliseconds per
+# schema; a Blueprint upgrade preview validates the same Workflow contracts
+# dozens of times. Cached by canonical JSON; each entry is validated from its
+# own parsed copy, and lru_cache keeps no exceptions, so an invalid contract
+# is rejected every time.
 def _validated_contract(
+    schema: Any,
+) -> tuple[Registry, _SchemaConstraintState]:
+    if not _is_plain_json(schema):
+        # Tuples or other values that serialize like JSON are validated as given.
+        return _validate_contract(schema)
+    try:
+        key = json.dumps(schema, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    except ValueError:
+        return _validate_contract(schema)
+    return _validated_contract_by_key(key)
+
+
+@lru_cache(maxsize=512)
+def _validated_contract_by_key(key: str) -> tuple[Registry, _SchemaConstraintState]:
+    return _validate_contract(json.loads(key))
+
+
+def _is_plain_json(value: Any) -> bool:
+    if value is None or isinstance(value, (str, bool, int, float)):
+        return True
+    if isinstance(value, list):
+        return all(_is_plain_json(item) for item in value)
+    if isinstance(value, dict):
+        return all(isinstance(key, str) and _is_plain_json(item) for key, item in value.items())
+    return False
+
+
+def _validate_contract(
     schema: Any,
 ) -> tuple[Registry, _SchemaConstraintState]:
     registry = _validated_schema_registry(schema)

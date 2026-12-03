@@ -3761,3 +3761,104 @@ async def test_upgrade_http_collision_returns_conflict_and_rolls_back_prior_skil
     assert not list((await db_session.execute(
         select(DocumentGroupMember).where(DocumentGroupMember.document_id == occupant.id)
     )).scalars().all())
+
+
+@pytest.mark.asyncio
+async def test_concurrent_upgrade_previews_plan_one_at_a_time(client, monkeypatch):
+    """A page asks for the same upgrade preview several times at once. Each
+    plan is seconds of Python between queries, and every preview used to hold
+    a database admission slot for all of it, so a few of them starved the
+    page's other reads into 503s. Previews now plan one at a time per process."""
+    import asyncio
+
+    from apps.api.routers import workspaces as routes
+
+    registration = await client.post(
+        "/api/v1/auth/register",
+        json={
+            "username": "preview-gate",
+            "email": "preview-gate@test.local",
+            "password": "pass123",
+            "entity_name": "Preview gate",
+        },
+    )
+    assert registration.status_code in (200, 201), registration.text
+    headers = {"Authorization": f"Bearer {registration.json()['access_token']}"}
+    created = await client.post("/api/v1/workspaces", headers=headers, json={"name": "Preview gate"})
+    assert created.status_code == 201, created.text
+    url = f"/api/v1/workspaces/{created.json()['id']}/blueprint/upgrade/v3"
+
+    planning = 0
+    most = 0
+    first_entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_plan(db, **_kwargs):
+        nonlocal planning, most
+        planning += 1
+        most = max(most, planning)
+        first_entered.set()
+        try:
+            await release.wait()
+        finally:
+            planning -= 1
+        raise routes.HTTPException(409, "planned")
+
+    monkeypatch.setattr(routes, "_reconfiguration_payload", slow_plan)
+    first = asyncio.create_task(client.get(url, headers=headers))
+    await asyncio.wait_for(first_entered.wait(), timeout=10)
+    second = asyncio.create_task(client.get(url, headers=headers))
+    # Give the second request time to authenticate and reach planning if nothing stops it.
+    deadline = asyncio.get_running_loop().time() + 3
+    while asyncio.get_running_loop().time() < deadline and not second.done():
+        await asyncio.sleep(0.05)
+    assert planning == 1, "a second preview must wait for the first to finish planning"
+    release.set()
+    responses = await asyncio.wait_for(asyncio.gather(first, second), timeout=20)
+    assert [response.status_code for response in responses] == [409, 409]
+    assert most == 1
+
+
+@pytest.mark.asyncio
+async def test_a_queued_preview_answers_busy_and_outsiders_are_refused_first(client, monkeypatch):
+    """The preview gate must not hold requests indefinitely behind a slow plan,
+    and must not make a caller who cannot manage the Workspace wait at all."""
+    import asyncio
+
+    from apps.api.routers import workspaces as routes
+
+    async def register(name):
+        response = await client.post("/api/v1/auth/register", json={
+            "username": name, "email": f"{name}@test.local", "password": "pass123", "entity_name": name,
+        })
+        assert response.status_code in (200, 201), response.text
+        return {"Authorization": f"Bearer {response.json()['access_token']}"}
+
+    owner = await register("preview-gate-owner")
+    outsider = await register("preview-gate-outsider")
+    created = await client.post("/api/v1/workspaces", headers=owner, json={"name": "Preview gate bound"})
+    assert created.status_code == 201, created.text
+    url = f"/api/v1/workspaces/{created.json()['id']}/blueprint/upgrade/v3"
+
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_plan(db, **_kwargs):
+        entered.set()
+        await release.wait()
+        raise routes.HTTPException(409, "planned")
+
+    monkeypatch.setattr(routes, "_reconfiguration_payload", slow_plan)
+    monkeypatch.setattr(routes, "BLUEPRINT_PREVIEW_WAIT_SECONDS", 0.5)
+    first = asyncio.create_task(client.get(url, headers=owner))
+    await asyncio.wait_for(entered.wait(), timeout=10)
+    try:
+        refused = await asyncio.wait_for(client.get(url, headers=outsider), timeout=5)
+        assert refused.status_code in (403, 404), refused.text
+        queued = await asyncio.wait_for(client.get(url, headers=owner), timeout=10)
+        assert queued.status_code == 503, queued.text
+        assert queued.json()["detail"]["code"] == "database_busy"
+        assert queued.headers.get("Retry-After")
+    finally:
+        release.set()
+    assert (await asyncio.wait_for(first, timeout=10)).status_code == 409
