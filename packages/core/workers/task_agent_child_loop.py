@@ -60,6 +60,7 @@ from packages.core.ai.runtime.workspace_delegation_actions import (
     runtime_delegated_child_setup,
     runtime_delegated_tool_outcome,
     runtime_delegation_depth_scope,
+    runtime_is_manor_takeover_label,
 )
 from packages.core.constants.task import TaskStatus
 from packages.core.models.base import generate_ulid
@@ -676,6 +677,9 @@ async def _run_child(
                 "agent_id": child.agent_id,
                 "service_key": child.service_key or "",
                 "prompt": child.prompt,
+                # The child row keeps the label it was delegated under; Manor
+                # AI's take-over is told apart from its review by that label.
+                **({"takes_over": True} if runtime_is_manor_takeover_label(child.agent_label) else {}),
             },
             prompt=child.prompt,
             caller_agent_id=parent_agent_id,

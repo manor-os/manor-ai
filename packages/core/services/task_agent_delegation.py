@@ -227,7 +227,8 @@ def _specs(batch: Any, history: dict[str, AgentRun]) -> list[dict[str, Any]]:
     for index, item in enumerate(batch.items):
         params = item["params"]
         subscription_id = str(params["agent_subscription_id"])
-        previous = history.get(subscription_id)
+        # A Manor AI take-over starts from its request, never from a review.
+        previous = None if params.get("takes_over") is True else history.get(subscription_id)
         specs.append({
             "item_index": index,
             "agent_label": str(item.get("agent") or "")[:255] or None,

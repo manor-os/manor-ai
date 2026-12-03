@@ -536,6 +536,53 @@ def delivered_files(resolved: list[dict[str, Any]], *, entity_id: str) -> list[d
     return out
 
 
+# ── Out-of-role blocks hand the work on first ─────────────────────────
+
+
+async def durable_delegation_started(db: Any, *, entity_id: str, task_id: str) -> bool:
+    """Whether this Task ever started a durable delegated agent run, in any phase.
+
+    Inline delegation leaves no Task-scoped row; the loop records those calls
+    itself. A chat-created Task shares the Workspace chat's conversation, so
+    conversation-scoped delegation sessions say nothing about this Task.
+    """
+    from packages.core.models.task_agent_child import TaskAgentChildRun
+
+    child = (await db.execute(
+        select(TaskAgentChildRun.id).where(
+            TaskAgentChildRun.entity_id == entity_id,
+            TaskAgentChildRun.task_id == task_id,
+        ).limit(1)
+    )).scalar_one_or_none()
+    return child is not None
+
+
+OUT_OF_ROLE_NOT_DELEGATED = (
+    "You own this Task. Work outside your role is handed on, not refused: call "
+    "delegate_to_agent for the Workspace agent whose role fits (its list names them), "
+    "or, when none fits, for \"Manor AI (takes over)\", which does work no agent here "
+    "has the role for. Give it the goal, inputs and constraints, and deliver its result "
+    "here. Report blocked_on=other_role only after they could not take it. "
+    "Nothing was recorded."
+)
+
+# Live 2026-11-19: the records Agent delegated a LinkedIn review, the other
+# Workspace agent declined it too, and the Task blocked asking the operator to
+# reassign it to an agent that does not exist.
+OUT_OF_ROLE_DO_IT_YOURSELF = (
+    "No Workspace agent's role covers this work, so it is not refused: hand it to "
+    "\"Manor AI (takes over)\" with delegate_to_agent when it is listed (not \"Manor AI\", "
+    "which only reviews), giving it the goal, inputs and constraints, and deliver its "
+    "result here; or do it yourself. The role in your instructions describes your focus; "
+    "it does not limit what you may do for a Task you own. Load the tools the work needs "
+    "(search_tools, or acquire_capabilities when offered) and work within the "
+    "Workspace's rules and this Task's brief. "
+    "Report blocked only for what you cannot get past yourself: blocked_on=capability "
+    "naming a tool or access you tried and could not acquire, or blocked_on=person "
+    "for what someone must do (sign in, approve, supply material). Nothing was recorded."
+)
+
+
 # ── 4. Nothing still running ───────────────────────────────────────────
 
 
