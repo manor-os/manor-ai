@@ -9,6 +9,8 @@ the bytes never touch the API process or the database admission queue.
 * Holding a URL is enough to read the bytes until it expires, so it is only
   issued to first-party browser sessions, never to API keys, OAuth/MCP
   clients or agents (it must not reach a model context, message or log).
+  A scoped collaborator session (a customer trial's embedded frame) is a
+  browser session too, but its URLs never outlive the scoped token.
 * ``RESTRICTED`` Documents never get one: a copyable URL is a download.
 * Expiry is rounded to 10-minute windows with a 30-minute cap, so the same
   URL repeats inside a window and the browser HTTP cache can hit. The
@@ -222,12 +224,15 @@ def variant_version(document: Any, variant: str) -> str | None:
 
 
 def request_is_browser_session(request: Any) -> bool:
-    """A first-party web session: the session header and a plain access token.
+    """A web session: the session header and a plain or scoped-collaborator access token.
 
     API keys and personal access tokens carry ``azp``; OAuth/MCP clients and
-    agents carry ``azp``/``act``/``scp``; collaborator and support sessions
-    carry ``typ``. None of them receives a bearer-free URL.
+    agents carry ``azp``/``act``/``scp``; support sessions carry another
+    ``typ``. None of them receives a bearer-free URL. A collaborator session
+    does, and ``signer_for_request`` caps its URLs at the token's own expiry.
     """
+    from packages.core.services.collaborator_session import is_collaborator_session
+
     headers = getattr(request, "headers", None)
     if headers is None or headers.get("x-manor-session") != "1":
         return False
@@ -237,7 +242,9 @@ def request_is_browser_session(request: Any) -> bool:
         return False
     if getattr(state, "auth_client", None) or getattr(state, "impersonation", None):
         return False
-    return not any(claims.get(claim) for claim in ("azp", "act", "scp", "scope", "typ"))
+    if any(claims.get(claim) for claim in ("azp", "act", "scp", "scope")):
+        return False
+    return not claims.get("typ") or is_collaborator_session(claims)
 
 
 # ── signing ───────────────────────────────────────────────────────────────
@@ -277,6 +284,8 @@ def media_signing_enabled() -> bool:
 
 def signer_for_request(request: Any, user: Any, *, now: float | None = None) -> MediaUrlSigner | None:
     """The viewer's signer, or ``None`` (flag off, no key, or not a browser session)."""
+    from packages.core.services.collaborator_session import is_collaborator_session
+
     settings = get_settings()
     if not settings.MEDIA_SIGNED_URLS_ENABLED or not request_is_browser_session(request):
         return None
@@ -284,8 +293,18 @@ def signer_for_request(request: Any, user: Any, *, now: float | None = None) -> 
     user_id = str(getattr(user, "id", "") or "")
     if not keys or not _ID.match(user_id):
         return None
+    current = int(time.time() if now is None else now)
+    expires = window_expiry(current)
+    claims = request.state.auth_claims
+    if is_collaborator_session(claims):
+        # The grant behind a scoped session is checked on every API request,
+        # not by the origin: a URL must not stay readable after the token.
+        token_expires = claims.get("exp")
+        if not isinstance(token_expires, int) or isinstance(token_expires, bool) or token_expires <= current:
+            return None
+        expires = min(expires, token_expires)
     key_id, secret = next(iter(keys.items()))
-    return MediaUrlSigner(key_id=key_id, secret=secret, user_id=user_id, expires=window_expiry(now))
+    return MediaUrlSigner(key_id=key_id, secret=secret, user_id=user_id, expires=expires)
 
 
 def verify_media_url(path: str, query: Mapping[str, str], keys: Mapping[str, bytes], *, now: float | None = None) -> bool:

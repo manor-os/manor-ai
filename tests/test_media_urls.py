@@ -155,13 +155,30 @@ def _request(headers=None, **claims):
         (_request(azp="pat:01JPAT"), False),
         (_request(azp="mcp-client", scp=["workspaces:read"]), False),
         (_request(act={"sub": "agent"}), False),
-        (_request(typ="collaborator_session"), False),
+        (_request(typ="collaborator_session"), True),
+        (_request(typ="collaborator_session", azp="pat:01JPAT"), False),
         (_request(typ="impersonation"), False),
         (None, False),
     ],
 )
-def test_only_first_party_browser_sessions_receive_urls(request_, allowed):
+def test_only_browser_sessions_receive_urls(request_, allowed):
     assert request_is_browser_session(request_) is allowed
+
+
+def test_collaborator_urls_never_outlive_the_scoped_token(monkeypatch):
+    from packages.core.config import get_settings
+
+    monkeypatch.setattr(get_settings(), "MEDIA_SIGNED_URLS_ENABLED", True)
+    monkeypatch.setattr(get_settings(), "MEDIA_URL_SIGNING_KEYS", f"k1={OLD.decode()}")
+    user = SimpleNamespace(id="01JUSR0000000000000000000A")
+    collaborator = lambda **claims: _request(typ="collaborator_session", **claims)  # noqa: E731
+
+    assert media_urls.signer_for_request(_request(), user, now=NOW).expires == window_expiry(NOW)
+    assert media_urls.signer_for_request(collaborator(exp=NOW + 300), user, now=NOW).expires == NOW + 300
+    # A long scoped token still gets no more than a first-party session.
+    assert media_urls.signer_for_request(collaborator(exp=NOW + 3600), user, now=NOW).expires == window_expiry(NOW)
+    assert media_urls.signer_for_request(collaborator(exp=NOW), user, now=NOW) is None
+    assert media_urls.signer_for_request(collaborator(), user, now=NOW) is None
 
 
 @pytest.fixture
