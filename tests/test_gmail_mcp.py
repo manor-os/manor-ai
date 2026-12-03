@@ -348,6 +348,51 @@ async def test_attachment_is_saved_whole_by_its_listed_id(gmail_http, monkeypatc
     assert downloaded["size"] == len(pdf)
 
 
+def _deck(*slide_titles: str) -> bytes:
+    import io
+
+    from pptx import Presentation
+
+    deck = Presentation()
+    for title in slide_titles:
+        deck.slides.add_slide(deck.slide_layouts[5]).shapes.title.text = title
+    out = io.BytesIO()
+    deck.save(out)
+    return out.getvalue()
+
+
+@pytest.mark.asyncio
+async def test_read_attachment_returns_deck_text_and_saves_nothing(gmail_http, monkeypatch):
+    from packages.core.services import email_attachments
+
+    deck = _deck("Seed round pitch", "Traction: 40% month over month")
+    message = _gmail_message("msg-1", "Deck attached.")
+    part = message["payload"]["parts"][1]
+    part["filename"] = "Pitch deck.pptx"
+    part["mimeType"] = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+    _Client.routes = {
+        f"/users/me/messages/msg-1/attachments/{part['body']['attachmentId']}": {"data": _b64url(deck)},
+        "/users/me/messages/msg-1": message,
+    }
+
+    async def must_not_save(**_kwargs):
+        raise AssertionError("read_attachment must not save to the Workspace or Knowledge")
+
+    monkeypatch.setattr(email_attachments, "persist_workspace_email_attachment", must_not_save)
+    read = _payload(await gmail_http.call_tool(
+        "read_attachment", {"message_id": "msg-1", "attachment_id": "1"}, "t",
+    ))
+
+    assert read["saved"] is False
+    assert read["filename"] == "Pitch deck.pptx"
+    assert read["size"] == len(deck)
+    assert read["text_extracted"] is True
+    assert read["text_truncated"] is False
+    assert "Seed round pitch" in read["text_content"]
+    assert "Traction: 40% month over month" in read["text_content"]
+    assert "document_id" not in read and "data" not in read
+
+
 @pytest.mark.asyncio
 async def test_simulated_message_feeds_the_inbox_briefing():
     from packages.core.ai.mcp import gmail

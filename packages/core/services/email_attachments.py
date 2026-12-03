@@ -245,8 +245,6 @@ async def persist_workspace_email_attachment(
         # a derived convenience for the current turn and must not create a
         # false failure receipt for the saved original.
         extracted = ""
-    text_truncated = len(extracted) > MAX_EMAIL_ATTACHMENT_TEXT_CHARS
-    text_content = extracted[:MAX_EMAIL_ATTACHMENT_TEXT_CHARS]
     return {
         "saved": True,
         "filename": safe_name,
@@ -257,10 +255,83 @@ async def persist_workspace_email_attachment(
         "knowledge_path": f"{directory.display_path.rstrip('/')}/{safe_name}" if directory else safe_name,
         "document_id": str(sync.document_id),
         "viewer_url": f"/viewer/{sync.document_id}",
+        **_bounded_text(extracted),
+    }
+
+
+def _bounded_text(extracted: str) -> dict[str, Any]:
+    text_content = extracted[:MAX_EMAIL_ATTACHMENT_TEXT_CHARS]
+    return {
         "text_extracted": bool(text_content),
-        "text_truncated": text_truncated,
+        "text_truncated": len(extracted) > MAX_EMAIL_ATTACHMENT_TEXT_CHARS,
         "text_content": text_content,
     }
+
+
+async def read_email_attachment_text(
+    *,
+    data: bytes,
+    filename: str,
+    content_type: str | None,
+) -> dict[str, Any]:
+    """Extract one received attachment's text without keeping the file.
+
+    The same checks and extraction as ``persist_workspace_email_attachment``,
+    run on a private temporary copy that is removed before returning. Nothing
+    is written to Workspace files or Knowledge.
+    """
+
+    if len(data) > MAX_EMAIL_ATTACHMENT_BYTES:
+        raise EmailAttachmentError("Email attachment exceeds the 10 MiB limit.")
+    safe_name = _safe_attachment_filename(filename)
+    from packages.core.services.upload_security import (
+        UploadSecurityError,
+        inspect_upload_content,
+    )
+
+    try:
+        detected_type = await inspect_upload_content(
+            data,
+            filename=safe_name,
+            declared_content_type=content_type,
+        )
+    except UploadSecurityError as exc:
+        raise EmailAttachmentError(f"Email attachment was rejected: {exc}") from exc
+
+    import tempfile
+
+    from packages.core.services.text_extraction import extract_text
+
+    file_type = Path(safe_name).suffix.lstrip(".")
+    with tempfile.TemporaryDirectory(prefix="email-attachment-") as tmp:
+        path = Path(tmp) / safe_name
+        path.write_bytes(data)
+        try:
+            extracted = await extract_text(
+                str(path),
+                mime_type=detected_type or None,
+                file_type=file_type or None,
+            )
+        except Exception:
+            extracted = ""
+    result: dict[str, Any] = {
+        "saved": False,
+        "filename": safe_name,
+        "content_type": detected_type or "application/octet-stream",
+        "size": len(data),
+        **_bounded_text(extracted or ""),
+    }
+    if not result["text_extracted"]:
+        result["hint"] = (
+            "No readable text was found in this file (for example an image or an "
+            "unsupported format)."
+        )
+    elif result["text_truncated"]:
+        result["hint"] = (
+            f"Only the first {MAX_EMAIL_ATTACHMENT_TEXT_CHARS} characters of the "
+            "text are returned."
+        )
+    return result
 
 
 async def _can_save_attachment(db, *, entity_id: str, workspace_id: str | None, user_id: str) -> bool:
@@ -517,4 +588,5 @@ __all__ = [
     "persist_inbound_workspace_email_attachments",
     "inbound_email_skill_reference_context",
     "persist_workspace_email_attachment",
+    "read_email_attachment_text",
 ]

@@ -156,3 +156,42 @@ async def save_attachment(
         conversation_id=str(context.get("conversation_id") or "") or None,
         tool_name=tool_name,
     )
+
+
+# Tool descriptions shared by the mail servers, so every mailbox steers the
+# model to the same choice: read → read_attachment, keep → save, raw bytes for
+# another tool → download.
+READ_ATTACHMENT_DESCRIPTION = (
+    "Read one attachment's text (PDF, Word, PowerPoint, Excel, text and more) "
+    "without saving it anywhere. Use this whenever you only need to read an "
+    "attachment, including when the user does not want it kept. Returns "
+    "filename, content_type, size, text_content, text_extracted and "
+    "text_truncated (long text is cut to its first 12,000 characters)."
+)
+SAVE_ATTACHMENT_DESCRIPTION = (
+    "Keep one attachment: save it to the current Workspace (or Knowledge without "
+    "a Workspace) and return its readable text and a document link. Use this only "
+    "when the file should be kept; to just read it, use read_attachment."
+)
+DOWNLOAD_ATTACHMENT_DESCRIPTION = (
+    "Return one attachment's raw bytes as base64, only for handing the bytes to "
+    "another tool. Never use it to read a file: large results are cut in the "
+    "conversation, so the bytes may arrive incomplete. To read an attachment use "
+    "read_attachment; to keep it use save_attachment_to_workspace."
+)
+
+
+async def read_attachment(
+    *,
+    data: bytes,
+    filename: str,
+    content_type: str,
+) -> Dict[str, Any]:
+    """Text of one received attachment; nothing is stored."""
+    from packages.core.services.email_attachments import read_email_attachment_text
+
+    return await read_email_attachment_text(
+        data=data,
+        filename=filename or "attachment",
+        content_type=content_type or "application/octet-stream",
+    )

@@ -42,14 +42,14 @@ from email.message import EmailMessage
 from email.utils import formataddr, formatdate, getaddresses, make_msgid, parseaddr, parsedate_to_datetime
 from typing import Any, Dict, List
 
+from packages.core.ai.mcp import _email_attachments as outgoing_attachments
 from packages.core.ai.mcp import _email_message as readable
 from packages.core.services import smtp_transport
 
 logger = logging.getLogger(__name__)
 
 _MAX_CHARS = 12_000
-_MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
-_MAX_TOTAL_ATTACHMENT_BYTES = 20 * 1024 * 1024
+_MAX_ATTACHMENT_BYTES = outgoing_attachments.MAX_EMAIL_ATTACHMENT_BYTES
 _MAX_THREAD_SCAN = 500
 
 _call_context: contextvars.ContextVar[Dict[str, Any]] = contextvars.ContextVar(
@@ -68,40 +68,7 @@ def clear_call_context() -> None:
     _call_context.set({})
 
 
-_ATTACHMENTS_SCHEMA: Dict[str, Any] = {
-    "type": "array",
-    "description": (
-        "Optional MIME attachments (max 10 files / 20 MiB total). Each item uses "
-        "either data_base64 plus filename, or an authorized Workspace document_id."
-    ),
-    "maxItems": 10,
-    "items": {
-        "type": "object",
-        "properties": {
-            "filename": {"type": "string", "minLength": 1},
-            "content_type": {
-                "type": "string",
-                "description": "MIME type; defaults to application/octet-stream.",
-            },
-            "data_base64": {"type": "string", "minLength": 1},
-            "document_id": {
-                "type": "string",
-                "minLength": 1,
-                "description": "Authorized local Workspace/Knowledge document to attach.",
-            },
-        },
-        "oneOf": [
-            {
-                "required": ["document_id"],
-                "not": {"required": ["data_base64"]},
-            },
-            {
-                "required": ["filename", "data_base64"],
-                "not": {"required": ["document_id"]},
-            },
-        ],
-    },
-}
+_ATTACHMENTS_SCHEMA = outgoing_attachments.ATTACHMENTS_SCHEMA
 
 
 # ── Tool schemas ────────────────────────────────────────────────────────────
@@ -159,8 +126,20 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
             "folder": {"type": "string", "description": "Default 'INBOX'."},
         },
     },
+    "read_attachment": {
+        "description": readable.READ_ATTACHMENT_DESCRIPTION,
+        "required": ["uid", "attachment_id"],
+        "properties": {
+            "uid": {"type": "string"},
+            "attachment_id": {
+                "type": "string",
+                "description": "ID returned by list_attachments/get_message.",
+            },
+            "folder": {"type": "string", "description": "Default 'INBOX'."},
+        },
+    },
     "download_attachment": {
-        "description": "Download one message attachment as base64-encoded bytes.",
+        "description": readable.DOWNLOAD_ATTACHMENT_DESCRIPTION,
         "required": ["uid", "attachment_id"],
         "properties": {
             "uid": {"type": "string"},
@@ -172,10 +151,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
         },
     },
     "save_attachment_to_workspace": {
-        "description": (
-            "Download one IMAP attachment, save it to the current Workspace root "
-            "or Knowledge root without a Workspace, and extract readable text."
-        ),
+        "description": readable.SAVE_ATTACHMENT_DESCRIPTION,
         "required": ["uid", "attachment_id"],
         "properties": {
             "uid": {"type": "string"},
@@ -409,6 +385,8 @@ async def call_tool(
             text = await asyncio.to_thread(_list_attachments, cfg, arguments)
         elif name == "download_attachment":
             text = await asyncio.to_thread(_download_attachment, cfg, arguments)
+        elif name == "read_attachment":
+            text = await _read_attachment(cfg, arguments)
         elif name == "save_attachment_to_workspace":
             text = await _save_attachment_to_workspace(cfg, arguments)
         elif name == "reply_to_message":
@@ -453,6 +431,7 @@ async def call_tool(
     # base64 payload would silently corrupt the downloaded file.
     lossless_tools = {
         "download_attachment",
+        "read_attachment",
         "save_attachment_to_workspace",
         "get_message",
         "get_thread",
@@ -465,42 +444,45 @@ async def call_tool(
 async def _hydrate_outgoing_attachments(attachments: Any) -> List[Dict[str, Any]]:
     """Resolve Workspace document references before entering blocking SMTP code."""
 
-    if not isinstance(attachments, list):
-        raise _EmailError("attachments must be an array.")
-    if len(attachments) > 10:
-        raise _EmailError("At most 10 attachments are allowed.")
+    try:
+        return await outgoing_attachments.hydrate(attachments, _call_context.get())
+    except outgoing_attachments.EmailAttachmentError as exc:
+        raise _EmailError(str(exc)) from exc
 
-    context = _call_context.get()
-    hydrated: List[Dict[str, Any]] = []
-    for index, item in enumerate(attachments):
-        if not isinstance(item, dict):
-            raise _EmailError(f"Attachment {index + 1} must be an object.")
-        document_id = str(item.get("document_id") or "").strip()
-        if not document_id:
-            hydrated.append(dict(item))
-            continue
-        if item.get("data_base64") not in (None, ""):
-            raise _EmailError(
-                f"Attachment {index + 1} must use document_id or data_base64, not both."
-            )
 
-        from packages.core.services.email_attachments import (
-            EmailAttachmentError,
-            load_workspace_document_email_attachment,
+async def _fetch_attachment_bytes(
+    cfg: Dict[str, Any],
+    args: Dict[str, Any],
+) -> tuple[Dict[str, Any], bytes]:
+    raw = await asyncio.to_thread(_download_attachment, cfg, args)
+    downloaded = json.loads(raw)
+    try:
+        data = base64.b64decode(str(downloaded.pop("data_base64", "") or ""), validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise _EmailError("Downloaded attachment data is invalid.") from exc
+    return downloaded, data
+
+
+async def _read_attachment(cfg: Dict[str, Any], args: Dict[str, Any]) -> str:
+    """Text of one IMAP attachment; nothing is saved."""
+
+    downloaded, data = await _fetch_attachment_bytes(cfg, args)
+    from packages.core.services.email_attachments import EmailAttachmentError
+
+    try:
+        result = await readable.read_attachment(
+            data=data,
+            filename=str(downloaded.get("filename") or "attachment"),
+            content_type=str(downloaded.get("content_type") or "application/octet-stream"),
         )
-
-        try:
-            loaded = await load_workspace_document_email_attachment(
-                entity_id=str(context.get("entity_id") or ""),
-                user_id=str(context.get("user_id") or ""),
-                workspace_id=str(context.get("workspace_id") or "") or None,
-                document_id=document_id,
-                filename=str(item.get("filename") or "") or None,
-            )
-        except EmailAttachmentError as exc:
-            raise _EmailError(str(exc)) from exc
-        hydrated.append(loaded)
-    return hydrated
+    except EmailAttachmentError as exc:
+        raise _EmailError(str(exc)) from exc
+    return json.dumps({
+        "uid": downloaded.get("uid"),
+        "folder": downloaded.get("folder"),
+        "attachment_id": downloaded.get("attachment_id"),
+        **result,
+    }, ensure_ascii=False)
 
 
 async def _save_attachment_to_workspace(
@@ -514,12 +496,7 @@ async def _save_attachment_to_workspace(
         raise _EmailError(
             "Saving an email attachment requires the current entity and user context."
         )
-    raw = await asyncio.to_thread(_download_attachment, cfg, args)
-    downloaded = json.loads(raw)
-    try:
-        data = base64.b64decode(str(downloaded.get("data_base64") or ""), validate=True)
-    except (binascii.Error, ValueError) as exc:
-        raise _EmailError("Downloaded attachment data is invalid.") from exc
+    downloaded, data = await _fetch_attachment_bytes(cfg, args)
 
     from packages.core.services.email_attachments import (
         EmailAttachmentError,
@@ -598,34 +575,14 @@ def _compose_message(
 
 
 def _add_attachments(msg: EmailMessage, attachments: Any) -> None:
-    if not isinstance(attachments, list):
-        raise _EmailError("attachments must be an array.")
-    if len(attachments) > 10:
-        raise _EmailError("At most 10 attachments are allowed.")
-
-    total = 0
-    for index, item in enumerate(attachments):
-        if not isinstance(item, dict):
-            raise _EmailError(f"Attachment {index + 1} must be an object.")
-        filename = str(item.get("filename") or "").strip()
-        encoded = item.get("data_base64")
-        if not filename or not isinstance(encoded, str):
-            raise _EmailError(f"Attachment {index + 1} needs filename and data_base64.")
-        try:
-            data = base64.b64decode(encoded, validate=True)
-        except (binascii.Error, ValueError):
-            raise _EmailError(f"Attachment '{filename}' has invalid base64 data.")
-        if len(data) > _MAX_ATTACHMENT_BYTES:
-            raise _EmailError(f"Attachment '{filename}' exceeds the 10 MiB limit.")
-        total += len(data)
-        if total > _MAX_TOTAL_ATTACHMENT_BYTES:
-            raise _EmailError("Attachments exceed the 20 MiB total limit.")
-
-        content_type = str(item.get("content_type") or "application/octet-stream")
-        maintype, sep, subtype = content_type.partition("/")
-        if not sep or not maintype or not subtype:
-            raise _EmailError(f"Attachment '{filename}' has an invalid content_type.")
-        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=filename)
+    try:
+        decoded = outgoing_attachments.decode(attachments)
+    except outgoing_attachments.EmailAttachmentError as exc:
+        raise _EmailError(str(exc)) from exc
+    for item in decoded:
+        msg.add_attachment(
+            item.data, maintype=item.maintype, subtype=item.subtype, filename=item.filename,
+        )
 
 
 def _smtp_send_message(cfg: Dict[str, Any], msg: EmailMessage, *, bcc: str = "") -> None:

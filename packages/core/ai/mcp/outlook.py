@@ -203,12 +203,16 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
         "required": ["message_id"],
         "properties": {"message_id": {"type": "string"}},
     },
+    "read_attachment": {
+        "description": readable.READ_ATTACHMENT_DESCRIPTION,
+        "required": ["message_id", "attachment_id"],
+        "properties": {
+            "message_id": {"type": "string"},
+            "attachment_id": {"type": "string"},
+        },
+    },
     "save_attachment_to_workspace": {
-        "description": (
-            "Save one file attachment to the current Workspace (or Knowledge without "
-            "a Workspace) and return its readable text and a document link. Use this "
-            "to read or keep an attachment."
-        ),
+        "description": readable.SAVE_ATTACHMENT_DESCRIPTION,
         "required": ["message_id", "attachment_id"],
         "properties": {
             "message_id": {"type": "string"},
@@ -217,10 +221,9 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
     },
     "download_attachment": {
         "description": (
-            "Fetch a single file attachment as base64 (``contentBytes``); prefer "
-            "save_attachment_to_workspace to read or keep a file. For "
-            "itemAttachments (forwarded emails / events) the response "
-            "is a structured object instead."
+            readable.DOWNLOAD_ATTACHMENT_DESCRIPTION
+            + " A forwarded email or calendar item comes back as a structured "
+            "object instead of bytes."
         ),
         "required": ["message_id", "attachment_id"],
         "properties": {
@@ -606,7 +609,7 @@ async def _download_attachment(token: str, args: Dict) -> str:
     return data if isinstance(data, str) else json.dumps(data, ensure_ascii=False)
 
 
-async def _save_attachment_to_workspace(token: str, args: Dict) -> str:
+async def _fetch_file_attachment(token: str, args: Dict) -> tuple[Dict[str, Any], bytes]:
     data = await _fetch_attachment(token, args)
     encoded = data.get("contentBytes") if isinstance(data, dict) else None
     if not encoded:
@@ -618,6 +621,24 @@ async def _save_attachment_to_workspace(token: str, args: Dict) -> str:
         content = base64.b64decode(str(encoded), validate=True)
     except (binascii.Error, ValueError) as exc:
         raise RuntimeError("Downloaded attachment data is invalid.") from exc
+    return data, content
+
+
+async def _read_attachment(token: str, args: Dict) -> str:
+    data, content = await _fetch_file_attachment(token, args)
+    result = await readable.read_attachment(
+        data=content,
+        filename=str(data.get("name") or "attachment"),
+        content_type=str(data.get("contentType") or "application/octet-stream"),
+    )
+    return json.dumps(
+        {"message_id": args["message_id"], "attachment_id": args["attachment_id"], **result},
+        ensure_ascii=False,
+    )
+
+
+async def _save_attachment_to_workspace(token: str, args: Dict) -> str:
+    data, content = await _fetch_file_attachment(token, args)
     saved = await readable.save_attachment(
         _call_context.get(),
         data=content,
@@ -657,6 +678,7 @@ _HANDLERS = {
     "list_folders": _list_folders,
     "create_folder": _create_folder,
     "list_attachments": _list_attachments,
+    "read_attachment": _read_attachment,
     "save_attachment_to_workspace": _save_attachment_to_workspace,
     "download_attachment": _download_attachment,
     "get_profile": _get_profile,

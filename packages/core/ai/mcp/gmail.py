@@ -239,12 +239,19 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
         "properties": {"thread_id": {"type": "string"}},
     },
     # ── Attachments ────────────────────────────────────────────────────────
+    "read_attachment": {
+        "description": readable.READ_ATTACHMENT_DESCRIPTION,
+        "required": ["message_id", "attachment_id"],
+        "properties": {
+            "message_id": {"type": "string"},
+            "attachment_id": {
+                "type": "string",
+                "description": "attachment_id from get_message / get_thread attachments.",
+            },
+        },
+    },
     "save_attachment_to_workspace": {
-        "description": (
-            "Save one attachment to the current Workspace (or Knowledge without a "
-            "Workspace) and return its readable text and a document link. Use this "
-            "to read or keep an attachment."
-        ),
+        "description": readable.SAVE_ATTACHMENT_DESCRIPTION,
         "required": ["message_id", "attachment_id"],
         "properties": {
             "message_id": {"type": "string"},
@@ -255,10 +262,7 @@ _TOOLS: Dict[str, Dict[str, Any]] = {
         },
     },
     "download_attachment": {
-        "description": (
-            "Return one attachment's raw bytes as base64. Prefer "
-            "save_attachment_to_workspace to read or keep a file."
-        ),
+        "description": readable.DOWNLOAD_ATTACHMENT_DESCRIPTION,
         "required": ["message_id", "attachment_id"],
         "properties": {
             "message_id": {"type": "string"},
@@ -1284,6 +1288,17 @@ async def _download_attachment(token: str, args: Dict) -> str:
     return json.dumps(meta, ensure_ascii=False)
 
 
+async def _read_attachment(token: str, args: Dict) -> str:
+    meta, content = await _fetch_attachment(token, args)
+    result = await readable.read_attachment(
+        data=content, filename=meta["filename"], content_type=meta["content_type"],
+    )
+    return json.dumps(
+        {"message_id": meta["message_id"], "attachment_id": meta["attachment_id"], **result},
+        ensure_ascii=False,
+    )
+
+
 async def _save_attachment_to_workspace(token: str, args: Dict) -> str:
     meta, content = await _fetch_attachment(token, args)
     saved = await readable.save_attachment(
@@ -1349,6 +1364,7 @@ _HANDLERS = {
     "get_thread": _get_thread,
     "trash_thread": _trash_thread,
     # Attachments
+    "read_attachment": _read_attachment,
     "save_attachment_to_workspace": _save_attachment_to_workspace,
     "download_attachment": _download_attachment,
     # Labels
