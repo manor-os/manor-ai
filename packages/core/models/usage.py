@@ -87,7 +87,13 @@ class TokenUsageLog(Base):
     api_key_source: Mapped[Optional[str]] = mapped_column(String(30))
     """Credential source used for the call: platform / byok / legacy."""
     pricing_source: Mapped[Optional[str]] = mapped_column(String(50))
-    """Pricing source used when estimating/displaying the row."""
+    """LLM rows: the route the call took (openrouter, official, vercel, legacy;
+    byok or platform when only the credential source is known; byok_unpriced
+    for a BYOK call nothing prices; "" only on rows written before 2026-11-20).
+    Media and direct rows:
+    the price basis (official_tokens, catalog_per_image, estimated, unpriced,
+    …; ``direct`` for a direct charge), or NULL when the caller's ``Price``
+    has no basis. The credit row's own pricing_source is always a basis or NULL."""
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), nullable=False
     )
