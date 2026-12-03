@@ -183,6 +183,22 @@ also changes the source hash and requires a new `review` before `render`.
 After every write or patch, inspect `missing_project_contract`; fix every listed
 item before calling `review`.
 
+To judge motion rather than a few moments, call `review` with `dense: true`: it
+samples the whole video every 0.5 s and returns time-labelled contact sheets
+(`snapshots/manor-review/dense-01.jpg`, `dense-02.jpg`, ...) with a `motion`
+report (the share of the video whose picture changes and every still stretch of
+2 s or more). Open every sheet; check the frames either side of each cut and
+fix each still stretch the report lists.
+
+To make a new version of a finished video, `start` the new project with
+`copy_from` set to the earlier version's project: its source and assets are
+copied in, so the earlier version keeps its own files. Review the new version
+with `dense: true` and `compare_to` set to the earlier project:
+`changes_from_previous` then lists the seconds whose picture differs from the
+earlier version (outlined in red on the sheets), the source files that differ
+and the audio tracks added, removed or changed. Every change it lists should be
+one you meant to make; put back what you did not.
+
 ### Strict review rules
 
 Review fails on every **error and warning** (only info passes). Each failing

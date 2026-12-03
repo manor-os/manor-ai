@@ -1648,7 +1648,104 @@ def _blank_video_frames_error(
     }
 
 
-def _review(snapshot_times: str) -> None:
+# A dense review samples the whole video and returns it as labelled contact sheets with a motion
+# report, so an agent can judge motion and cuts the way a person scrubbing the video would: a few
+# single frames showed none of a 9 s still stretch or an empty frame right after a cut.
+DENSE_SHEET_COLUMNS = 4
+DENSE_SHEET_ROWS = 5
+DENSE_TILE = (480, 270)
+# A sample changes the picture when at least 3% of the frame above the subtitle band moved by more
+# than 12 grey levels since the sample before it; a still stretch is 2 s or more without a change.
+MOTION_SIZE = (192, 108)
+MOTION_KEEP_SHARE = 0.86
+MOTION_LEVEL = 12
+MOTION_CHANGED_PERCENT = 3.0
+MOTION_STILL_SECONDS = 2.0
+_DENSE_FRAME = re.compile(r"^frame-\d+-at-([0-9.]+)s\.png$")
+_SHEET_FONTS = (
+    "/usr/share/fonts/truetype/lato/Lato-Bold.ttf",
+    "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+)
+
+
+def _sheet_font(size: int):
+    from PIL import ImageFont
+
+    for path in _SHEET_FONTS:
+        if Path(path).is_file():
+            return ImageFont.truetype(path, size)
+    try:
+        return ImageFont.load_default(size=size)
+    except TypeError:  # Pillow < 10.1 has one fixed size.
+        return ImageFont.load_default()
+
+
+def _motion_report(times: list[float], grays: list[bytes]) -> dict:
+    """The share of the video whose picture changes, and every still stretch, from evenly spaced samples."""
+    changed = []
+    for before, after in zip(grays, grays[1:]):
+        moved = sum(1 for x, y in zip(before, after) if abs(x - y) > MOTION_LEVEL)
+        changed.append(100 * moved / max(1, len(after)) >= MOTION_CHANGED_PERCENT)
+    stills, start = [], None
+    for index, did_change in enumerate([*changed, True]):
+        if not did_change and start is None:
+            start = index
+        elif did_change and start is not None:
+            seconds = round(times[index] - times[start], 2)
+            if seconds >= MOTION_STILL_SECONDS:
+                stills.append({"from_seconds": times[start], "to_seconds": times[index], "seconds": seconds})
+            start = None
+    return {
+        "samples": len(times),
+        "interval_seconds": round(times[1] - times[0], 2) if len(times) > 1 else None,
+        "changing_percent": round(100 * sum(changed) / len(changed)) if changed else None,
+        "still_stretches": stills,
+        "longest_still_seconds": max((item["seconds"] for item in stills), default=0),
+        "rule": (
+            f"a sample changes when {MOTION_CHANGED_PERCENT:g}% of the frame above the subtitle band moved since "
+            f"the one before; a still stretch is {MOTION_STILL_SECONDS:g} s or more without a change"
+        ),
+    }
+
+
+def _dense_review_outputs(review_dir: Path) -> dict:
+    """Replace the snapshot frames with labelled contact sheets and return the motion report."""
+    from PIL import Image, ImageDraw
+
+    frames = sorted(
+        (float(match.group(1)), path)
+        for path in review_dir.glob("frame-*-at-*s.png")
+        if (match := _DENSE_FRAME.match(path.name))
+    )
+    width, height = DENSE_TILE
+    per_sheet = DENSE_SHEET_COLUMNS * DENSE_SHEET_ROWS
+    font = _sheet_font(22)
+    keep = int(MOTION_SIZE[1] * MOTION_KEEP_SHARE) * MOTION_SIZE[0]
+    times, grays = [], []
+    for first in range(0, len(frames), per_sheet):
+        sheet = Image.new("RGB", (DENSE_SHEET_COLUMNS * width, DENSE_SHEET_ROWS * height), "black")
+        draw = ImageDraw.Draw(sheet)
+        for slot, (at, path) in enumerate(frames[first:first + per_sheet]):
+            with Image.open(path) as frame:
+                rgb = frame.convert("RGB")
+            grays.append(rgb.convert("L").resize(MOTION_SIZE).tobytes()[:keep])
+            times.append(at)
+            x, y = (slot % DENSE_SHEET_COLUMNS) * width, (slot // DENSE_SHEET_COLUMNS) * height
+            sheet.paste(rgb.resize(DENSE_TILE), (x, y))
+            label = f"{at:.1f}s"
+            box = draw.textbbox((x + 6, y + 4), label, font=font)
+            draw.rectangle((box[0] - 4, box[1] - 3, box[2] + 4, box[3] + 3), fill="black")
+            draw.text((x + 6, y + 4), label, font=font, fill="#ffd400")
+        sheet.save(review_dir / f"dense-{first // per_sheet + 1:02d}.jpg", quality=82)
+    for _at, path in frames:
+        path.unlink()
+    for path in review_dir.glob("contact-sheet*.jpg"):
+        path.unlink()
+    return _motion_report(times, grays)
+
+
+def _review(snapshot_times: str, dense: bool = False) -> None:
     deadline = time.monotonic() + REVIEW_BUDGET_SECONDS
     _activity("checking")
     checked = _check(deadline=deadline, error_code="snapshot_timeout")
@@ -1708,7 +1805,8 @@ def _review(snapshot_times: str) -> None:
                 REVIEW_DIR.as_posix(),
             ],
             deadline=deadline,
-            work_seconds=SNAPSHOT_WORK_SECONDS,
+            # A dense review captures one frame per half second of the video.
+            work_seconds=SNAPSHOT_WORK_SECONDS + (2 * snapshot_times.count(",") if dense else 0),
             error_code="snapshot_timeout",
         )
         if reviewed.returncode != 0:
@@ -1736,6 +1834,7 @@ def _review(snapshot_times: str) -> None:
             stage="snapshot",
         )
 
+    motion = _dense_review_outputs(review_dir) if dense else None
     files = sorted(
         path.relative_to(PROJECT).as_posix()
         for path in review_dir.rglob("*")
@@ -1747,6 +1846,7 @@ def _review(snapshot_times: str) -> None:
             "operation": "review",
             "review_passed": True,
             "files": files[:12],
+            **({"motion": motion} if motion is not None else {}),
             "check_stdout": checked.stdout[-80000:],
         }
     )
@@ -1992,6 +2092,7 @@ def main() -> None:
     parser.add_argument("--quality", choices=("standard", "high"), default="high")
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--reviewed", action="store_true")
+    parser.add_argument("--dense", action="store_true")
     args = parser.parse_args()
 
     if args.operation == "probe":
@@ -2009,7 +2110,7 @@ def main() -> None:
         _manifest()
     _stage_runtime()
     if args.operation == "review":
-        _review(args.snapshot_times)
+        _review(args.snapshot_times, dense=args.dense)
     _render(args.output, args.quality, args.workers, reviewed=args.reviewed)
 
 

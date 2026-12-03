@@ -838,6 +838,24 @@ VIDEO_EDIT_SCHEMA = {
                         "Entity-relative editable video project directory, for example Videos/manor-launch/source."
                     ),
                 },
+                "copy_from": {
+                    "type": "string",
+                    "description": (
+                        "For start: an earlier video project directory (entity-relative) to start this "
+                        "project from. Its source and assets are copied into project_path first, so the "
+                        "earlier project stays as it was; renders and review frames are not copied. A "
+                        "project_path that already holds an index.html is opened as it is."
+                    ),
+                },
+                "compare_to": {
+                    "type": "string",
+                    "description": (
+                        "For a dense review: an earlier version's project directory (entity-relative). The "
+                        "review then also returns changes_from_previous: the seconds whose picture differs "
+                        "from that version's last dense review (marked on the sheets), the source files that "
+                        "differ and the audio tracks that were added, removed or changed."
+                    ),
+                },
                 "reference_paths": {
                     "type": "array",
                     "items": {"type": "string"},
@@ -934,6 +952,16 @@ VIDEO_EDIT_SCHEMA = {
                     "type": "array",
                     "items": {"type": "number", "minimum": 0},
                     "description": "Optional review timestamps in seconds. Defaults to six frames across the video.",
+                },
+                "dense": {
+                    "type": "boolean",
+                    "description": (
+                        "For review: sample the whole video every 0.5 s (at most 160 frames, evenly spaced) "
+                        "instead of snapshot_times, and return the frames as time-labelled contact sheets "
+                        "(snapshots/manor-review/dense-01.jpg, dense-02.jpg, ...) with a motion report: the "
+                        "share of the video whose picture changes and every still stretch of 2 s or more. "
+                        "Use it to judge motion, still stretches and the frames around every cut."
+                    ),
                 },
                 "review_sha256": {
                     "type": "string",
@@ -1193,6 +1221,148 @@ def _project_duration_seconds(project_dir: Path) -> float:
         return 15.0
     duration = float(match.group(1))
     return min(max(duration, 0.25), 3600.0)
+
+
+DENSE_REVIEW_INTERVAL_SECONDS = 0.5
+DENSE_REVIEW_MAX_FRAMES = 160
+
+
+def _dense_snapshot_times(duration_seconds: float) -> list[float]:
+    """Every 0.5 s through the video, spaced wider for a long one so it stays at most 160 frames."""
+    duration = max(0.0, float(duration_seconds or 0.0))
+    if duration <= 0:
+        return [0.0]
+    interval = max(DENSE_REVIEW_INTERVAL_SECONDS, duration / DENSE_REVIEW_MAX_FRAMES)
+    count = min(DENSE_REVIEW_MAX_FRAMES, int(duration / interval) + 1)
+    return [round(index * interval, 2) for index in range(count) if index * interval <= duration - 0.05] or [0.0]
+
+
+# A dense review's sheets: tiles of this size, this many across and down, in snapshot-time order
+# (video_runtime.py DENSE_* draws them). A tile differs from the earlier version's tile at the same
+# time when this share of its pixels moved by more than this many grey levels.
+DENSE_SHEET_COLUMNS = 4
+DENSE_SHEET_ROWS = 5
+DENSE_TILE = (480, 270)
+COMPARE_SIZE = (192, 108)
+COMPARE_LEVEL = 12
+COMPARE_CHANGED_PERCENT = 3.0
+_AUDIO_TAG = re.compile(r"<audio\b[^>]*>", re.IGNORECASE)
+_TAG_ATTR = re.compile(r'([\w:-]+)\s*=\s*"([^"]*)"')
+
+
+def _dense_sheet_tiles(review_dir: Path, count: int) -> list[Any] | None:
+    """The ``count`` frames of a dense review, cropped from its sheets in time order; None when missing."""
+    from PIL import Image
+
+    per_sheet = DENSE_SHEET_COLUMNS * DENSE_SHEET_ROWS
+    width, height = DENSE_TILE
+    tiles = []
+    for first in range(0, count, per_sheet):
+        sheet_path = review_dir / f"dense-{first // per_sheet + 1:02d}.jpg"
+        if not sheet_path.is_file():
+            return None
+        with Image.open(sheet_path) as sheet:
+            sheet = sheet.convert("RGB")
+            for slot in range(min(per_sheet, count - first)):
+                x, y = (slot % DENSE_SHEET_COLUMNS) * width, (slot // DENSE_SHEET_COLUMNS) * height
+                tiles.append(sheet.crop((x, y, x + width, y + height)))
+    return tiles
+
+
+def _tile_differs(before: Any, after: Any) -> bool:
+    old = before.convert("L").resize(COMPARE_SIZE).tobytes()
+    new = after.convert("L").resize(COMPARE_SIZE).tobytes()
+    moved = sum(1 for x, y in zip(old, new) if abs(x - y) > COMPARE_LEVEL)
+    return 100 * moved / max(1, len(new)) >= COMPARE_CHANGED_PERCENT
+
+
+def _mark_changed_tiles(review_dir: Path, changed: list[int]) -> None:
+    """Outline every changed frame on this review's sheets, so whoever opens them sees it."""
+    from PIL import Image, ImageDraw
+
+    per_sheet = DENSE_SHEET_COLUMNS * DENSE_SHEET_ROWS
+    width, height = DENSE_TILE
+    by_sheet: dict[int, list[int]] = {}
+    for index in changed:
+        by_sheet.setdefault(index // per_sheet, []).append(index % per_sheet)
+    for sheet_index, slots in by_sheet.items():
+        path = review_dir / f"dense-{sheet_index + 1:02d}.jpg"
+        with Image.open(path) as opened:
+            sheet = opened.convert("RGB")
+        draw = ImageDraw.Draw(sheet)
+        for slot in slots:
+            x, y = (slot % DENSE_SHEET_COLUMNS) * width, (slot // DENSE_SHEET_COLUMNS) * height
+            draw.rectangle((x + 2, y + 2, x + width - 3, y + height - 3), outline="#ff3b30", width=5)
+        with _tracked_write(path):
+            sheet.save(path, quality=82)
+
+
+def _audio_tracks(project_dir: Path) -> dict[str, dict[str, str]]:
+    index = project_dir / "index.html"
+    if not index.is_file():
+        return {}
+    tracks: dict[str, dict[str, str]] = {}
+    for number, tag in enumerate(_AUDIO_TAG.findall(index.read_text(encoding="utf-8", errors="replace"))):
+        attrs = dict(_TAG_ATTR.findall(tag))
+        tracks[attrs.get("id") or f"audio-{number + 1}"] = {
+            key: value for key, value in attrs.items() if key == "src" or key.startswith("data-")
+        }
+    return tracks
+
+
+def _changes_from_previous(
+    *, project_dir: Path, previous_dir: Path, previous_rel: str, times: list[float],
+) -> dict[str, Any]:
+    """What a dense review of this project shows that differs from the earlier version's last one."""
+    current = {path.relative_to(project_dir).as_posix(): path for path in _project_source_files(project_dir)}
+    earlier = {path.relative_to(previous_dir).as_posix(): path for path in _project_source_files(previous_dir)}
+    source = {
+        "modified": sorted(
+            rel for rel in current.keys() & earlier.keys()
+            if not _same_file_bytes(current[rel], earlier[rel])
+        )[:40],
+        "added": sorted(current.keys() - earlier.keys())[:40],
+        "removed": sorted(earlier.keys() - current.keys())[:40],
+    }
+    now_tracks, then_tracks = _audio_tracks(project_dir), _audio_tracks(previous_dir)
+    audio = {
+        "changed": sorted(key for key in now_tracks.keys() & then_tracks.keys() if now_tracks[key] != then_tracks[key]),
+        "added": sorted(now_tracks.keys() - then_tracks.keys()),
+        "removed": sorted(then_tracks.keys() - now_tracks.keys()),
+    }
+    result: dict[str, Any] = {"compared_to": previous_rel, "source": source, "audio": audio}
+    if abs(_project_duration_seconds(previous_dir) - _project_duration_seconds(project_dir)) > 0.05:
+        result["picture"] = {"skipped": (
+            "the earlier version is a different length (its narration or timing changed), so its frames "
+            "cannot be matched by time"
+        )}
+        return result
+    review_rel = "snapshots/manor-review"
+    after = _dense_sheet_tiles(project_dir / review_rel, len(times))
+    before = _dense_sheet_tiles(previous_dir / review_rel, len(times))
+    if after is None or before is None:
+        result["picture"] = {"skipped": "the earlier version has no dense review sheets to compare with"}
+        return result
+    changed = [index for index, (old, new) in enumerate(zip(before, after)) if _tile_differs(old, new)]
+    spans: list[dict[str, float]] = []
+    for index in changed:
+        if spans and index - 1 in changed:
+            spans[-1]["to_seconds"] = times[index]
+        else:
+            spans.append({"from_seconds": times[index], "to_seconds": times[index]})
+    if changed:
+        _mark_changed_tiles(project_dir / review_rel, changed)
+    result["picture"] = {
+        "changed_spans": spans,
+        "changed_frames": len(changed),
+        "frames": len(times),
+        "rule": (
+            f"a frame changed when {COMPARE_CHANGED_PERCENT:g}% of it moved by more than {COMPARE_LEVEL} grey "
+            "levels from the earlier version's frame at the same second; changed frames are outlined in red "
+            "on the sheets"
+        ),
+    }
+    return result
 
 
 def _default_snapshot_times(duration_seconds: float) -> list[float]:
@@ -1890,6 +2060,7 @@ async def _run_video_sandbox(
     sandbox_id: str = "",
     upload_sources: bool = True,
     snapshot_times: list[float] | None = None,
+    dense: bool = False,
     output_rel: str = "renders/final.mp4",
     quality: str = "high",
     render_workers: int = 2,
@@ -1914,6 +2085,7 @@ async def _run_video_sandbox(
             sandbox_id=sandbox_id,
             upload_sources=upload_sources,
             snapshot_times=snapshot_times,
+            dense=dense,
             output_rel=output_rel,
             quality=quality,
             render_workers=render_workers,
@@ -1950,6 +2122,7 @@ async def _run_video_sandbox_once(
     sandbox_id: str = "",
     upload_sources: bool = True,
     snapshot_times: list[float] | None = None,
+    dense: bool = False,
     output_rel: str = "renders/final.mp4",
     quality: str = "high",
     render_workers: int = 2,
@@ -2034,6 +2207,8 @@ async def _run_video_sandbox_once(
         if operation == "review":
             values = snapshot_times or []
             command.extend(["--snapshot-times", ",".join(f"{value:g}" for value in values)])
+            if dense:
+                command.append("--dense")
         else:
             command.extend(
                 [
@@ -2326,6 +2501,8 @@ async def _start_video_session(
     raw_reference_paths: list[Any],
     workspace_base_dir: str,
     legacy_external_authoring: bool,
+    copy_dir: Path | None = None,
+    copy_rel: str = "",
 ) -> str:
     reference_paths = await _preflight_reference_paths(
         entity_id=entity_id,
@@ -2340,6 +2517,11 @@ async def _start_video_session(
             "Video Edit sessions can only be started by a user or from a task run."
         )
     _tracked_mkdir(project_dir)
+    copied = (
+        _copy_video_project(copy_dir, project_dir)
+        if copy_dir is not None and not (project_dir / "index.html").is_file()
+        else 0
+    )
     staged = await _stage_references(
         entity_root=entity_root,
         project_dir=project_dir,
@@ -2366,6 +2548,7 @@ async def _start_video_session(
             "project_path": project_rel,
             "staged_references": len(staged),
             "sandbox_metrics": metrics,
+            **({"copied_from": copy_rel, "copied_files": copied} if copied else {}),
         },
     )
     if staged:
@@ -2392,6 +2575,25 @@ async def _start_video_session(
             **_video_project_feedback(project_dir),
         }
     )
+
+
+def _copy_video_project(source_dir: Path, project_dir: Path) -> int:
+    """Copy an earlier project's source and assets into a new one; renders and review frames stay behind."""
+    if project_dir.exists() and any(project_dir.iterdir()):
+        raise FileExistsError("Video copy target must be empty")
+    copied = 0
+    for path in sorted(source_dir.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel = path.relative_to(source_dir)
+        if any(part in _HASH_EXCLUDED_DIRS for part in rel.parts):
+            continue
+        target = project_dir / rel
+        _tracked_mkdir(target.parent)
+        with _tracked_write(target):
+            shutil.copy2(path, target)
+        copied += 1
+    return copied
 
 
 async def _retire_previous_video_session(context: Any, *, entity_id: str, entity_root: Path) -> None:
@@ -3165,6 +3367,9 @@ async def _review_project(
     context: Any,
     snapshot_times: list[Any] | None,
     session_state: dict[str, Any] | None = None,
+    dense: bool = False,
+    compare_dir: Path | None = None,
+    compare_rel: str = "",
 ) -> str:
     upload_sources = True
     if session_state is not None:
@@ -3192,7 +3397,9 @@ async def _review_project(
             session_state=session_state,
         )
 
-    if snapshot_times:
+    if dense:
+        times = _dense_snapshot_times(_project_duration_seconds(project_dir))
+    elif snapshot_times:
         times = sorted({round(float(value), 3) for value in snapshot_times if float(value) >= 0})[:12]
     else:
         times = _default_snapshot_times(_project_duration_seconds(project_dir))
@@ -3208,6 +3415,7 @@ async def _review_project(
             sandbox_id=(str(session_state.get("sandbox_id") or "") if session_state is not None else ""),
             upload_sources=upload_sources,
             snapshot_times=times,
+            dense=dense,
         )
     except VideoEditRuntimeUnavailable as exc:
         return _runtime_unavailable_error(exc)
@@ -3297,6 +3505,13 @@ async def _review_project(
         _tracked_mkdir(target.parent)
         with _tracked_write(target, sha256=hashlib.sha256(content).hexdigest()):
             target.write_bytes(content)
+    changes = (
+        _changes_from_previous(
+            project_dir=project_dir, previous_dir=compare_dir, previous_rel=compare_rel, times=times,
+        )
+        if dense and compare_dir is not None
+        else None
+    )
     review_files = sorted(
         [
             path
@@ -3372,6 +3587,8 @@ async def _review_project(
             "review_sha256": source_hash,
             "quality_gate": "passed",
             "snapshot_times": times,
+            **({"motion": payload["motion"]} if isinstance(payload.get("motion"), dict) else {}),
+            **({"changes_from_previous": changes} if changes is not None else {}),
             "review_artifacts": artifacts,
             "files": [artifact["file"] for artifact in artifacts if artifact.get("file")],
             "approval_required": True,
@@ -3735,6 +3952,16 @@ async def _video_edit_handler(
                     workspace_base_dir,
                 )
 
+        def _earlier_project(argument: str) -> tuple[str, Path | None]:
+            raw = str(kwargs.get(argument) or "").strip()
+            if not raw:
+                return "", None
+            rel = _normalize_entity_relative_path(raw, entity_id=entity_id)
+            if workspace_base_dir:
+                rel = scope_workspace_artifact_path(rel, workspace_base_dir)
+            directory = _resolve_inside(entity_root, rel)
+            return rel, directory if (directory / "index.html").is_file() else None
+
         if operation in {"start", "prepare"}:
             if not project_rel:
                 return _json_error(
@@ -3742,6 +3969,13 @@ async def _video_edit_handler(
                     code="project_path_required",
                 )
             project_dir = _resolve_inside(entity_root, project_rel)
+            copy_rel, copy_dir = _earlier_project("copy_from")
+            if copy_rel and (copy_dir is None or copy_dir.resolve() == project_dir.resolve()):
+                return _json_error(
+                    "copy_from must be another video project directory with an index.html",
+                    code="copy_from_not_a_project",
+                    copy_from=copy_rel,
+                )
             return await _start_video_session(
                 entity_id=entity_id,
                 entity_root=entity_root,
@@ -3751,6 +3985,8 @@ async def _video_edit_handler(
                 raw_reference_paths=list(kwargs.get("reference_paths") or []),
                 workspace_base_dir=workspace_base_dir,
                 legacy_external_authoring=operation == "prepare",
+                copy_dir=copy_dir,
+                copy_rel=copy_rel,
             )
 
         session_id = str(kwargs.get("session_id") or "").strip()
@@ -4003,6 +4239,13 @@ async def _video_edit_handler(
                 }
             )
         if operation == "review":
+            compare_rel, compare_dir = _earlier_project("compare_to")
+            if compare_rel and (compare_dir is None or compare_dir.resolve() == project_dir.resolve()):
+                return _json_error(
+                    "compare_to must be another video project directory with an index.html",
+                    code="compare_to_not_a_project",
+                    compare_to=compare_rel,
+                )
             return await _review_project(
                 project_dir=project_dir,
                 project_rel=project_rel,
@@ -4011,6 +4254,9 @@ async def _video_edit_handler(
                 context=context,
                 snapshot_times=list(kwargs.get("snapshot_times") or []),
                 session_state=session_state,
+                dense=kwargs.get("dense") is True,
+                compare_dir=compare_dir,
+                compare_rel=compare_rel,
             )
         return await _render_project(
             project_dir=project_dir,

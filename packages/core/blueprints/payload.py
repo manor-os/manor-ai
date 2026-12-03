@@ -201,6 +201,8 @@ _SUBSTRING_EXEMPTIONS = frozenset(
         # actually gets configured; the field itself is a declaration).
         "config_fields_to_set",
         "config_override_allowlist",
+        # A Workflow agent step's per-response output allowance (a number of tokens, not a token).
+        "max_tokens",
     }
 )
 

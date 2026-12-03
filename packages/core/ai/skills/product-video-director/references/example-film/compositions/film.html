@@ -1,0 +1,176 @@
+<template id="film-t">
+<!-- One continuous 28-second film for a music workspace product (three plan parts in one host). The
+     camera travels through one world: song -> release work -> Marketplace -> zoom through the Blueprint art ->
+     workspace -> install settings -> the button opens the team. Every beat sits on a measured word time.
+     Colours are variables: the class "warm" picks the paper look this product's art suggested. Asset paths
+     and positions belong to that product: take the structure, the camera and the timing, not the layout. -->
+<div id="pr-root" class="warm" data-composition-id="film" data-width="1920" data-height="1080" style="position:absolute;inset:0;overflow:hidden;font-family:'Noto Sans CJK SC',sans-serif;color:var(--ink);background:var(--bg)">
+<style>
+#pr-root{--bg:#0c1a17;--surf:#18302b;--surf2:#22423b;--av:#2d564e;--ink:#F4F7F6;--mut:#a9c4bd;--acc:#8FE3C8;--accd:#3d6660;--onacc:#0c1a17;--line:rgba(255,255,255,.09);--hi:rgba(255,255,255,.07);--shadow:rgba(0,0,0,.45);--glow:rgba(143,227,200,.16);--vig:rgba(0,0,0,.5)}
+#pr-root.warm{--bg:#efe6d6;--surf:#fbf6ec;--surf2:#e9dfcd;--av:#2f6b61;--ink:#2a241d;--mut:#7d6e5c;--acc:#2f6b61;--accd:#2f6b61;--onacc:#fbf6ec;--line:rgba(70,50,25,.12);--hi:rgba(255,255,255,.8);--shadow:rgba(90,65,30,.18);--glow:rgba(255,250,240,.75);--vig:rgba(90,65,30,.22)}
+#pr-root .surf{position:absolute;box-sizing:border-box;background:var(--surf);border:1px solid var(--line);border-radius:28px;box-shadow:inset 0 1px 0 var(--hi),0 40px 90px var(--shadow)}
+#pr-root .lab{position:absolute;white-space:nowrap}
+#pr-root .surf2{background:var(--surf2);border:1px solid var(--line);border-radius:20px}
+#pr-root .mut{color:var(--mut)}
+#pr-root .glow{position:absolute;border-radius:50%;background:radial-gradient(closest-side,var(--glow),transparent);pointer-events:none}
+#pr-root .chip{position:absolute;white-space:nowrap;padding:22px 34px;font-size:34px;font-weight:700;transform-origin:50% 50%}
+#pr-root .chip i{display:inline-block;width:14px;height:14px;border-radius:50%;background:var(--acc);margin-right:16px;vertical-align:middle}
+#pr-root .cov{background-image:url('assets/references/35-music-videos-row.png');background-repeat:no-repeat;border-radius:18px}
+#pr-root .av{flex:none;display:flex;align-items:center;justify-content:center;border-radius:50%;background:var(--av);font-weight:700;color:#fff}
+#pr-root .node{position:absolute;width:520px;height:124px;display:flex;align-items:center;gap:22px;padding:0 28px}
+#pr-root .node .av{width:76px;height:76px;font-size:28px}
+#pr-root .node b{display:block;font-size:31px;line-height:1.15}
+#pr-root .node span{font-size:22px}
+</style>
+<!-- The world: one continuous space the camera travels through. -->
+<div id="pr-w" style="position:absolute;left:0;top:0;width:10px;height:10px">
+  <!-- Set S: the song, then the release work around it. -->
+  <div class="glow" style="left:160px;top:-200px;width:1600px;height:1400px"></div>
+  <div id="pr-song" class="surf" style="left:310px;top:270px;width:1300px;height:460px;display:flex;align-items:center;gap:56px;padding:40px">
+    <div class="cov" style="width:380px;height:380px;flex:none;background-size:3653.8px 1958.4px;background-position:-628.5px -277.7px"></div>
+    <div style="flex:1"><div class="mut" style="font-size:28px;font-weight:700;letter-spacing:3px">YOUR SONG</div>
+      <div style="font-size:92px;font-weight:700;line-height:1.05;margin-top:10px">Made to Spark</div>
+      <div class="mut" style="font-size:40px;margin-top:6px">Simon</div>
+      <div id="pr-wave" style="display:flex;align-items:center;gap:8px;height:90px;margin-top:22px"></div></div>
+  </div>
+  <div id="pr-chips"></div>
+  <!-- Set M: the Marketplace. -->
+  <div class="glow" style="left:160px;top:1000px;width:1600px;height:1400px"></div>
+  <div id="pr-search" class="surf" style="left:410px;top:1370px;width:1100px;height:120px;border-radius:60px;display:flex;align-items:center;gap:26px;padding:0 44px;font-size:44px">
+    <svg width="44" height="44" viewBox="0 0 24 24" fill="none" style="stroke:var(--mut)" stroke-width="2.4"><circle cx="11" cy="11" r="7"/><path d="M20 20l-4-4"/></svg>
+    <span id="pr-ph" class="mut">Search Workspaces</span><span id="pr-q"></span><span id="pr-caret" style="width:4px;height:50px;background:var(--acc);margin-left:-20px"></span>
+  </div>
+  <div id="pr-list" class="surf" style="left:410px;top:1540px;width:1100px;height:380px;display:flex;gap:40px;padding:32px">
+    <div id="pr-art" style="position:relative;width:560px;height:316px;flex:none;border-radius:18px;background-image:url('assets/references/24-blueprint-top.png');background-size:893.1px 478.7px;background-position:-228px -114.6px">
+      <div id="pr-bp" style="position:absolute;left:22px;top:20px;padding:10px 24px;border-radius:999px;background:var(--acc);color:var(--onacc);font-size:30px;font-weight:700">Blueprint</div></div>
+    <div style="display:flex;flex-direction:column"><div style="font-size:48px;font-weight:700;line-height:1.1">JR Music Release Studio</div>
+      <div class="mut" style="font-size:26px;line-height:1.35;margin-top:16px">Turn your song and release ideas into a practical plan, polished materials and a complete collection of files to review and use.</div>
+      <div style="margin-top:auto;display:flex;align-items:center;gap:24px"><b style="font-size:32px">Free</b><span style="padding:14px 30px;border-radius:14px;background:var(--accd);color:#fff;font-size:28px;font-weight:700">Install</span></div></div>
+  </div>
+  <!-- Set W: what the Blueprint sets up. -->
+  <div class="glow" style="left:2400px;top:1000px;width:1600px;height:1400px"></div>
+  <svg id="pr-wl" width="10" height="10" style="position:absolute;left:0;top:0;overflow:visible">
+    <path id="pr-l1" d="M3200 1495 C3200 1570 2600 1560 2600 1640" fill="none" style="stroke:var(--acc)" stroke-width="4" stroke-linecap="round"/>
+    <path id="pr-l2" d="M3200 1495 L3200 1640" fill="none" style="stroke:var(--acc)" stroke-width="4" stroke-linecap="round"/>
+    <path id="pr-l3" d="M3200 1495 C3200 1570 3800 1560 3800 1640" fill="none" style="stroke:var(--acc)" stroke-width="4" stroke-linecap="round"/>
+  </svg>
+  <div id="pr-hub" class="surf" style="left:2850px;top:1345px;width:700px;height:150px;display:flex;align-items:center;gap:26px;padding:0 34px">
+    <div class="av" style="width:90px;height:90px;font-size:36px;border-radius:24px">JR</div>
+    <div><div class="mut" style="font-size:24px;font-weight:700;letter-spacing:3px">WORKSPACE</div><div style="font-size:46px;font-weight:700">JR Music Studio</div></div></div>
+  <div id="pr-n1" class="surf" style="left:2340px;top:1640px;width:520px;height:330px;padding:34px 38px">
+    <div style="font-size:42px;font-weight:700">AI team</div><div class="mut" style="font-size:28px">6 AI agents</div>
+    <div style="display:flex;margin-top:40px">
+      <div class="av" style="width:86px;height:86px;font-size:28px;border:4px solid var(--surf)">CP</div><div class="av" style="width:86px;height:86px;font-size:28px;border:4px solid var(--surf);margin-left:-18px">RC</div><div class="av" style="width:86px;height:86px;font-size:28px;border:4px solid var(--surf);margin-left:-18px">RR</div><div class="av" style="width:86px;height:86px;font-size:28px;border:4px solid var(--surf);margin-left:-18px">RF</div><div class="av" style="width:86px;height:86px;font-size:28px;border:4px solid var(--surf);margin-left:-18px">DS</div><div class="av" style="width:86px;height:86px;font-size:28px;border:4px solid var(--surf);margin-left:-18px">MX</div></div></div>
+  <div id="pr-n2" class="surf" style="left:2940px;top:1640px;width:520px;height:330px;padding:34px 38px">
+    <div style="font-size:42px;font-weight:700">Campaign app</div><div class="mut" style="font-size:28px">Plan, publish and track</div>
+    <div style="display:inline-block;margin-top:30px;padding:10px 24px;border-radius:999px;background:#fff4e0;color:#6b4a00;font-size:28px;font-weight:700">Needs you · 1</div>
+    <div style="margin-top:20px;height:80px;border-radius:16px;background:linear-gradient(100deg,#141428 0%,#3a2c6e 45%,#7a5bd0 75%,#2a6b74 100%);display:flex;align-items:center;padding:0 24px;font-size:28px;font-weight:700;color:#fff">Marketing Campaign</div></div>
+  <div id="pr-n3" class="surf" style="left:3540px;top:1640px;width:520px;height:330px;padding:34px 38px">
+    <div style="font-size:42px;font-weight:700">Music videos</div>
+    <div style="display:flex;gap:24px;margin-top:22px">
+      <div><div class="cov" style="width:200px;height:200px;background-size:1923.1px 1030.8px;background-position:-330.8px -146.2px"></div><div class="mut" style="font-size:24px;margin-top:8px">Made to Spark</div></div>
+      <div><div class="cov" style="width:200px;height:200px;background-size:1923.1px 1030.8px;background-position:-552.6px -146.2px"></div><div class="mut" style="font-size:24px;margin-top:8px">Country</div></div></div></div>
+  <!-- Set I: the two settings install asks for. -->
+  <div class="glow" style="left:2400px;top:2200px;width:1600px;height:1400px"></div>
+  <div class="mut" style="white-space:nowrap;position:absolute;left:2546px;top:2610px;font-size:32px;font-weight:700">Install mode</div>
+  <div class="surf" style="left:2540px;top:2665px;width:1320px;height:168px;display:flex">
+    <div id="pr-knob" class="surf2" style="position:absolute;left:10px;top:10px;width:640px;height:146px;background:var(--accd);color:#fff;border:0"></div>
+    <div id="pr-live" style="position:relative;flex:1;display:flex;align-items:center;justify-content:center;font-size:64px;font-weight:700">Live</div>
+    <div id="pr-sim" class="mut" style="position:relative;flex:1;display:flex;align-items:center;justify-content:center;font-size:64px;font-weight:700">Simulation<div id="pr-simring" style="position:absolute;inset:10px;border:4px solid var(--acc);border-radius:20px"></div></div></div>
+  <div id="pr-note" class="mut" style="white-space:nowrap;position:absolute;left:2546px;top:2852px;font-size:30px">Actions run on real systems.</div>
+  <div id="pr-apl" class="mut" style="white-space:nowrap;position:absolute;left:2546px;top:2950px;font-size:32px;font-weight:700">Approval mode</div>
+  <div id="pr-appr" class="surf" style="left:2540px;top:3005px;width:1320px;height:136px;display:flex;align-items:center;justify-content:space-between;padding:0 48px">
+    <span style="position:relative;font-size:60px;font-weight:700">Run automatically<span id="pr-vul" style="position:absolute;left:0;right:0;bottom:-10px;height:7px;border-radius:4px;background:var(--acc);transform-origin:0 50%"></span></span><span class="mut" style="font-size:44px">&#8964;</span></div>
+  <div id="pr-inst" style="white-space:nowrap;position:absolute;left:3510px;top:3180px;padding:22px 46px;border-radius:20px;background:var(--accd);color:#fff;font-size:40px;font-weight:700">Install Live</div>
+  <!-- Set T: the team, around its workspace. -->
+  <div class="glow" style="left:160px;top:3470px;width:1600px;height:1400px"></div>
+  <svg width="10" height="10" style="position:absolute;left:0;top:0;overflow:visible">
+    <path id="pr-t1" d="M960 4170 L490 3930" style="stroke:var(--acc)" stroke-width="4" fill="none" stroke-linecap="round"/>
+    <path id="pr-t2" d="M960 4170 L1450 3930" style="stroke:var(--acc)" stroke-width="4" fill="none" stroke-linecap="round"/>
+    <path id="pr-t3" d="M960 4170 L370 4170" style="stroke:var(--acc)" stroke-width="4" fill="none" stroke-linecap="round"/>
+    <path id="pr-t4" d="M960 4170 L1570 4170" style="stroke:var(--acc)" stroke-width="4" fill="none" stroke-linecap="round"/>
+    <path id="pr-t5" d="M960 4170 L490 4410" style="stroke:var(--acc)" stroke-width="4" fill="none" stroke-linecap="round"/>
+    <path id="pr-t6" d="M960 4170 L1450 4410" style="stroke:var(--acc)" stroke-width="4" fill="none" stroke-linecap="round"/>
+  </svg>
+  <div id="pr-thub" style="position:absolute;left:830px;top:4040px;width:260px;height:260px;border-radius:50%;background:var(--surf2);border:2px solid var(--acc);box-shadow:0 0 80px var(--glow);display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;font-size:36px;font-weight:700;line-height:1.15">JR Music<br>Studio</div>
+  <div id="pr-m1" class="surf node" style="left:230px;top:3868px"><div class="av">CP</div><div><b>Campaign Producer</b><span class="mut">AI agent</span></div></div>
+  <div id="pr-m2" class="surf node" style="left:1190px;top:3868px"><div class="av">RC</div><div><b>Release Coordinator</b><span class="mut">AI agent</span></div></div>
+  <div id="pr-m3" class="surf node" style="left:110px;top:4108px"><div class="av">RR</div><div><b>Rights and Royalties Specialist</b><span class="mut">AI agent</span></div></div>
+  <div id="pr-m4" class="surf node" style="left:1310px;top:4108px"><div class="av">RF</div><div><b>Release Files Reviewer</b><span class="mut">AI agent</span></div></div>
+  <div id="pr-m5" class="surf node" style="left:230px;top:4348px"><div class="av">DS</div><div><b>Distribution Specialist</b><span class="mut">AI agent</span></div></div>
+  <div id="pr-m6" class="surf node" style="left:1190px;top:4348px"><div class="av">MX</div><div><b>JR Music Marketing Execution</b><span class="mut">AI agent</span></div></div>
+</div>
+<div id="pr-ripple" style="position:absolute;left:0;top:0;width:200px;height:200px;margin:-100px 0 0 -100px;border-radius:50%;background:var(--surf2)"></div>
+<div style="position:absolute;inset:0;pointer-events:none;background:radial-gradient(ellipse 75% 70% at 50% 46%,rgba(0,0,0,0) 55%,var(--vig) 100%)"></div>
+<script>(function(){
+window.__timelines=window.__timelines||{};
+const tl=gsap.timeline({paused:true});
+const q=s=>document.querySelector(s);
+// Camera: put world point (wx, wy) at screen point (960, 480) at zoom z.
+const cam=(z,wx,wy)=>({x:960-wx*z,y:480-wy*z,scale:z});
+gsap.set('#pr-w',{transformOrigin:'0 0',...cam(1,960,500)});
+// Waveform: deterministic bar heights, a gentle loop while the song plays.
+const wave=q('#pr-wave');let seed=7;const rnd=()=>((seed=(seed*9301+49297)%233280)/233280);
+for(let i=0;i<40;i++){const b=document.createElement('i');b.style.cssText='display:block;width:12px;border-radius:6px;background:var(--acc);height:'+(18+rnd()*72)+'px;transform-origin:50% 50%';wave.appendChild(b);}
+[...wave.children].forEach((b,i)=>tl.fromTo(b,{scaleY:.35},{scaleY:1,duration:.32,ease:'sine.inOut',yoyo:true,repeat:9},(i%8)*.05));
+// Release work: real labels from the product, flying in around the song on "release work".
+const chips=[['Prepare Release',260,140,-6],['Make a Music Video',1480,130,5],['Release packages',1690,420,-4],['Cover · Created by AI',300,840,4],
+  ['Rights and Royalties',1620,850,-7],['Distribution',800,110,3],['Marketing Campaign',1060,900,-3],['Country · Artist Simon',150,470,6]];
+const host=q('#pr-chips');
+chips.forEach(([t,x,y,r],i)=>{const c=document.createElement('div');c.className='surf chip';c.innerHTML='<i></i>'+t;host.appendChild(c);
+  const w=c.offsetWidth,h=c.offsetHeight;gsap.set(c,{left:x-w/2,top:y-h/2,rotation:r,opacity:0});
+  const dx=(x-960)*1.4,dy=(y-500)*1.6;
+  tl.fromTo(c,{x:dx,y:dy,opacity:0,scale:.8},{x:0,y:0,opacity:1,scale:1,duration:.5,ease:'expo.out'},1.94+i*.15);
+  // On "On Manor": the work is pulled down into the search below.
+  tl.to(c,{x:960-x,y:1430-y,scale:.15,opacity:0,rotation:0,duration:.55,ease:'power2.in'},3.42+i*.03);});
+tl.to('#pr-song',{scale:.92,opacity:.55,duration:.5,ease:'power2.out'},2.2);
+tl.to('#pr-w',{...cam(.86,960,500),duration:1.2,ease:'sine.inOut'},1.9);
+tl.to('#pr-song',{y:1100,scale:.3,opacity:0,duration:.6,ease:'power2.in'},3.45);
+tl.to('#pr-w',{...cam(1,960,1650),duration:.8,ease:'sine.inOut'},3.55);
+// Marketplace: "find" types JR Music, the listing arrives on "Release".
+gsap.set(['#pr-q'],{textContent:''});gsap.set('#pr-list',{opacity:0,y:60});gsap.set('#pr-bp',{opacity:0,scale:1.8});
+const typed='JR Music';const o={n:0};
+tl.set('#pr-ph',{display:'none'},4.85);
+tl.to(o,{n:typed.length,duration:.75,ease:'none',onUpdate:()=>{q('#pr-q').textContent=typed.slice(0,Math.round(o.n));}},4.9);
+tl.to('#pr-caret',{opacity:0,duration:.01,repeat:15,yoyo:true,repeatDelay:.25},4.0);
+tl.to('#pr-list',{opacity:1,y:0,duration:.55,ease:'expo.out'},5.65);
+// Push toward the Blueprint's art on "Marketplace", stamp "Blueprint" on the word, then zoom through it.
+tl.to('#pr-w',{...cam(1.22,850,1700),duration:1.0,ease:'sine.inOut'},7.2);
+tl.to('#pr-bp',{opacity:1,scale:1,duration:.3,ease:'back.out(2)'},8.42);
+tl.to('#pr-w',{...cam(4.2,722,1730),filter:'blur(10px)',duration:.42,ease:'power2.in'},8.78);
+tl.set('#pr-w',{...cam(1.7,3200,1660)},9.2);
+tl.to('#pr-w',{...cam(1,3200,1660),filter:'blur(0px)',duration:.6,ease:'expo.out'},9.2);
+// What it sets up: one node lands on each of "whole", "music", "workspace".
+['#pr-l1','#pr-l2','#pr-l3','#pr-t1','#pr-t2','#pr-t3','#pr-t4','#pr-t5','#pr-t6'].forEach(s=>{const p=q(s),L=p.getTotalLength();gsap.set(p,{strokeDasharray:L,strokeDashoffset:L,opacity:0});});
+gsap.set(['#pr-n1','#pr-n2','#pr-n3'],{opacity:0});
+[[10.14,1],[10.73,2],[11.31,3]].forEach(([t,n])=>{tl.set('#pr-l'+n,{opacity:1},t-.4).to('#pr-l'+n,{strokeDashoffset:0,duration:.3,ease:'power2.out'},t-.4);
+  tl.fromTo('#pr-n'+n,{opacity:0,y:50,scale:.92},{opacity:1,y:0,scale:1,duration:.45,ease:'back.out(1.3)'},t-.22);});
+// "Before you install": the camera travels down to the two settings.
+tl.to('#pr-w',{...cam(1,3200,2900),duration:.75,ease:'sine.inOut'},11.75);
+gsap.set(['#pr-knob','#pr-simring','#pr-note'],{opacity:0});gsap.set('#pr-vul',{scaleX:0});
+tl.fromTo('#pr-knob',{opacity:0,scale:.9},{opacity:1,scale:1,duration:.3,ease:'back.out(1.8)'},14.15);
+tl.to('#pr-live',{color:'#fff',duration:.2},14.15);
+tl.to('#pr-note',{opacity:1,duration:.3},14.35);
+tl.fromTo('#pr-simring',{opacity:0,scale:1.08},{opacity:1,scale:1,duration:.3,ease:'back.out(1.6)'},15.06).to('#pr-simring',{opacity:0,duration:.3},15.7);
+// "how much runs on its own": the approval setting comes to the front.
+tl.to('#pr-w',{...cam(1.12,3200,3075),duration:.7,ease:'sine.inOut'},15.55);
+tl.to('#pr-vul',{scaleX:1,duration:.9,ease:'none'},16.49);
+tl.to('#pr-inst',{scale:.92,duration:.09,yoyo:true,repeat:1},17.42);
+// The button opens the next space: a circle grows from it to fill the frame.
+const bx=960+(3510+170-3200)*1.12,by=480+(3180+45-3075)*1.12;
+gsap.set('#pr-ripple',{left:bx,top:by,scale:0});
+tl.to('#pr-ripple',{scale:24,duration:.45,ease:'power2.in'},17.55);
+tl.set('#pr-w',{...cam(1.18,960,4150)},18.0);
+tl.to('#pr-ripple',{opacity:0,duration:.35},18.0);
+tl.to('#pr-w',{...cam(1,960,4150),duration:.7,ease:'expo.out'},18.0);
+// The team: six agents snap around their workspace on "AI team", then each lights up as it is named.
+gsap.set(['#pr-m1','#pr-m2','#pr-m3','#pr-m4','#pr-m5','#pr-m6'],{opacity:0});
+['#pr-m1','#pr-m2','#pr-m3','#pr-m4','#pr-m5','#pr-m6'].forEach((s,i)=>{const e=q(s),cx=e.offsetLeft+260,cy=e.offsetTop+62;
+  tl.fromTo(s,{opacity:0,x:960-cx,y:4170-cy,scale:.2},{opacity:.42,x:0,y:0,scale:1,duration:.5,ease:'back.out(1.3)'},19.0+i*.05);});
+const lit=[[21.55,1,490,3930],[22.85,2,1450,3930],[23.5,3,370,4170],[24.55,4,1570,4170],[25.2,5,490,4410],[25.85,6,1450,4410]];
+lit.forEach(([t,n,x,y])=>{tl.set('#pr-t'+n,{opacity:1},t-.1).to('#pr-t'+n,{strokeDashoffset:0,duration:.3,ease:'power2.out'},t-.1);
+  tl.to('#pr-m'+n,{opacity:1,scale:1.04,borderColor:getComputedStyle(q('#pr-root')).getPropertyValue('--acc').trim(),duration:.3,ease:'back.out(2)'},t);
+  tl.to('#pr-w',{...cam(1,960+(x-960)*.1,4150+(y-4170)*.1),duration:.6,ease:'sine.inOut'},t-.2);});
+tl.to('#pr-w',{...cam(.97,960,4160),duration:1.2,ease:'sine.inOut'},26.6);
+tl.to(['#pr-m1','#pr-m2','#pr-m3','#pr-m4','#pr-m5','#pr-m6'],{scale:1,duration:.4},26.7);
+window.__timelines['film']=tl;})();</script></div></template>

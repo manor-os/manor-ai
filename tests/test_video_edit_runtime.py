@@ -20,6 +20,7 @@ from packages.core.ai.tools.video_edit_tools import (
     VIDEO_EDIT_SCHEMA,
     _assert_workspace_reference_scope,
     _default_snapshot_times,
+    _dense_snapshot_times,
     _normalize_entity_relative_path,
     _normalize_project_file_path,
     _project_source_sha256,
@@ -583,6 +584,10 @@ def test_review_rejects_remote_runtime_assets(tmp_path: Path):
 
 def test_default_review_samples_cover_the_full_timeline():
     assert _default_snapshot_times(10) == [0.6, 2.3, 4.1, 5.9, 7.7, 9.4]
+    # A dense review sees the whole video every 0.5 s, spaced wider past 160 frames.
+    assert _dense_snapshot_times(3) == [0.0, 0.5, 1.0, 1.5, 2.0, 2.5]
+    long = _dense_snapshot_times(200)
+    assert len(long) == 160 and long[1] == 1.25
 
 
 def test_video_edit_session_events_are_ordered_and_owner_scoped():
@@ -1896,13 +1901,19 @@ async def test_a_review_leaves_the_authoring_session_only_for_a_render_pool(
         sandbox_id="session-1", upload_sources=False, snapshot_times=[1.0, 5.0],
     )
 
-    assert "review --snapshot-times 1,5" in executed[0][1]
+    assert "review --snapshot-times 1,5" in executed[0][1] and "--dense" not in executed[0][1]
     if one_shot:
         assert admitted == [(False, "render", {"memory": "10776m", "cpus": 8.0, "pids_limit": 1536, "workdir_tmpfs_size": "10776m"})]
         assert executed[0][0] == "review-1" and discarded == ["review-1"]
     else:
         assert admitted == [] and discarded == []
         assert executed[0][0] == "session-1"
+    # A dense review passes its flag to the runtime.
+    await video_edit_tools._run_video_sandbox_once(
+        project_dir=project, operation="review", context=_video_context(),
+        sandbox_id="session-1", upload_sources=False, snapshot_times=[0.0, 0.5], dense=True,
+    )
+    assert "review --snapshot-times 0,0.5 --dense" in executed[-1][1]
 
 
 @pytest.mark.asyncio

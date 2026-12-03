@@ -1115,6 +1115,16 @@ def test_forbidden_password_field_caught():
         validate_payload(p)
 
 
+def test_exempted_max_tokens_passes_and_other_tokens_still_fail():
+    # A Workflow agent step's output allowance contains "_token" but names a number, not a credential.
+    p = _v11_payload()
+    p["recipe"]["operating_model"]["max_tokens"] = 32000
+    validate_payload(p)
+    p["recipe"]["operating_model"]["refresh_max_tokens"] = "LEAK"
+    with pytest.raises(PayloadError, match="refresh_max_tokens|credential"):
+        validate_payload(p)
+
+
 def test_exempted_service_key_passes():
     # service_key contains "_key" substring but is exempted.
     p = _v11_payload()

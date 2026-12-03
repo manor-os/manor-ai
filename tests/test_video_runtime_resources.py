@@ -992,3 +992,26 @@ def test_the_render_reports_where_its_memory_went_at_the_peak(runner):
         time.sleep(0.1)
 
     assert peak == {"memory_bytes": 9_000, "anon_bytes": 5_000, "shmem_bytes": 3_000, "file_bytes": 3_500}
+
+
+def test_dense_review_returns_labelled_sheets_and_the_still_stretches(runner, tmp_path):
+    """A dense review shows the whole video at 0.5 s and names every stretch where the picture stops."""
+    from PIL import Image
+
+    review_dir = tmp_path / "snapshots/manor-review"
+    review_dir.mkdir(parents=True)
+    # 0-2 s a box moves; from 2 s on the picture holds still for 3 s.
+    for index in range(11):
+        at = index * 0.5
+        frame = Image.new("RGB", (1920, 1080), "black")
+        left = 200 + min(index, 4) * 300
+        frame.paste(Image.new("RGB", (400, 400), "white"), (left, 200))
+        frame.save(review_dir / f"frame-{index:02d}-at-{at:g}s.png")
+    (review_dir / "contact-sheet-1.jpg").write_bytes(b"old")
+
+    motion = runner._dense_review_outputs(review_dir)
+
+    assert sorted(path.name for path in review_dir.iterdir()) == ["dense-01.jpg"]
+    assert motion["samples"] == 11 and motion["interval_seconds"] == 0.5
+    assert motion["still_stretches"] == [{"from_seconds": 2.0, "to_seconds": 5.0, "seconds": 3.0}]
+    assert motion["changing_percent"] == 40 and motion["longest_still_seconds"] == 3.0
