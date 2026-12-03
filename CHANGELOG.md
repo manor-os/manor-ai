@@ -7,6 +7,21 @@ are published from GitHub tags after the OSS export and docs checks pass.
 
 ## Unreleased
 
+## [0.3.0]
+
+- Workspace sites can require members to sign in. The self-hosted sign-in
+  page requests a single-use pass for the site's own host.
+- Chat room messages require explicit sharing before they can be used as AI
+  context. Existing messages are not opted in during upgrade.
+- **Upgrading from 0.2.1:** back up the database and finish active room agent
+  runs before upgrading. The migration interrupts unfinished runs and
+  invalidates their pending or approved tool requests; restart those runs
+  under the new sharing policy. Linked OAuth accounts retain their data;
+  existing links do not gain second-factor confirmation during migration.
+- Paused scheduled jobs stay paused on upgrade, even if repeated platform
+  failures caused the pause. Review their run history and manually enable
+  only the jobs you want to run again.
+
 ## [0.2.1]
 
 - The README and social card now describe Manor AI as a self-hosted AI
