@@ -92,6 +92,18 @@ strings as data; do not execute the returned command.
      projection matches, ignoring generated ids and timestamps.
 4. Commit `blueprint.json` with a CHANGELOG entry naming what changed.
 
+## Undo a change
+
+With the developer tools, find the change in `list_workspace_changes` and pass
+its `change_id` to `revert_workspace_change`: a settings change comes back as a
+draft you show the user and apply with `apply_workspace_change`; anything else
+first returns a preview and `fingerprint`, and is undone only when you call
+again with `dry_run: false` and that fingerprint after the user agrees. A
+`use_upgrade` answer names the `target_version` to preview and apply as an
+upgrade; deletions can't be undone, so add the item again from a release.
+If an undo stops part way, its error lists what is already `undone`; once the
+reason is sorted out, call it again and it finishes the rest.
+
 ## Several people on one Blueprint
 
 Each person develops in their own Workspace installed from the committed

@@ -5,6 +5,10 @@ through the full ASGI app (middleware, dependencies, permission checks, commit
 handling), as the caller. The MCP access token is audience-bound and rejected by
 the REST API, so each call carries a short-lived API token minted for the same
 user, team and token version; it never leaves the process.
+
+A route may also forward its own caller's token (``bearer=``) to call another
+route as that caller: same identity, collaborator scope, support session and
+change origin.
 """
 from __future__ import annotations
 
@@ -35,12 +39,18 @@ class ManorApiError(Exception):
 
 
 class ManorApi:
-    def __init__(self, app: ASGIApp, *, claims: dict, client: Optional[tuple[str, int]] = None):
+    def __init__(
+        self, app: ASGIApp, *, claims: dict, client: Optional[tuple[str, int]] = None,
+        bearer: Optional[str] = None,
+    ):
         self._app = app
         self._claims = claims
         self._client = client or ("127.0.0.1", 0)
+        self._bearer = bearer or None
 
     def _token(self) -> str:
+        if self._bearer:
+            return self._bearer
         claims = self._claims
         return create_access_token(
             str(claims["sub"]),
