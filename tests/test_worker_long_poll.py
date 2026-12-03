@@ -116,25 +116,29 @@ async def test_an_instruction_queued_for_a_waiting_worker_reaches_it_at_once(db_
         db_session, entity_id="ent_lp_4", user_id="user_lp_4", worker_id="worker_lp_4", targeted_only=True,
     )
     waiting = asyncio.Event()
+    wake_results: list[bool | None] = []
     real_wait = wake.wait_for_wake
 
     async def watched_wait(worker_id: str, timeout: float) -> bool | None:
+        assert worker_id == worker.id
         waiting.set()
-        return await real_wait(worker_id, timeout)
+        result = await real_wait(worker_id, timeout)
+        wake_results.append(result)
+        return result
 
     monkeypatch.setattr(wake, "wait_for_wake", watched_wait)
 
     async def poll():
         async with factory() as db:
-            return await _heartbeat_inner(_beat(20), await db.get(Worker, worker.id), db), time.monotonic()
+            return await _heartbeat_inner(_beat(20), await db.get(Worker, worker.id), db)
 
     polling = asyncio.create_task(poll())
-    # Initial checkout may be slow; measure only after the heartbeat enters its wait.
     await asyncio.wait_for(waiting.wait(), timeout=10)
-    queued_at = time.monotonic()
     assert await queue_instruction("worker_lp_4", "open_view", {"session_id": "s1"})
-    response, returned_at = await asyncio.wait_for(polling, timeout=10)
-    assert returned_at - queued_at < 1.5
+    response = await asyncio.wait_for(polling, timeout=10)
+    # Prove the real wake independently of subsequent database checkout and
+    # commit latency. The 10 s deadline still rules out the 20 s poll timeout.
+    assert wake_results == [True]
     assert [(i.type, i.payload) for i in response.instructions] == [("open_view", {"session_id": "s1"})]
     # Delivered once.
     async with factory() as db:
