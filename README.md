@@ -87,7 +87,7 @@ are visible to operators and mapped to enforcement patterns in the runtime.
 
 ## How Manor AI works
 
-Manor AI is organized around a workspace. A workspace is the boundary where
+Manor AI is organized around a workspace. A workspace is a boundary where
 people, agents, documents, tasks, goals, tools, credentials, and governance
 rules come together.
 
@@ -128,7 +128,7 @@ Worker runtime
 | AI workspace | Chat, goals, tasks, documents, knowledge, reports, agents, and settings in one self-hosted UI. |
 | Agent runtime | Tool-calling loop, model routing, skills, workspace context, task execution, and evidence logs. |
 | BYOK model access | Provider keys are configured in your deployment; Manor AI does not require a hosted model proxy. |
-| Governance | Human approval gates, scoped tools, audit logs, workspace permissions, runtime signals, and audit-friendly task history. |
+| Governance | Human approval gates, scoped tools, workspace permissions, runtime signals, and audit-friendly task history. |
 | Knowledge and files | Document uploads, generated artifacts, pgvector-backed retrieval, MinIO object storage, and entity filesystem support. |
 | Integrations | Webhooks, OAuth provider configuration, optional Nango, API keys, MCP server catalog, and connector surfaces. |
 | Operations | Docker Compose stack, health checks, backup guidance, sandbox isolation, configuration docs, and upgrade notes. |
@@ -193,8 +193,8 @@ The existing license restrictions on third-party hosted services still apply.
 - **Add skills** to teach agents domain-specific workflows and tool usage
   boundaries.
 - **Bind tools** to agents so each worker has only the capabilities it needs.
-- **Connect systems** through webhooks, OAuth provider configuration, optional
-  Nango, API keys, and MCP servers.
+- **Connect systems** through webhooks, OAuth provider configuration, Nango, API
+  keys, and MCP servers.
 - **Use the API** through the same FastAPI surface that powers the web app; see
   the [API reference](https://manor-os.github.io/docs/manor-ai/api-reference).
 - **Customize deployment** with `.env`, Docker Compose profiles, storage,
