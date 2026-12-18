@@ -87,7 +87,7 @@ are visible to operators and mapped to enforcement patterns in the runtime.
 
 ## How Manor AI works
 
-Manor AI is organized around a workspace. A workspace is a boundary where
+Manor AI is organized around a workspace. A workspace is the boundary where
 people, agents, documents, tasks, goals, tools, credentials, and governance
 rules come together.
 
