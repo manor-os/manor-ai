@@ -20,6 +20,8 @@
 <p align="center">
   <a href="https://github.com/manor-os/manor-ai"><strong>⭐ Star Manor AI</strong></a>
   ·
+  <a href="https://app.manorai.xyz/"><strong>在云端试用 Manor</strong></a>
+  ·
   <a href="#5-分钟快速开始"><strong>🚀 用 Docker Compose 运行</strong></a>
   ·
   <a href="https://github.com/manor-os/manor-ai/issues/new/choose"><strong>💬 提交 Issue</strong></a>
