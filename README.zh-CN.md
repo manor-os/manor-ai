@@ -30,11 +30,11 @@
 <p align="center">
   <a href="https://manor-os.github.io/docs/manor-ai/zh-Hans/quickstart"><strong>5 分钟快速开始</strong></a>
   ·
+  <a href="https://github.com/manor-os/manor-ai/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22"><strong>适合新人的 Issue</strong></a>
+  ·
   <a href="https://manor-os.github.io/docs/manor-ai/zh-Hans/"><strong>中文文档</strong></a>
   ·
   <a href="https://github.com/manor-os/manor-ai"><strong>GitHub</strong></a>
-  ·
-  <a href="https://discord.gg/De6fg5Swnw"><strong>Discord</strong></a>
   ·
   <a href="https://x.com/CalvinLin173676"><strong>Twitter</strong></a>
   ·
@@ -44,7 +44,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Sustainable%20Use-lightgrey"></a>
   <a href="https://github.com/manor-os/manor-ai/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/manor-os/manor-ai?style=flat&logo=github"></a>
-  <a href="https://discord.gg/De6fg5Swnw"><img alt="Discord" src="https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white"></a>
+  <a href="https://github.com/manor-os/manor-ai/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22"><img alt="Good first issues" src="https://img.shields.io/github/issues/manor-os/manor-ai/good%20first%20issue?label=good%20first%20issues&color=7057ff"></a>
   <a href="https://x.com/CalvinLin173676"><img alt="Follow on X" src="https://img.shields.io/badge/X-Follow-000000?logo=x&logoColor=white"></a>
   <a href="https://manorai.xyz/"><img alt="Website" src="https://img.shields.io/badge/Website-manorai.xyz-0f766e"></a>
 </p>
@@ -215,6 +215,10 @@ docker compose up --build -d
 [开发文档](https://manor-os.github.io/docs/manor-ai/zh-Hans/development)开始。
 保持改动聚焦,为行为变化添加测试,并在安装方式或用户可见行为变化时同步
 更新文档。
+
+欢迎你自己提一个 Issue 来反馈 Bug、想法或改进 —— 不必只从现有的
+[适合新人的 Issue](https://github.com/manor-os/manor-ai/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)
+里挑。
 
 ## 社区
 
