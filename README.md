@@ -31,11 +31,11 @@
 <p align="center">
   <a href="https://manor-os.github.io/docs/manor-ai/quickstart"><strong>5-minute Quickstart</strong></a>
   ·
+  <a href="https://github.com/manor-os/manor-ai/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22"><strong>Good first issues</strong></a>
+  ·
   <a href="https://manor-os.github.io/docs/manor-ai/"><strong>Docs</strong></a>
   ·
   <a href="https://github.com/manor-os/manor-ai"><strong>GitHub</strong></a>
-  ·
-  <a href="https://discord.gg/De6fg5Swnw"><strong>Discord</strong></a>
   ·
   <a href="https://x.com/CalvinLin173676"><strong>Twitter</strong></a>
   ·
@@ -45,7 +45,7 @@
 <p align="center">
   <a href="LICENSE"><img alt="License" src="https://img.shields.io/badge/license-Sustainable%20Use-lightgrey"></a>
   <a href="https://github.com/manor-os/manor-ai/stargazers"><img alt="GitHub stars" src="https://img.shields.io/github/stars/manor-os/manor-ai?style=flat&logo=github"></a>
-  <a href="https://discord.gg/De6fg5Swnw"><img alt="Discord" src="https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white"></a>
+  <a href="https://github.com/manor-os/manor-ai/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22"><img alt="Good first issues" src="https://img.shields.io/github/issues/manor-os/manor-ai/good%20first%20issue?label=good%20first%20issues&color=7057ff"></a>
   <a href="https://x.com/CalvinLin173676"><img alt="Follow on X" src="https://img.shields.io/badge/X-Follow-000000?logo=x&logoColor=white"></a>
   <a href="https://manorai.xyz/"><img alt="Website" src="https://img.shields.io/badge/Website-manorai.xyz-0f766e"></a>
 </p>
@@ -229,6 +229,10 @@ with [CONTRIBUTING.md](CONTRIBUTING.md) and the
 [development docs](https://manor-os.github.io/docs/manor-ai/development). Keep
 changes focused, add tests for behavior changes, and update documentation when
 setup or user-facing behavior changes.
+
+You are welcome to open your own issue for a bug, idea, or improvement -- not
+only to pick one from the existing
+[good first issues](https://github.com/manor-os/manor-ai/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22).
 
 ## Community
 
