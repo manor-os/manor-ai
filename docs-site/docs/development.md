@@ -9,7 +9,7 @@ title: Development
 
 ```bash
 cp .env.example .env
-pip install ".[dev]"
+uv sync --locked --extra dev --python 3.12
 cd apps/web
 npm ci
 cd ../..
@@ -29,13 +29,15 @@ Run services:
 
 ```bash
 make test
+make test-smoke
 make test-regression
 make test-e2e
 make test-all
 ```
 
-The default test target excludes slow, manual, network, Docker, and cloud-marked
-tests.
+- `make test` runs the default selection, `not e2e and not manual and not slow and not network and not docker and not cloud`.
+- `make test-smoke` selects `oss_smoke`. This is the required `python-smoke` check in CI.
+- `make test-regression` selects `oss_smoke or oss_regression` for broader coverage.
 
 ## Frontend
 
