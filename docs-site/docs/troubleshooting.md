@@ -19,6 +19,35 @@ Confirm the web app is available at `http://localhost:18080`. If `web` is up
 but the page errors, check the browser console for failing `/api` calls — the
 web container proxies `/api` to the API container.
 
+### Port 18080 is already in use
+
+If the page does not load, check whether another process holds port 18080:
+
+```bash
+docker compose ps
+docker compose logs --tail=100 manor-web manor-api
+```
+
+On your own machine, confirm with a port check:
+
+```bash
+# Windows
+netstat -ano | findstr :18080
+
+# macOS / Linux
+lsof -i :18080
+```
+
+Look for `port is already allocated` in the logs, or a process listening on 18080 from the port check.
+
+Change the host side of the `manor-web` port mapping in `docker-compose.yml` — the left number in `"18080:80"` — to a free port, for example `"18081:80"`. Then set `APP_URL` and `CORS_ALLOWED_ORIGINS` in `.env` to the same port (`http://localhost:18081`). Both default to `http://localhost:18080` in `.env.example`, so leaving them unchanged makes the UI call the wrong origin. Restart with:
+
+```bash
+docker compose up --build -d
+```
+
+This is different from the `172.30.0.0/24` subnet conflict in `docker-compose.md`, which uses `MANOR_DOCKER_NETWORK_PREFIX`.
+
 ## Login Fails
 
 Check:
