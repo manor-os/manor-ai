@@ -5,27 +5,24 @@
 <h1 align="center">Manor AI</h1>
 
 <p align="center">
-  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+  A workspace platform for agents, tasks, tools, and knowledge.
 </p>
 
 <p align="center">
-  <strong>Self-hosted AI workspace for governed agents, tasks, tools, and knowledge.</strong>
+  The public repository contains the self-hosted application and its supporting services. Choose the hosted Manor Cloud path, or run the repository locally with Docker Compose.
 </p>
 
 <p align="center">
-  Run agents against team knowledge and scoped tools, require human approval
-  before sensitive actions, and keep operational data inside infrastructure
-  you control.
+  <a href="https://app.manorai.xyz/workspaces/new"><strong>Try Manor Cloud</strong></a>
+  ·
+  <a href="#5-minute-quickstart"><strong>Run locally with Docker Compose</strong></a>
+  ·
+  <a href="https://manor-os.github.io/docs/manor-ai/quickstart"><strong>Local quickstart</strong></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/manor-os/manor-ai"><strong>⭐ Star Manor AI</strong></a>
-  ·
-  <a href="https://app.manorai.xyz/"><strong>Try Manor in the cloud</strong></a>
-  ·
-  <a href="#5-minute-quickstart"><strong>🚀 Run with Docker Compose</strong></a>
-  ·
-  <a href="https://github.com/manor-os/manor-ai/issues/new/choose"><strong>💬 Open an issue</strong></a>
+  Explore the code, browse <a href="https://github.com/manor-os/manor-ai/issues">open issues</a>, or suggest your own improvement.
+  See <a href="CONTRIBUTING.md">Contributing</a> for development setup and contribution guidance.
 </p>
 
 <p align="center">
