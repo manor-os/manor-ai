@@ -1,0 +1,95 @@
+name: Publish Images
+
+# Builds the repository's own images from their existing Dockerfiles and, on a
+# v* tag, pushes them to GitHub Container Registry as ghcr.io/manor-os/<name>
+# with the version tag and `latest`. Uses only GITHUB_TOKEN (packages: write).
+
+on:
+  push:
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - ".github/workflows/publish-images.yml"
+      - "docker/Dockerfile.api"
+      - "docker/Dockerfile.web"
+      - "docker/Dockerfile.sandbox-service"
+      - "docker/Dockerfile.sandbox"
+
+concurrency:
+  group: publish-images-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  images:
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: manor-api
+            dockerfile: docker/Dockerfile.api
+          - image: manor-web
+            dockerfile: docker/Dockerfile.web
+          - image: manor-sandbox
+            dockerfile: docker/Dockerfile.sandbox-service
+          - image: manor-sandbox-skill
+            dockerfile: docker/Dockerfile.sandbox
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check tag is on main
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin main
+          git merge-base --is-ancestor "$(git rev-parse HEAD^{commit})" origin/main || {
+            echo "Tagged source is not included in main." >&2
+            exit 2
+          }
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/manor-os/${{ matrix.image }}
+          flavor: |
+            latest=false
+          tags: |
+            type=ref,event=tag
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+            type=ref,event=pr
+          labels: |
+            org.opencontainers.image.source=https://github.com/manor-os/manor-ai
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          platforms: linux/amd64
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          build-args: |
+            BUILD_VERSION=${{ github.ref_name }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.image }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.image }}
