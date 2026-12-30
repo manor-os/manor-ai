@@ -5,6 +5,10 @@
 <h1 align="center">Manor AI</h1>
 
 <p align="center">
+  <strong>English</strong> | <a href="README.zh-CN.md">简体中文</a>
+</p>
+
+<p align="center">
   A workspace platform for agents, tasks, tools, and knowledge.
 </p>
 
