@@ -6,6 +6,14 @@ set -e
 
 MODE="${1:-all}"
 
+# `uv sync` (see CONTRIBUTING.md) installs the Python dependencies into the
+# project's .venv without activating it. Put that environment first on PATH so
+# uvicorn, celery, python3 and alembic resolve to it in a fresh shell.
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+if [ -z "${VIRTUAL_ENV:-}" ] && [ -x "$REPO_ROOT/.venv/bin/python3" ]; then
+  export PATH="$REPO_ROOT/.venv/bin:$PATH"
+fi
+
 # Colors
 GREEN='\033[0;32m'
 BLUE='\033[0;34m'
