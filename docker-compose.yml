@@ -388,7 +388,7 @@ services:
   #   manor-worker         -Q interactive,recovery-v2 — Chat turns and
   #                          version-isolated settlement recovery
   #   manor-worker-control -Q celery — sandbox scheduler, runtime outbox, lease ticks
-  #   manor-worker-heavy   -Q heavy,work — long work plus one-release legacy drain
+  #   manor-worker-heavy   -Q heavy — long work
   #
   # Celery beat stays in manor-beat as a single process, so scaling
   # manor-worker does not duplicate scheduled dispatch.
@@ -497,7 +497,7 @@ services:
   manor-worker-heavy:
     <<: *worker-runtime-service
     container_name: manor-worker-heavy
-    command: celery -A packages.core.celery_app worker --hostname manor-worker-heavy@%h -l info -Q heavy,work -c ${WORKER_HEAVY_CONCURRENCY:-1}
+    command: celery -A packages.core.celery_app worker --hostname manor-worker-heavy@%h -l info -Q heavy -c ${WORKER_HEAVY_CONCURRENCY:-1}
     environment:
       <<: *worker-env
       MANOR_SERVICE_ROLE: worker-heavy

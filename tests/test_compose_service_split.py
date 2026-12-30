@@ -38,7 +38,8 @@ def test_compose_keeps_worker_split_small_and_beat_filesystem_free() -> None:
     assert "-Q interactive,recovery-v2" in worker_command
     assert "-Q celery " in worker_control_command
     assert "celery,interactive" not in worker_command
-    assert "-Q heavy,work" in worker_heavy_command
+    heavy_parts = worker_heavy_command.split()
+    assert heavy_parts[heavy_parts.index("-Q") + 1] == "heavy"
     assert "--hostname manor-worker@%h" in worker_command
     assert "--hostname manor-worker-heavy@%h" in worker_heavy_command
     assert "--hostname manor-worker-control@%h" in worker_control_command

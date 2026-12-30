@@ -37,7 +37,7 @@ case "$MODE" in
     # one worker per role; local dev keeps a single process, and without this
     # it would consume only the default (control) queue and no plan step would
     # ever execute.
-    QUEUES=celery,interactive,room-agents,heavy,work,recovery-v2,ops
+    QUEUES=celery,interactive,room-agents,heavy,recovery-v2,ops
     PYTHONPATH=. celery -A packages.core.celery_app worker -B -l info -c 2 -Q "$QUEUES"
     ;;
   infra)
