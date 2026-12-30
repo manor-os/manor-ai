@@ -44,6 +44,10 @@ case "$MODE" in
     ;;
   init)
     echo -e "${BLUE}Initializing database...${NC}"
+    # Create or upgrade the schema first. init_db.py only seeds rows into
+    # existing tables, so on a fresh database it has nothing to write to.
+    # Same order as docker/entrypoint.sh.
+    PYTHONPATH=. python3 -m alembic upgrade heads
     PYTHONPATH=. python3 scripts/init_db.py
     echo -e "${GREEN}Database initialized.${NC}"
     ;;
