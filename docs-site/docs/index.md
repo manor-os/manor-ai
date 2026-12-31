@@ -7,8 +7,9 @@ description: The shortest path from a fresh clone to a running Manor AI workspac
 # Quickstart Path
 
 Everything you need to verify Manor AI as a self-hosted AI workspace runtime:
-clone the repository, start the local stack, sign in, add a model key, inspect
-the seeded workspace, and confirm that governed actions pause for human review.
+clone the repository, start the local stack, register and sign in, create your
+first workspace, add a model key, and confirm that governed actions pause for
+human review.
 
 <img
   src="img/manor-ai-runtime.png"
@@ -43,8 +44,11 @@ cd manor-ai
 cp .env.example .env
 ```
 
-> Change secrets before sharing a deployment. The demo account and default
-> `.env.example` values are only for local evaluation.
+> Change secrets before sharing a deployment. The defaults in `.env.example`
+> are for local evaluation only and disable the demo account. To enable it on
+> an isolated OSS instance, set `MANOR_DEMO_ACCOUNT_ENABLED=true` and use a
+> dedicated email and a unique password that meets the password policy.
+> This demo account is not available in cloud mode.
 
 ## The 5-minute path
 
@@ -55,7 +59,7 @@ Allow about 5-10 minutes after Docker images are available locally.
 | Step | Page or command | What you should see | Approx. |
 | --- | --- | --- | --- |
 | 1 | `docker compose up --build -d` | Core containers become healthy | 2-5 min |
-| 2 | `http://localhost:18080` | Register a local account | 1 min |
+| 2 | `http://localhost:18080` | Register, sign in, and create your first workspace | 1 min |
 | 3 | Settings | Provider key saved in your deployment | 1-2 min |
 | 4 | Workspace | Tasks, goals, documents, and runtime score | 1 min |
 | 5 | Governance | Sensitive actions require approval before tools run | 1 min |
@@ -90,8 +94,8 @@ deployment.
 
 ### 4. Inspect the workspace
 
-Open Tasks and check the work items your workspace created. Then open Goals to
-see how those tasks connect to the workspace's objectives.
+Open Tasks in your new workspace. If the list is empty, create a task.
+Then open Goals to review the workspace's objectives.
 
 <img
   src="img/manor-ai-goals.png"
