@@ -17,7 +17,10 @@ from __future__ import annotations
 import logging
 import os
 from functools import lru_cache
+from pathlib import Path
 from typing import Optional
+
+from cryptography.fernet import Fernet
 
 from packages.core.config import get_settings
 from packages.core.credentials.audit import AuditSink, DBAuditSink, LoggingAuditSink
@@ -27,6 +30,44 @@ from packages.core.credentials.legacy_provider import LegacyKeyProvider
 from packages.core.credentials.service import CredentialService
 
 logger = logging.getLogger(__name__)
+
+
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _local_dev_credential_key(deployment_mode: str) -> Optional[str]:
+    """Shared Fernet key for local runs that have no Vault and no key set.
+
+    The local setup (``./scripts/dev.sh api`` / ``worker``) runs without
+    ``VAULT_TOKEN`` or ``DEV_CREDENTIAL_KEY``. Each process used to generate
+    its own random key, so the worker could not decrypt what the API stored
+    and nothing stored survived an API restart. Keep one key in the
+    git-ignored ``.secrets/`` folder so every local process reads the same
+    one. ``MANOR_DEV_CREDENTIAL_KEY_FILE`` overrides the location. Cloud mode
+    keeps the old behaviour. Returns None (ephemeral key) when the file
+    cannot be used.
+    """
+    if (deployment_mode or "").strip().lower() == "cloud":
+        return None
+    path = Path(
+        os.environ.get("MANOR_DEV_CREDENTIAL_KEY_FILE")
+        or _REPO_ROOT / ".secrets" / "dev_credential.key"
+    )
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(fd, "w") as handle:
+                handle.write(Fernet.generate_key().decode("ascii"))
+            logger.warning("Generated a local dev credential key at %s", path)
+        key = path.read_text().strip()
+    except OSError as exc:
+        logger.warning("Cannot use local dev credential key file %s: %s", path, exc)
+        return None
+    return key or None
 
 
 def build_key_provider(
@@ -51,7 +92,11 @@ def build_key_provider(
                 "using dev credential provider for local/test runtime"
             )
             return DevKeyProvider(
-                key=settings.DEV_CREDENTIAL_KEY or os.environ.get("DEV_CREDENTIAL_KEY") or None,
+                key=(
+                    settings.DEV_CREDENTIAL_KEY
+                    or os.environ.get("DEV_CREDENTIAL_KEY")
+                    or _local_dev_credential_key(settings.DEPLOYMENT_MODE)
+                ),
                 audit_sink=sink,
             )
         from packages.core.credentials.vault_provider import VaultKeyProvider
