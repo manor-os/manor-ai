@@ -147,7 +147,7 @@ async def deep_health():
     # Redis
     try:
         import redis.asyncio as aioredis
-        redis_url = os.getenv("REDIS_URL", "redis://localhost:6379/0")
+        redis_url = os.getenv("REDIS_URL", "redis://localhost:6389/0")
         r = aioredis.from_url(redis_url)
         try:
             async with asyncio.timeout(2):
