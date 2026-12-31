@@ -163,8 +163,12 @@ class Settings:
     MINIO_BUCKET: str = os.getenv("MINIO_BUCKET", "manor")
     MINIO_SKILL_PREFIX: str = os.getenv("MINIO_SKILL_PREFIX", "skills")
 
-    # Sandbox Service — external Docker-based skill execution sandbox
-    SANDBOX_SERVICE_URL: str = os.getenv("SANDBOX_SERVICE_URL", "http://localhost:8000")
+    # Sandbox Service — external Docker-based skill execution sandbox.
+    # The fallback is where docker-compose.yml publishes manor-sandbox on the
+    # host (127.0.0.1:8110). Port 8000 is the local API itself
+    # (./scripts/dev.sh api), so defaulting there sent sandbox calls back to
+    # the API: /health answered 200 and every sandbox request got a 404.
+    SANDBOX_SERVICE_URL: str = os.getenv("SANDBOX_SERVICE_URL", "http://localhost:8110")
     SANDBOX_API_TOKEN: str = os.getenv("SANDBOX_API_TOKEN", "")
     SANDBOX_COORDINATION_MODE: str = os.getenv("SANDBOX_COORDINATION_MODE", "local").lower()
     SANDBOX_RUNNERS_JSON: str = os.getenv("SANDBOX_RUNNERS_JSON", "")
