@@ -36,9 +36,10 @@ def _install_worker_log_redaction(logger=None, **_kwargs) -> None:
     install_sensitive_log_filter(logger)
 
 # The single-container preview supplies REDIS_URL but not separate Celery URLs.
+# The fallback matches Settings.REDIS_URL: the local dev Redis on port 6389.
 # Keep broker/results in separate Redis DBs even in that configuration.
 def _redis_db_url(database: int) -> str:
-    parts = urlsplit(os.getenv("REDIS_URL", "redis://localhost:6379/0"))
+    parts = urlsplit(os.getenv("REDIS_URL", "redis://localhost:6389/0"))
     return urlunsplit((parts.scheme, parts.netloc, f"/{database}", parts.query, parts.fragment))
 
 
