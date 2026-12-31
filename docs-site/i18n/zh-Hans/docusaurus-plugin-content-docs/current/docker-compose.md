@@ -33,7 +33,7 @@ Compose 技术栈是在单台主机上运行一个接近生产环境的 Manor AI
 
 各 worker 共享 API 镜像，但消费不同的队列。任务已触发却未开始时，用
 `docker compose ps --all` 检查对应的消费者：`manor-worker-control` 消费 `celery`，
-`manor-worker-heavy` 消费 `heavy` 和 `work`，`manor-worker-room` 消费 `room-agents`，
+`manor-worker-heavy` 消费 `heavy`，`manor-worker-room` 消费 `room-agents`，
 `manor-worker` 消费 `interactive` 和 `recovery-v2`。`manor-beat` 负责调度，不执行任务。
 
 ### Redis 数据库分配 {#redis-database-allocation}

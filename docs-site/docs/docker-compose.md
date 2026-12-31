@@ -34,7 +34,7 @@ These start on a plain `docker compose up`:
 The workers share the API image, but each listens to different queues.
 If jobs fire but never start, use `docker compose ps --all` to check the
 consumer: `manor-worker-control` for `celery`, `manor-worker-heavy` for
-`heavy` and `work`, `manor-worker-room` for `room-agents`, and `manor-worker`
+`heavy`, `manor-worker-room` for `room-agents`, and `manor-worker`
 for `interactive` and `recovery-v2`. `manor-beat` schedules work; it does not execute it.
 
 ### Redis database allocation
