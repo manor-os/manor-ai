@@ -5,8 +5,14 @@ title: Troubleshooting
 
 # Troubleshooting
 
-Work top-down: `docker compose ps` first — most issues are one unhealthy
-service, and every service defines a healthcheck.
+Start with all services, including those that have exited. Some services have no health check.
+
+```bash
+docker compose ps --all
+```
+
+Expect `juicefs-init`, `ollama-init` and `manor-migration` to exit with code 0.
+For any other exit code, check that service first with `docker compose logs <service>`.
 
 ## The Web App Does Not Load
 
