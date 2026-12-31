@@ -98,6 +98,56 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
     _TEST_REDIS.cleanup(None)
 
 
+async def _ensure_test_database_exists(database_url: str = TEST_DATABASE_URL) -> None:
+    """Create the throwaway test database when the server does not have it yet.
+
+    The local setup (``./scripts/dev.sh infra`` / ``make dev-infra``) starts the
+    Compose PostgreSQL, which only creates ``POSTGRES_DB`` (``manor``). The test
+    commands point at ``manor_test`` on that same server, so on a first run every
+    database test failed with ``database "manor_test" does not exist``. CI does
+    not hit this because its service container is created as ``manor_test``.
+
+    Only names recognised as test databases are created, through the server's
+    ``postgres`` maintenance database with the same credentials. Any other
+    problem is left to the normal connection, which reports it as before.
+    """
+    import asyncpg
+    from sqlalchemy.engine import make_url
+
+    from packages.core.database import is_test_database_url
+
+    url = make_url(database_url)
+    name = url.database
+    if not name or not is_test_database_url(database_url):
+        return
+    params = {
+        "user": url.username,
+        "password": url.password,
+        "host": url.host,
+        "port": url.port,
+    }
+    try:
+        probe = await asyncpg.connect(database=name, **params)
+    except asyncpg.InvalidCatalogNameError:
+        pass
+    except Exception:
+        return
+    else:
+        await probe.close()
+        return
+    try:
+        admin = await asyncpg.connect(database="postgres", **params)
+    except Exception:
+        return
+    try:
+        quoted = '"' + name.replace('"', '""') + '"'
+        await admin.execute(f"CREATE DATABASE {quoted}")
+    except asyncpg.DuplicateDatabaseError:
+        pass
+    finally:
+        await admin.close()
+
+
 async def _prepare_test_database(engine, *, truncate_existing: bool) -> None:
     """Ensure the shared test database schema matches the current models."""
 
@@ -170,6 +220,7 @@ def _schema_for_unfixtured_database_tests() -> None:
         return
 
     async def prepare() -> None:
+        await _ensure_test_database_exists()
         engine = create_async_engine(TEST_DATABASE_URL, echo=False, poolclass=NullPool)
         try:
             await _prepare_test_database(engine, truncate_existing=False)
@@ -182,6 +233,7 @@ def _schema_for_unfixtured_database_tests() -> None:
 @pytest_asyncio.fixture(scope="session")
 async def _test_database_guard() -> AsyncGenerator[None, None]:
     """Keep one process's shared test schema stable for its entire session."""
+    await _ensure_test_database_exists()
     engine = create_async_engine(TEST_DATABASE_URL, echo=False, poolclass=NullPool)
     try:
         async with engine.connect() as guard:
