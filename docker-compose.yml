@@ -51,7 +51,7 @@ services:
 
   # ── Vault — credential encryption (Transit engine) ──
   # Dev mode: in-memory, single root token. For production, switch to
-  # `server` mode with Shamir/auto-unseal — see docs/vault.md.
+  # `server` mode with Shamir/auto-unseal — see docs-site/docs/security.md#secrets.
   vault:
     image: hashicorp/vault:1.18
     container_name: manor-os-vault
