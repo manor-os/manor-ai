@@ -130,6 +130,8 @@ Worker runtime
 
 ## 5 分钟快速开始
 
+运行下方命令前，请确认已安装 Git 和 Docker Compose v2，详见[开始之前](https://manor-os.github.io/docs/manor-ai/zh-Hans/quickstart#开始之前)。
+
 ```bash
 git clone https://github.com/manor-os/manor-ai.git && cd manor-ai
 cp .env.example .env
