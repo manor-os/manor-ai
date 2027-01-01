@@ -1,4 +1,10 @@
 TAG ?= prod
+VENV_BIN := $(CURDIR)/.venv/bin
+ifeq ($(VIRTUAL_ENV),)
+ifneq ($(wildcard $(VENV_BIN)/python3),)
+export PATH := $(VENV_BIN):$(PATH)
+endif
+endif
 PYTHON ?= $(shell if [ -x .venv/bin/python ]; then printf '%s' .venv/bin/python; else printf '%s' python3; fi)
 UV ?= uv
 PYTHON_TEST_RUNNER ?= $(UV) run --locked --extra dev --python 3.12 python scripts/run_python_tests.py
