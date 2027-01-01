@@ -9,8 +9,6 @@ import Textarea from "../ui/Textarea";
 import Modal from "../ui/Modal";
 import WorkflowErrorText from "./WorkflowErrorText";
 import { workflowRunInputPageSchema, workflowRunInputPages } from "./workflowRunInputPages";
-
-const ChatMarkdown = lazy(() => import("../ChatMarkdown"));
 import TikTokPublishReview, { isTikTokPublishApproval } from "./TikTokPublishReview";
 import WorkflowApprovalReview, {
   EditableWorkflowApprovalReview,
@@ -39,6 +37,8 @@ import {
   type WorkflowRunView,
   workflowRetrySuppliedValues,
 } from "./workflowRunDisplay";
+
+const ChatMarkdown = lazy(() => import("../ChatMarkdown"));
 
 function schemaForStarterInput(input: WorkflowRunActionInput): WorkflowInputSchema {
   const base: WorkflowInputSchema = input.schema
