@@ -162,6 +162,41 @@ Use the first run to verify the whole system, not just the login page:
 5. Trigger a governed action and confirm it pauses for human approval.
 6. Review the resulting task status, evidence, comments, and audit trail.
 
+<details>
+<summary><strong>Optional cloud example: a decision deck that defers a rollout (fictional data)</strong></summary>
+
+This optional example tries the Presentation Production Studio template in Manor Cloud. It is separate from the six self-hosted steps above.
+
+1. In the [Manor marketplace](https://manorai.xyz/marketplace), choose **Presentation Production Studio**, then click **Open in Manor**. Sign in and set up a workspace when prompted.
+2. Start the workflow from the workspace chat and paste the brief below.
+
+A real run needs Office rendering support, your own illustrations or configured image generation, and available model credit or your own key. A simulation only demonstrates the flow.
+
+```text
+Create a four-slide English decision deck for the operations committee of Pinebridge, a fictional retailer. Include speaker notes for each slide, an editable deck and a matching PDF for review only. Should we roll out Warehouse A’s second barcode scan to all six warehouses next month?
+
+Use only this fictional weekly report summary. In the four weeks before the pilot, A shipped 1,000 orders, 20 with errors and 980 on time. During the four-week pilot, A shipped 1,000 orders, 8 with errors and 940 on time. Divide both counts by all orders shipped in the respective period. Rollout requires both a shipping error rate ≤1% and an on-time shipping rate ≥97%. There is no concurrent control warehouse or record of delay causes.
+
+Outline first, then draft: 1) Answer the rollout question and state what the committee should approve. 2) Tabulate counts, rates, percentage-point changes and thresholds for both periods. 3) Compare immediate rollout with retesting at A only. Separate observations from hypotheses. 4) If deferring, have the warehouse manager log delay causes and review the same metrics after four weeks. Resubmit for rollout only if both pass; otherwise keep the rollout on hold. Use one takeaway sentence as each slide title. Do not invent data.
+```
+
+**Expected checks (not from a live run)**
+
+- Defer the six-warehouse rollout; approve a retest at Warehouse A only.
+- Shipping errors fell 1.2 percentage points, from 2% to 0.8% (pass, threshold ≤1%). On-time shipping fell 4 points, from 98% to 94%, 3 points short of the 97% threshold (fail). Both must pass, so the rollout is deferred.
+- Do not claim the scan caused the delays: there is no control warehouse and no record of delay causes. The warehouse manager logs delay causes and rechecks both thresholds after four weeks.
+- Compare page order and figures across the preview and both files. Edit a title and check the notes for every slide.
+
+**What this example is and is not**
+
+- Pinebridge and all figures are fictional.
+- The expected checks above have not been produced by an actual run.
+- The four-slide sample on the [slides generation page](https://manorai.xyz/features/slides-generation) covers a different topic. It is not the output of this brief.
+- Using the template without signing in has not been verified.
+- A [template config with the same name](https://github.com/manor-os/manor-ai/blob/27c2cd26b8a4aa6c1734789657a63f1bdaed3e2e/packages/core/blueprints/configs/creative/creative-presentation-v1.json) exists in this repository, but running this example locally has not been verified. The [local quickstart](https://manor-os.github.io/docs/manor-ai/quickstart) covers starting, signing up and configuring models.
+
+</details>
+
 ## What ships in the OSS self-hosted stack
 
 | Area | Included |
