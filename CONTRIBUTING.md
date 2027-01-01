@@ -6,6 +6,10 @@ Manor AI is a source-available, self-hosted AI workspace runtime. Contributions
 should help operators run the repository on their own infrastructure with clear
 configuration, predictable upgrades, and user-controlled credentials.
 
+## Before You Start
+
+Search [open issues](https://github.com/manor-os/manor-ai/issues?q=is%3Aissue+is%3Aopen) and [open pull requests](https://github.com/manor-os/manor-ai/pulls?q=is%3Apr+is%3Aopen) by error message or keyword. If you find related work, join the discussion and briefly describe what you plan to fix or how you can help test it. If nothing matches, feel free to open a new issue describing the problem. No assignment or permission is needed to get started.
+
 ## Development Setup
 
 ```bash
