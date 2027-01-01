@@ -18,7 +18,7 @@ import types
 from typing import Any, Optional
 
 from packages.worker_sdk.types import Lease, NeedHumanInput
-from packages.worker_sdk.worker import LeaseContext, ManorWorker
+from packages.worker_sdk.worker import ManorWorker
 
 
 # ── Fake Patchright (installed into sys.modules before import-under-test) ──
@@ -137,9 +137,7 @@ def _check(cond: bool, msg: str) -> None:
 async def case_dry_run() -> None:
     print("[case] dry_run → no browser launch, dry_run flag")
     install_fake_patchright(_FakePage())
-    from packages.worker_sdk.adapters.browser import register_browser_adapter
-
-    worker = ManorWorker(endpoint="http://t", workerId="w", secret="s")  # type: ignore[call-arg]
+    ManorWorker(endpoint="http://t", workerId="w", secret="s")  # type: ignore[call-arg]
     raise NotImplementedError  # placeholder to be replaced by real Python ctor
 
 

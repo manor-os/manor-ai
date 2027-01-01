@@ -22,12 +22,11 @@ present, returns zero so Manor's per-lease cost defaults to zero
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import re
 import shutil
-from typing import Any, Optional
+from typing import Optional
 
 from packages.worker_sdk.types import Lease, LeaseResult
 from packages.worker_sdk.worker import LeaseContext, ManorWorker
