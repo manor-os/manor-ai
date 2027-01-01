@@ -64,7 +64,7 @@ server {
 
 ```bash
 cp .env.example .env
-pip install ".[dev]"
+uv sync --locked --extra dev --python 3.12
 cd apps/web
 npm ci
 cd ../..
@@ -96,7 +96,7 @@ entrypoint 走同一套初始化路径。
 
 ```bash
 git pull
-pip install ".[dev]"
+uv sync --locked --extra dev --python 3.12
 cd apps/web && npm ci && cd ../..
 docker compose up --build -d
 ```
