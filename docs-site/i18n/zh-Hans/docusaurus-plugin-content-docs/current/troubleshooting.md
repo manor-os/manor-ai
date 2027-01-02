@@ -19,6 +19,43 @@ docker compose logs --tail=100 manor-web manor-api
 但页面报错，检查浏览器控制台中失败的 `/api` 调用——web 容器会把
 `/api` 代理到 API 容器。
 
+### 端口 18080 已被占用 {#port-18080-is-already-in-use}
+
+如果页面无法加载，请先检查是否有其他进程占用了 18080 端口：
+
+```bash
+docker compose ps
+docker compose logs --tail=100 manor-web manor-api
+```
+
+在本机上可用端口检查命令确认：
+
+```bash
+# Windows
+netstat -ano | findstr :18080
+
+# macOS / Linux
+lsof -i :18080
+```
+
+在日志中查找 `port is already allocated`，或在端口检查结果中
+查看是否有进程正在监听 18080。
+
+修改 `docker-compose.yml` 中 `manor-web` 端口映射的宿主机一侧——
+即 `"18080:80"` 左边的数字——改成一个空闲端口，例如 `"18081:80"`。
+然后把 `.env` 中的 `APP_URL` 和 `CORS_ALLOWED_ORIGINS` 也改为同一端口
+（`http://localhost:18081`）。这两个值在 `.env.example` 中默认是
+`http://localhost:18080`，若不一起修改，前端仍会请求错误的来源。
+最后重启服务：
+
+```bash
+docker compose up --build -d
+```
+
+这与 [Compose 网络冲突](docker-compose#compose-network-conflicts) 中的
+`172.30.0.0/24` 子网冲突是两回事，后者需通过
+`MANOR_DOCKER_NETWORK_PREFIX` 处理。
+
 ## 登录失败 {#login-fails}
 
 检查：
