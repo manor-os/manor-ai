@@ -53,12 +53,14 @@ connection-sizing note in [Configuration](configuration#database).
 
 ```bash
 docker compose logs redis --tail=100
-docker compose logs --tail=200 manor-beat manor-worker-control manor-worker-heavy
+docker compose logs --tail=200 manor-beat manor-worker-control manor-worker-heavy manor-worker manor-worker-room
 ```
 
 Check `manor-beat` if no periodic jobs fire and `manor-worker-control` if
 they are not dispatched. Check `manor-worker-heavy` if long steps are queued
-but do not start.
+but do not start. If chat replies or interactive runs stall, check
+`manor-worker`. For room agents, check `manor-worker-room`.
+See [Worker roles](./docker-compose.md#the-two-worker-split) for the queue mapping.
 
 ## Agent Answers But Search Finds Nothing
 
